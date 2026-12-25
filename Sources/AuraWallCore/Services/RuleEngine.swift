@@ -388,7 +388,8 @@ public enum RuleEngine {
                 sequentialCursor = nextIdx
                 return sorted[nextIdx]
             } else {
-                let idx = abs(sequentialCursor) % sorted.count
+                let nonNegativeCursor = sequentialCursor & Int.max
+                let idx = nonNegativeCursor % sorted.count
                 sequentialCursor = (idx + 1) % sorted.count
                 return sorted[idx]
             }

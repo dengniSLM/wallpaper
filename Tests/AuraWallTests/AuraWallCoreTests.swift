@@ -2694,5 +2694,164 @@ final class AuraWallCoreTests: XCTestCase {
         XCTAssertEqual(coord.manualMergeSheetGroup?.matchKind, .manualSelection)
         XCTAssertEqual(coord.manualMergeSheetGroup?.members.count, 2)
     }
+
+    // MARK: - 17. 崩溃闪退回归测试（空结果集 Range 越界、畸形 HTTP 包、实体删除悬垂引用与队列释放防死锁）
+
+    @MainActor
+    func testCrashRegressionEmptyGalleryAndBoundarySafeguards() throws {
+        let coord = AppCoordinator(inMemoryOnly: true)
+
+        // 1. 复现并验证空图库下全部侧边栏分区 + 全部排序模式（尤其是默认 .newest）绝不触发 1..<0 Range 崩溃
+        let emptyAlbum = AlbumItem(name: "空测试相册")
+        coord.modelContext.insert(emptyAlbum)
+        try coord.modelContext.save()
+        coord.reloadAllDataFromStore()
+
+        let testSections: [AppCoordinator.SidebarSection] = [
+            .allWallpapers,
+            .favorites,
+            .recentWeb,
+            .activeOnDesktop,
+            .blocked,
+            .style(.anime),
+            .album(emptyAlbum.id),
+            .folder(UUID()),
+            .folderSubgroup(UUID(), "空子目录")
+        ]
+
+        for section in testSections {
+            coord.selectedSection = section
+            for order in AppCoordinator.SortOrder.allCases {
+                coord.sortOrder = order
+                XCTAssertTrue(coord.filteredWallpapers.isEmpty)
+            }
+        }
+
+        // 真实挂载 NSHostingView 触发布局管线（复刻崩溃栈 FilterToolbarView + WallpaperGridView 渲染空结果集）
+        coord.selectedSection = .allWallpapers
+        coord.sortOrder = .newest
+        let hostView = NSHostingView(rootView: MainWindowView(coordinator: coord))
+        hostView.frame = NSRect(x: 0, y: 0, width: 1280, height: 760)
+        hostView.layoutSubtreeIfNeeded()
+
+        // 2. 从 1 张壁纸筛选为空集，以及删除最后 1 张壁纸退化为 0 张时的动态重算安全性
+        let folder = SourceFolderItem(displayName: "测试目录", folderPath: "/tmp/aurawall_crash_reg_folder")
+        coord.modelContext.insert(folder)
+        let wp = WallpaperItem(
+            title: "单图边界测试",
+            filePath: "/tmp/aurawall_crash_reg_folder/sub/single.png",
+            fileHash: "hash_crash_reg_single",
+            storageType: .external,
+            tags: [WallpaperTagEntry(name: "sub", source: .folder)],
+            sourceFolderId: folder.id
+        )
+        coord.modelContext.insert(wp)
+        let rule = ScheduleRuleItem(
+            name: "关联单图规则",
+            priority: 0,
+            targetType: .singleWallpaper,
+            targetWallpaperId: wp.id,
+            excludedWallpaperIds: [wp.id]
+        )
+        coord.modelContext.insert(rule)
+        emptyAlbum.wallpaperIds = [wp.id]
+        try coord.modelContext.save()
+        coord.reloadAllDataFromStore()
+
+        XCTAssertEqual(coord.filteredWallpapers.count, 1)
+        coord.galleryFilter.searchKeyword = "__unmatched_keyword_xyz__"
+        XCTAssertTrue(coord.filteredWallpapers.isEmpty, "无匹配搜索词过滤为空集时 .newest 不得触发 Range 崩溃")
+        hostView.layoutSubtreeIfNeeded()
+        coord.galleryFilter = SmartFilterCriteria()
+
+        // 3. 验证处于 .folderSubgroup 且挂载了选中态 / 搜原图弹窗 / 待确认弹窗时解绑目录的完整引用清理
+        coord.selectedSection = .folderSubgroup(folder.id, "sub")
+        coord.collapsedSidebarFolderIds.insert(folder.id)
+        coord.selectedWallpaperId = wp.id
+        coord.multiSelectedWallpaperIds = [wp.id]
+        coord.searchingOriginalWallpaper = wp
+        coord.requestAddManualTag("新标签", to: wp)
+        XCTAssertNotNil(coord.pendingMetadataMutation)
+
+        coord.removeWatchedFolder(folder, removeIndexedWallpapers: true)
+
+        XCTAssertEqual(coord.selectedSection, .allWallpapers, "解绑父目录时若处于其子文件夹视图，应自动回退至全部壁纸")
+        XCTAssertFalse(coord.collapsedSidebarFolderIds.contains(folder.id))
+        XCTAssertNil(coord.selectedWallpaperId, "已删除壁纸的选中 ID 应被自动清空")
+        XCTAssertTrue(coord.multiSelectedWallpaperIds.isEmpty)
+        XCTAssertNil(coord.searchingOriginalWallpaper, "已删除壁纸关联的搜原图弹窗引用应被立即释放，防止 SwiftData detached fault")
+        XCTAssertNil(coord.pendingMetadataMutation, "已删除壁纸关联的待确认变更弹窗应自动取消")
+        XCTAssertTrue(emptyAlbum.wallpaperIds.isEmpty, "固定相册中残留的已删除壁纸 ID 应被自动剔除")
+        XCTAssertNil(rule.targetWallpaperId, "指向已删除壁纸的单图规则目标应被安全置空")
+        XCTAssertTrue(rule.excludedWallpaperIds.isEmpty)
+        XCTAssertTrue(coord.filteredWallpapers.isEmpty)
+        hostView.layoutSubtreeIfNeeded()
+
+        // 4. 验证空成员与单成员 DuplicateGroup 调用 ignoreDuplicateGroup 不触发 0..<(-1) 崩溃
+        let emptyDupGroup = DuplicateGroup(
+            id: "empty_group",
+            matchKind: .exactContent,
+            similarityPercent: 100,
+            members: [],
+            recommendedMasterId: UUID()
+        )
+        coord.ignoreDuplicateGroup(emptyDupGroup)
+
+        // 5. 验证 LocalCollectorServer.parseHTTPRequest 对负数、非法与超限 Content-Length 的防御
+        let negativeLenReq = Data("POST /api/v1/collect HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: -12\r\n\r\n{}".utf8)
+        if case .malformed = LocalCollectorServer.parseHTTPRequest(from: negativeLenReq) {
+            // 预期命中 malformed，绝不触发 subdata Range 崩溃
+        } else {
+            XCTFail("负数 Content-Length 必须被判定为 malformed")
+        }
+
+        let nonNumericLenReq = Data("POST /api/v1/collect HTTP/1.1\r\nContent-Length: invalid\r\n\r\n{}".utf8)
+        if case .malformed = LocalCollectorServer.parseHTTPRequest(from: nonNumericLenReq) {
+            // 预期命中 malformed
+        } else {
+            XCTFail("非数字 Content-Length 必须被判定为 malformed")
+        }
+
+        let oversizedLenReq = Data("POST /api/v1/collect HTTP/1.1\r\nContent-Length: 99999999\r\n\r\n{}".utf8)
+        XCTAssertEqual(LocalCollectorServer.parseHTTPRequest(from: oversizedLenReq), .payloadTooLarge)
+
+        let partialReq = Data("POST /api/v1/collect HTTP/1.1\r\nContent-Length: 20\r\n\r\n{\"a\":1}".utf8)
+        XCTAssertEqual(LocalCollectorServer.parseHTTPRequest(from: partialReq), .incomplete)
+
+        let validBody = #"{"imageUrl":"https://example.com/a.png"}"#
+        let validReq = Data("POST /api/v1/collect HTTP/1.1\r\nContent-Length: \(validBody.utf8.count)\r\n\r\n\(validBody)".utf8)
+        XCTAssertEqual(
+            LocalCollectorServer.parseHTTPRequest(from: validReq),
+            .complete(method: "POST", path: "/api/v1/collect", body: Data(validBody.utf8))
+        )
+
+        // 6. 验证 RuleEngine.pickNextWallpaper 在 sequentialCursor == Int.min 时不发生 abs(Int.min) 溢出
+        let sampleA = WallpaperItem(title: "A", filePath: "/tmp/a.jpg", fileHash: "ha", createdAt: Date(timeIntervalSince1970: 100))
+        let sampleB = WallpaperItem(title: "B", filePath: "/tmp/b.jpg", fileHash: "hb", createdAt: Date(timeIntervalSince1970: 200))
+        var extremeCursor = Int.min
+        let picked = RuleEngine.pickNextWallpaper(
+            from: [sampleA, sampleB],
+            currentWallpaperId: nil,
+            shuffle: false,
+            sequentialCursor: &extremeCursor
+        )
+        XCTAssertNotNil(picked)
+
+        // 7. 验证 characterConfidenceThreshold 与 SettingsView Slider 值域 (0.35...0.75) 严格钳制一致
+        coord.characterConfidenceThreshold = 0.12
+        XCTAssertEqual(coord.characterConfidenceThreshold, 0.35, accuracy: 0.0001)
+        coord.characterConfidenceThreshold = 0.92
+        XCTAssertEqual(coord.characterConfidenceThreshold, 0.75, accuracy: 0.0001)
+
+        // 8. 验证 FolderMonitor 启动、停止与析构无串行队列死锁
+        let tempWatchDir = FileManager.default.temporaryDirectory.appendingPathComponent("aurawall_fm_\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempWatchDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempWatchDir) }
+
+        var monitor: FolderMonitor? = FolderMonitor { _ in }
+        monitor?.updateWatchedFolders([tempWatchDir.path])
+        monitor?.stopMonitoring()
+        monitor = nil
+    }
 }
 

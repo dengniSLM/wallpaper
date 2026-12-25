@@ -484,19 +484,20 @@ public struct SettingsView: View {
             }
 
         case .downloading(let progress, let downloadedMB, let totalMB, let stageText):
+            let clampedProgress = progress.isFinite ? min(1.0, max(0.0, progress)) : 0.0
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
                     Text(stageText)
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(tintColor)
                     Spacer()
-                    Text(String(format: "%.1f / %.1f MB (%.0f%%)", downloadedMB, totalMB, progress * 100))
+                    Text(String(format: "%.1f / %.1f MB (%.0f%%)", downloadedMB, totalMB, clampedProgress * 100))
                         .font(.system(size: 11, weight: .medium, design: .monospaced))
                         .foregroundStyle(.secondary)
                     Button("取消下载", action: onCancel)
                         .controlSize(.mini)
                 }
-                ProgressView(value: progress, total: 1.0)
+                ProgressView(value: clampedProgress, total: 1.0)
                     .tint(tintColor)
             }
 

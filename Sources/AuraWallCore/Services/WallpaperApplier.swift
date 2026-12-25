@@ -519,7 +519,12 @@ public final class WallpaperApplier {
                     try? NSWorkspace.shared.setDesktopImageURL(box.url, for: box.screen, options: box.options)
                 }.value
             }
-            self?.isSystemSyncWorkerRunning = false
+            guard let self = self else { return }
+            self.isSystemSyncWorkerRunning = false
+            // 若在 WallpaperAgent 执行同步期间又产生了新的待同步屏幕作业，自动衔接续刷
+            if !self.pendingScreenOrder.isEmpty {
+                self.scheduleDebouncedSystemSync()
+            }
         }
     }
 

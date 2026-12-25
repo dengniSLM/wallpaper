@@ -21,11 +21,11 @@ public struct DuplicateMergeView: View {
     }
 
     private var wallpapersById: [UUID: WallpaperItem] {
-        Dictionary(uniqueKeysWithValues: coordinator.wallpapers.map { ($0.id, $0) })
+        Dictionary(coordinator.wallpapers.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
     }
 
     private var folderNamesById: [UUID: String] {
-        Dictionary(uniqueKeysWithValues: coordinator.watchedFolders.map { ($0.id, $0.displayName) })
+        Dictionary(coordinator.watchedFolders.map { ($0.id, $0.displayName) }, uniquingKeysWith: { first, _ in first })
     }
 
     public var body: some View {
@@ -885,11 +885,11 @@ public struct ManualDuplicateMergeSheet: View {
     }
 
     private var wallpapersById: [UUID: WallpaperItem] {
-        Dictionary(uniqueKeysWithValues: coordinator.wallpapers.map { ($0.id, $0) })
+        Dictionary(coordinator.wallpapers.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
     }
 
     private var folderNamesById: [UUID: String] {
-        Dictionary(uniqueKeysWithValues: coordinator.watchedFolders.map { ($0.id, $0.displayName) })
+        Dictionary(coordinator.watchedFolders.map { ($0.id, $0.displayName) }, uniquingKeysWith: { first, _ in first })
     }
 
     public var body: some View {

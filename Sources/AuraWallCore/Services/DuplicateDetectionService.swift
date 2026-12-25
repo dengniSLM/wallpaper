@@ -765,7 +765,7 @@ public actor DuplicateDetectionService {
         }
 
         for (_, indices) in artworkBuckets where indices.count >= 2 {
-            for aPos in 0..<(indices.count - 1) {
+            for aPos in 0..<indices.count {
                 for bPos in (aPos + 1)..<indices.count {
                     let i = indices[aPos]
                     let j = indices[bPos]
@@ -875,7 +875,7 @@ public actor DuplicateDetectionService {
             Double($0.pixelWidth) / Double(max(1, $0.pixelHeight))
         }
 
-        for i in 0..<(count - 1) {
+        for i in 0..<count {
             guard let sigA = signatures[i] else { continue }
             let ratioA = aspectRatios[i]
             let lowTexA = sigA.isLowTextureGradient
@@ -1188,7 +1188,7 @@ public actor DuplicateDetectionService {
             var bestSimilarity: Int = 85
             var foundEdge = false
 
-            for a in 0..<(memberIdxList.count - 1) {
+            for a in 0..<memberIdxList.count {
                 for b in (a + 1)..<memberIdxList.count {
                     let i = min(memberIdxList[a], memberIdxList[b])
                     let j = max(memberIdxList[a], memberIdxList[b])
@@ -1306,8 +1306,9 @@ private struct UnionFind {
     private var rank: [Int]
 
     init(count: Int) {
-        self.parent = Array(0..<count)
-        self.rank = [Int](repeating: 0, count: count)
+        let safeCount = max(0, count)
+        self.parent = Array(0..<safeCount)
+        self.rank = [Int](repeating: 0, count: safeCount)
     }
 
     mutating func find(_ x: Int) -> Int {
