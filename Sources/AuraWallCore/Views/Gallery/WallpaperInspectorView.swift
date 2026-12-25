@@ -104,10 +104,21 @@ public struct WallpaperInspectorView: View {
             if item.originalTitle != nil || item.authorName != nil {
                 HStack(spacing: 6) {
                     if let author = item.authorName, !author.isEmpty {
-                        Label(author, systemImage: "paintbrush.pointed.fill")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(Color.accentColor)
-                            .lineLimit(1)
+                        let authorActive = coordinator.isTagActivelyFiltered(author)
+                        Button {
+                            let isCmd = NSEvent.modifierFlags.contains(.command)
+                            withAnimation(.spring(response: 0.25, dampingFraction: 0.84)) {
+                                coordinator.searchByTag(author, append: isCmd, anchorItem: item)
+                            }
+                        } label: {
+                            Label(author, systemImage: "paintbrush.pointed.fill")
+                                .font(.system(size: 11, weight: authorActive ? .bold : .medium))
+                                .foregroundStyle(Color.accentColor)
+                                .underline(authorActive)
+                                .lineLimit(1)
+                        }
+                        .buttonStyle(.plain)
+                        .help(authorActive ? "正在筛选画师「\(author)」，再次点击取消" : "点击搜索画师「\(author)」的相关作品")
                     }
                     if item.originalTitle != nil && item.originalTitle != item.title {
                         Text("· 原文件: \(item.localFileName)")
@@ -242,9 +253,44 @@ public struct WallpaperInspectorView: View {
             Divider().opacity(0.5)
 
             HStack(spacing: 6) {
-                infoBadge(icon: "circle.fill", iconColor: item.standardColor.swatchColor, text: "\(item.standardColor.displayName)系")
-                infoBadge(icon: item.brightnessLevel.iconName, iconColor: .secondary, text: item.brightnessLevel.displayName)
-                infoBadge(icon: "thermometer.medium", iconColor: .secondary, text: item.warmthLevel.displayName)
+                let colorActive = coordinator.galleryFilter.colorCategories.contains(item.standardColor)
+                infoBadge(
+                    icon: "circle.fill",
+                    iconColor: item.standardColor.swatchColor,
+                    text: "\(item.standardColor.displayName)系",
+                    isSelected: colorActive,
+                    helpText: "点击按「\(item.standardColor.displayName)系」筛选相关壁纸"
+                ) {
+                    withAnimation(.spring(response: 0.24, dampingFraction: 0.82)) {
+                        coordinator.toggleColorCategoryFilter(item.standardColor, anchorItem: item)
+                    }
+                }
+
+                let brightnessActive = coordinator.galleryFilter.brightnessLevels.contains(item.brightnessLevel)
+                infoBadge(
+                    icon: item.brightnessLevel.iconName,
+                    iconColor: brightnessActive ? Color.accentColor : .secondary,
+                    text: item.brightnessLevel.displayName,
+                    isSelected: brightnessActive,
+                    helpText: "点击按「\(item.brightnessLevel.displayName)」筛选相关壁纸"
+                ) {
+                    withAnimation(.spring(response: 0.24, dampingFraction: 0.82)) {
+                        coordinator.toggleBrightnessFilter(item.brightnessLevel, anchorItem: item)
+                    }
+                }
+
+                let warmthActive = coordinator.galleryFilter.warmthLevels.contains(item.warmthLevel)
+                infoBadge(
+                    icon: "thermometer.medium",
+                    iconColor: warmthActive ? Color.accentColor : .secondary,
+                    text: item.warmthLevel.displayName,
+                    isSelected: warmthActive,
+                    helpText: "点击按「\(item.warmthLevel.displayName)」筛选相关壁纸"
+                ) {
+                    withAnimation(.spring(response: 0.24, dampingFraction: 0.82)) {
+                        coordinator.toggleWarmthFilter(item.warmthLevel, anchorItem: item)
+                    }
+                }
             }
         }
         .padding(12)
@@ -271,7 +317,31 @@ public struct WallpaperInspectorView: View {
                     specRow(key: "原始命名", value: origTitle)
                 }
                 if let author = item.authorName, !author.isEmpty {
-                    specRow(key: "画师/作者", value: author)
+                    HStack(spacing: 8) {
+                        Text("画师/作者")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                            .fixedSize()
+                        Spacer(minLength: 4)
+                        Button {
+                            let isCmd = NSEvent.modifierFlags.contains(.command)
+                            withAnimation(.spring(response: 0.25, dampingFraction: 0.84)) {
+                                coordinator.searchByTag(author, append: isCmd, anchorItem: item)
+                            }
+                        } label: {
+                            HStack(spacing: 3) {
+                                Text(author)
+                                    .font(.system(size: 11, weight: .medium))
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                Image(systemName: "magnifyingglass")
+                                    .font(.system(size: 8.5, weight: .semibold))
+                            }
+                            .foregroundStyle(Color.accentColor)
+                        }
+                        .buttonStyle(.plain)
+                        .help("点击搜索画师「\(author)」的相关作品")
+                    }
                 }
                 if let artId = item.artworkId, !artId.isEmpty {
                     specRow(key: "作品 ID", value: artId)
@@ -370,40 +440,29 @@ public struct WallpaperInspectorView: View {
                 .frame(width: 106)
             }
 
-            // 标签流展示
+            // 标签流展示（点击标签一键相关搜索，右侧独立 × 移除标签）
             let tags = item.tags
             if !tags.isEmpty {
                 FlowTagLayout(spacing: 6) {
                     ForEach(tags) { entry in
-                        HStack(spacing: 4) {
-                            if entry.source == .character {
-                                Image(systemName: "person.fill")
-                                    .font(.system(size: 8.5, weight: .bold))
-                            } else if entry.source == .vision {
-                                Image(systemName: "sparkles")
-                                    .font(.system(size: 8))
-                            } else if entry.source == .web {
-                                Image(systemName: "globe")
-                                    .font(.system(size: 8))
-                            }
-                            Text(entry.name)
-                                .font(.system(size: 11, weight: entry.source == .character ? .semibold : .regular))
-                            Button {
+                        InspectorInteractiveTagChip(
+                            entry: entry,
+                            baseColor: tagColor(for: entry.source),
+                            isActive: coordinator.isTagActivelyFiltered(entry.name),
+                            onSearch: { appendMode in
+                                withAnimation(.spring(response: 0.25, dampingFraction: 0.84)) {
+                                    coordinator.searchByTag(entry.name, append: appendMode, anchorItem: item)
+                                }
+                            },
+                            onCopy: {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(entry.name, forType: .string)
+                                coordinator.showToast("已复制标签「\(entry.name)」")
+                            },
+                            onRemove: {
                                 coordinator.removeTag(entry, from: item)
-                            } label: {
-                                Image(systemName: "xmark")
-                                    .font(.system(size: 8, weight: .bold))
-                                    .foregroundStyle(.secondary)
                             }
-                            .buttonStyle(.plain)
-                        }
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3.5)
-                        .background(
-                            Capsule()
-                                .fill(tagColor(for: entry.source).opacity(entry.source == .character ? 0.17 : 0.14))
                         )
-                        .foregroundStyle(tagColor(for: entry.source))
                     }
                 }
             }
@@ -487,17 +546,156 @@ public struct WallpaperInspectorView: View {
         }
     }
 
-    private func infoBadge(icon: String, iconColor: Color, text: String) -> some View {
-        HStack(spacing: 4) {
-            Image(systemName: icon)
-                .font(.system(size: 9))
-                .foregroundStyle(iconColor)
-            Text(text)
-                .font(.system(size: 10, weight: .medium))
+    private func infoBadge(
+        icon: String,
+        iconColor: Color,
+        text: String,
+        isSelected: Bool = false,
+        helpText: String = "",
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Image(systemName: icon)
+                    .font(.system(size: 9))
+                    .foregroundStyle(iconColor)
+                Text(text)
+                    .font(.system(size: 10, weight: isSelected ? .semibold : .medium))
+                    .foregroundStyle(isSelected ? Color.accentColor : .primary)
+            }
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3.5)
+            .background(
+                Capsule()
+                    .fill(isSelected ? Color.accentColor.opacity(0.15) : Color.primary.opacity(0.06))
+            )
+            .overlay(
+                Capsule()
+                    .strokeBorder(isSelected ? Color.accentColor.opacity(0.6) : Color.clear, lineWidth: 1)
+            )
         }
-        .padding(.horizontal, 7)
-        .padding(.vertical, 3.5)
-        .background(Capsule().fill(Color.primary.opacity(0.06)))
+        .buttonStyle(.plain)
+        .help(helpText)
+    }
+}
+
+// MARK: - 详情检视器可交互标签胶囊（左区点击相关搜索 / ⌘ 叠加筛选，右区独立删除）
+
+private struct InspectorInteractiveTagChip: View {
+    let entry: WallpaperTagEntry
+    let baseColor: Color
+    let isActive: Bool
+    let onSearch: (_ appendMode: Bool) -> Void
+    let onCopy: () -> Void
+    let onRemove: () -> Void
+
+    @State private var isHoveringSearch: Bool = false
+    @State private var isHoveringRemove: Bool = false
+
+    private var sourceIconName: String? {
+        switch entry.source {
+        case .character: return "person.fill"
+        case .vision: return "sparkles"
+        case .web: return "globe"
+        case .folder: return "folder.fill"
+        case .manual: return nil
+        }
+    }
+
+    var body: some View {
+        let restingFillOpacity: Double = (entry.source == .character) ? 0.17 : 0.14
+        let bgFill: Color = isActive
+            ? baseColor
+            : baseColor.opacity(isHoveringSearch ? restingFillOpacity + 0.09 : restingFillOpacity)
+        let fgColor: Color = isActive ? .white : baseColor
+
+        HStack(spacing: 0) {
+            Button {
+                let isCmdPressed = NSEvent.modifierFlags.contains(.command)
+                onSearch(isCmdPressed)
+            } label: {
+                HStack(spacing: 4) {
+                    if let icon = sourceIconName {
+                        Image(systemName: icon)
+                            .font(.system(size: entry.source == .character ? 8.5 : 8, weight: entry.source == .character ? .bold : .medium))
+                    }
+                    Text(entry.name)
+                        .font(.system(size: 11, weight: (isActive || entry.source == .character) ? .semibold : .regular))
+                        .lineLimit(1)
+                }
+                .padding(.leading, 8)
+                .padding(.trailing, 3.5)
+                .padding(.vertical, 3.5)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .onHover { isHoveringSearch = $0 }
+            .help(
+                isActive
+                ? "正在按「\(entry.name)」筛选图库，再次点击取消筛选"
+                : "点击搜索「\(entry.name)」相关壁纸（按住 ⌘ 点击可叠加多标签筛选）"
+            )
+
+            Button(action: onRemove) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 8, weight: .bold))
+                    .foregroundStyle(
+                        isActive
+                        ? Color.white.opacity(isHoveringRemove ? 1.0 : 0.78)
+                        : (isHoveringRemove ? Color.primary : Color.secondary)
+                    )
+                    .padding(.leading, 2.5)
+                    .padding(.trailing, 7.5)
+                    .padding(.vertical, 3.5)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .onHover { isHoveringRemove = $0 }
+            .help("移除标签「\(entry.name)」")
+        }
+        .foregroundStyle(fgColor)
+        .background(
+            Capsule()
+                .fill(bgFill)
+        )
+        .overlay(
+            Capsule()
+                .strokeBorder(
+                    isActive
+                    ? baseColor.opacity(0.9)
+                    : (isHoveringSearch ? baseColor.opacity(0.38) : Color.clear),
+                    lineWidth: 1
+                )
+        )
+        .shadow(color: isActive ? baseColor.opacity(0.24) : .clear, radius: 3, x: 0, y: 1)
+        .contextMenu {
+            Button {
+                onSearch(false)
+            } label: {
+                Label(
+                    isActive ? "取消「\(entry.name)」标签筛选" : "搜索「\(entry.name)」相关壁纸",
+                    systemImage: isActive ? "xmark.circle" : "magnifyingglass"
+                )
+            }
+
+            if !isActive {
+                Button {
+                    onSearch(true)
+                } label: {
+                    Label("在当前列表中叠加「\(entry.name)」筛选", systemImage: "plus.magnifyingglass")
+                }
+            }
+
+            Button(action: onCopy) {
+                Label("复制标签名称", systemImage: "doc.on.doc")
+            }
+
+            Divider()
+
+            Button(role: .destructive, action: onRemove) {
+                Label("移除此标签", systemImage: "trash")
+            }
+        }
     }
 }
 

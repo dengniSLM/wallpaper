@@ -47,7 +47,10 @@ public struct FilterToolbarView: View {
                     Image(systemName: "magnifyingglass")
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
-                    TextField("搜索标题 / 标签", text: $coordinator.galleryFilter.searchKeyword)
+                    TextField(
+                        coordinator.galleryFilter.requiredTags.isEmpty ? "搜索标题 / 标签" : "标签内再搜索",
+                        text: $coordinator.galleryFilter.searchKeyword
+                    )
                         .textFieldStyle(.plain)
                         .font(.system(size: 12))
                     if !coordinator.galleryFilter.searchKeyword.isEmpty {
@@ -111,6 +114,61 @@ public struct FilterToolbarView: View {
                     let is4KOnly = (coordinator.galleryFilter.minimumResolution == .uhd4K)
                     FilterPillButton(title: "4K+", icon: "sparkles.rectangle.stack", isSelected: is4KOnly) {
                         coordinator.galleryFilter.minimumResolution = is4KOnly ? nil : .uhd4K
+                    }
+
+                    // 已激活的冷暖调筛选胶囊（由详情检视器点击冷暖徽章联动触发）
+                    ForEach(Array(coordinator.galleryFilter.warmthLevels).sorted(by: { $0.rawValue < $1.rawValue })) { warmth in
+                        Button {
+                            withAnimation(.spring(response: 0.24, dampingFraction: 0.82)) {
+                                _ = coordinator.galleryFilter.warmthLevels.remove(warmth)
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "thermometer.medium")
+                                    .font(.system(size: 10, weight: .semibold))
+                                Text(warmth.displayName)
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 8.5, weight: .bold))
+                                    .opacity(0.75)
+                            }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(Capsule().fill(Color.accentColor.opacity(0.16)))
+                            .overlay(Capsule().strokeBorder(Color.accentColor.opacity(0.55), lineWidth: 1))
+                            .foregroundStyle(Color.accentColor)
+                        }
+                        .buttonStyle(.plain)
+                        .fixedSize()
+                        .help("点击移除「\(warmth.displayName)」筛选")
+                    }
+
+                    // 已激活的标签相关搜索胶囊（点击可单独移除该标签筛选）
+                    ForEach(coordinator.galleryFilter.requiredTags, id: \.self) { activeTag in
+                        Button {
+                            withAnimation(.spring(response: 0.24, dampingFraction: 0.82)) {
+                                coordinator.removeFilteredTag(activeTag)
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "tag.fill")
+                                    .font(.system(size: 9.5, weight: .semibold))
+                                Text(activeTag)
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .lineLimit(1)
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 8.5, weight: .bold))
+                                    .opacity(0.78)
+                            }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(Capsule().fill(Color.pink.opacity(0.15)))
+                            .overlay(Capsule().strokeBorder(Color.pink.opacity(0.55), lineWidth: 1))
+                            .foregroundStyle(Color.pink)
+                        }
+                        .buttonStyle(.plain)
+                        .fixedSize()
+                        .help("正在筛选标签「\(activeTag)」，点击移除此标签")
                     }
 
                     if !coordinator.galleryFilter.isEmpty {

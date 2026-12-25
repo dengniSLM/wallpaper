@@ -434,6 +434,22 @@ struct WallpaperCardView: View, Equatable {
             }
         }
 
+        if !item.tags.isEmpty {
+            Menu("按标签搜索相关壁纸") {
+                ForEach(item.tags.prefix(12)) { entry in
+                    let active = coordinator.isTagActivelyFiltered(entry.name)
+                    Button {
+                        coordinator.searchByTag(entry.name, anchorItem: item)
+                    } label: {
+                        Label(
+                            entry.name,
+                            systemImage: active ? "checkmark.circle.fill" : "magnifyingglass"
+                        )
+                    }
+                }
+            }
+        }
+
         Button {
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(item.primaryHex, forType: .string)

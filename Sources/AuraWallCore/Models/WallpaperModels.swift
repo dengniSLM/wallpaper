@@ -309,11 +309,13 @@ public final class WallpaperItem {
             let reqIdx = order.firstIndex(of: minRes) ?? 0
             if itemIdx < reqIdx { return false }
         }
+        let lowerTagSet: Set<String> = (!criteria.requiredTags.isEmpty || !criteria.searchKeyword.isEmpty)
+            ? Set(tags.map { $0.name.lowercased() })
+            : []
+
         if !criteria.requiredTags.isEmpty {
-            let lowerTagSet = Set(tags.map { $0.name.lowercased() })
             for req in criteria.requiredTags {
-                let needle = req.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                if !needle.isEmpty && !lowerTagSet.contains(needle) && !searchableText.contains(needle) {
+                if !matchesRelatedTerm(req, lowerTagSet: lowerTagSet) {
                     return false
                 }
             }
@@ -321,11 +323,33 @@ public final class WallpaperItem {
         let kw = criteria.searchKeyword.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if !kw.isEmpty {
             let tokens = kw.split(separator: " ")
-            for token in tokens where !searchableText.contains(token) {
+            for token in tokens where !matchesRelatedTerm(String(token), lowerTagSet: lowerTagSet) {
                 return false
             }
         }
         return true
+    }
+
+    /// 支持跨中英角色名与视觉标签双向同义词的相关匹配（带短 ASCII 词子串防误碰撞保护）
+    private func matchesRelatedTerm(_ rawTerm: String, lowerTagSet: Set<String>) -> Bool {
+        let needle = rawTerm.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !needle.isEmpty else { return true }
+
+        if lowerTagSet.contains(needle) || searchableText.contains(needle) {
+            return true
+        }
+
+        for alias in AnimeTagKnowledgeBase.relatedSearchAliases(for: needle) where alias != needle {
+            if lowerTagSet.contains(alias) {
+                return true
+            }
+            let isASCIIOnly = alias.unicodeScalars.allSatisfy(\.isASCII)
+            let minSubstringLength = isASCIIOnly ? 4 : 2
+            if alias.count >= minSubstringLength && searchableText.contains(alias) {
+                return true
+            }
+        }
+        return false
     }
 }
 
