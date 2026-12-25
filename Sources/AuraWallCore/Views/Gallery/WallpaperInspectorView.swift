@@ -356,7 +356,7 @@ public struct WallpaperInspectorView: View {
                 }
             }
 
-            // 全网搜原图与同步原站标签快捷栏
+            // 全网搜原图、查重合并与同步原站标签快捷栏
             HStack(spacing: 6) {
                 Button {
                     coordinator.searchingOriginalWallpaper = item
@@ -379,9 +379,30 @@ public struct WallpaperInspectorView: View {
                     }
                     .controlSize(.small)
                     .help("从 Pixiv / Wallhaven / Konachan 拉取作品原始命名、画师名与官方中文标签（需二次确认）")
+                } else {
+                    Button {
+                        coordinator.findDuplicatesForWallpaper(item)
+                    } label: {
+                        Label("查找重复项", systemImage: "square.on.square")
+                            .font(.system(size: 11))
+                            .frame(maxWidth: .infinity)
+                    }
+                    .controlSize(.small)
+                    .help("扫描图库中与当前壁纸完全相同或视觉相似的其他版本并无损合并")
                 }
             }
             .padding(.top, 4)
+
+            if item.artworkId != nil {
+                Button {
+                    coordinator.findDuplicatesForWallpaper(item)
+                } label: {
+                    Label("查找此图的重复 / 相似版本并合并", systemImage: "square.on.square")
+                        .font(.system(size: 11))
+                        .frame(maxWidth: .infinity)
+                }
+                .controlSize(.small)
+            }
 
             HStack(spacing: 6) {
                 Button {

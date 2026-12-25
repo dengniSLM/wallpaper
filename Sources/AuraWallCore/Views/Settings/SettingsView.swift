@@ -43,6 +43,7 @@ public struct SettingsView: View {
                         globalUserAgentCard
                     case .storage:
                         storageAndFoldersSection
+                        duplicateMergeQuickCard
                         builtInDemoPackSection
                     case .services:
                         collectorServerConfigSection
@@ -1137,6 +1138,32 @@ public struct SettingsView: View {
                     }
                 }
             }
+        }
+        .padding(16)
+        .glassCard(cornerRadius: 14)
+    }
+
+    private var duplicateMergeQuickCard: some View {
+        HStack(alignment: .center, spacing: 14) {
+            VStack(alignment: .leading, spacing: 4) {
+                Label("重复图片智能检测与无损合并", systemImage: "square.on.square")
+                    .font(.system(size: 13.5, weight: .semibold))
+                Text("跨「托管图库 + 外部监听文件夹」扫描完全相同文件、同源多版本与高低清重复图，择优保留无损最高清版本并合并全部收藏、标签与相册引用。")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer(minLength: 8)
+
+            Button {
+                coordinator.duplicateFocusWallpaperId = nil
+                coordinator.selectedSection = .duplicateMerger
+                coordinator.startDuplicateScan(focusWallpaperId: nil)
+            } label: {
+                Label("打开重复合并工作台", systemImage: "arrow.triangle.merge")
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
         }
         .padding(16)
         .glassCard(cornerRadius: 14)

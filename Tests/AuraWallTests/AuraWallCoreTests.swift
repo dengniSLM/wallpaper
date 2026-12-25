@@ -978,6 +978,113 @@ final class AuraWallCoreTests: XCTestCase {
             coord.toggleWarmthFilter(.warm, anchorItem: targetWP)
         }
         try snapshotView(MainWindowView(coordinator: coord), width: 1200, height: 980, filename: "15_tag_related_search_active.png")
+
+        // 16. 重复图片智能检测与无损合并工作台 + 画廊多选合并浮栏 + 手动合并对比弹窗快照
+        coord.galleryFilter = SmartFilterCriteria()
+        let dupTmpDir = outDir.appendingPathComponent("_dup_fixtures", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dupTmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dupTmpDir) }
+
+        if coord.wallpapers.count >= 2 {
+            let baseFirst = coord.wallpapers[0]
+            let exactCopyURL = dupTmpDir.appendingPathComponent("managed_exact_copy.png")
+            try? FileManager.default.removeItem(at: exactCopyURL)
+            if (try? FileManager.default.copyItem(at: baseFirst.fileURL, to: exactCopyURL)) != nil,
+               let (fastHash, fSize) = try? StorageService.shared.computeFastFileHash(for: exactCopyURL) {
+                let managedCopy = WallpaperItem(
+                    title: "托管库重复拷贝_\(baseFirst.title)",
+                    filePath: exactCopyURL.path,
+                    fileHash: fastHash,
+                    fileSizeBytes: fSize,
+                    storageType: .managed,
+                    pixelWidth: baseFirst.pixelWidth,
+                    pixelHeight: baseFirst.pixelHeight,
+                    primaryHex: baseFirst.primaryHex,
+                    paletteHexList: baseFirst.paletteHexList,
+                    standardColor: baseFirst.standardColor,
+                    brightness: baseFirst.brightnessLevel,
+                    warmth: baseFirst.warmthLevel,
+                    styleCategory: baseFirst.styleCategory,
+                    tags: [WallpaperTagEntry(name: "跨目录互补标签", source: .manual)],
+                    isFavorite: true,
+                    isAnalyzed: true
+                )
+                coord.modelContext.insert(managedCopy)
+                _ = await ThumbnailCache.shared.thumbnail(for: exactCopyURL, fileHash: fastHash, tier: .grid)
+                _ = await ThumbnailCache.shared.thumbnail(for: exactCopyURL, fileHash: fastHash, tier: .preview)
+            }
+
+            let baseSecond = coord.wallpapers[1]
+            if let imgSrc = CGImageSourceCreateWithURL(baseSecond.fileURL as CFURL, nil),
+               let downCG = CGImageSourceCreateThumbnailAtIndex(imgSrc, 0, [
+                   kCGImageSourceCreateThumbnailFromImageAlways: true,
+                   kCGImageSourceThumbnailMaxPixelSize: 960
+               ] as CFDictionary) {
+                let lowJPGURL = dupTmpDir.appendingPathComponent("70695030_p0_compressed.jpg")
+                let rep = NSBitmapImageRep(cgImage: downCG)
+                if let jpgData = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.72]) {
+                    try? jpgData.write(to: lowJPGURL)
+                    if let (lowHash, lowSize) = try? StorageService.shared.computeFastFileHash(for: lowJPGURL) {
+                        let lowItem = WallpaperItem(
+                            title: "70695030_p0_compressed",
+                            filePath: lowJPGURL.path,
+                            fileHash: lowHash,
+                            fileSizeBytes: lowSize,
+                            storageType: .managed,
+                            pixelWidth: downCG.width,
+                            pixelHeight: downCG.height,
+                            primaryHex: baseSecond.primaryHex,
+                            paletteHexList: baseSecond.paletteHexList,
+                            standardColor: baseSecond.standardColor,
+                            brightness: baseSecond.brightnessLevel,
+                            warmth: baseSecond.warmthLevel,
+                            styleCategory: .anime,
+                            tags: [
+                                WallpaperTagEntry(name: "星穹夜曲", source: .web),
+                                WallpaperTagEntry(name: "绝美光影", source: .manual)
+                            ],
+                            isFavorite: true,
+                            isAnalyzed: true,
+                            sourcePlatform: .pixiv,
+                            sourcePageUrl: "https://www.pixiv.net/artworks/70695030",
+                            originalTitle: "星穹夜曲 (原站标题)",
+                            authorName: "ASK",
+                            artworkId: "70695030",
+                            metadataFetched: true
+                        )
+                        coord.modelContext.insert(lowItem)
+                        _ = await ThumbnailCache.shared.thumbnail(for: lowJPGURL, fileHash: lowHash, tier: .grid)
+                        _ = await ThumbnailCache.shared.thumbnail(for: lowJPGURL, fileHash: lowHash, tier: .preview)
+                    }
+                }
+            }
+            try? coord.modelContext.save()
+            coord.reloadAllDataFromStore()
+        }
+
+        _ = await coord.performDuplicateScan()
+        coord.selectedSection = .duplicateMerger
+        try snapshotView(MainWindowView(coordinator: coord), width: 1200, height: 840, filename: "16_duplicate_merger_workbench.png")
+
+        // 17. 画廊多选待合并态与底部悬浮合并操作条 + 手动合并对比弹窗快照
+        coord.selectedSection = .allWallpapers
+        if coord.filteredWallpapers.count >= 2 {
+            coord.selectedWallpaperId = coord.filteredWallpapers[0].id
+            coord.toggleMultiSelectWallpaper(coord.filteredWallpapers[1])
+            try snapshotView(MainWindowView(coordinator: coord), width: 1200, height: 740, filename: "17_gallery_multiselect_merge.png")
+
+            coord.presentManualMergeForMultiSelection()
+            if let manualGroup = coord.manualMergeSheetGroup {
+                try snapshotView(
+                    ManualDuplicateMergeSheet(coordinator: coord, group: manualGroup),
+                    width: 860,
+                    height: 560,
+                    filename: "18_manual_merge_sheet.png"
+                )
+                coord.manualMergeSheetGroup = nil
+            }
+            coord.clearMultiSelection()
+        }
     }
 
     // MARK: - 视觉分类重构、零子串碰撞、二次元主体分流与角色汉化专项测试
@@ -2298,6 +2405,294 @@ final class AuraWallCoreTests: XCTestCase {
         coord.releaseDesktopOverlayToSystem()
         XCTAssertTrue(coord.isEnginePaused)
         XCTAssertFalse(WallpaperApplier.shared.hasActiveDesktopOverlays)
+    }
+
+    // MARK: - 21. 三级重复图片检测、多 P 防误伤、无损元数据融合与外部目录防重扫忽略表测试
+
+    @MainActor
+    func testDuplicateDetectionMultiLevelAndLosslessMerge() async throws {
+        // 1. 多 P 作品页码提取纯函数验证
+        XCTAssertEqual(DuplicateDetectionService.extractArtworkPageIndex(filename: "70695030_p0.png"), 0)
+        XCTAssertEqual(DuplicateDetectionService.extractArtworkPageIndex(filename: "[2527]【C91】新刊-60514264_p2.jpg"), 2)
+        XCTAssertEqual(
+            DuplicateDetectionService.extractArtworkPageIndex(
+                filename: "local_raw.png",
+                originalImageUrl: "https://i.pximg.net/img-original/img/2026/01/01/00/00/00/98765432_p3.png"
+            ),
+            3
+        )
+        XCTAssertNil(DuplicateDetectionService.extractArtworkPageIndex(filename: "wallhaven-5779j8.png"))
+
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("aurawall_dup_merge_\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        /// 生成具有丰富非对称几何图案的测试图像（支持输出真无损 PNG 或有损 JPG）
+        func renderPatternImage(
+            width: Int,
+            height: Int,
+            variantSeed: Int,
+            asPNG: Bool,
+            to url: URL
+        ) throws {
+            let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+            let ctx = CGContext(
+                data: nil,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: cs,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            )!
+            let w = CGFloat(width)
+            let h = CGFloat(height)
+
+            // 绘制背景渐变
+            let bgColors = [
+                CGColor(srgbRed: 0.08, green: 0.14, blue: 0.34, alpha: 1.0),
+                CGColor(srgbRed: 0.85, green: 0.42, blue: 0.28, alpha: 1.0)
+            ] as CFArray
+            let grad = CGGradient(colorsSpace: cs, colors: bgColors, locations: [0.0, 1.0])!
+            ctx.drawLinearGradient(grad, start: .zero, end: CGPoint(x: w, y: h), options: [])
+
+            // 根据 variantSeed 绘制截然不同的非对称主体色块（确保不同 variantSeed 的 dHash 明显不同，同 seed 不同尺寸/格式高度一致）
+            for idx in 0..<6 {
+                let fx = CGFloat(((idx * 37 + variantSeed * 191) % 77) + 8) / 100.0
+                let fy = CGFloat(((idx * 53 + variantSeed * 239) % 71) + 10) / 100.0
+                let rw = w * CGFloat(0.11 + Double((idx + variantSeed) % 4) * 0.045)
+                let rh = h * CGFloat(0.14 + Double((idx * 2 + variantSeed) % 3) * 0.06)
+                ctx.setFillColor(CGColor(
+                    srgbRed: CGFloat((idx * 67 + variantSeed * 83) % 255) / 255.0,
+                    green: CGFloat((idx * 113 + variantSeed * 41) % 255) / 255.0,
+                    blue: CGFloat((idx * 179 + variantSeed * 127) % 255) / 255.0,
+                    alpha: 0.92
+                ))
+                if (idx + variantSeed) % 2 == 0 {
+                    ctx.fill(CGRect(x: w * fx - rw * 0.5, y: h * fy - rh * 0.5, width: rw, height: rh))
+                } else {
+                    ctx.fillEllipse(in: CGRect(x: w * fx - rw * 0.5, y: h * fy - rh * 0.5, width: rw, height: rh))
+                }
+            }
+
+            let cg = try XCTUnwrap(ctx.makeImage())
+            let rep = NSBitmapImageRep(cgImage: cg)
+            let data: Data
+            if asPNG {
+                data = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+            } else {
+                data = try XCTUnwrap(rep.representation(using: .jpeg, properties: [.compressionFactor: 0.75]))
+            }
+            try data.write(to: url)
+        }
+
+        let coord = AppCoordinator(inMemoryOnly: true)
+        let extFolderDir = tmpDir.appendingPathComponent("WatchedExternal", isDirectory: true)
+        try FileManager.default.createDirectory(at: extFolderDir, withIntermediateDirectories: true)
+        let folderItem = SourceFolderItem(displayName: "外部精选目录", folderPath: extFolderDir.standardizedFileURL.path)
+        coord.modelContext.insert(folderItem)
+
+        // -------------------------------------------------------------------------
+        // 场景 A：L1 跨混合存储的 100% 相同文件（托管库 SHA-256 vs 外部目录路径指纹）
+        // -------------------------------------------------------------------------
+        let exactExtURL = extFolderDir.appendingPathComponent("exact_scene.png")
+        let exactManagedURL = tmpDir.appendingPathComponent("managed_exact_scene.png")
+        try renderPatternImage(width: 1920, height: 1080, variantSeed: 1, asPNG: true, to: exactExtURL)
+        try FileManager.default.copyItem(at: exactExtURL, to: exactManagedURL)
+
+        let extFp = try XCTUnwrap(StorageService.shared.computeExternalReferenceFingerprint(for: exactExtURL))
+        let manHash = try StorageService.shared.computeFastFileHash(for: exactManagedURL)
+        XCTAssertNotEqual(extFp.fingerprint, manHash.hash, "外部引用指纹与托管内容指纹本就不等，需靠 L1 字节分桶揪出")
+
+        let wpExactExternal = WallpaperItem(
+            title: "exact_scene",
+            filePath: exactExtURL.path,
+            fileHash: extFp.fingerprint,
+            fileSizeBytes: extFp.fileSize,
+            storageType: .external,
+            pixelWidth: 1920,
+            pixelHeight: 1080,
+            tags: [WallpaperTagEntry(name: "外部子目录标", source: .folder)],
+            sourceFolderId: folderItem.id
+        )
+        let wpExactManaged = WallpaperItem(
+            title: "managed_exact_scene",
+            filePath: exactManagedURL.path,
+            fileHash: manHash.hash,
+            fileSizeBytes: manHash.fileSize,
+            storageType: .managed,
+            pixelWidth: 1920,
+            pixelHeight: 1080,
+            tags: [WallpaperTagEntry(name: "托管手动标", source: .manual)]
+        )
+        coord.modelContext.insert(wpExactExternal)
+        coord.modelContext.insert(wpExactManaged)
+
+        // -------------------------------------------------------------------------
+        // 场景 B：L3 跨分辨率 + 跨无损/有损格式（2560x1440 无名无损 PNG vs 1280x720 带完整 Pixiv 元数据的有损 JPG）
+        // -------------------------------------------------------------------------
+        let hdRawPNGURL = tmpDir.appendingPathComponent("IMG_RAW_2K.png")
+        let lowMetaJPGURL = tmpDir.appendingPathComponent("88112233_p0_small.jpg")
+        try renderPatternImage(width: 2560, height: 1440, variantSeed: 2, asPNG: true, to: hdRawPNGURL)
+        try renderPatternImage(width: 1280, height: 720, variantSeed: 2, asPNG: false, to: lowMetaJPGURL)
+
+        let hdHash = try StorageService.shared.computeFastFileHash(for: hdRawPNGURL)
+        let lowHash = try StorageService.shared.computeFastFileHash(for: lowMetaJPGURL)
+
+        let wpHDRaw = WallpaperItem(
+            title: "IMG_RAW_2K",
+            filePath: hdRawPNGURL.path,
+            fileHash: hdHash.hash,
+            fileSizeBytes: hdHash.fileSize,
+            storageType: .managed,
+            pixelWidth: 2560,
+            pixelHeight: 1440,
+            styleCategory: .other,
+            tags: [WallpaperTagEntry(name: "超清纹理", source: .vision)],
+            isFavorite: false,
+            sourcePlatform: .local
+        )
+        let wpLowWithMeta = WallpaperItem(
+            title: "88112233_p0_small",
+            filePath: lowMetaJPGURL.path,
+            fileHash: lowHash.hash,
+            fileSizeBytes: lowHash.fileSize,
+            storageType: .managed,
+            pixelWidth: 1280,
+            pixelHeight: 720,
+            styleCategory: .anime,
+            tags: [
+                WallpaperTagEntry(name: "流萤", source: .character),
+                WallpaperTagEntry(name: "崩坏：星穹铁道", source: .copyright),
+                WallpaperTagEntry(name: "神仙光影", source: .manual)
+            ],
+            isFavorite: true,
+            sourcePlatform: .pixiv,
+            sourcePageUrl: "https://www.pixiv.net/artworks/88112233",
+            originalImageUrl: "https://i.pximg.net/img-original/88112233_p0.png",
+            originalTitle: "蛍火の約束",
+            authorName: "知名画师",
+            artworkId: "88112233",
+            metadataFetched: true
+        )
+        coord.modelContext.insert(wpHDRaw)
+        coord.modelContext.insert(wpLowWithMeta)
+
+        // -------------------------------------------------------------------------
+        // 场景 C：同一 Pixiv ArtworkID 的多 P 不同分镜页 (_p0 vs _p1) -> 绝不能误合并！
+        // -------------------------------------------------------------------------
+        let multiP0URL = tmpDir.appendingPathComponent("55667788_p0.png")
+        let multiP1URL = tmpDir.appendingPathComponent("55667788_p1.png")
+        try renderPatternImage(width: 1600, height: 1200, variantSeed: 3, asPNG: true, to: multiP0URL)
+        try renderPatternImage(width: 1600, height: 1200, variantSeed: 9, asPNG: true, to: multiP1URL)
+        let p0Hash = try StorageService.shared.computeFastFileHash(for: multiP0URL)
+        let p1Hash = try StorageService.shared.computeFastFileHash(for: multiP1URL)
+
+        let wpMultiP0 = WallpaperItem(
+            title: "55667788_p0",
+            filePath: multiP0URL.path,
+            fileHash: p0Hash.hash,
+            fileSizeBytes: p0Hash.fileSize,
+            storageType: .managed,
+            pixelWidth: 1600,
+            pixelHeight: 1200,
+            sourcePlatform: .pixiv,
+            artworkId: "55667788"
+        )
+        let wpMultiP1 = WallpaperItem(
+            title: "55667788_p1",
+            filePath: multiP1URL.path,
+            fileHash: p1Hash.hash,
+            fileSizeBytes: p1Hash.fileSize,
+            storageType: .managed,
+            pixelWidth: 1600,
+            pixelHeight: 1200,
+            sourcePlatform: .pixiv,
+            artworkId: "55667788"
+        )
+        coord.modelContext.insert(wpMultiP0)
+        coord.modelContext.insert(wpMultiP1)
+
+        // 挂载相册与单图调度规则指向将被淘汰的低清副图 wpLowWithMeta，验证合并后无缝重定向
+        let album = AlbumItem(name: "年度至臻壁纸", wallpaperIds: [wpLowWithMeta.id, wpMultiP0.id])
+        let singleRule = ScheduleRuleItem(name: "锁屏主打单图", priority: 0, targetType: .singleWallpaper, targetWallpaperId: wpLowWithMeta.id)
+        coord.modelContext.insert(album)
+        coord.modelContext.insert(singleRule)
+
+        try coord.modelContext.save()
+        coord.reloadAllDataFromStore()
+
+        // 执行默认智能推荐扫描
+        coord.duplicateStoragePreference = .preferExternal
+        let detectedGroups = await coord.performDuplicateScan()
+
+        // 断言：精准检出 2 组重复（场景 A + 场景 B），多 P 不同页（场景 C）0 误伤！
+        XCTAssertEqual(detectedGroups.count, 2, "应精准识别出 L1 完全相同组与 L3 高低清组，且排除同一作品的不同多 P 页")
+        XCTAssertFalse(
+            detectedGroups.contains(where: { g in g.members.contains(where: { $0.wallpaperId == wpMultiP0.id || $0.wallpaperId == wpMultiP1.id }) }),
+            "同一 Pixiv 作品的 _p0 与 _p1 不同画面绝不可误判为重复"
+        )
+
+        // 验证场景 A 的同画质存储偏好动态切换（默认留外部目录 -> 切换后零 IO 即时改推托管库 -> 切回外部目录）
+        let exactGroup = try XCTUnwrap(detectedGroups.first(where: { $0.matchKind == .exactContent }))
+        XCTAssertEqual(exactGroup.recommendedMasterId, wpExactExternal.id, "默认应优先推荐保留外部监听目录原位引用")
+
+        coord.duplicateStoragePreference = .preferManaged
+        let refreshedExact = try XCTUnwrap(coord.duplicateGroups.first(where: { $0.id == exactGroup.id }))
+        XCTAssertEqual(refreshedExact.recommendedMasterId, wpExactManaged.id, "切换为优先保留托管库后应即时刷新推荐主图")
+
+        // 测试保留外部原文件的忽略表机制：当保留托管库并淘汰外部目录副本但策略为 keepExternalFiles 时，外部原文件不动且记入防复活忽略表
+        coord.duplicateDisposalPolicy = .keepExternalFiles
+        let exactOutcome = try XCTUnwrap(coord.mergeDuplicateGroup(refreshedExact))
+        XCTAssertEqual(exactOutcome.removedCopyCount, 1)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: exactExtURL.path), "keepExternalFiles 策略下不得删除外部监听目录原文件")
+        XCTAssertTrue(coord.mergedIgnoredExternalRecords.contains(exactExtURL.standardizedFileURL.path), "必须记入外部忽略表以防 FSEvents 重扫复活")
+        XCTAssertTrue(wpExactManaged.tags.contains(where: { $0.name == "外部子目录标" }), "保留的托管主图必须继承淘汰外部副本的目录标签")
+
+        // 验证场景 B 的高低清择优 + 全量元数据/收藏/相册/规则无损合并
+        coord.duplicateDisposalPolicy = .moveToTrash
+        let perceptualGroup = try XCTUnwrap(coord.duplicateGroups.first(where: {
+            $0.members.contains(where: { m in m.wallpaperId == wpHDRaw.id })
+        }))
+        XCTAssertEqual(perceptualGroup.recommendedMasterId, wpHDRaw.id, "2560x1440 真无损 PNG 必须自动击败 1280x720 有损 JPG 成为推荐保留主图")
+
+        // 测试白名单忽略与重置恢复
+        coord.ignoreDuplicateGroup(perceptualGroup)
+        XCTAssertTrue(coord.duplicateGroups.isEmpty)
+        let afterIgnoreScan = await coord.performDuplicateScan()
+        XCTAssertTrue(afterIgnoreScan.isEmpty, "加入忽略白名单后的组合再次扫描必须跳过")
+
+        coord.resetIgnoredDuplicatePairs()
+        let restoredGroups = await coord.performDuplicateScan()
+        let targetPerceptualGroup = try XCTUnwrap(restoredGroups.first)
+
+        // 执行无损合并
+        let mergeOutcome = try XCTUnwrap(coord.mergeDuplicateGroup(targetPerceptualGroup))
+        XCTAssertEqual(mergeOutcome.mergedGroupCount, 1)
+        XCTAssertEqual(mergeOutcome.removedCopyCount, 1)
+
+        // 核心无损资产继承逐项核验
+        XCTAssertTrue(wpHDRaw.isFavorite, "高清主图应继承低清副图的收藏状态")
+        XCTAssertEqual(wpHDRaw.authorName, "知名画师", "高清散图应自动回填低清副图的原站画师名")
+        XCTAssertEqual(wpHDRaw.originalTitle, "蛍火の約束", "高清散图应自动回填原站原始标题")
+        XCTAssertEqual(wpHDRaw.artworkId, "88112233", "高清散图应自动回填 Pixiv 作品 ID")
+        XCTAssertEqual(wpHDRaw.sourcePlatform, .pixiv, "高清散图应升级平台标识为 Pixiv")
+        XCTAssertEqual(wpHDRaw.styleCategory, .anime, "原为 .other 的主图应继承有效题材分类 .anime")
+        let mergedTagNames = Set(wpHDRaw.tags.map(\.name))
+        XCTAssertTrue(mergedTagNames.isSuperset(of: ["超清纹理", "流萤", "崩坏：星穹铁道", "神仙光影"]))
+
+        // 相册与自动化规则重定向核验
+        XCTAssertEqual(album.wallpaperIds, [wpHDRaw.id, wpMultiP0.id], "相册引用应原地无缝重定向至保留的高清主图且保持顺序")
+        XCTAssertEqual(singleRule.targetWallpaperId, wpHDRaw.id, "单图规则目标应无缝重定向至保留的高清主图")
+
+        // 画廊 ⌘ 多选桥接与手动合并弹窗生成核验
+        coord.selectedSection = .allWallpapers
+        coord.selectedWallpaperId = wpMultiP0.id
+        coord.toggleMultiSelectWallpaper(wpMultiP1)
+        XCTAssertEqual(coord.multiSelectedWallpaperIds, Set([wpMultiP0.id, wpMultiP1.id]), "单选图 A 后按 ⌘ 点击图 B 应将两者一并纳入多选篮")
+        coord.presentManualMergeForMultiSelection()
+        XCTAssertEqual(coord.manualMergeSheetGroup?.matchKind, .manualSelection)
+        XCTAssertEqual(coord.manualMergeSheetGroup?.members.count, 2)
     }
 }
 

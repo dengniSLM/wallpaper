@@ -105,10 +105,12 @@ public struct MainWindowView: View {
             }
         }
         .overlay(alignment: .bottom) {
-            // 底部全局轻提示胶囊
+            // 底部全局轻提示胶囊（当画廊底部存在多选合并浮栏时自动上移避让，零重叠遮挡）
             if let message = coordinator.toastMessage {
+                let hasBottomSelectionBar = isGalleryMode && coordinator.multiSelectedWallpaperIds.count >= 2
                 ToastBannerView(message: message)
-                    .padding(.bottom, 22)
+                    .padding(.bottom, hasBottomSelectionBar ? 68 : 22)
+                    .animation(AuraWallAnimation.pillMicro, value: hasBottomSelectionBar)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
@@ -135,6 +137,9 @@ public struct MainWindowView: View {
         }
         .sheet(item: $coordinator.searchingOriginalWallpaper) { targetWP in
             OriginalSearchSheet(coordinator: coordinator, wallpaper: targetWP)
+        }
+        .sheet(item: $coordinator.manualMergeSheetGroup) { manualGroup in
+            ManualDuplicateMergeSheet(coordinator: coordinator, group: manualGroup)
         }
         .alert(
             coordinator.pendingMetadataMutation?.alertTitle ?? "确认变更",
@@ -177,13 +182,16 @@ public struct MainWindowView: View {
     private func selectSidebarSection(_ tag: AppCoordinator.SidebarSection) {
         let targetIsNonGallery: Bool = {
             switch tag {
-            case .rulesEngine, .webCollector, .settings:
+            case .rulesEngine, .webCollector, .duplicateMerger, .settings:
                 return true
             default:
                 return false
             }
         }()
         withAnimation(targetIsNonGallery ? AuraWallAnimation.pillMicro : AuraWallAnimation.galleryFilter) {
+            if tag == .duplicateMerger && coordinator.selectedSection != .duplicateMerger {
+                coordinator.duplicateFocusWallpaperId = nil
+            }
             coordinator.selectedSection = tag
         }
     }
@@ -448,6 +456,26 @@ public struct MainWindowView: View {
                             .foregroundStyle(.white)
                     }
                 }
+
+                sidebarCustomRow(
+                    title: "重复图片合并",
+                    icon: "square.on.square",
+                    color: .secondary,
+                    tag: .duplicateMerger
+                ) {
+                    let dupCount = coordinator.duplicateGroups.count
+                    if dupCount > 0 {
+                        let isSelected = (coordinator.selectedSection == .duplicateMerger)
+                        Text("\(dupCount)")
+                            .font(.system(size: 10, weight: .bold, design: .rounded))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1)
+                            .background(
+                                Capsule().fill(isSelected ? Color.white.opacity(0.24) : Color.orange.opacity(0.88))
+                            )
+                            .foregroundStyle(.white)
+                    }
+                }
             }
             .padding(.horizontal, 8)
 
@@ -489,6 +517,8 @@ public struct MainWindowView: View {
             RulesManagerView(coordinator: coordinator)
         case .webCollector:
             WebCollectorView(coordinator: coordinator)
+        case .duplicateMerger:
+            DuplicateMergeView(coordinator: coordinator)
         case .settings:
             SettingsView(coordinator: coordinator, onRequestBindFolder: openBindFolderPanel)
         default:

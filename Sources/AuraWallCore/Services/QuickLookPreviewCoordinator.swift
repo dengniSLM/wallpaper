@@ -161,6 +161,7 @@ public final class QuickLookPreviewCoordinator: NSResponder, QLPreviewPanelDataS
         guard let coordinator else { return false }
         guard coordinator.isInGallerySection,
               coordinator.searchingOriginalWallpaper == nil,
+              coordinator.manualMergeSheetGroup == nil,
               coordinator.pendingMetadataMutation == nil else {
             return false
         }
@@ -194,6 +195,7 @@ public final class QuickLookPreviewCoordinator: NSResponder, QLPreviewPanelDataS
         guard let coordinator,
               coordinator.isInGallerySection,
               coordinator.searchingOriginalWallpaper == nil,
+              coordinator.manualMergeSheetGroup == nil,
               coordinator.pendingMetadataMutation == nil,
               !Self.isTextInputFocused(in: window) else {
             return false
