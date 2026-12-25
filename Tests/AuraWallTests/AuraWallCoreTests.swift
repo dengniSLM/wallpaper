@@ -1997,5 +1997,58 @@ final class AuraWallCoreTests: XCTestCase {
         coord.cancelPendingMetadataMutation()
         XCTAssertNil(coord.pendingMetadataMutation)
     }
+
+    // MARK: - 17. 画廊筛选/排序查询过渡签名与懒加载补位动画窗口期测试
+
+    @MainActor
+    func testGalleryFilterTransitionTrackerAndQueryAnimationToken() {
+        let coord = AppCoordinator(inMemoryOnly: true)
+        let tracker = GalleryFilterTransitionTracker()
+
+        func currentToken() -> GalleryQueryAnimationToken {
+            GalleryQueryAnimationToken(
+                section: coord.selectedSection,
+                filter: coord.galleryFilter,
+                sortOrder: coord.sortOrder,
+                randomRevision: coord.randomSortRevision,
+                cardAspectRatio: coord.galleryCardAspectRatio,
+                effectiveMinWidth: coord.effectiveGridCardMinWidth
+            )
+        }
+
+        // 1. 首次挂载画廊时不触发补位入场动画，确保首屏与离线快照 0 延迟满帧直出
+        let initialToken = currentToken()
+        tracker.updateIfNeeded(token: initialToken)
+        XCTAssertFalse(tracker.shouldAnimateNewCardMount(), "首次加载画廊时不应触发卡片延迟入场动画")
+
+        // 2. 相同查询条件重复求值（如选中某张壁纸或点亮收藏）不开启过渡窗口
+        tracker.updateIfNeeded(token: initialToken)
+        XCTAssertFalse(tracker.shouldAnimateNewCardMount())
+
+        // 3. 点击明暗度、色系、4K+、尺寸比例、搜索词及随机洗牌均改变查询签名并开启补位过渡窗口
+        coord.galleryFilter.brightnessLevels.insert(.dark)
+        let darkToken = currentToken()
+        XCTAssertNotEqual(initialToken, darkToken)
+        tracker.updateIfNeeded(token: darkToken)
+        XCTAssertTrue(tracker.shouldAnimateNewCardMount(), "切换明暗度筛选后应开启视口外新卡补位过渡动效窗口")
+
+        // 超过 180ms 过渡窗口期后（日常上下滚动列表懒加载新行），自动恢复零动画直出
+        let afterScrollTime = tracker.lastTransitionTimestamp + 0.25
+        XCTAssertFalse(tracker.shouldAnimateNewCardMount(now: afterScrollTime), "日常滚轮滑动加载新卡片时应保持零动画直出")
+
+        // 切换 4K+ 筛选
+        coord.galleryFilter.minimumResolution = .uhd4K
+        let uhdToken = currentToken()
+        XCTAssertNotEqual(darkToken, uhdToken)
+        tracker.updateIfNeeded(token: uhdToken)
+        XCTAssertTrue(tracker.shouldAnimateNewCardMount())
+
+        // 连续点击随机排序洗牌时 randomSortRevision 递增，即使 sortOrder 均为 .random 也必定触发洗牌重排动效
+        coord.reshuffleRandomSort()
+        let randToken1 = currentToken()
+        coord.reshuffleRandomSort()
+        let randToken2 = currentToken()
+        XCTAssertNotEqual(randToken1, randToken2, "重复点击随机排序时必须递增签名以触发网格洗牌重排动画")
+    }
 }
 

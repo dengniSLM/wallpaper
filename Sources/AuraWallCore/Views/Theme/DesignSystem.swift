@@ -153,6 +153,30 @@ public struct HighRefreshWindowConfigurator: NSViewRepresentable {
     }
 }
 
+// MARK: - 统一丝滑弹性动效曲线规范
+
+public enum AuraWallAnimation {
+    /// 画廊筛选、排序、比例变形与列表卡片重排的主弹簧曲线（与尺寸比例胶囊黄金手感同频，舒展顺滑且无过冲抖动）
+    public static let galleryFilter = Animation.spring(response: 0.34, dampingFraction: 0.84)
+
+    /// 胶囊按钮、动态筛选标签与数值徽章的微交互过渡曲线
+    public static let pillMicro = Animation.spring(response: 0.24, dampingFraction: 0.82)
+
+    /// 悬停与按压瞬态微反馈曲线
+    public static let hoverQuick = Animation.easeOut(duration: 0.14)
+}
+
+/// 胶囊筛选按钮细腻按压微回弹样式（仅作用于视觉渲染变换矩阵，不影响流式布局测量）
+public struct PressablePillButtonStyle: ButtonStyle {
+    public init() {}
+
+    public func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.96 : 1.0)
+            .animation(.spring(response: 0.18, dampingFraction: 0.78), value: configuration.isPressed)
+    }
+}
+
 // MARK: - 12 标准色系圆点选择器组件
 
 public struct ColorDotButton: View {
@@ -248,8 +272,10 @@ public struct FilterPillButton: View {
                     )
             )
             .foregroundStyle(isSelected ? Color.accentColor : Color.primary.opacity(0.82))
+            .animation(AuraWallAnimation.pillMicro, value: isSelected)
+            .animation(AuraWallAnimation.hoverQuick, value: isHovering)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PressablePillButtonStyle())
         .fixedSize(horizontal: true, vertical: false)
         .onHover { isHovering = $0 }
     }

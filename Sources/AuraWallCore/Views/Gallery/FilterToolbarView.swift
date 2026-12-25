@@ -22,7 +22,7 @@ public struct FilterToolbarView: View {
                     ForEach(StandardColorCategory.allCases) { colorCat in
                         let selected = coordinator.galleryFilter.colorCategories.contains(colorCat)
                         ColorDotButton(category: colorCat, isSelected: selected) {
-                            withAnimation(.spring(response: 0.24, dampingFraction: 0.8)) {
+                            withAnimation(AuraWallAnimation.galleryFilter) {
                                 if selected {
                                     coordinator.galleryFilter.colorCategories.remove(colorCat)
                                 } else {
@@ -55,15 +55,19 @@ public struct FilterToolbarView: View {
                         .font(.system(size: 12))
                     if !coordinator.galleryFilter.searchKeyword.isEmpty {
                         Button {
-                            coordinator.galleryFilter.searchKeyword = ""
+                            withAnimation(AuraWallAnimation.galleryFilter) {
+                                coordinator.galleryFilter.searchKeyword = ""
+                            }
                         } label: {
                             Image(systemName: "xmark.circle.fill")
                                 .font(.system(size: 11))
                                 .foregroundStyle(.secondary)
                         }
                         .buttonStyle(.plain)
+                        .transition(.opacity.combined(with: .scale(scale: 0.8)))
                     }
                 }
+                .animation(AuraWallAnimation.pillMicro, value: coordinator.galleryFilter.searchKeyword.isEmpty)
                 .padding(.horizontal, 9)
                 .padding(.vertical, 5)
                 .frame(minWidth: 124, idealWidth: 190, maxWidth: 245)
@@ -89,10 +93,12 @@ public struct FilterToolbarView: View {
                     ForEach(BrightnessLevel.allCases) { level in
                         let active = coordinator.galleryFilter.brightnessLevels.contains(level)
                         FilterPillButton(title: level.displayName, icon: level.iconName, isSelected: active) {
-                            if active {
-                                coordinator.galleryFilter.brightnessLevels.remove(level)
-                            } else {
-                                coordinator.galleryFilter.brightnessLevels.insert(level)
+                            withAnimation(AuraWallAnimation.galleryFilter) {
+                                if active {
+                                    coordinator.galleryFilter.brightnessLevels.remove(level)
+                                } else {
+                                    coordinator.galleryFilter.brightnessLevels.insert(level)
+                                }
                             }
                         }
                     }
@@ -101,7 +107,7 @@ public struct FilterToolbarView: View {
                     ForEach(AspectCategory.allCases) { aspect in
                         let active = coordinator.galleryFilter.aspectCategories.contains(aspect)
                         FilterPillButton(title: aspect.shortLabel, icon: aspect.iconName, isSelected: active) {
-                            withAnimation(.spring(response: 0.34, dampingFraction: 0.84)) {
+                            withAnimation(AuraWallAnimation.galleryFilter) {
                                 if active && coordinator.galleryFilter.aspectCategories.count == 1 {
                                     coordinator.galleryFilter.aspectCategories.removeAll()
                                 } else {
@@ -113,13 +119,15 @@ public struct FilterToolbarView: View {
 
                     let is4KOnly = (coordinator.galleryFilter.minimumResolution == .uhd4K)
                     FilterPillButton(title: "4K+", icon: "sparkles.rectangle.stack", isSelected: is4KOnly) {
-                        coordinator.galleryFilter.minimumResolution = is4KOnly ? nil : .uhd4K
+                        withAnimation(AuraWallAnimation.galleryFilter) {
+                            coordinator.galleryFilter.minimumResolution = is4KOnly ? nil : .uhd4K
+                        }
                     }
 
                     // 已激活的冷暖调筛选胶囊（由详情检视器点击冷暖徽章联动触发）
                     ForEach(Array(coordinator.galleryFilter.warmthLevels).sorted(by: { $0.rawValue < $1.rawValue })) { warmth in
                         Button {
-                            withAnimation(.spring(response: 0.24, dampingFraction: 0.82)) {
+                            withAnimation(AuraWallAnimation.galleryFilter) {
                                 _ = coordinator.galleryFilter.warmthLevels.remove(warmth)
                             }
                         } label: {
@@ -138,15 +146,16 @@ public struct FilterToolbarView: View {
                             .overlay(Capsule().strokeBorder(Color.accentColor.opacity(0.55), lineWidth: 1))
                             .foregroundStyle(Color.accentColor)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(PressablePillButtonStyle())
                         .fixedSize()
+                        .transition(.opacity.combined(with: .scale(scale: 0.88)))
                         .help("点击移除「\(warmth.displayName)」筛选")
                     }
 
                     // 已激活的标签相关搜索胶囊（点击可单独移除该标签筛选）
                     ForEach(coordinator.galleryFilter.requiredTags, id: \.self) { activeTag in
                         Button {
-                            withAnimation(.spring(response: 0.24, dampingFraction: 0.82)) {
+                            withAnimation(AuraWallAnimation.galleryFilter) {
                                 coordinator.removeFilteredTag(activeTag)
                             }
                         } label: {
@@ -166,14 +175,15 @@ public struct FilterToolbarView: View {
                             .overlay(Capsule().strokeBorder(Color.pink.opacity(0.55), lineWidth: 1))
                             .foregroundStyle(Color.pink)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(PressablePillButtonStyle())
                         .fixedSize()
+                        .transition(.opacity.combined(with: .scale(scale: 0.88)))
                         .help("正在筛选标签「\(activeTag)」，点击移除此标签")
                     }
 
                     if !coordinator.galleryFilter.isEmpty {
                         Button {
-                            withAnimation(.spring(response: 0.25, dampingFraction: 0.82)) {
+                            withAnimation(AuraWallAnimation.galleryFilter) {
                                 coordinator.galleryFilter = SmartFilterCriteria()
                             }
                         } label: {
@@ -187,10 +197,12 @@ public struct FilterToolbarView: View {
                             .padding(.vertical, 5)
                             .background(Capsule().fill(Color.accentColor.opacity(0.13)))
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(PressablePillButtonStyle())
                         .fixedSize()
+                        .transition(.opacity.combined(with: .scale(scale: 0.88)))
                     }
                 }
+                .animation(AuraWallAnimation.pillMicro, value: coordinator.galleryFilter)
 
                 Spacer(minLength: 4)
 
@@ -200,6 +212,7 @@ public struct FilterToolbarView: View {
                     rotateCurrentListButton
                 }
                 .fixedSize()
+                .animation(AuraWallAnimation.pillMicro, value: coordinator.canRotateCurrentGallery)
             }
         }
         .padding(.horizontal, 16)
@@ -216,10 +229,12 @@ public struct FilterToolbarView: View {
         Menu {
             ForEach(AppCoordinator.SortOrder.allCases) { order in
                 Button {
-                    if order == .random {
-                        coordinator.reshuffleRandomSort()
-                    } else {
-                        coordinator.sortOrder = order
+                    withAnimation(AuraWallAnimation.galleryFilter) {
+                        if order == .random {
+                            coordinator.reshuffleRandomSort()
+                        } else {
+                            coordinator.sortOrder = order
+                        }
                     }
                 } label: {
                     HStack {
@@ -261,7 +276,7 @@ public struct FilterToolbarView: View {
 
         return HStack(spacing: 2) {
             Button {
-                withAnimation(.spring(response: 0.24, dampingFraction: 0.82)) {
+                withAnimation(AuraWallAnimation.galleryFilter) {
                     coordinator.gridCardMinWidth = max(170, coordinator.gridCardMinWidth - 35)
                 }
             } label: {
@@ -276,7 +291,7 @@ public struct FilterToolbarView: View {
             .help("缩小预览卡片（展示更多列）")
 
             Button {
-                withAnimation(.spring(response: 0.24, dampingFraction: 0.82)) {
+                withAnimation(AuraWallAnimation.galleryFilter) {
                     coordinator.gridCardMinWidth = 240
                 }
             } label: {
@@ -290,7 +305,7 @@ public struct FilterToolbarView: View {
             .help("点击重置为标准卡片大小")
 
             Button {
-                withAnimation(.spring(response: 0.24, dampingFraction: 0.82)) {
+                withAnimation(AuraWallAnimation.galleryFilter) {
                     coordinator.gridCardMinWidth = min(360, coordinator.gridCardMinWidth + 35)
                 }
             } label: {
@@ -318,25 +333,30 @@ public struct FilterToolbarView: View {
     }
 
     private var countAndProgressBadge: some View {
-        HStack(spacing: 5) {
+        let filteredCount = coordinator.filteredWallpapers.count
+        return HStack(spacing: 5) {
             if coordinator.analyzingCount > 0 {
                 ProgressView()
                     .controlSize(.mini)
                 Text("分析中 \(coordinator.analyzingCount)")
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(Color.accentColor)
+                    .contentTransition(.numericText())
             } else if coordinator.metadataSyncRemainingCount > 0 {
                 ProgressView()
                     .controlSize(.mini)
-                Text("同步 \(coordinator.metadataSyncRemainingCount) · 共 \(coordinator.filteredWallpapers.count) 张")
+                Text("同步 \(coordinator.metadataSyncRemainingCount) · 共 \(filteredCount) 张")
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(Color.accentColor)
+                    .contentTransition(.numericText())
             } else {
-                Text("共 \(coordinator.filteredWallpapers.count) 张")
+                Text("共 \(filteredCount) 张")
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(.secondary)
+                    .contentTransition(.numericText())
             }
         }
+        .animation(AuraWallAnimation.pillMicro, value: filteredCount)
     }
 
     @ViewBuilder
@@ -377,7 +397,8 @@ public struct FilterToolbarView: View {
                 )
                 .foregroundStyle(isRotatingThis ? Color.green : Color.accentColor)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(PressablePillButtonStyle())
+            .transition(.opacity.combined(with: .scale(scale: 0.92)))
             .help(
                 isRotatingThis
                 ? "当前正在自动轮播「\(coordinator.currentGalleryDisplayTitle)」，点击可暂停轮播"
