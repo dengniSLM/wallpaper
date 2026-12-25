@@ -1,0 +1,435 @@
+import Foundation
+import SwiftUI
+import AppKit
+
+// MARK: - 12 标准色系枚举
+
+/// 12 标准色系，用于壁纸主色调归类与顶部色卡圆点极速筛选
+public enum StandardColorCategory: String, Codable, CaseIterable, Identifiable, Sendable {
+    case red = "red"
+    case orange = "orange"
+    case yellow = "yellow"
+    case green = "green"
+    case cyan = "cyan"
+    case blue = "blue"
+    case purple = "purple"
+    case pink = "pink"
+    case brown = "brown"
+    case white = "white"
+    case gray = "gray"
+    case black = "black"
+
+    public var id: String { rawValue }
+
+    /// 中文显示名称
+    public var displayName: String {
+        switch self {
+        case .red: return "红色"
+        case .orange: return "橙色"
+        case .yellow: return "黄色"
+        case .green: return "绿色"
+        case .cyan: return "青色"
+        case .blue: return "蓝色"
+        case .purple: return "紫色"
+        case .pink: return "粉色"
+        case .brown: return "棕色"
+        case .white: return "白色"
+        case .gray: return "灰色"
+        case .black: return "黑色"
+        }
+    }
+
+    /// UI 渲染标准色卡颜色
+    public var swatchColor: Color {
+        switch self {
+        case .red: return Color(red: 0.94, green: 0.27, blue: 0.27)
+        case .orange: return Color(red: 0.98, green: 0.55, blue: 0.16)
+        case .yellow: return Color(red: 0.96, green: 0.80, blue: 0.18)
+        case .green: return Color(red: 0.20, green: 0.78, blue: 0.45)
+        case .cyan: return Color(red: 0.15, green: 0.78, blue: 0.85)
+        case .blue: return Color(red: 0.23, green: 0.51, blue: 0.96)
+        case .purple: return Color(red: 0.62, green: 0.35, blue: 0.95)
+        case .pink: return Color(red: 0.95, green: 0.40, blue: 0.68)
+        case .brown: return Color(red: 0.63, green: 0.42, blue: 0.25)
+        case .white: return Color(red: 0.96, green: 0.96, blue: 0.97)
+        case .gray: return Color(red: 0.56, green: 0.58, blue: 0.62)
+        case .black: return Color(red: 0.12, green: 0.13, blue: 0.16)
+        }
+    }
+}
+
+// MARK: - 明暗度与冷暖调
+
+/// 画面整体明暗分级（用于联动 macOS 浅色/深色外观）
+public enum BrightnessLevel: String, Codable, CaseIterable, Identifiable, Sendable {
+    case light = "light"
+    case neutral = "neutral"
+    case dark = "dark"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .light: return "亮色系"
+        case .neutral: return "中性调"
+        case .dark: return "暗色系"
+        }
+    }
+
+    public var iconName: String {
+        switch self {
+        case .light: return "sun.max.fill"
+        case .neutral: return "circle.lefthalf.filled"
+        case .dark: return "moon.stars.fill"
+        }
+    }
+}
+
+/// 画面色彩冷暖倾向
+public enum WarmthLevel: String, Codable, CaseIterable, Identifiable, Sendable {
+    case warm = "warm"
+    case neutral = "neutral"
+    case cool = "cool"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .warm: return "暖色调"
+        case .neutral: return "中性温"
+        case .cool: return "冷色调"
+        }
+    }
+}
+
+// MARK: - 尺寸比例与清晰度等级
+
+/// 壁纸长宽比例分类
+public enum AspectCategory: String, Codable, CaseIterable, Identifiable, Sendable {
+    case standardLandscape = "standardLandscape" // 16:9 / 16:10 / 3:2 / 4:3 标准横屏
+    case ultrawide = "ultrawide"                 // 21:9 / 32:9 超宽带鱼屏
+    case portrait = "portrait"                   // 9:16 / 2:3 / 3:4 竖屏
+    case square = "square"                       // 1:1 近似方图
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .standardLandscape: return "标准横屏"
+        case .ultrawide: return "超宽带鱼屏"
+        case .portrait: return "竖屏构图"
+        case .square: return "方形构图"
+        }
+    }
+
+    public var shortLabel: String {
+        switch self {
+        case .standardLandscape: return "16:9 / 16:10"
+        case .ultrawide: return "21:9+"
+        case .portrait: return "竖屏"
+        case .square: return "1:1"
+        }
+    }
+
+    public var iconName: String {
+        switch self {
+        case .standardLandscape: return "rectangle"
+        case .ultrawide: return "rectangle.ratio.16.to.9"
+        case .portrait: return "rectangle.portrait"
+        case .square: return "square"
+        }
+    }
+
+    /// 根据像素宽高自动判定比例分类
+    public static func classify(width: Int, height: Int) -> AspectCategory {
+        guard width > 0, height > 0 else { return .standardLandscape }
+        let ratio = Double(width) / Double(height)
+        if ratio >= 2.15 {
+            return .ultrawide
+        } else if ratio >= 1.18 {
+            return .standardLandscape
+        } else if ratio <= 0.85 {
+            return .portrait
+        } else {
+            return .square
+        }
+    }
+}
+
+/// 分辨率清晰度分级
+public enum ResolutionTier: String, Codable, CaseIterable, Identifiable, Sendable {
+    case sd = "SD"
+    case fhd = "1080P"
+    case qhd = "2K"
+    case uhd4K = "4K"
+    case uhd5K = "5K+"
+
+    public var id: String { rawValue }
+
+    public static func classify(width: Int, height: Int) -> ResolutionTier {
+        let maxEdge = max(width, height)
+        let minEdge = min(width, height)
+        if maxEdge >= 5000 || minEdge >= 2800 {
+            return .uhd5K
+        } else if maxEdge >= 3600 || minEdge >= 2000 {
+            return .uhd4K
+        } else if maxEdge >= 2400 || minEdge >= 1400 {
+            return .qhd
+        } else if maxEdge >= 1800 || minEdge >= 1000 {
+            return .fhd
+        } else {
+            return .sd
+        }
+    }
+}
+
+// MARK: - 预设题材样式分类（Vision 离线映射 + 用户筛选）
+
+/// 核心壁纸题材样式预设
+public enum WallpaperStyleCategory: String, Codable, CaseIterable, Identifiable, Sendable {
+    case nature = "自然风景"
+    case anime = "动漫插画"
+    case architecture = "城市建筑"
+    case nightSky = "星空夜景"
+    case minimalist = "极简抽象"
+    case portraitArt = "人物肖像"
+    case floraFauna = "动物植物"
+    case sciFi = "科幻赛博"
+    case other = "其他创意"
+
+    public var id: String { rawValue }
+
+    public var iconName: String {
+        switch self {
+        case .nature: return "mountain.2.fill"
+        case .anime: return "sparkles.tv.fill"
+        case .architecture: return "building.2.fill"
+        case .nightSky: return "moon.stars.fill"
+        case .minimalist: return "circle.grid.2x2.fill"
+        case .portraitArt: return "person.crop.square.fill"
+        case .floraFauna: return "leaf.fill"
+        case .sciFi: return "cpu.fill"
+        case .other: return "photo.artframe"
+        }
+    }
+}
+
+// MARK: - 存储方式、来源平台与标签来源
+
+/// 壁纸文件存储模式
+public enum WallpaperStorageType: String, Codable, Sendable {
+    case managed = "managed"     // 托管在应用专属图库目录
+    case external = "external"   // 绑定外部监听文件夹原位引用
+
+    public var displayName: String {
+        switch self {
+        case .managed: return "托管图库"
+        case .external: return "外部目录引用"
+        }
+    }
+}
+
+/// 壁纸采集来源平台
+public enum WallpaperSourcePlatform: String, Codable, CaseIterable, Identifiable, Sendable {
+    case local = "local"
+    case pixiv = "pixiv"
+    case wallhaven = "wallhaven"
+    case unsplash = "unsplash"
+    case konachan = "konachan"
+    case web = "web"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .local: return "本地导入"
+        case .pixiv: return "Pixiv"
+        case .wallhaven: return "Wallhaven"
+        case .unsplash: return "Unsplash"
+        case .konachan: return "Konachan"
+        case .web: return "网页采集"
+        }
+    }
+}
+
+/// 标签生成来源
+public enum TagSourceType: String, Codable, Sendable {
+    case vision = "vision"   // macOS Vision 框架离线自动识别
+    case web = "web"         // 原网页（如 Pixiv / Wallhaven）采集带入
+    case folder = "folder"   // 外部监听文件夹名称自动映射
+    case manual = "manual"   // 用户手动添加
+}
+
+// MARK: - 屏幕渲染与多屏适配模式
+
+/// 壁纸应用到屏幕时的缩放与填充策略
+public enum WallpaperScalingMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case fill = "fill"                                 // 充满屏幕裁剪
+    case fitWithDominantColor = "fitWithDominantColor" // 完整适应留白 + 自动提取主色调填充背景
+    case center = "center"                             // 原始尺寸居中 + 主色调填充背景
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .fill: return "充满屏幕 (智能裁剪)"
+        case .fitWithDominantColor: return "完整适应 (主色调氛围留白)"
+        case .center: return "居中原尺寸 (主色调背景)"
+        }
+    }
+
+    public var shortName: String {
+        switch self {
+        case .fill: return "充满裁剪"
+        case .fitWithDominantColor: return "适应+主色留白"
+        case .center: return "原尺寸居中"
+        }
+    }
+}
+
+/// 多显示器壁纸分配策略
+public enum MultiScreenDispatchMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case independentMatch = "independentMatch" // 各显示器按各自分辨率与横竖比例独立智能抽取
+    case syncSame = "syncSame"                 // 所有连接的显示器同步展示同一张壁纸
+    case specificScreen = "specificScreen"     // 仅针对特定名称/ID 的显示器生效
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .independentMatch: return "多屏独立适配 (横竖屏各抽匹配图)"
+        case .syncSame: return "所有屏幕同步同一张"
+        case .specificScreen: return "仅作用于指定显示器"
+        }
+    }
+}
+
+// MARK: - 环境感知状态枚举
+
+/// 系统外观深浅色状态
+public enum SystemAppearanceMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case light = "light"
+    case dark = "dark"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .light: return "浅色模式"
+        case .dark: return "深色模式"
+        }
+    }
+}
+
+/// 显示器拓扑场景状态
+public enum DisplayTopologyMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case builtInOnly = "builtInOnly"           // 仅内置屏幕（移动办公）
+    case externalConnected = "externalConnected" // 已连接外接显示器
+    case ultrawideConnected = "ultrawideConnected" // 已连接超宽带鱼屏 (≥21:9)
+    case multiDisplay = "multiDisplay"         // 双屏及以上多显示器同时激活
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .builtInOnly: return "仅内置屏幕"
+        case .externalConnected: return "已接外接显示器"
+        case .ultrawideConnected: return "已接超宽带鱼屏"
+        case .multiDisplay: return "多显示器联屏 (≥2屏)"
+        }
+    }
+}
+
+/// 实时天气状况分类
+public enum WeatherConditionType: String, Codable, CaseIterable, Identifiable, Sendable {
+    case clear = "clear"       // 晴朗
+    case cloudy = "cloudy"     // 多云 / 阴天
+    case rainy = "rainy"       // 下雨 / 雷阵雨
+    case snowy = "snowy"       // 下雪
+    case foggy = "foggy"       // 雾霾
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .clear: return "晴朗"
+        case .cloudy: return "多云/阴"
+        case .rainy: return "雨天"
+        case .snowy: return "雪天"
+        case .foggy: return "雾天"
+        }
+    }
+
+    public var iconName: String {
+        switch self {
+        case .clear: return "sun.max.fill"
+        case .cloudy: return "cloud.fill"
+        case .rainy: return "cloud.rain.fill"
+        case .snowy: return "snowflake"
+        case .foggy: return "cloud.fog.fill"
+        }
+    }
+}
+
+/// 电源供电模式
+public enum PowerSourceMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case acPower = "acPower"   // 外接电源
+    case battery = "battery"   // 电池供电
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .acPower: return "外接电源供电"
+        case .battery: return "电池供电"
+        }
+    }
+}
+
+// MARK: - 颜色 HEX 工具扩展
+
+public extension NSColor {
+    /// 从 HEX 字符串（如 "#3B82F6" 或 "3B82F6"）构造 NSColor
+    convenience init?(hexString: String) {
+        var cleaned = hexString.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        if cleaned.hasPrefix("#") {
+            cleaned.removeFirst()
+        }
+        guard cleaned.count == 6, let rgbValue = UInt64(cleaned, radix: 16) else {
+            return nil
+        }
+        let r = CGFloat((rgbValue & 0xFF0000) >> 16) / 255.0
+        let g = CGFloat((rgbValue & 0x00FF00) >> 8) / 255.0
+        let b = CGFloat(rgbValue & 0x0000FF) / 255.0
+        self.init(srgbRed: r, green: g, blue: b, alpha: 1.0)
+    }
+
+    /// 转换为标准 #RRGGBB 字符串
+    var hexString: String {
+        guard let rgb = usingColorSpace(.sRGB) else { return "#1E2028" }
+        let r = Int(round(rgb.redComponent * 255))
+        let g = Int(round(rgb.greenComponent * 255))
+        let b = Int(round(rgb.blueComponent * 255))
+        return String(format: "#%02X%02X%02X", max(0, min(255, r)), max(0, min(255, g)), max(0, min(255, b)))
+    }
+
+    /// 生成适合作为「适应留白模式」桌面背景的柔和暗化/氛围同色系背景色
+    func ambientBackdropColor(preferDark: Bool = true) -> NSColor {
+        guard let rgb = usingColorSpace(.sRGB) else { return .black }
+        var h: CGFloat = 0, s: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        rgb.getHue(&h, saturation: &s, brightness: &b, alpha: &a)
+        let targetSaturation = min(s * 0.65, 0.55)
+        let targetBrightness = preferDark ? min(max(b * 0.35, 0.08), 0.28) : min(max(b * 0.85, 0.72), 0.94)
+        return NSColor(hue: h, saturation: targetSaturation, brightness: targetBrightness, alpha: 1.0)
+    }
+}
+
+public extension Color {
+    init(hex: String) {
+        if let nsColor = NSColor(hexString: hex) {
+            self.init(nsColor: nsColor)
+        } else {
+            self.init(red: 0.15, green: 0.16, blue: 0.20)
+        }
+    }
+}

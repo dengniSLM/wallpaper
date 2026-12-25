@@ -1,0 +1,436 @@
+import Foundation
+import SwiftData
+
+// MARK: - 壁纸核心持久化模型
+
+@Model
+public final class WallpaperItem {
+    @Attribute(.unique) public var id: UUID
+    public var title: String
+    public var filePath: String
+    @Attribute(.unique) public var fileHash: String
+    public var fileSizeBytes: Int64
+    public var storageTypeRaw: String
+
+    // 尺寸与比例元数据
+    public var pixelWidth: Int
+    public var pixelHeight: Int
+    public var aspectCategoryRaw: String
+    public var resolutionTierRaw: String
+
+    // 色彩与光影元数据
+    public var primaryHex: String
+    public var paletteHexList: [String]
+    public var standardColorRaw: String
+    public var brightnessRaw: String
+    public var warmthRaw: String
+
+    // 题材样式与内聚标签（避免跨表 N+1 查询，万级瀑布流零延迟过滤）
+    public var styleCategoryRaw: String
+    public var tagsData: Data?
+    public var searchableText: String
+
+    // 用户偏好反馈
+    public var isFavorite: Bool
+    public var isGlobalBlocked: Bool
+    public var isAnalyzed: Bool
+
+    // 网页采集溯源元数据
+    public var sourcePlatformRaw: String
+    public var sourcePageUrl: String?
+    public var originalImageUrl: String?
+    public var authorName: String?
+    public var artworkId: String?
+
+    // 外部监听文件夹关联 ID（如果是外部引用模式）
+    public var sourceFolderId: UUID?
+
+    public var createdAt: Date
+    public var lastUsedAt: Date?
+
+    public init(
+        id: UUID = UUID(),
+        title: String,
+        filePath: String,
+        fileHash: String,
+        fileSizeBytes: Int64 = 0,
+        storageType: WallpaperStorageType = .managed,
+        pixelWidth: Int = 1920,
+        pixelHeight: Int = 1080,
+        primaryHex: String = "#2B303C",
+        paletteHexList: [String] = ["#2B303C"],
+        standardColor: StandardColorCategory = .gray,
+        brightness: BrightnessLevel = .neutral,
+        warmth: WarmthLevel = .neutral,
+        styleCategory: WallpaperStyleCategory = .other,
+        tags: [WallpaperTagEntry] = [],
+        isFavorite: Bool = false,
+        isGlobalBlocked: Bool = false,
+        isAnalyzed: Bool = false,
+        sourcePlatform: WallpaperSourcePlatform = .local,
+        sourcePageUrl: String? = nil,
+        originalImageUrl: String? = nil,
+        authorName: String? = nil,
+        artworkId: String? = nil,
+        sourceFolderId: UUID? = nil,
+        createdAt: Date = Date()
+    ) {
+        self.id = id
+        self.title = title
+        self.filePath = filePath
+        self.fileHash = fileHash
+        self.fileSizeBytes = fileSizeBytes
+        self.storageTypeRaw = storageType.rawValue
+        self.pixelWidth = pixelWidth
+        self.pixelHeight = pixelHeight
+        self.aspectCategoryRaw = AspectCategory.classify(width: pixelWidth, height: pixelHeight).rawValue
+        self.resolutionTierRaw = ResolutionTier.classify(width: pixelWidth, height: pixelHeight).rawValue
+        self.primaryHex = primaryHex
+        self.paletteHexList = paletteHexList
+        self.standardColorRaw = standardColor.rawValue
+        self.brightnessRaw = brightness.rawValue
+        self.warmthRaw = warmth.rawValue
+        self.styleCategoryRaw = styleCategory.rawValue
+        self.tagsData = try? JSONEncoder().encode(tags)
+        self.isFavorite = isFavorite
+        self.isGlobalBlocked = isGlobalBlocked
+        self.isAnalyzed = isAnalyzed
+        self.sourcePlatformRaw = sourcePlatform.rawValue
+        self.sourcePageUrl = sourcePageUrl
+        self.originalImageUrl = originalImageUrl
+        self.authorName = authorName
+        self.artworkId = artworkId
+        self.sourceFolderId = sourceFolderId
+        self.createdAt = createdAt
+        self.searchableText = ""
+        self.rebuildSearchableText(tags: tags)
+    }
+
+    // MARK: - 类型安全计算属性
+
+    public var fileURL: URL {
+        URL(fileURLWithPath: filePath)
+    }
+
+    public var storageType: WallpaperStorageType {
+        get { WallpaperStorageType(rawValue: storageTypeRaw) ?? .managed }
+        set { storageTypeRaw = newValue.rawValue }
+    }
+
+    public var aspectCategory: AspectCategory {
+        get { AspectCategory(rawValue: aspectCategoryRaw) ?? AspectCategory.classify(width: pixelWidth, height: pixelHeight) }
+        set { aspectCategoryRaw = newValue.rawValue }
+    }
+
+    public var resolutionTier: ResolutionTier {
+        get { ResolutionTier(rawValue: resolutionTierRaw) ?? ResolutionTier.classify(width: pixelWidth, height: pixelHeight) }
+        set { resolutionTierRaw = newValue.rawValue }
+    }
+
+    public var standardColor: StandardColorCategory {
+        get { StandardColorCategory(rawValue: standardColorRaw) ?? .gray }
+        set { standardColorRaw = newValue.rawValue }
+    }
+
+    public var brightnessLevel: BrightnessLevel {
+        get { BrightnessLevel(rawValue: brightnessRaw) ?? .neutral }
+        set { brightnessRaw = newValue.rawValue }
+    }
+
+    public var warmthLevel: WarmthLevel {
+        get { WarmthLevel(rawValue: warmthRaw) ?? .neutral }
+        set { warmthRaw = newValue.rawValue }
+    }
+
+    public var styleCategory: WallpaperStyleCategory {
+        get { WallpaperStyleCategory(rawValue: styleCategoryRaw) ?? .other }
+        set {
+            styleCategoryRaw = newValue.rawValue
+            rebuildSearchableText()
+        }
+    }
+
+    public var sourcePlatform: WallpaperSourcePlatform {
+        get { WallpaperSourcePlatform(rawValue: sourcePlatformRaw) ?? .local }
+        set {
+            sourcePlatformRaw = newValue.rawValue
+            rebuildSearchableText()
+        }
+    }
+
+    public var tags: [WallpaperTagEntry] {
+        get {
+            guard let data = tagsData,
+                  let decoded = try? JSONDecoder().decode([WallpaperTagEntry].self, from: data) else {
+                return []
+            }
+            return decoded
+        }
+        set {
+            // 按标签名去重（保留手动或原站优先级更高的来源）
+            var seen = Set<String>()
+            var unique: [WallpaperTagEntry] = []
+            for entry in newValue where !entry.name.isEmpty {
+                let key = entry.name.lowercased()
+                if !seen.contains(key) {
+                    seen.insert(key)
+                    unique.append(entry)
+                }
+            }
+            tagsData = try? JSONEncoder().encode(unique)
+            rebuildSearchableText(tags: unique)
+        }
+    }
+
+    public var aspectRatioValue: Double {
+        guard pixelHeight > 0 else { return 1.777 }
+        return Double(pixelWidth) / Double(pixelHeight)
+    }
+
+    public var formattedDimensions: String {
+        "\(pixelWidth) × \(pixelHeight)"
+    }
+
+    public var formattedFileSize: String {
+        ByteCountFormatter.string(fromByteCount: fileSizeBytes, countStyle: .file)
+    }
+
+    public func rebuildSearchableText(tags customTags: [WallpaperTagEntry]? = nil) {
+        let activeTags = customTags ?? self.tags
+        let tagNames = activeTags.map(\.name).joined(separator: " ")
+        let parts = [
+            title,
+            styleCategoryRaw,
+            standardColor.displayName,
+            authorName ?? "",
+            artworkId ?? "",
+            sourcePlatform.displayName,
+            tagNames
+        ]
+        self.searchableText = parts.joined(separator: " ").lowercased()
+    }
+
+    /// 判断当前壁纸是否满足给定的动态筛选池条件
+    public func matches(criteria: SmartFilterCriteria) -> Bool {
+        if criteria.onlyFavorites && !isFavorite {
+            return false
+        }
+        if !criteria.colorCategories.isEmpty && !criteria.colorCategories.contains(standardColor) {
+            return false
+        }
+        if !criteria.brightnessLevels.isEmpty && !criteria.brightnessLevels.contains(brightnessLevel) {
+            return false
+        }
+        if !criteria.warmthLevels.isEmpty && !criteria.warmthLevels.contains(warmthLevel) {
+            return false
+        }
+        if !criteria.styleCategories.isEmpty && !criteria.styleCategories.contains(styleCategory) {
+            return false
+        }
+        if !criteria.aspectCategories.isEmpty && !criteria.aspectCategories.contains(aspectCategory) {
+            return false
+        }
+        if !criteria.sourcePlatforms.isEmpty && !criteria.sourcePlatforms.contains(sourcePlatform) {
+            return false
+        }
+        if let minRes = criteria.minimumResolution {
+            let order: [ResolutionTier] = [.sd, .fhd, .qhd, .uhd4K, .uhd5K]
+            let itemIdx = order.firstIndex(of: resolutionTier) ?? 0
+            let reqIdx = order.firstIndex(of: minRes) ?? 0
+            if itemIdx < reqIdx { return false }
+        }
+        if !criteria.requiredTags.isEmpty {
+            let lowerTagSet = Set(tags.map { $0.name.lowercased() })
+            for req in criteria.requiredTags {
+                let needle = req.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if !needle.isEmpty && !lowerTagSet.contains(needle) && !searchableText.contains(needle) {
+                    return false
+                }
+            }
+        }
+        let kw = criteria.searchKeyword.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !kw.isEmpty {
+            let tokens = kw.split(separator: " ")
+            for token in tokens where !searchableText.contains(token) {
+                return false
+            }
+        }
+        return true
+    }
+}
+
+// MARK: - 手动固定相册模型
+
+@Model
+public final class AlbumItem {
+    @Attribute(.unique) public var id: UUID
+    public var name: String
+    public var iconName: String
+    public var wallpaperIds: [UUID]
+    public var sortOrder: Int
+    public var createdAt: Date
+
+    public init(
+        id: UUID = UUID(),
+        name: String,
+        iconName: String = "photo.on.rectangle.angled",
+        wallpaperIds: [UUID] = [],
+        sortOrder: Int = 0,
+        createdAt: Date = Date()
+    ) {
+        self.id = id
+        self.name = name
+        self.iconName = iconName
+        self.wallpaperIds = wallpaperIds
+        self.sortOrder = sortOrder
+        self.createdAt = createdAt
+    }
+}
+
+// MARK: - 外部绑定监听文件夹模型
+
+@Model
+public final class SourceFolderItem {
+    @Attribute(.unique) public var id: UUID
+    public var displayName: String
+    @Attribute(.unique) public var folderPath: String
+    public var isEnabled: Bool
+    public var includeSubfolders: Bool
+    public var mapSubfolderToTag: Bool
+    public var lastSyncedAt: Date?
+    public var indexedCount: Int
+
+    public init(
+        id: UUID = UUID(),
+        displayName: String,
+        folderPath: String,
+        isEnabled: Bool = true,
+        includeSubfolders: Bool = true,
+        mapSubfolderToTag: Bool = true,
+        lastSyncedAt: Date? = nil,
+        indexedCount: Int = 0
+    ) {
+        self.id = id
+        self.displayName = displayName
+        self.folderPath = folderPath
+        self.isEnabled = isEnabled
+        self.includeSubfolders = includeSubfolders
+        self.mapSubfolderToTag = mapSubfolderToTag
+        self.lastSyncedAt = lastSyncedAt
+        self.indexedCount = indexedCount
+    }
+}
+
+// MARK: - 自动化条件调度规则模型
+
+@Model
+public final class ScheduleRuleItem {
+    @Attribute(.unique) public var id: UUID
+    public var name: String
+    public var priority: Int // 数字越小优先级越高（从上到下排序）
+    public var isEnabled: Bool
+
+    // 模块化触发条件 JSON
+    public var conditionsData: Data?
+
+    // 目标壁纸配置
+    public var targetTypeRaw: String
+    public var smartFilterData: Data?
+    public var targetAlbumId: UUID?
+    public var targetWallpaperId: UUID?
+
+    // 规则级屏蔽列表（点击“在当前规则中屏蔽此图”写入此处）
+    public var excludedWallpaperIds: [UUID]
+
+    // 轮换与多屏显示策略
+    public var rotationIntervalMinutes: Int // 0 表示不定时轮换（仅命中时切换一次）
+    public var shuffleOrder: Bool
+    public var multiScreenModeRaw: String
+    public var targetScreenName: String?
+    public var scalingModeRaw: String
+    public var enforceAspectMatch: Bool
+    public var enforceResolutionCheck: Bool
+
+    public var createdAt: Date
+
+    public init(
+        id: UUID = UUID(),
+        name: String,
+        priority: Int,
+        isEnabled: Bool = true,
+        conditions: RuleConditionSet = RuleConditionSet(),
+        targetType: RuleTargetType = .smartFilter,
+        smartFilter: SmartFilterCriteria = SmartFilterCriteria(),
+        targetAlbumId: UUID? = nil,
+        targetWallpaperId: UUID? = nil,
+        excludedWallpaperIds: [UUID] = [],
+        rotationIntervalMinutes: Int = 30,
+        shuffleOrder: Bool = true,
+        multiScreenMode: MultiScreenDispatchMode = .independentMatch,
+        targetScreenName: String? = nil,
+        scalingMode: WallpaperScalingMode = .fill,
+        enforceAspectMatch: Bool = true,
+        enforceResolutionCheck: Bool = false,
+        createdAt: Date = Date()
+    ) {
+        self.id = id
+        self.name = name
+        self.priority = priority
+        self.isEnabled = isEnabled
+        self.conditionsData = try? JSONEncoder().encode(conditions)
+        self.targetTypeRaw = targetType.rawValue
+        self.smartFilterData = try? JSONEncoder().encode(smartFilter)
+        self.targetAlbumId = targetAlbumId
+        self.targetWallpaperId = targetWallpaperId
+        self.excludedWallpaperIds = excludedWallpaperIds
+        self.rotationIntervalMinutes = rotationIntervalMinutes
+        self.shuffleOrder = shuffleOrder
+        self.multiScreenModeRaw = multiScreenMode.rawValue
+        self.targetScreenName = targetScreenName
+        self.scalingModeRaw = scalingMode.rawValue
+        self.enforceAspectMatch = enforceAspectMatch
+        self.enforceResolutionCheck = enforceResolutionCheck
+        self.createdAt = createdAt
+    }
+
+    public var conditions: RuleConditionSet {
+        get {
+            guard let data = conditionsData,
+                  let decoded = try? JSONDecoder().decode(RuleConditionSet.self, from: data) else {
+                return RuleConditionSet()
+            }
+            return decoded
+        }
+        set {
+            conditionsData = try? JSONEncoder().encode(newValue)
+        }
+    }
+
+    public var targetType: RuleTargetType {
+        get { RuleTargetType(rawValue: targetTypeRaw) ?? .smartFilter }
+        set { targetTypeRaw = newValue.rawValue }
+    }
+
+    public var smartFilter: SmartFilterCriteria {
+        get {
+            guard let data = smartFilterData,
+                  let decoded = try? JSONDecoder().decode(SmartFilterCriteria.self, from: data) else {
+                return SmartFilterCriteria()
+            }
+            return decoded
+        }
+        set {
+            smartFilterData = try? JSONEncoder().encode(newValue)
+        }
+    }
+
+    public var multiScreenMode: MultiScreenDispatchMode {
+        get { MultiScreenDispatchMode(rawValue: multiScreenModeRaw) ?? .independentMatch }
+        set { multiScreenModeRaw = newValue.rawValue }
+    }
+
+    public var scalingMode: WallpaperScalingMode {
+        get { WallpaperScalingMode(rawValue: scalingModeRaw) ?? .fill }
+        set { scalingModeRaw = newValue.rawValue }
+    }
+}
