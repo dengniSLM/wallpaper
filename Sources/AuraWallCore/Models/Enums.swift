@@ -124,10 +124,10 @@ public enum AspectCategory: String, Codable, CaseIterable, Identifiable, Sendabl
 
     public var shortLabel: String {
         switch self {
-        case .standardLandscape: return "16:9 / 16:10"
-        case .ultrawide: return "21:9+"
+        case .standardLandscape: return "标准横屏"
+        case .ultrawide: return "21:9 宽屏"
         case .portrait: return "竖屏"
-        case .square: return "1:1"
+        case .square: return "方图"
         }
     }
 

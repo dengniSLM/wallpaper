@@ -385,9 +385,9 @@ final class AuraWallCoreTests: XCTestCase {
             win.close()
         }
 
-        // 1. 窄窗口压力布局测试 (1040 x 720) — 验证曾经崩溃溢出的尺寸下是否 100% 无裁切
+        // 1. 最小窗口尺寸边界测试 (1200 x 700) — 验证在允许的最小窗口宽度下 12 颗色点与所有胶囊均 100% 完整无切边
         coord.selectedSection = .allWallpapers
-        try snapshotView(MainWindowView(coordinator: coord), width: 1040, height: 720, filename: "01_gallery_compact.png")
+        try snapshotView(MainWindowView(coordinator: coord), width: 1200, height: 700, filename: "01_gallery_compact.png")
 
         // 2. 标准大窗口画廊测试 (1360 x 840)
         try snapshotView(MainWindowView(coordinator: coord), width: 1360, height: 840, filename: "02_gallery_standard.png")

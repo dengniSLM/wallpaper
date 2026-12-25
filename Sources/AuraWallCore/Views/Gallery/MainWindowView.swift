@@ -15,14 +15,63 @@ public struct MainWindowView: View {
         self.coordinator = coordinator
     }
 
+    private var isGalleryMode: Bool {
+        switch coordinator.selectedSection {
+        case .rulesEngine, .webCollector, .settings:
+            return false
+        default:
+            return true
+        }
+    }
+
     public var body: some View {
         NavigationSplitView {
             sidebarContent
-                .navigationSplitViewColumnWidth(min: 200, ideal: 220, max: 265)
+                .navigationSplitViewColumnWidth(min: 205, ideal: 220, max: 260)
         } detail: {
             detailContent
-                .frame(minWidth: 540, maxWidth: .infinity, maxHeight: .infinity)
+                .frame(minWidth: 610, maxWidth: .infinity, maxHeight: .infinity)
                 .toolbar {
+                    if isGalleryMode {
+                        ToolbarItemGroup(placement: .automatic) {
+                            // 卡片缩放滑块（置于宽阔的顶部窗口工具栏，释放下方筛选栏空间）
+                            HStack(spacing: 5) {
+                                Image(systemName: "square.grid.3x3")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.secondary)
+                                Slider(value: $coordinator.gridCardMinWidth, in: 170...360)
+                                    .frame(width: 72)
+                                Image(systemName: "square.grid.2x2")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .help("调整壁纸预览卡片大小")
+
+                            // 排序方式菜单
+                            Menu {
+                                ForEach(AppCoordinator.SortOrder.allCases) { order in
+                                    Button {
+                                        if order == .random {
+                                            coordinator.reshuffleRandomSort()
+                                        } else {
+                                            coordinator.sortOrder = order
+                                        }
+                                    } label: {
+                                        HStack {
+                                            Text(order.rawValue)
+                                            if coordinator.sortOrder == order {
+                                                Image(systemName: "checkmark")
+                                            }
+                                        }
+                                    }
+                                }
+                            } label: {
+                                Label(coordinator.sortOrder.rawValue, systemImage: "arrow.up.arrow.down")
+                            }
+                            .help("切换图库排序方式")
+                        }
+                    }
+
                     ToolbarItemGroup(placement: .primaryAction) {
                         Button {
                             openImportImagesPanel()
@@ -37,10 +86,22 @@ public struct MainWindowView: View {
                             Label("换下一张", systemImage: "shuffle")
                         }
                         .help("在当前生效规则下立即切换下一张壁纸")
+
+                        if isGalleryMode {
+                            Button {
+                                withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
+                                    coordinator.isShowingInspector.toggle()
+                                }
+                            } label: {
+                                Label("详情检视", systemImage: "sidebar.trailing")
+                            }
+                            .help("显示或隐藏右侧壁纸详情检视面板")
+                        }
                     }
                 }
         }
-        .frame(minWidth: 980, minHeight: 640)
+        // 设定黄金最小窗口尺寸 (220 左栏 + 684 画廊 + 296 检视器 = 1200)，配合流式换行从物理上杜绝任何边缘裁切
+        .frame(minWidth: 1200, minHeight: 700)
         .overlay {
             // 全局拖拽导入毛玻璃高亮蒙层
             if isDropTargeted {
@@ -302,7 +363,6 @@ public struct MainWindowView: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 12)
         }
-        .background(.ultraThinMaterial)
     }
 
     // MARK: - 右侧主内容动态分发
@@ -326,7 +386,7 @@ public struct MainWindowView: View {
                         onRequestBindFolder: openBindFolderPanel
                     )
                 }
-                .frame(minWidth: 440, maxWidth: .infinity, maxHeight: .infinity)
+                .frame(minWidth: 560, maxWidth: .infinity, maxHeight: .infinity)
                 .clipped()
 
                 if coordinator.isShowingInspector {
