@@ -11,6 +11,7 @@ public struct SettingsView: View {
     @State private var weatherCityInput: String = ""
     @State private var collectorPortInput: String = ""
     @State private var cacheBytes: Int64 = 0
+    @State private var cachedThumbCount: Int = 0
     @State private var launchAtLogin: Bool = false
     /// 控制各站点凭证卡片是否展开明文多行编辑框（默认在已填写后采用脱敏折叠防窥屏）
     @State private var revealedSites: Set<CredentialSite> = []
@@ -1193,11 +1194,32 @@ public struct SettingsView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("硬件降采样缩略图磁盘缓存")
                         .font(.system(size: 12, weight: .medium))
-                    Text("当前磁盘缓存占用：\(ByteCountFormatter.string(fromByteCount: cacheBytes, countStyle: .file))（清理后浏览图库时将按需重新极速生成）")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
+                    if coordinator.thumbnailPrewarmRemainingCount > 0 {
+                        Text("正在后台静默补齐磁盘缩略图（剩余 \(coordinator.thumbnailPrewarmRemainingCount) 张）· 当前占用 \(ByteCountFormatter.string(fromByteCount: cacheBytes, countStyle: .file))")
+                            .font(.system(size: 11))
+                            .foregroundStyle(Color.accentColor)
+                    } else {
+                        Text("当前占用：\(ByteCountFormatter.string(fromByteCount: cacheBytes, countStyle: .file))（已缓存 \(cachedThumbCount) 张极速小图，启动与入库后自动在后台补齐）")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
                 }
                 Spacer()
+                if coordinator.thumbnailPrewarmRemainingCount > 0 {
+                    ProgressView()
+                        .controlSize(.small)
+                } else {
+                    Button("预生成全库缩略图") {
+                        coordinator.startBackgroundThumbnailPrewarm(force: true)
+                        coordinator.showToast("已在后台启动全库缩略图静默补齐")
+                        Task {
+                            try? await Task.sleep(nanoseconds: 800_000_000)
+                            refreshCacheSize()
+                        }
+                    }
+                    .controlSize(.small)
+                    .disabled(coordinator.availableWallpaperCount == 0)
+                }
                 Button("清理缩略图缓存") {
                     Task {
                         await ThumbnailCache.shared.clearAllCaches()
@@ -1226,8 +1248,10 @@ public struct SettingsView: View {
     private func refreshCacheSize() {
         Task {
             let bytes = await ThumbnailCache.shared.diskCacheSizeBytes()
+            let count = await ThumbnailCache.shared.cachedGridThumbnailCount()
             await MainActor.run {
                 cacheBytes = bytes
+                cachedThumbCount = count
             }
         }
     }

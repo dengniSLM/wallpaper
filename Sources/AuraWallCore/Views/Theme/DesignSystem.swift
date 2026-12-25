@@ -10,6 +10,7 @@ public struct AsyncThumbnailView: View {
     public let tier: ThumbnailCache.Tier
     public var contentMode: ContentMode = .fill
 
+    @State private var loadedCacheKey: String = ""
     @State private var loadedImage: NSImage? = nil
 
     public init(
@@ -27,34 +28,46 @@ public struct AsyncThumbnailView: View {
     }
 
     public var body: some View {
-        let memCached = loadedImage ?? ThumbnailCache.shared.cachedInMemory(fileHash: fileHash, tier: tier)
-        ZStack {
-            // 主色调柔和渐变骨架底色，杜绝加载白屏闪烁
-            LinearGradient(
-                colors: [
-                    Color(hex: primaryHex).opacity(0.55),
-                    Color(hex: primaryHex).opacity(0.22)
-                ],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
+        let currentKey = "\(fileHash)_\(tier.rawValue)"
+        let stateHit = (loadedCacheKey == currentKey) ? loadedImage : nil
+        let memCached = stateHit ?? ThumbnailCache.shared.cachedInMemory(fileHash: fileHash, tier: tier)
 
+        Group {
             if let img = memCached {
+                // 命中预光栅化缩略图时单层纹理直出，省去底层双色渐变与图标合成开销
                 Image(nsImage: img)
                     .resizable()
+                    .interpolation(tier == .grid ? .medium : .high)
                     .aspectRatio(contentMode: contentMode)
+                    .background(Color(hex: primaryHex).opacity(0.24))
             } else {
-                Image(systemName: "photo")
-                    .font(.system(size: 18, weight: .light))
-                    .foregroundStyle(.white.opacity(0.35))
+                ZStack {
+                    // 主色调柔和渐变骨架底色，杜绝首次加载白屏闪烁
+                    LinearGradient(
+                        colors: [
+                            Color(hex: primaryHex).opacity(0.55),
+                            Color(hex: primaryHex).opacity(0.22)
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                    Image(systemName: "photo")
+                        .font(.system(size: 18, weight: .light))
+                        .foregroundStyle(.white.opacity(0.35))
+                }
             }
         }
-        .task(id: "\(fileHash)_\(tier.rawValue)") {
+        .task(id: currentKey) {
             if ThumbnailCache.shared.cachedInMemory(fileHash: fileHash, tier: tier) != nil {
+                if loadedImage != nil && loadedCacheKey != currentKey {
+                    loadedImage = nil
+                    loadedCacheKey = ""
+                }
                 return
             }
             let result = await ThumbnailCache.shared.thumbnail(for: fileURL, fileHash: fileHash, tier: tier)
-            if !Task.isCancelled {
+            if !Task.isCancelled, let result {
+                loadedCacheKey = currentKey
                 loadedImage = result
             }
         }

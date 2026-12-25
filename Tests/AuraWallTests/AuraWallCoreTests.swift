@@ -1238,5 +1238,118 @@ final class AuraWallCoreTests: XCTestCase {
         XCTAssertEqual(AppCoordinator.formatRotationInterval(15, compact: true), "15分")
         XCTAssertEqual(AppCoordinator.formatRotationInterval(60, compact: true), "1小时")
     }
+
+    // MARK: - 10. 缩略图后台预热、并发取消安全与画廊过滤/标签缓存一致性测试
+
+    @MainActor
+    func testThumbnailPrewarmCancellationAndGalleryFilterCacheConsistency() async throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("AuraWallThumbPerfTest_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        func writeSampleImage(to url: URL, width: Int, height: Int, red: CGFloat) throws {
+            let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+            let ctx = CGContext(
+                data: nil, width: width, height: height,
+                bitsPerComponent: 8, bytesPerRow: 0, space: cs,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            )!
+            ctx.setFillColor(CGColor(srgbRed: red, green: 0.48, blue: 0.82, alpha: 1.0))
+            ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+            let rep = NSBitmapImageRep(cgImage: ctx.makeImage()!)
+            let data = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.88])!
+            try data.write(to: url)
+        }
+
+        let imgURL1 = tempDir.appendingPathComponent("sample_1.jpg")
+        let imgURL2 = tempDir.appendingPathComponent("sample_2.jpg")
+        try writeSampleImage(to: imgURL1, width: 2400, height: 1500, red: 0.25)
+        try writeSampleImage(to: imgURL2, width: 1600, height: 2400, red: 0.75)
+
+        let hash1 = "perf_test_hash_1_\(UUID().uuidString)"
+        let hash2 = "perf_test_hash_2_\(UUID().uuidString)"
+        defer {
+            Task {
+                await ThumbnailCache.shared.invalidateCache(for: hash1)
+                await ThumbnailCache.shared.invalidateCache(for: hash2)
+            }
+        }
+
+        // 1. 验证后台预热仅生成缺失的磁盘缩略图，且二次调用零重复生成
+        let prewarmItems = [
+            ThumbnailCache.PrewarmItem(fileURL: imgURL1, fileHash: hash1),
+            ThumbnailCache.PrewarmItem(fileURL: imgURL2, fileHash: hash2)
+        ]
+        let firstGenerated = await ThumbnailCache.shared.prewarmDiskThumbnails(for: prewarmItems)
+        XCTAssertEqual(firstGenerated, 2)
+
+        let secondGenerated = await ThumbnailCache.shared.prewarmDiskThumbnails(for: prewarmItems)
+        XCTAssertEqual(secondGenerated, 0)
+
+        // 2. 验证并发请求与中途取消一个订阅者时，其余存活订阅者仍能正常拿到预光栅化缩略图并写入一级内存缓存
+        let cancelledWaiter = Task {
+            await ThumbnailCache.shared.thumbnail(for: imgURL1, fileHash: hash1, tier: .grid)
+        }
+        let survivingWaiter = Task {
+            await ThumbnailCache.shared.thumbnail(for: imgURL1, fileHash: hash1, tier: .grid)
+        }
+        cancelledWaiter.cancel()
+        let survivingImg = await survivingWaiter.value
+        XCTAssertNotNil(survivingImg)
+        XCTAssertLessThanOrEqual(Int(survivingImg?.size.width ?? 9999), ThumbnailCache.Tier.grid.maxPixelSize)
+        XCTAssertNotNil(ThumbnailCache.shared.cachedInMemory(fileHash: hash1, tier: .grid))
+
+        // 3. 验证 WallpaperItem 瞬态标签缓存与 AppCoordinator 过滤/统计缓存在状态变更时精确同步失效
+        let coord = AppCoordinator(inMemoryOnly: true)
+        let folder = SourceFolderItem(displayName: "测试目录", folderPath: tempDir.path)
+        coord.modelContext.insert(folder)
+
+        let wpA = WallpaperItem(
+            title: "Alpha",
+            filePath: imgURL1.path,
+            fileHash: hash1,
+            pixelWidth: 2400,
+            pixelHeight: 1500,
+            styleCategory: .nature,
+            tags: [WallpaperTagEntry(name: "风景子集", source: .folder)],
+            isFavorite: false,
+            sourceFolderId: folder.id
+        )
+        let wpB = WallpaperItem(
+            title: "Beta",
+            filePath: imgURL2.path,
+            fileHash: hash2,
+            pixelWidth: 1600,
+            pixelHeight: 2400,
+            styleCategory: .anime,
+            tags: [WallpaperTagEntry(name: "立绘子集", source: .folder)],
+            isFavorite: true,
+            sourceFolderId: folder.id
+        )
+        coord.modelContext.insert(wpA)
+        coord.modelContext.insert(wpB)
+        try coord.modelContext.save()
+        coord.reloadAllDataFromStore()
+
+        XCTAssertEqual(coord.filteredWallpapers.count, 2)
+        XCTAssertEqual(coord.favoriteWallpaperCount, 1)
+        XCTAssertEqual(coord.styleCounts[.anime], 1)
+        XCTAssertEqual(coord.subfolderCounts(for: folder.id).count, 2)
+
+        // 切换收藏状态 -> 统计与收藏列表缓存立即精确更新
+        coord.toggleFavorite(wpA)
+        XCTAssertEqual(coord.favoriteWallpaperCount, 2)
+        coord.selectedSection = .favorites
+        XCTAssertEqual(coord.filteredWallpapers.count, 2)
+
+        // 修改标签 -> 瞬态标签缓存与子文件夹过滤立即感知新标签
+        wpA.tags = [WallpaperTagEntry(name: "立绘子集", source: .folder), WallpaperTagEntry(name: "星空", source: .manual)]
+        XCTAssertEqual(wpA.tags.count, 2)
+        coord.selectedSection = .folderSubgroup(folder.id, "立绘子集")
+        XCTAssertEqual(coord.filteredWallpapers.count, 2)
+
+        await ThumbnailCache.shared.invalidateCache(for: hash1)
+        await ThumbnailCache.shared.invalidateCache(for: hash2)
+    }
 }
 

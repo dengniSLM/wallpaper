@@ -26,6 +26,8 @@ public struct WallpaperGridView: View {
             ScrollView {
                 let effectiveMinW = coordinator.effectiveGridCardMinWidth
                 let cardAspect = coordinator.galleryCardAspectRatio
+                let selectedId = coordinator.selectedWallpaperId
+                let activeDesktopIds = coordinator.activeDesktopWallpaperIds
                 let columns = [
                     GridItem(.adaptive(minimum: effectiveMinW, maximum: effectiveMinW * 1.48), spacing: 16)
                 ]
@@ -34,10 +36,11 @@ public struct WallpaperGridView: View {
                         WallpaperCardView(
                             item: item,
                             cardAspectRatio: cardAspect,
-                            isSelected: coordinator.selectedWallpaperId == item.id,
-                            isActiveOnDesktop: coordinator.activeDesktopWallpaperIds.contains(item.id),
+                            isSelected: selectedId == item.id,
+                            isActiveOnDesktop: activeDesktopIds.contains(item.id),
                             coordinator: coordinator
                         )
+                        .equatable()
                         .onTapGesture {
                             withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) {
                                 coordinator.selectedWallpaperId = item.id
@@ -144,9 +147,9 @@ public struct WallpaperGridView: View {
     }
 }
 
-// MARK: - 单张壁纸高质感微交互卡片
+// MARK: - 单张壁纸高质感微交互卡片（零 GeometryReader 单次布局 + 滚动悬停防抖 + Equatable 差量跳过）
 
-struct WallpaperCardView: View {
+struct WallpaperCardView: View, Equatable {
     let item: WallpaperItem
     let cardAspectRatio: CGFloat
     let isSelected: Bool
@@ -154,12 +157,31 @@ struct WallpaperCardView: View {
     let coordinator: AppCoordinator
 
     @State private var isHovering = false
+    @State private var hoverDebounceTask: Task<Void, Never>? = nil
+
+    static func == (lhs: WallpaperCardView, rhs: WallpaperCardView) -> Bool {
+        lhs.item.id == rhs.item.id &&
+        lhs.isSelected == rhs.isSelected &&
+        lhs.isActiveOnDesktop == rhs.isActiveOnDesktop &&
+        lhs.cardAspectRatio == rhs.cardAspectRatio &&
+        lhs.item.fileHash == rhs.item.fileHash &&
+        lhs.item.isFavorite == rhs.item.isFavorite &&
+        lhs.item.primaryHex == rhs.item.primaryHex &&
+        lhs.item.paletteHexList == rhs.item.paletteHexList &&
+        lhs.item.displayTitle == rhs.item.displayTitle &&
+        lhs.item.authorName == rhs.item.authorName &&
+        lhs.item.styleCategoryRaw == rhs.item.styleCategoryRaw &&
+        lhs.item.sourcePlatformRaw == rhs.item.sourcePlatformRaw &&
+        lhs.item.aspectCategoryRaw == rhs.item.aspectCategoryRaw &&
+        lhs.item.resolutionTierRaw == rhs.item.resolutionTierRaw
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            // 16:10 预览画幅框
-            GeometryReader { geo in
-                ZStack {
+            // 确定性比例预览画幅框（使用 Color.clear + overlay + clipped 替代 GeometryReader，严格防极端比例溢出且省去二次布局测量）
+            Color.clear
+                .aspectRatio(cardAspectRatio, contentMode: .fit)
+                .overlay {
                     AsyncThumbnailView(
                         fileURL: item.fileURL,
                         fileHash: item.fileHash,
@@ -167,138 +189,26 @@ struct WallpaperCardView: View {
                         tier: .grid,
                         contentMode: .fill
                     )
-                    .frame(width: geo.size.width, height: geo.size.height)
-                    .scaleEffect(isHovering ? 1.04 : 1.0)
-                    .animation(.spring(response: 0.32, dampingFraction: 0.82), value: isHovering)
-
-                    // 顶部状态角标层
-                    VStack {
-                        HStack(spacing: 6) {
-                            if isActiveOnDesktop {
-                                HStack(spacing: 4) {
-                                    Circle()
-                                        .fill(.green)
-                                        .frame(width: 6, height: 6)
-                                    Text("桌面使用中")
-                                        .font(.system(size: 10, weight: .bold))
-                                }
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3)
-                                .background(Capsule().fill(.ultraThinMaterial))
-                                .foregroundStyle(.primary)
-                            } else if item.sourcePlatform != .local {
-                                Text(item.sourcePlatform.displayName)
-                                    .font(.system(size: 10, weight: .semibold))
-                                    .padding(.horizontal, 7)
-                                    .padding(.vertical, 3)
-                                    .background(Capsule().fill(.black.opacity(0.55)))
-                                    .foregroundStyle(.white)
-                            }
-
-                            Spacer()
-
-                            if item.isFavorite || isHovering {
-                                Button {
-                                    coordinator.toggleFavorite(item)
-                                } label: {
-                                    Image(systemName: item.isFavorite ? "heart.fill" : "heart")
-                                        .font(.system(size: 12, weight: .semibold))
-                                        .foregroundStyle(item.isFavorite ? .pink : .white)
-                                        .padding(6)
-                                        .background(Circle().fill(.black.opacity(0.45)))
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                        .padding(8)
-
-                        Spacer()
-
-                        // 底部悬浮操作栏 vs 常驻色卡分辨率微标
-                        if isHovering {
-                            HStack(spacing: 8) {
-                                Button {
-                                    coordinator.applyWallpaperManually(item, scalingMode: .fill)
-                                } label: {
-                                    Label("设为壁纸", systemImage: "desktopcomputer")
-                                        .font(.system(size: 11, weight: .semibold))
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 5)
-                                        .background(Capsule().fill(Color.accentColor))
-                                        .foregroundStyle(.white)
-                                }
-                                .buttonStyle(.plain)
-
-                                Button {
-                                    coordinator.applyWallpaperManually(item, scalingMode: .fitWithDominantColor)
-                                } label: {
-                                    Text("适应留白")
-                                        .font(.system(size: 11, weight: .medium))
-                                        .padding(.horizontal, 9)
-                                        .padding(.vertical, 5)
-                                        .background(Capsule().fill(.ultraThinMaterial))
-                                        .foregroundStyle(.primary)
-                                }
-                                .buttonStyle(.plain)
-                                .help("不裁剪原图，自动提取主色调填充屏幕留白区域")
-
-                                Spacer()
-                            }
-                            .padding(8)
-                            .background(
-                                LinearGradient(
-                                    colors: [.clear, .black.opacity(0.62)],
-                                    startPoint: .top,
-                                    endPoint: .bottom
-                                )
-                            )
-                            .transition(.opacity)
-                        } else {
-                            HStack(spacing: 5) {
-                                // 提取出的调色板迷你圆点
-                                HStack(spacing: -3) {
-                                    ForEach(Array(item.paletteHexList.prefix(3).enumerated()), id: \.offset) { _, hex in
-                                        Circle()
-                                            .fill(Color(hex: hex))
-                                            .frame(width: 11, height: 11)
-                                            .overlay(Circle().strokeBorder(.white.opacity(0.75), lineWidth: 0.8))
-                                    }
-                                }
-
-                                Spacer()
-
-                                if item.aspectCategory == .ultrawide || item.aspectCategory == .portrait {
-                                    Text(item.aspectCategory.shortLabel)
-                                        .font(.system(size: 9, weight: .semibold))
-                                        .padding(.horizontal, 5)
-                                        .padding(.vertical, 2)
-                                        .background(RoundedRectangle(cornerRadius: 4).fill(.black.opacity(0.55)))
-                                        .foregroundStyle(.white.opacity(0.92))
-                                }
-
-                                Text(item.resolutionTier.rawValue)
-                                    .font(.system(size: 9, weight: .bold))
-                                    .padding(.horizontal, 5)
-                                    .padding(.vertical, 2)
-                                    .background(RoundedRectangle(cornerRadius: 4).fill(.black.opacity(0.58)))
-                                    .foregroundStyle(.white)
-                            }
-                            .padding(8)
-                        }
-                    }
+                    .scaleEffect(isHovering ? 1.035 : 1.0)
                 }
-            }
-            .aspectRatio(cardAspectRatio, contentMode: .fit)
-            .animation(.spring(response: 0.34, dampingFraction: 0.84), value: cardAspectRatio)
-            .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .strokeBorder(
-                        isSelected ? Color.accentColor : (isActiveOnDesktop ? Color.green.opacity(0.75) : Color.primary.opacity(0.08)),
-                        lineWidth: isSelected ? 2.5 : (isActiveOnDesktop ? 1.8 : 1)
-                    )
-            )
-            .shadow(color: .black.opacity(isHovering ? 0.16 : 0.06), radius: isHovering ? 10 : 5, x: 0, y: 3)
+                .overlay {
+                    cardBadgeAndHoverOverlay
+                }
+                .clipped()
+                .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .strokeBorder(
+                            isSelected ? Color.accentColor : (isActiveOnDesktop ? Color.green.opacity(0.75) : Color.primary.opacity(0.08)),
+                            lineWidth: isSelected ? 2.5 : (isActiveOnDesktop ? 1.8 : 1)
+                        )
+                )
+                .shadow(
+                    color: .black.opacity(isHovering ? 0.15 : 0.045),
+                    radius: isHovering ? 8 : 2,
+                    x: 0,
+                    y: isHovering ? 3 : 1
+                )
 
             // 卡片底部标题（优先展示原站原始命名）与画师/题材分类
             HStack(spacing: 6) {
@@ -328,12 +238,152 @@ struct WallpaperCardView: View {
             .padding(.horizontal, 2)
         }
         .onHover { hovering in
-            withAnimation(.easeInOut(duration: 0.16)) {
-                isHovering = hovering
+            hoverDebounceTask?.cancel()
+            if hovering {
+                // 65ms 悬停驻留防抖：快速滚轮滑动掠过鼠标指针时零毛玻璃重建与零缩放抖动，停稳瞬间丝滑浮现
+                hoverDebounceTask = Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 65_000_000)
+                    guard !Task.isCancelled else { return }
+                    withAnimation(.easeOut(duration: 0.15)) {
+                        isHovering = true
+                    }
+                }
+            } else {
+                hoverDebounceTask = nil
+                if isHovering {
+                    withAnimation(.easeOut(duration: 0.12)) {
+                        isHovering = false
+                    }
+                }
+            }
+        }
+        .onDisappear {
+            hoverDebounceTask?.cancel()
+            hoverDebounceTask = nil
+            if isHovering {
+                isHovering = false
             }
         }
         .contextMenu {
             cardContextMenu
+        }
+    }
+
+    @ViewBuilder
+    private var cardBadgeAndHoverOverlay: some View {
+        VStack {
+            HStack(spacing: 6) {
+                if isActiveOnDesktop {
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(.green)
+                            .frame(width: 6, height: 6)
+                        Text("桌面使用中")
+                            .font(.system(size: 10, weight: .bold))
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Capsule().fill(.ultraThinMaterial))
+                    .foregroundStyle(.primary)
+                } else if item.sourcePlatform != .local {
+                    Text(item.sourcePlatform.displayName)
+                        .font(.system(size: 10, weight: .semibold))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(Capsule().fill(.black.opacity(0.55)))
+                        .foregroundStyle(.white)
+                }
+
+                Spacer()
+
+                if item.isFavorite || isHovering {
+                    Button {
+                        coordinator.toggleFavorite(item)
+                    } label: {
+                        Image(systemName: item.isFavorite ? "heart.fill" : "heart")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(item.isFavorite ? .pink : .white)
+                            .padding(6)
+                            .background(Circle().fill(.black.opacity(0.45)))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(8)
+
+            Spacer()
+
+            // 底部悬浮操作栏 vs 常驻色卡分辨率微标
+            if isHovering {
+                HStack(spacing: 8) {
+                    Button {
+                        coordinator.applyWallpaperManually(item, scalingMode: .fill)
+                    } label: {
+                        Label("设为壁纸", systemImage: "desktopcomputer")
+                            .font(.system(size: 11, weight: .semibold))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Capsule().fill(Color.accentColor))
+                            .foregroundStyle(.white)
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        coordinator.applyWallpaperManually(item, scalingMode: .fitWithDominantColor)
+                    } label: {
+                        Text("适应留白")
+                            .font(.system(size: 11, weight: .medium))
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(Capsule().fill(.ultraThinMaterial))
+                            .foregroundStyle(.primary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("不裁剪原图，自动提取主色调填充屏幕留白区域")
+
+                    Spacer()
+                }
+                .padding(8)
+                .background(
+                    LinearGradient(
+                        colors: [.clear, .black.opacity(0.62)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
+                .transition(.opacity)
+            } else {
+                HStack(spacing: 5) {
+                    // 提取出的调色板迷你圆点
+                    HStack(spacing: -3) {
+                        ForEach(Array(item.paletteHexList.prefix(3).enumerated()), id: \.offset) { _, hex in
+                            Circle()
+                                .fill(Color(hex: hex))
+                                .frame(width: 11, height: 11)
+                                .overlay(Circle().strokeBorder(.white.opacity(0.75), lineWidth: 0.8))
+                        }
+                    }
+
+                    Spacer()
+
+                    if item.aspectCategory == .ultrawide || item.aspectCategory == .portrait {
+                        Text(item.aspectCategory.shortLabel)
+                            .font(.system(size: 9, weight: .semibold))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(RoundedRectangle(cornerRadius: 4).fill(.black.opacity(0.55)))
+                            .foregroundStyle(.white.opacity(0.92))
+                    }
+
+                    Text(item.resolutionTier.rawValue)
+                        .font(.system(size: 9, weight: .bold))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                        .background(RoundedRectangle(cornerRadius: 4).fill(.black.opacity(0.58)))
+                        .foregroundStyle(.white)
+                }
+                .padding(8)
+            }
         }
     }
 

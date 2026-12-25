@@ -310,8 +310,10 @@ public final class AppCoordinator {
         )
     }
 
-    // MARK: - 后台分析进度、原站标签同步进度、网页采集服务与轻提示
+    // MARK: - 后台分析进度、缩略图预热进度、原站标签同步进度、网页采集服务与轻提示
     public private(set) var analyzingCount: Int = 0
+    public private(set) var thumbnailPrewarmRemainingCount: Int = 0
+    public private(set) var thumbnailPrewarmTotalCount: Int = 0
     public private(set) var metadataSyncRemainingCount: Int = 0
     public private(set) var isCollectorServerOnline: Bool = false
     public private(set) var downloadTasks: [CollectDownloadTaskItem] = []
@@ -319,6 +321,37 @@ public final class AppCoordinator {
     public private(set) var upgradingOriginalMatchIds: Set<UUID> = []
     public private(set) var detectedClipboardURL: URL? = nil
     public private(set) var toastMessage: String? = nil
+
+    // 画廊过滤、排序与侧边栏聚合统计的高速内存缓存（消除主线程近两千张壁纸的重复过滤重排）
+    private var libraryContentRevision: UInt64 = 0
+    private var randomSortRevision: UInt64 = 0
+
+    private struct FilteredGalleryCacheKey: Equatable {
+        let contentRevision: UInt64
+        let modelMutationSeq: UInt64
+        let totalCount: Int
+        let section: SidebarSection
+        let filter: SmartFilterCriteria
+        let sortOrder: SortOrder
+        let randomRevision: UInt64
+        let activeDesktopIds: Set<UUID>
+        let albumEntryCount: Int
+    }
+
+    private struct LibraryStatsSnapshot {
+        let key: (UInt64, UInt64, Int)
+        let availableCount: Int
+        let favoritesCount: Int
+        let recentWebCount: Int
+        let blockedCount: Int
+        let styleCounts: [WallpaperStyleCategory: Int]
+        let subfolderCountsByFolder: [UUID: [(name: String, count: Int)]]
+    }
+
+    @ObservationIgnored private var cachedFilteredKey: FilteredGalleryCacheKey?
+    @ObservationIgnored private var cachedFilteredResult: [WallpaperItem] = []
+    @ObservationIgnored private var cachedStatsSnapshot: LibraryStatsSnapshot?
+    @ObservationIgnored private var backgroundThumbnailPrewarmTask: Task<Void, Never>?
 
     private var folderMonitor: FolderMonitor?
     private var collectorServer: LocalCollectorServer?
@@ -369,6 +402,7 @@ public final class AppCoordinator {
             self.setupEnvironmentAndRuleEngine()
             self.setupLocalCollectorServer()
             self.resumePendingImageAnalyses()
+            self.startBackgroundThumbnailPrewarm()
             self.startBackgroundPlatformMetadataSync()
             self.refreshClipboardDetection()
         } else {
@@ -479,12 +513,43 @@ public final class AppCoordinator {
 
         let ruleDesc = FetchDescriptor<ScheduleRuleItem>(sortBy: [SortDescriptor(\.priority), SortDescriptor(\.createdAt)])
         self.rules = (try? modelContext.fetch(ruleDesc)) ?? []
+        bumpLibraryContentRevision()
         syncServerStatusSnapshot()
+    }
+
+    private func bumpLibraryContentRevision() {
+        libraryContentRevision &+= 1
+        cachedFilteredKey = nil
+        cachedStatsSnapshot = nil
+    }
+
+    /// 后台静默补齐图库中所有缺失的磁盘网格缩略图（前景滚动时自动让路，完成后任意位置滚动均 100% 命中本地小图）
+    public func startBackgroundThumbnailPrewarm(force: Bool = false) {
+        guard force || !isInMemoryOnly else { return }
+        let items = wallpapers
+            .filter { !$0.isGlobalBlocked }
+            .map { ThumbnailCache.PrewarmItem(fileURL: $0.fileURL, fileHash: $0.fileHash) }
+        guard !items.isEmpty else {
+            thumbnailPrewarmRemainingCount = 0
+            thumbnailPrewarmTotalCount = 0
+            return
+        }
+
+        backgroundThumbnailPrewarmTask?.cancel()
+        backgroundThumbnailPrewarmTask = Task { @MainActor [weak self] in
+            _ = await ThumbnailCache.shared.prewarmDiskThumbnails(for: items) { [weak self] remaining, totalMissing in
+                Task { @MainActor [weak self] in
+                    guard let self = self else { return }
+                    self.thumbnailPrewarmRemainingCount = remaining
+                    self.thumbnailPrewarmTotalCount = remaining == 0 ? 0 : totalMissing
+                }
+            }
+        }
     }
 
     private func syncServerStatusSnapshot() {
         collectorServer?.updateStatusSnapshot(
-            wallpaperCount: wallpapers.filter { !$0.isGlobalBlocked }.count,
+            wallpaperCount: availableWallpaperCount,
             activeRuleName: activeRotationSourceTitle
         )
     }
@@ -632,55 +697,94 @@ public final class AppCoordinator {
         }
     }
 
-    /// 根据左侧边栏分区与顶部多维筛选栏实时计算可见壁纸列表
+    /// 根据左侧边栏分区与顶部多维筛选栏实时计算可见壁纸列表（带响应式依赖感知与结果缓存，避免无关状态刷新时主线程重排全库）
     public var filteredWallpapers: [WallpaperItem] {
+        let section = selectedSection
+        let filter = galleryFilter
+        let order = sortOrder
+        let rev = libraryContentRevision
+        let randRev = randomSortRevision
+        let allItems = wallpapers
+        let relevantActiveIds: Set<UUID> = (section == .activeOnDesktop) ? activeDesktopWallpaperIds : []
+        let albumCount: Int = {
+            if case .album(let albumId) = section {
+                return albums.first(where: { $0.id == albumId })?.wallpaperIds.count ?? 0
+            }
+            return 0
+        }()
+
+        let cacheKey = FilteredGalleryCacheKey(
+            contentRevision: rev,
+            modelMutationSeq: WallpaperItem.globalMutationSequence,
+            totalCount: allItems.count,
+            section: section,
+            filter: filter,
+            sortOrder: order,
+            randomRevision: randRev,
+            activeDesktopIds: relevantActiveIds,
+            albumEntryCount: albumCount
+        )
+        if let existingKey = cachedFilteredKey, existingKey == cacheKey {
+            return cachedFilteredResult
+        }
+
         var base: [WallpaperItem]
 
-        switch selectedSection {
+        switch section {
         case .allWallpapers, .rulesEngine, .webCollector, .settings:
-            base = wallpapers.filter { !$0.isGlobalBlocked }
+            base = allItems.filter { !$0.isGlobalBlocked }
         case .favorites:
-            base = wallpapers.filter { $0.isFavorite && !$0.isGlobalBlocked }
+            base = allItems.filter { $0.isFavorite && !$0.isGlobalBlocked }
         case .recentWeb:
-            base = wallpapers.filter { $0.sourcePlatform != .local && !$0.isGlobalBlocked }
+            base = allItems.filter { $0.sourcePlatform != .local && !$0.isGlobalBlocked }
         case .activeOnDesktop:
-            let activeIds = activeDesktopWallpaperIds
-            base = wallpapers.filter { activeIds.contains($0.id) }
+            base = allItems.filter { relevantActiveIds.contains($0.id) }
         case .blocked:
-            base = wallpapers.filter { $0.isGlobalBlocked }
+            base = allItems.filter { $0.isGlobalBlocked }
         case .style(let styleCat):
-            base = wallpapers.filter { $0.styleCategory == styleCat && !$0.isGlobalBlocked }
+            base = allItems.filter { $0.styleCategory == styleCat && !$0.isGlobalBlocked }
         case .album(let albumId):
             if let album = albums.first(where: { $0.id == albumId }) {
                 let set = Set(album.wallpaperIds)
-                base = wallpapers.filter { set.contains($0.id) && !$0.isGlobalBlocked }
+                base = allItems.filter { set.contains($0.id) && !$0.isGlobalBlocked }
             } else {
                 base = []
             }
         case .folder(let folderId):
-            base = wallpapers.filter { $0.sourceFolderId == folderId && !$0.isGlobalBlocked }
+            base = allItems.filter { $0.sourceFolderId == folderId && !$0.isGlobalBlocked }
         case .folderSubgroup(let folderId, let subName):
-            base = wallpapers.filter { wp in
+            base = allItems.filter { wp in
                 wp.sourceFolderId == folderId &&
                 !wp.isGlobalBlocked &&
                 wp.tags.contains(where: { $0.source == .folder && $0.name == subName })
             }
         }
 
-        if !galleryFilter.isEmpty {
-            base = base.filter { $0.matches(criteria: galleryFilter) }
+        if !filter.isEmpty {
+            base = base.filter { $0.matches(criteria: filter) }
         }
 
-        switch sortOrder {
+        let sortedResult: [WallpaperItem]
+        switch order {
         case .newest:
-            return base.sorted { $0.createdAt > $1.createdAt }
+            // reloadAllDataFromStore 默认已按 createdAt 降序取出，若已有序则直接免排
+            var alreadyOrdered = true
+            for i in 1..<base.count where base[i - 1].createdAt < base[i].createdAt {
+                alreadyOrdered = false
+                break
+            }
+            sortedResult = alreadyOrdered ? base : base.sorted { $0.createdAt > $1.createdAt }
         case .highestRes:
-            return base.sorted { ($0.pixelWidth * $0.pixelHeight) > ($1.pixelWidth * $1.pixelHeight) }
+            sortedResult = base.sorted { ($0.pixelWidth * $0.pixelHeight) > ($1.pixelWidth * $1.pixelHeight) }
         case .titleAZ:
-            return base.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+            sortedResult = base.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
         case .random:
-            return base.sorted { (randomSeedMap[$0.id] ?? $0.id.hashValue) < (randomSeedMap[$1.id] ?? $1.id.hashValue) }
+            sortedResult = base.sorted { (randomSeedMap[$0.id] ?? $0.id.hashValue) < (randomSeedMap[$1.id] ?? $1.id.hashValue) }
         }
+
+        cachedFilteredKey = cacheKey
+        cachedFilteredResult = sortedResult
+        return sortedResult
     }
 
     public func reshuffleRandomSort() {
@@ -689,32 +793,79 @@ public final class AppCoordinator {
             map[wp.id] = Int.random(in: Int.min...Int.max)
         }
         randomSeedMap = map
+        randomSortRevision &+= 1
         sortOrder = .random
     }
 
-    /// 统计每个监听目录下的子文件夹分类及图片数量（供左侧边栏展开直达）
-    public func subfolderCounts(for folderId: UUID) -> [(name: String, count: Int)] {
-        var counts: [String: Int] = [:]
-        for wp in wallpapers where wp.sourceFolderId == folderId && !wp.isGlobalBlocked {
-            for tag in wp.tags where tag.source == .folder {
-                counts[tag.name, default: 0] += 1
+    /// 单趟计算并缓存全库侧边栏徽章与子文件夹统计，避免侧边栏重绘时对全库重复遍历 7~8 遍
+    private var currentStatsSnapshot: LibraryStatsSnapshot {
+        let rev = libraryContentRevision
+        let allItems = wallpapers
+        let key = (rev, WallpaperItem.globalMutationSequence, allItems.count)
+        if let cached = cachedStatsSnapshot, cached.key == key {
+            return cached
+        }
+
+        var available = 0
+        var favs = 0
+        var web = 0
+        var blocked = 0
+        var styles: [WallpaperStyleCategory: Int] = [:]
+        var folderSubRaw: [UUID: [String: Int]] = [:]
+
+        for wp in allItems {
+            if wp.isGlobalBlocked {
+                blocked += 1
+                continue
+            }
+            available += 1
+            if wp.isFavorite { favs += 1 }
+            if wp.sourcePlatform != .local { web += 1 }
+            styles[wp.styleCategory, default: 0] += 1
+
+            if let fId = wp.sourceFolderId {
+                for tag in wp.tags where tag.source == .folder {
+                    folderSubRaw[fId, default: [:]][tag.name, default: 0] += 1
+                }
             }
         }
-        return counts
-            .map { (name: $0.key, count: $0.value) }
-            .sorted { lhs, rhs in
-                if lhs.count != rhs.count { return lhs.count > rhs.count }
-                return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
-            }
+
+        var sortedSubfolders: [UUID: [(name: String, count: Int)]] = [:]
+        for (fId, counts) in folderSubRaw {
+            sortedSubfolders[fId] = counts
+                .map { (name: $0.key, count: $0.value) }
+                .sorted { lhs, rhs in
+                    if lhs.count != rhs.count { return lhs.count > rhs.count }
+                    return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+                }
+        }
+
+        let snap = LibraryStatsSnapshot(
+            key: key,
+            availableCount: available,
+            favoritesCount: favs,
+            recentWebCount: web,
+            blockedCount: blocked,
+            styleCounts: styles,
+            subfolderCountsByFolder: sortedSubfolders
+        )
+        cachedStatsSnapshot = snap
+        return snap
+    }
+
+    public var availableWallpaperCount: Int { currentStatsSnapshot.availableCount }
+    public var favoriteWallpaperCount: Int { currentStatsSnapshot.favoritesCount }
+    public var recentWebWallpaperCount: Int { currentStatsSnapshot.recentWebCount }
+    public var blockedWallpaperCount: Int { currentStatsSnapshot.blockedCount }
+
+    /// 统计每个监听目录下的子文件夹分类及图片数量（供左侧边栏展开直达）
+    public func subfolderCounts(for folderId: UUID) -> [(name: String, count: Int)] {
+        currentStatsSnapshot.subfolderCountsByFolder[folderId] ?? []
     }
 
     /// 统计各样式分类下的可用壁纸数量（供左侧导航边栏徽章显示）
     public var styleCounts: [WallpaperStyleCategory: Int] {
-        var dict: [WallpaperStyleCategory: Int] = [:]
-        for wp in wallpapers where !wp.isGlobalBlocked {
-            dict[wp.styleCategory, default: 0] += 1
-        }
-        return dict
+        currentStatsSnapshot.styleCounts
     }
 
     // MARK: - 图库导入、生成演示集与异步分析
@@ -833,6 +984,7 @@ public final class AppCoordinator {
                 saveStore()
                 showToast("已导入 \(newlyInserted.count) 张壁纸，后台智能识别中...")
                 enqueueAnalysis(for: newlyInserted)
+                startBackgroundThumbnailPrewarm()
             } else {
                 showToast("所选图片已存在于图库中（已自动跳过重复项）")
             }
@@ -940,6 +1092,7 @@ public final class AppCoordinator {
                     if self.analyzingCount == 0 {
                         self.batchReanalyzeTotalCount = 0
                     }
+                    self.bumpLibraryContentRevision()
                     try? self.modelContext.save()
                 }
             }
@@ -1214,6 +1367,7 @@ public final class AppCoordinator {
 
                 if !newlyIndexed.isEmpty {
                     self.enqueueAnalysis(for: newlyIndexed)
+                    self.startBackgroundThumbnailPrewarm()
                     self.startBackgroundPlatformMetadataSync()
                     if !silent {
                         self.showToast("已从「\(folderName)」高速索引 \(newlyIndexed.count) 张壁纸")
@@ -2242,6 +2396,7 @@ public final class AppCoordinator {
                       let target = self.wallpapers.first(where: { $0.id == itemId }) else { return }
 
                 self.applyFetchedMetadata(meta, to: target)
+                self.bumpLibraryContentRevision()
                 try? self.modelContext.save()
                 if !silent {
                     self.showToast("已同步原站标题与 \(meta.tags.count) 个标签")
@@ -2325,6 +2480,7 @@ public final class AppCoordinator {
 
                 self.metadataSyncRemainingCount = max(0, self.metadataSyncRemainingCount - 1)
                 if unsavedCounter >= 10 {
+                    self.bumpLibraryContentRevision()
                     try? self.modelContext.save()
                     unsavedCounter = 0
                 }
@@ -2332,6 +2488,7 @@ public final class AppCoordinator {
                 // 礼貌间隔 380ms，防止触发 Pixiv / Wallhaven 频率风控并保持网络零压力
                 try? await Task.sleep(nanoseconds: 380_000_000)
             }
+            self?.bumpLibraryContentRevision()
             try? self?.modelContext.save()
             self?.metadataSyncRemainingCount = 0
         }
