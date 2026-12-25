@@ -43,13 +43,34 @@ public final class AppCoordinator {
         public var id: String { rawValue }
     }
 
+    /// 统一设置中心分区标签页
+    public enum SettingsTab: String, CaseIterable, Identifiable {
+        case general = "通用与调度"
+        case credentials = "站点凭证与鉴权"
+        case storage = "图库与存储目录"
+        case services = "采集服务与缓存"
+
+        public var id: String { rawValue }
+
+        public var iconName: String {
+            switch self {
+            case .general: return "slider.horizontal.3"
+            case .credentials: return "key.fill"
+            case .storage: return "externaldrive.fill.badge.checkmark"
+            case .services: return "bolt.shield.fill"
+            }
+        }
+    }
+
     public var selectedSection: SidebarSection = .allWallpapers
+    public var selectedSettingsTab: SettingsTab = .general
     public var galleryFilter = SmartFilterCriteria()
     public var sortOrder: SortOrder = .newest
     public var gridCardMinWidth: Double = 240
     public var selectedWallpaperId: UUID? {
         didSet {
-            if let id = selectedWallpaperId,
+            if autoFetchMetadataOnSelect,
+               let id = selectedWallpaperId,
                let wp = wallpapers.first(where: { $0.id == id }),
                !wp.isMetadataFetched,
                wp.artworkId != nil {
@@ -70,7 +91,7 @@ public final class AppCoordinator {
 
     public var isEnginePaused: Bool = false {
         didSet {
-            UserDefaults.standard.set(isEnginePaused, forKey: "AuraWall.EnginePaused")
+            savePreference(isEnginePaused, forKey: "AuraWall.EnginePaused")
             if !isEnginePaused {
                 evaluateAndApplyRules(reason: "恢复自动规则引擎", forceSwitch: false)
             } else {
@@ -111,27 +132,102 @@ public final class AppCoordinator {
     /// 每块屏幕 ID -> 当前应用的 WallpaperItem ID
     public private(set) var activeScreenWallpapers: [String: UUID] = [:]
 
-    /// 默认兜底池配置
+    /// 默认兜底池与全局交互偏好配置
     public var fallbackFollowAppearance: Bool = true {
-        didSet { UserDefaults.standard.set(fallbackFollowAppearance, forKey: "AuraWall.FallbackFollowAppearance") }
+        didSet { savePreference(fallbackFollowAppearance, forKey: "AuraWall.FallbackFollowAppearance") }
     }
     public var fallbackRotationMinutes: Int = 45 {
         didSet {
-            UserDefaults.standard.set(fallbackRotationMinutes, forKey: "AuraWall.FallbackRotationMinutes")
+            savePreference(fallbackRotationMinutes, forKey: "AuraWall.FallbackRotationMinutes")
             if activeRuleId == nil { scheduleRotationTimer() }
         }
     }
     public var fallbackScalingMode: WallpaperScalingMode = .fill {
-        didSet { UserDefaults.standard.set(fallbackScalingMode.rawValue, forKey: "AuraWall.FallbackScalingMode") }
+        didSet { savePreference(fallbackScalingMode.rawValue, forKey: "AuraWall.FallbackScalingMode") }
     }
     public var batteryPowerSaverEnabled: Bool = true {
-        didSet { UserDefaults.standard.set(batteryPowerSaverEnabled, forKey: "AuraWall.BatteryPowerSaver") }
+        didSet { savePreference(batteryPowerSaverEnabled, forKey: "AuraWall.BatteryPowerSaver") }
     }
+    public var autoDetectClipboardLinks: Bool = true {
+        didSet {
+            savePreference(autoDetectClipboardLinks, forKey: "AuraWall.AutoDetectClipboard")
+            if !isLoadingPreferences && !isInMemoryOnly {
+                refreshClipboardDetection()
+            }
+        }
+    }
+    public var autoFetchMetadataOnSelect: Bool = true {
+        didSet { savePreference(autoFetchMetadataOnSelect, forKey: "AuraWall.AutoFetchMetadataOnSelect") }
+    }
+    public var collectorServerPort: Int = Int(LocalCollectorServer.defaultPort) {
+        didSet { savePreference(collectorServerPort, forKey: "AuraWall.CollectorServerPort") }
+    }
+
+    // MARK: - 多站点原始凭证、多 P 采集策略与验证状态管理
+    private let isInMemoryOnly: Bool
+    private var isLoadingPreferences: Bool = false
+
+    private func savePreference(_ value: Any?, forKey key: String) {
+        guard !isInMemoryOnly, !isLoadingPreferences else { return }
+        UserDefaults.standard.set(value, forKey: key)
+    }
+
     public var pixivCookie: String = "" {
-        didSet { UserDefaults.standard.set(pixivCookie, forKey: "AuraWall.PixivCookie") }
+        didSet {
+            savePreference(pixivCookie, forKey: "AuraWall.PixivCookie")
+            handleCredentialInputMutated(for: .pixiv, rawValue: pixivCookie)
+        }
+    }
+    public var pixivMultiPagePolicy: PixivMultiPagePolicy = .firstPageOnly {
+        didSet { savePreference(pixivMultiPagePolicy.rawValue, forKey: "AuraWall.PixivMultiPagePolicy") }
+    }
+    public var wallhavenCredential: String = "" {
+        didSet {
+            savePreference(wallhavenCredential, forKey: "AuraWall.WallhavenCredential")
+            if !isLoadingPreferences {
+                wallhavenDiscoveredApiKey = ""
+            }
+            handleCredentialInputMutated(for: .wallhaven, rawValue: wallhavenCredential)
+        }
+    }
+    public var wallhavenDiscoveredApiKey: String = "" {
+        didSet { savePreference(wallhavenDiscoveredApiKey, forKey: "AuraWall.WallhavenDiscoveredApiKey") }
     }
     public var sauceNAOApiKey: String = "" {
-        didSet { UserDefaults.standard.set(sauceNAOApiKey, forKey: "AuraWall.SauceNAOApiKey") }
+        didSet {
+            savePreference(sauceNAOApiKey, forKey: "AuraWall.SauceNAOApiKey")
+            handleCredentialInputMutated(for: .sauceNAO, rawValue: sauceNAOApiKey)
+        }
+    }
+    public var danbooruCredential: String = "" {
+        didSet {
+            savePreference(danbooruCredential, forKey: "AuraWall.DanbooruCredential")
+            handleCredentialInputMutated(for: .danbooru, rawValue: danbooruCredential)
+        }
+    }
+    public var moebooruCredential: String = "" {
+        didSet {
+            savePreference(moebooruCredential, forKey: "AuraWall.MoebooruCredential")
+            handleCredentialInputMutated(for: .moebooru, rawValue: moebooruCredential)
+        }
+    }
+    public var customBrowserUserAgent: String = "" {
+        didSet { savePreference(customBrowserUserAgent, forKey: "AuraWall.CustomUserAgent") }
+    }
+    public private(set) var credentialValidations: [CredentialSite: CredentialValidationResult] = [:]
+
+    /// 当前所有第三方站点鉴权与采集策略的线程安全快照
+    public var currentSiteAuthBundle: SiteAuthBundle {
+        SiteAuthBundle(
+            pixivRaw: pixivCookie,
+            pixivMultiPagePolicy: pixivMultiPagePolicy,
+            wallhavenRaw: wallhavenCredential,
+            wallhavenDiscoveredApiKey: wallhavenDiscoveredApiKey.isEmpty ? nil : wallhavenDiscoveredApiKey,
+            sauceNAORaw: sauceNAOApiKey,
+            danbooruRaw: danbooruCredential,
+            moebooruRaw: moebooruCredential,
+            customUserAgent: customBrowserUserAgent.isEmpty ? nil : customBrowserUserAgent
+        )
     }
 
     // MARK: - 后台分析进度、原站标签同步进度、网页采集服务与轻提示
@@ -153,6 +249,7 @@ public final class AppCoordinator {
     // MARK: - 初始化与引导
 
     public init(inMemoryOnly: Bool = false) {
+        self.isInMemoryOnly = inMemoryOnly
         let schema = Schema([
             WallpaperItem.self,
             AlbumItem.self,
@@ -177,7 +274,9 @@ public final class AppCoordinator {
             )
         }
 
-        self.loadUserPreferences()
+        if !inMemoryOnly {
+            self.loadUserPreferences()
+        }
         self.reloadAllDataFromStore()
 
         if !inMemoryOnly {
@@ -193,6 +292,9 @@ public final class AppCoordinator {
     }
 
     private func loadUserPreferences() {
+        isLoadingPreferences = true
+        defer { isLoadingPreferences = false }
+
         let defaults = UserDefaults.standard
         if defaults.object(forKey: "AuraWall.FallbackFollowAppearance") != nil {
             fallbackFollowAppearance = defaults.bool(forKey: "AuraWall.FallbackFollowAppearance")
@@ -207,9 +309,50 @@ public final class AppCoordinator {
         if defaults.object(forKey: "AuraWall.BatteryPowerSaver") != nil {
             batteryPowerSaverEnabled = defaults.bool(forKey: "AuraWall.BatteryPowerSaver")
         }
+        if defaults.object(forKey: "AuraWall.AutoDetectClipboard") != nil {
+            autoDetectClipboardLinks = defaults.bool(forKey: "AuraWall.AutoDetectClipboard")
+        }
+        if defaults.object(forKey: "AuraWall.AutoFetchMetadataOnSelect") != nil {
+            autoFetchMetadataOnSelect = defaults.bool(forKey: "AuraWall.AutoFetchMetadataOnSelect")
+        }
+        if let savedPort = defaults.object(forKey: "AuraWall.CollectorServerPort") as? Int,
+           (1024...65535).contains(savedPort) {
+            collectorServerPort = savedPort
+        }
+
         isEnginePaused = defaults.bool(forKey: "AuraWall.EnginePaused")
         pixivCookie = defaults.string(forKey: "AuraWall.PixivCookie") ?? ""
+        if let rawPolicy = defaults.string(forKey: "AuraWall.PixivMultiPagePolicy"),
+           let policy = PixivMultiPagePolicy(rawValue: rawPolicy) {
+            pixivMultiPagePolicy = policy
+        }
+        wallhavenCredential = defaults.string(forKey: "AuraWall.WallhavenCredential") ?? ""
+        wallhavenDiscoveredApiKey = defaults.string(forKey: "AuraWall.WallhavenDiscoveredApiKey") ?? ""
         sauceNAOApiKey = defaults.string(forKey: "AuraWall.SauceNAOApiKey") ?? ""
+        danbooruCredential = defaults.string(forKey: "AuraWall.DanbooruCredential") ?? ""
+        moebooruCredential = defaults.string(forKey: "AuraWall.MoebooruCredential") ?? ""
+        customBrowserUserAgent = defaults.string(forKey: "AuraWall.CustomUserAgent") ?? ""
+
+        if let valData = defaults.data(forKey: "AuraWall.CredentialValidationsJSON"),
+           let savedMap = try? JSONDecoder().decode([String: CredentialValidationResult].self, from: valData) {
+            var restored: [CredentialSite: CredentialValidationResult] = [:]
+            for (k, v) in savedMap {
+                if let site = CredentialSite(rawValue: k) {
+                    restored[site] = v
+                }
+            }
+            credentialValidations = restored
+        }
+
+        // 确保已有输入但尚无验证缓存的站点具有初始本地解析状态
+        for site in CredentialSite.allCases {
+            let raw = rawCredential(for: site)
+            if raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                credentialValidations[site] = .unconfigured
+            } else if credentialValidations[site] == nil || credentialValidations[site]?.state == .checking {
+                credentialValidations[site] = buildLocalPendingStatus(for: site, rawValue: raw)
+            }
+        }
     }
 
     public func reloadAllDataFromStore() {
@@ -760,6 +903,23 @@ public final class AppCoordinator {
         showToast("已解绑监听目录")
     }
 
+    /// 在设置中心精细调整某个外部监听文件夹的启用状态、子文件夹递归与目录转标签选项
+    public func updateWatchedFolderOptions(
+        _ folder: SourceFolderItem,
+        isEnabled: Bool? = nil,
+        includeSubfolders: Bool? = nil,
+        mapSubfolderToTag: Bool? = nil
+    ) {
+        if let v = isEnabled { folder.isEnabled = v }
+        if let v = includeSubfolders { folder.includeSubfolders = v }
+        if let v = mapSubfolderToTag { folder.mapSubfolderToTag = v }
+        saveStore()
+        refreshWatchedFolderStream()
+        if folder.isEnabled {
+            syncSingleWatchedFolder(folder, silent: true)
+        }
+    }
+
     public func syncAllWatchedFolders(silent: Bool = false) {
         for folder in watchedFolders where folder.isEnabled {
             syncSingleWatchedFolder(folder, silent: silent)
@@ -1293,6 +1453,8 @@ public final class AppCoordinator {
     // MARK: - 网页原图采集服务（本地 127.0.0.1 API + 剪贴板 URL 解析）
 
     private func setupLocalCollectorServer() {
+        collectorServer?.stop()
+        let port = UInt16(clamping: max(1024, min(65535, collectorServerPort)))
         let server = LocalCollectorServer(
             onCollectPayloads: { [weak self] payloads in
                 Task { @MainActor in
@@ -1300,14 +1462,27 @@ public final class AppCoordinator {
                 }
             }
         )
-        server.start(port: LocalCollectorServer.defaultPort)
+        server.start(port: port)
         self.collectorServer = server
         self.isCollectorServerOnline = true
         syncServerStatusSnapshot()
     }
 
-    /// 检测剪贴板中是否含有 Pixiv / Wallhaven / Unsplash / Konachan 等可采集链接
+    /// 重启本地网页原图采集 HTTP 接收服务（支持更改端口后即时生效）
+    public func restartCollectorServer(newPort: Int? = nil) {
+        if let p = newPort, (1024...65535).contains(p) {
+            collectorServerPort = p
+        }
+        setupLocalCollectorServer()
+        showToast("已重启本地原图接收服务 (127.0.0.1:\(collectorServerPort))")
+    }
+
+    /// 检测剪贴板中是否含有 Pixiv / Wallhaven / Unsplash / Konachan / Danbooru 等可采集链接
     public func refreshClipboardDetection() {
+        guard autoDetectClipboardLinks else {
+            detectedClipboardURL = nil
+            return
+        }
         if let str = NSPasteboard.general.string(forType: .string),
            let url = SiteURLParser.extractCandidateURL(from: str) {
             detectedClipboardURL = url
@@ -1341,12 +1516,12 @@ public final class AppCoordinator {
         )
         downloadTasks.insert(placeholderTask, at: 0)
         let placeholderId = placeholderTask.id
-        let cookieSnapshot = self.pixivCookie
+        let authSnapshot = self.currentSiteAuthBundle
 
         Task { @MainActor [weak self] in
             guard let self = self else { return }
             do {
-                let payloads = try await SiteURLParser.shared.resolveOriginalPayloads(from: url, pixivCookie: cookieSnapshot)
+                let payloads = try await SiteURLParser.shared.resolveOriginalPayloads(from: url, auth: authSnapshot)
                 self.downloadTasks.removeAll { $0.id == placeholderId }
                 self.enqueueWebCollectPayloads(payloads)
             } catch {
@@ -1361,6 +1536,7 @@ public final class AppCoordinator {
 
     /// 执行原图下载、哈希去重、落盘托管与离线提色/Vision 打标
     public func enqueueWebCollectPayloads(_ payloads: [WebCollectRequestPayload]) {
+        let authSnapshot = self.currentSiteAuthBundle
         for payload in payloads {
             let platform = WallpaperSourcePlatform(rawValue: payload.platform ?? "") ?? (
                 payload.imageUrl.contains("pximg") ? .pixiv :
@@ -1384,7 +1560,10 @@ public final class AppCoordinator {
             Task { @MainActor [weak self] in
                 guard let self = self else { return }
                 do {
-                    let (data, ext) = try await LocalCollectorServer.downloadOriginalImageData(for: payload)
+                    let (data, ext) = try await LocalCollectorServer.downloadOriginalImageData(
+                        for: payload,
+                        auth: authSnapshot
+                    )
 
                     let savedURL = try StorageService.shared.saveDownloadedDataToManagedLibrary(
                         data: data,
@@ -1537,7 +1716,7 @@ public final class AppCoordinator {
         let itemId = item.id
         let platform = item.sourcePlatform
         let pageUrl = item.sourcePageUrl
-        let cookieSnapshot = pixivCookie
+        let authSnapshot = currentSiteAuthBundle
 
         Task { @MainActor [weak self] in
             defer { self?.inFlightMetadataIds.remove(itemId) }
@@ -1546,7 +1725,7 @@ public final class AppCoordinator {
                     platform: platform,
                     artworkId: artId,
                     sourcePageUrl: pageUrl,
-                    pixivCookie: cookieSnapshot
+                    auth: authSnapshot
                 )
                 guard let self = self,
                       let target = self.wallpapers.first(where: { $0.id == itemId }) else { return }
@@ -1604,7 +1783,7 @@ public final class AppCoordinator {
             return MetaJob(id: wp.id, platform: wp.sourcePlatform, artworkId: artId, pageUrl: wp.sourcePageUrl)
         }
         metadataSyncRemainingCount = jobs.count
-        let cookieSnapshot = pixivCookie
+        let authSnapshot = currentSiteAuthBundle
 
         batchMetadataSyncTask = Task { @MainActor [weak self] in
             var unsavedCounter = 0
@@ -1622,7 +1801,7 @@ public final class AppCoordinator {
                     platform: job.platform,
                     artworkId: job.artworkId,
                     sourcePageUrl: job.pageUrl,
-                    pixivCookie: cookieSnapshot
+                    auth: authSnapshot
                 ) {
                     if let target = self.wallpapers.first(where: { $0.id == job.id }) {
                         self.applyFetchedMetadata(meta, to: target)
@@ -1721,6 +1900,195 @@ public final class AppCoordinator {
         }
         enqueueWebCollectPayloads([payload])
         showToast("已加入高清无损原图下载队列：\(match.title)")
+    }
+
+    // MARK: - 统一设置中心导航与多站点凭证解析/在线校验编排
+
+    public func openSettings(tab: SettingsTab = .general) {
+        selectedSettingsTab = tab
+        selectedSection = .settings
+    }
+
+    public func rawCredential(for site: CredentialSite) -> String {
+        switch site {
+        case .pixiv: return pixivCookie
+        case .wallhaven: return wallhavenCredential
+        case .sauceNAO: return sauceNAOApiKey
+        case .danbooru: return danbooruCredential
+        case .moebooru: return moebooruCredential
+        }
+    }
+
+    public func setRawCredential(_ value: String, for site: CredentialSite) {
+        switch site {
+        case .pixiv: pixivCookie = value
+        case .wallhaven: wallhavenCredential = value
+        case .sauceNAO: sauceNAOApiKey = value
+        case .danbooru: danbooruCredential = value
+        case .moebooru: moebooruCredential = value
+        }
+    }
+
+    public func parsedCredential(for site: CredentialSite) -> ParsedSiteCredential {
+        SiteCredentialService.parse(rawInput: rawCredential(for: site), for: site)
+    }
+
+    public func validationStatus(for site: CredentialSite) -> CredentialValidationResult {
+        if let existing = credentialValidations[site] {
+            return existing
+        }
+        let raw = rawCredential(for: site)
+        if raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return .unconfigured
+        }
+        return buildLocalPendingStatus(for: site, rawValue: raw)
+    }
+
+    internal func setValidationResultForTesting(_ result: CredentialValidationResult, for site: CredentialSite) {
+        credentialValidations[site] = result
+    }
+
+    /// 已填写凭证的站点总数
+    public var configuredCredentialSitesCount: Int {
+        CredentialSite.allCases.filter {
+            !rawCredential(for: $0).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }.count
+    }
+
+    private func handleCredentialInputMutated(for site: CredentialSite, rawValue: String) {
+        guard !isLoadingPreferences else { return }
+        let trimmed = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            credentialValidations[site] = .unconfigured
+        } else {
+            let parsed = SiteCredentialService.parse(rawInput: trimmed, for: site)
+            // 若用户粘贴了含 User-Agent 的 cURL / 请求头且当前未设置自定义 UA，自动贴心带入
+            if let ua = parsed.extractedUserAgent, !ua.isEmpty, customBrowserUserAgent.trimmingCharacters(in: .whitespaces).isEmpty {
+                customBrowserUserAgent = ua
+            }
+            credentialValidations[site] = buildLocalPendingStatus(for: site, rawValue: trimmed)
+        }
+        persistCredentialValidations()
+    }
+
+    private func buildLocalPendingStatus(for site: CredentialSite, rawValue: String) -> CredentialValidationResult {
+        let parsed = SiteCredentialService.parse(rawInput: rawValue, for: site)
+        if let warn = parsed.localWarning {
+            return CredentialValidationResult(
+                state: .parsedPending,
+                summary: "已识别为\(parsed.detectedFormat) · 待检查字段",
+                detail: warn
+            )
+        }
+        let badgeSummary = parsed.recognizedBadges.isEmpty ? "" : "（\(parsed.recognizedBadges.joined(separator: " · "))）"
+        return CredentialValidationResult(
+            state: .parsedPending,
+            summary: "已自动解析\(parsed.detectedFormat)\(badgeSummary) · 点击验证可用性",
+            detail: "脱敏摘要：\(parsed.maskedPreview)"
+        )
+    }
+
+    private func persistCredentialValidations() {
+        guard !isInMemoryOnly, !isLoadingPreferences else { return }
+        var rawDict: [String: CredentialValidationResult] = [:]
+        for (site, res) in credentialValidations where res.state != .checking {
+            rawDict[site.rawValue] = res
+        }
+        if let encoded = try? JSONEncoder().encode(rawDict) {
+            UserDefaults.standard.set(encoded, forKey: "AuraWall.CredentialValidationsJSON")
+        }
+    }
+
+    /// 从剪贴板一键粘贴完整 Cookie / API Key，自动解析并立即执行在线可用性检测
+    public func pasteAndValidateCredential(for site: CredentialSite) {
+        guard let str = NSPasteboard.general.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !str.isEmpty else {
+            showToast("剪贴板中没有可粘贴的文本内容")
+            return
+        }
+        setRawCredential(str, for: site)
+        validateSiteCredential(site)
+    }
+
+    public func clearCredential(for site: CredentialSite) {
+        setRawCredential("", for: site)
+        if site == .wallhaven {
+            wallhavenDiscoveredApiKey = ""
+        }
+        credentialValidations[site] = .unconfigured
+        persistCredentialValidations()
+        showToast("已清空 \(site.shortName) 凭证")
+    }
+
+    /// 对单个站点执行在线可用性验证并更新反馈状态
+    public func validateSiteCredential(_ site: CredentialSite, silentToast: Bool = false) {
+        let raw = rawCredential(for: site).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else {
+            credentialValidations[site] = .unconfigured
+            persistCredentialValidations()
+            if !silentToast {
+                showToast("请先粘贴 \(site.shortName) 的 Cookie 或密钥")
+            }
+            return
+        }
+
+        let parsed = SiteCredentialService.parse(rawInput: raw, for: site)
+        if let ua = parsed.extractedUserAgent, !ua.isEmpty, customBrowserUserAgent.trimmingCharacters(in: .whitespaces).isEmpty {
+            customBrowserUserAgent = ua
+        }
+
+        credentialValidations[site] = CredentialValidationResult(
+            state: .checking,
+            summary: "正在连接 \(site.shortName) 验证凭证可用性...",
+            detail: "已本地提取：\(parsed.maskedPreview)"
+        )
+
+        let uaSnapshot = customBrowserUserAgent.isEmpty ? nil : customBrowserUserAgent
+        Task { @MainActor [weak self] in
+            let result = await SiteCredentialService.shared.validateCredential(
+                for: site,
+                rawInput: raw,
+                customUserAgent: uaSnapshot
+            )
+            guard let self = self else { return }
+            // 若校验期间用户尚未清空或改成别的文本，应用校验结果
+            guard self.rawCredential(for: site).trimmingCharacters(in: .whitespacesAndNewlines) == raw else {
+                return
+            }
+            if site == .wallhaven, let autoKey = result.discoveredApiKey, !autoKey.isEmpty {
+                self.wallhavenDiscoveredApiKey = autoKey
+            }
+            self.credentialValidations[site] = result
+            self.persistCredentialValidations()
+
+            if !silentToast {
+                switch result.state {
+                case .valid:
+                    self.showToast("✓ \(result.summary)")
+                case .invalid:
+                    self.showToast("✗ \(result.summary)")
+                case .networkError:
+                    self.showToast("⚠️ \(result.summary)")
+                default:
+                    break
+                }
+            }
+        }
+    }
+
+    /// 一键并发校验所有已填写凭证的第三方站点
+    public func validateAllConfiguredCredentials() {
+        let targets = CredentialSite.allCases.filter {
+            !rawCredential(for: $0).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        guard !targets.isEmpty else {
+            showToast("当前尚未填写任何站点的 Cookie 或密钥")
+            return
+        }
+        showToast("正在并发验证 \(targets.count) 个已配置站点凭证...")
+        for site in targets {
+            validateSiteCredential(site, silentToast: true)
+        }
     }
 
     // MARK: - 全局丝滑轻提示 Toast

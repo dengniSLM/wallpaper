@@ -213,9 +213,12 @@ public final class LocalCollectorServer: @unchecked Sendable {
         })
     }
 
-    // MARK: - 防盗链原图下载（支持 Pixiv .png -> .jpg -> .webp 自动扩展名探测回退）
+    // MARK: - 防盗链原图下载（支持 Pixiv .png -> .jpg -> .webp 自动扩展名探测回退 + 按域隔离鉴权）
 
-    public static func downloadOriginalImageData(for payload: WebCollectRequestPayload) async throws -> (data: Data, ext: String) {
+    public static func downloadOriginalImageData(
+        for payload: WebCollectRequestPayload,
+        auth: SiteAuthBundle = .empty
+    ) async throws -> (data: Data, ext: String) {
         // 1. 若浏览器插件已直接抓取回传了 Base64 原图数据，直接解码秒入库
         if let b64 = payload.imageBase64, !b64.isEmpty {
             let cleanB64 = b64.components(separatedBy: ",").last ?? b64
@@ -241,10 +244,7 @@ public final class LocalCollectorServer: @unchecked Sendable {
             guard let url = URL(string: urlStr) else { continue }
             var req = URLRequest(url: url)
             req.timeoutInterval = 30.0
-            req.setValue(
-                "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_5) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Safari/605.1.15",
-                forHTTPHeaderField: "User-Agent"
-            )
+            auth.applyScopedDownloadAuth(to: &req, targetURL: url)
             if let referer = payload.referer, !referer.isEmpty {
                 req.setValue(referer, forHTTPHeaderField: "Referer")
             } else if urlStr.contains("pximg.net") {

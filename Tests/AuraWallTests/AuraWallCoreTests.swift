@@ -266,6 +266,81 @@ final class AuraWallCoreTests: XCTestCase {
         XCTAssertEqual(hits.first?.height, 1240)
     }
 
+    // MARK: - 5b. 多站点完整 Cookie / cURL / Headers / JSON / Netscape 智能解析测试
+
+    func testSiteCredentialMultiFormatParsing() {
+        // 1. Pixiv 完整浏览器请求头 Cookie 字符串（含前缀与多个字段）
+        let rawPixivHeader = "Cookie: first_visit_datetime_pc=2025-01-01; p_ab_id=8; PHPSESSID=28491023_aBcDeFgHiJkLmNoPqRsTuVwXyZ; cf_clearance=cf_token_123; device_token=dev_tok_456"
+        let pxParsed = SiteCredentialService.parse(rawInput: rawPixivHeader, for: .pixiv)
+        XCTAssertFalse(pxParsed.isEmpty)
+        XCTAssertEqual(pxParsed.cookieValue(for: "PHPSESSID"), "28491023_aBcDeFgHiJkLmNoPqRsTuVwXyZ")
+        XCTAssertEqual(pxParsed.extractedUserId, "28491023")
+        XCTAssertNil(pxParsed.localWarning)
+        XCTAssertEqual(pxParsed.cookiePairs.count, 5)
+        XCTAssertFalse(pxParsed.normalizedCookieHeader.lowercased().hasPrefix("cookie:"))
+
+        // 2. Copy as cURL 多行命令（自动提取 Cookie 与匹配的浏览器 User-Agent）
+        let curlText = """
+        curl 'https://www.pixiv.net/artworks/118654321' \\
+          -H 'accept: application/json' \\
+          -H 'user-agent: Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/128.0.0.0 Safari/537.36' \\
+          -H 'cookie: PHPSESSID=99112233_secretSessionToken; __cf_bm=cf_bm_val'
+        """
+        let curlParsed = SiteCredentialService.parse(rawInput: curlText, for: .pixiv)
+        XCTAssertEqual(curlParsed.detectedFormat, "cURL 请求命令")
+        XCTAssertEqual(curlParsed.extractedUserId, "99112233")
+        XCTAssertTrue(curlParsed.extractedUserAgent?.contains("Chrome/128.0.0.0") == true)
+        XCTAssertEqual(curlParsed.cookieValue(for: "__cf_bm"), "cf_bm_val")
+
+        // 3. 缺少 PHPSESSID 的残缺 Pixiv Cookie -> 必须生成静态诊断提醒
+        let incompletePixiv = "first_visit_datetime_pc=2025-01-01; p_ab_id=4"
+        let incompleteParsed = SiteCredentialService.parse(rawInput: incompletePixiv, for: .pixiv)
+        XCTAssertNotNil(incompleteParsed.localWarning)
+
+        // 4. Cookie-Editor 导出的多域名 JSON 数组 -> 自动筛选目标域名
+        let jsonCookies = """
+        [
+          {"domain": ".google.com", "name": "NID", "value": "ignore_me"},
+          {"domain": ".pixiv.net", "name": "PHPSESSID", "value": "776655_jsonToken"},
+          {"domain": ".pixiv.net", "name": "cf_clearance", "value": "json_cf"}
+        ]
+        """
+        let jsonParsed = SiteCredentialService.parse(rawInput: jsonCookies, for: .pixiv)
+        XCTAssertEqual(jsonParsed.detectedFormat, "JSON Cookie 导出格式")
+        XCTAssertEqual(jsonParsed.cookiePairs.count, 2)
+        XCTAssertEqual(jsonParsed.extractedUserId, "776655")
+
+        // 5. Netscape cookies.txt（验证 #HttpOnly_ 前缀行不会被当作普通注释丢弃）
+        let netscapeTxt = """
+        # Netscape HTTP Cookie File
+        #HttpOnly_.pixiv.net\tTRUE\t/\tTRUE\t1893456000\tPHPSESSID\t554433_netscapeToken
+        .pixiv.net\tTRUE\t/\tTRUE\t1893456000\tdevice_token\tdtok_999
+        """
+        let nsParsed = SiteCredentialService.parse(rawInput: netscapeTxt, for: .pixiv)
+        XCTAssertEqual(nsParsed.detectedFormat, "Netscape cookies.txt")
+        XCTAssertEqual(nsParsed.extractedUserId, "554433")
+        XCTAssertEqual(nsParsed.cookieValue(for: "device_token"), "dtok_999")
+
+        // 6. Wallhaven 32 位 API Key 与浏览器会话 Cookie 自动双模识别
+        let whKeyParsed = SiteCredentialService.parse(rawInput: "AbCdEfGhIjKlMnOpQrStUvWxYz123456", for: .wallhaven)
+        XCTAssertEqual(whKeyParsed.extractedApiKey, "AbCdEfGhIjKlMnOpQrStUvWxYz123456")
+        let whCookieParsed = SiteCredentialService.parse(rawInput: "XSRF-TOKEN=xsrf1; wallhaven_session=wh_sess_abc", for: .wallhaven)
+        XCTAssertNil(whCookieParsed.extractedApiKey)
+        XCTAssertNil(whCookieParsed.localWarning)
+        XCTAssertEqual(whCookieParsed.cookieValue(for: "wallhaven_session"), "wh_sess_abc")
+
+        // 7. SauceNAO 含 api_key 参数的完整 URL 自动提取 & Danbooru 用户名:APIKey Basic 注入
+        let sauceParsed = SiteCredentialService.parse(
+            rawInput: "https://saucenao.com/search.php?output_type=2&api_key=0123456789abcdef0123456789abcdef01234567",
+            for: .sauceNAO
+        )
+        XCTAssertEqual(sauceParsed.extractedApiKey, "0123456789abcdef0123456789abcdef01234567")
+
+        let danParsed = SiteCredentialService.parse(rawInput: "aura_user:danbooruSecretKey12345", for: .danbooru)
+        XCTAssertEqual(danParsed.extractedUsername, "aura_user")
+        XCTAssertEqual(danParsed.extractedApiKey, "danbooruSecretKey12345")
+    }
+
     @MainActor
     func testDynamicGalleryCardAspectRatioLinkage() {
         let coord = AppCoordinator(inMemoryOnly: true)
@@ -443,9 +518,34 @@ final class AuraWallCoreTests: XCTestCase {
         coord.selectedSection = .webCollector
         try snapshotView(MainWindowView(coordinator: coord), width: 1240, height: 760, filename: "04_web_collector.png")
 
-        // 5. 偏好与目录设置页
-        coord.selectedSection = .settings
-        try snapshotView(MainWindowView(coordinator: coord), width: 1240, height: 760, filename: "05_settings.png")
+        // 5. 应用设置中心 — Tab 1: 通用与调度
+        coord.openSettings(tab: .general)
+        try snapshotView(MainWindowView(coordinator: coord), width: 1240, height: 800, filename: "05_settings.png")
+
+        // 5b. 应用设置中心 — Tab 2: 站点凭证与鉴权（展示自动解析徽章、在线可用绿色反馈与缺少字段静态提醒）
+        coord.setRawCredential(
+            "Cookie: first_visit_datetime_pc=2025-05-01; PHPSESSID=28491023_demoSessionTokenForSnapshot; cf_clearance=cf_ok_token; device_token=dev_ok",
+            for: .pixiv
+        )
+        coord.setValidationResultForTesting(
+            CredentialValidationResult(
+                state: .valid,
+                summary: "Pixiv Cookie 验证可用 · 灵境画师 (UID: 28491023)",
+                detail: "已成功解析 4 项 Cookie 并通过在线登录态校验，支持直链下载无损原图、多 P 图集与受限作品中文标签。",
+                accountLabel: "灵境画师 (UID: 28491023)",
+                checkedAt: Date()
+            ),
+            for: .pixiv
+        )
+        coord.setRawCredential("AbCdEfGhIjKlMnOpQrStUvWxYz123456", for: .wallhaven)
+        coord.openSettings(tab: .credentials)
+        try snapshotView(MainWindowView(coordinator: coord), width: 1260, height: 960, filename: "05b_settings_credentials.png")
+
+        // 5c. 应用设置中心 — Tab 3 & Tab 4: 图库存储目录 & 采集服务与缓存
+        coord.openSettings(tab: .storage)
+        try snapshotView(MainWindowView(coordinator: coord), width: 1240, height: 780, filename: "05c_settings_storage.png")
+        coord.openSettings(tab: .services)
+        try snapshotView(MainWindowView(coordinator: coord), width: 1240, height: 780, filename: "05d_settings_services.png")
 
         // 6. 顶部菜单栏快捷面板 (356 x 460)
         try snapshotView(MenuBarPopoverView(coordinator: coord, onOpenMainWindow: {}), width: 356, height: 460, filename: "06_menubar_popover.png")

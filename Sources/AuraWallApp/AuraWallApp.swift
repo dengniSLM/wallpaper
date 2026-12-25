@@ -50,27 +50,47 @@ struct AuraWallMainApp: App {
     @Environment(\.openWindow) private var openWindow
 
     var body: some Scene {
-        // 1. 独立主管理窗口（图库筛选、智能规则编排、网页原图采集中心）
+        // 1. 独立主管理窗口（图库筛选、智能规则编排、网页原图采集中心、统一设置中心）
         Window("AuraWall · 灵境壁纸管理", id: "main-window") {
             MainWindowView(coordinator: coordinator)
         }
         .defaultSize(width: 1360, height: 840)
         .windowToolbarStyle(.unified(showsTitle: true))
+        .commands {
+            CommandGroup(replacing: .appSettings) {
+                Button("设置...") {
+                    coordinator.openSettings()
+                    bringMainWindowToFront()
+                }
+                .keyboardShortcut(",", modifiers: .command)
+            }
+        }
 
         // 2. 顶部菜单栏常驻快捷面板
         MenuBarExtra("AuraWall", systemImage: "sparkles.rectangle.stack.fill") {
-            MenuBarPopoverView(coordinator: coordinator) {
-                NSApp.setActivationPolicy(.regular)
-                openWindow(id: "main-window")
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                    NSApp.activate(ignoringOtherApps: true)
-                    for win in NSApp.windows where win.canBecomeMain {
-                        win.makeKeyAndOrderFront(nil)
-                    }
+            MenuBarPopoverView(
+                coordinator: coordinator,
+                onOpenMainWindow: {
+                    bringMainWindowToFront()
+                },
+                onOpenSettings: {
+                    coordinator.openSettings()
+                    bringMainWindowToFront()
                 }
-            }
+            )
         }
         .menuBarExtraStyle(.window)
+    }
+
+    private func bringMainWindowToFront() {
+        NSApp.setActivationPolicy(.regular)
+        openWindow(id: "main-window")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+            NSApp.activate(ignoringOtherApps: true)
+            for win in NSApp.windows where win.canBecomeMain {
+                win.makeKeyAndOrderFront(nil)
+            }
+        }
     }
 }
 

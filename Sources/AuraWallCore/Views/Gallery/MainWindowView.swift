@@ -119,6 +119,13 @@ public struct MainWindowView: View {
                     }
                     .help("显示或隐藏右侧壁纸详情检视面板")
                 }
+
+                Button {
+                    coordinator.selectedSection = .settings
+                } label: {
+                    Label("设置中心", systemImage: "gearshape")
+                }
+                .help("打开应用设置与站点 Cookie 鉴权中心 (⌘,)")
             }
         }
         // 设定黄金最小窗口尺寸 (220 左栏 + 684 画廊 + 296 检视器 = 1200)，配合流式换行从物理上杜绝任何边缘裁切
@@ -236,10 +243,10 @@ public struct MainWindowView: View {
                     }
 
                     sidebarRow(
-                        title: "偏好与目录设置",
+                        title: "应用设置中心",
                         icon: "gearshape.fill",
                         color: .gray,
-                        badge: 0,
+                        badge: coordinator.configuredCredentialSitesCount,
                         tag: .settings
                     )
                 }

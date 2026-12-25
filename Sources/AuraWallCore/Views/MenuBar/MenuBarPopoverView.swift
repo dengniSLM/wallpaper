@@ -6,13 +6,19 @@ import AppKit
 public struct MenuBarPopoverView: View {
     @Bindable var coordinator: AppCoordinator
     public var onOpenMainWindow: () -> Void
+    public var onOpenSettings: (() -> Void)?
 
     @State private var showQuickURLInput: Bool = false
     @State private var quickURLText: String = ""
 
-    public init(coordinator: AppCoordinator, onOpenMainWindow: @escaping () -> Void) {
+    public init(
+        coordinator: AppCoordinator,
+        onOpenMainWindow: @escaping () -> Void,
+        onOpenSettings: (() -> Void)? = nil
+    ) {
         self.coordinator = coordinator
         self.onOpenMainWindow = onOpenMainWindow
+        self.onOpenSettings = onOpenSettings
     }
 
     public var body: some View {
@@ -335,6 +341,22 @@ public struct MenuBarPopoverView: View {
             }
             .buttonStyle(.plain)
             .help("手动粘贴网页链接下载原图")
+            .padding(.trailing, 6)
+
+            Button {
+                if let onOpenSettings {
+                    onOpenSettings()
+                } else {
+                    coordinator.openSettings()
+                    onOpenMainWindow()
+                }
+            } label: {
+                Image(systemName: "gearshape")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .help("打开应用设置与站点 Cookie 鉴权中心")
             .padding(.trailing, 6)
 
             Button {

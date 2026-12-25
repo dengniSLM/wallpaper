@@ -12,7 +12,6 @@ public struct OriginalSearchSheet: View {
     @State private var matches: [OriginalSearchMatch] = []
     @State private var searchError: String? = nil
     @State private var launchingEngine: ExternalVisualSearchEngine? = nil
-    @State private var showApiKeyConfig: Bool = false
 
     public init(coordinator: AppCoordinator, wallpaper: WallpaperItem) {
         self.coordinator = coordinator
@@ -53,11 +52,16 @@ public struct OriginalSearchSheet: View {
 
             Spacer()
 
+            let hasSauceKey = !coordinator.parsedCredential(for: .sauceNAO).isEmpty
             Button {
-                withAnimation { showApiKeyConfig.toggle() }
+                dismiss()
+                coordinator.openSettings(tab: .credentials)
             } label: {
-                Label("SauceNAO 密钥", systemImage: "key.fill")
-                    .font(.system(size: 11))
+                Label(
+                    hasSauceKey ? "站点凭证已就绪 (设置)" : "配置 SauceNAO / Pixiv 凭证",
+                    systemImage: hasSauceKey ? "checkmark.shield.fill" : "key.fill"
+                )
+                .font(.system(size: 11))
             }
             .controlSize(.small)
 
@@ -119,18 +123,6 @@ public struct OriginalSearchSheet: View {
                 }
 
                 Spacer()
-            }
-
-            if showApiKeyConfig {
-                Divider().opacity(0.5)
-                HStack(spacing: 8) {
-                    Text("可选 SauceNAO API Key（免费注册获取，配置后激活亿级 Pixiv 直搜）：")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                    SecureField("粘贴 SauceNAO api_key...", text: $coordinator.sauceNAOApiKey)
-                        .textFieldStyle(.roundedBorder)
-                        .controlSize(.small)
-                }
             }
         }
         .padding(12)
@@ -355,8 +347,7 @@ public struct OriginalSearchSheet: View {
         do {
             let found = try await OriginalImageSearcher.shared.searchOriginalSources(
                 for: wallpaper.fileURL,
-                sauceNAOApiKey: coordinator.sauceNAOApiKey,
-                pixivCookie: coordinator.pixivCookie
+                auth: coordinator.currentSiteAuthBundle
             )
             matches = found
         } catch {

@@ -26,7 +26,7 @@ public actor SiteURLParser {
             return nil
         }
 
-        let knownHosts = ["pixiv.net", "pximg.net", "wallhaven.cc", "unsplash.com", "konachan.com", "konachan.net", "yande.re", "twimg.com"]
+        let knownHosts = ["pixiv.net", "pximg.net", "wallhaven.cc", "unsplash.com", "konachan.com", "konachan.net", "yande.re", "danbooru.donmai.us", "twimg.com"]
         if knownHosts.contains(where: { host.contains($0) }) {
             return url
         }
@@ -38,32 +38,42 @@ public actor SiteURLParser {
         return nil
     }
 
-    /// 根据输入网页或缩略图 URL 解析出高清原图下载载荷列表
-    public func resolveOriginalPayloads(from inputURL: URL, pixivCookie: String? = nil) async throws -> [WebCollectRequestPayload] {
+    /// 根据输入网页或缩略图 URL 解析出高清原图下载载荷列表（全面接入多站点 Cookie / API Key 与 Pixiv 多 P 策略）
+    public func resolveOriginalPayloads(
+        from inputURL: URL,
+        pixivCookie: String? = nil,
+        auth: SiteAuthBundle? = nil
+    ) async throws -> [WebCollectRequestPayload] {
+        let resolvedAuth = auth ?? SiteAuthBundle(pixivRaw: pixivCookie ?? "")
         let host = (inputURL.host ?? "").lowercased()
         let abs = inputURL.absoluteString
 
         // 1. Pixiv 作品详情页或 pximg 缩略图链接
         if host.contains("pixiv.net") || host.contains("pximg.net") {
-            return try await resolvePixiv(url: inputURL, cookie: pixivCookie)
+            return try await resolvePixiv(url: inputURL, auth: resolvedAuth)
         }
 
         // 2. Wallhaven 详情页或缩略图链接
         if host.contains("wallhaven.cc") {
-            return try await resolveWallhaven(url: inputURL)
+            return try await resolveWallhaven(url: inputURL, auth: resolvedAuth)
         }
 
         // 3. Unsplash 照片页或图片 CDN 链接
         if host.contains("unsplash.com") {
-            return try await resolveUnsplash(url: inputURL)
+            return try await resolveUnsplash(url: inputURL, auth: resolvedAuth)
         }
 
         // 4. Konachan / Yande.re 二次元壁纸图站
         if host.contains("konachan.") || host.contains("yande.re") {
-            return try await resolveMoebooru(url: inputURL)
+            return try await resolveMoebooru(url: inputURL, auth: resolvedAuth)
         }
 
-        // 5. Twitter / X 图片 CDN 自动升级为 :orig 原图
+        // 5. Danbooru 二次元无损原图站
+        if host.contains("danbooru.donmai.us") {
+            return try await resolveDanbooru(url: inputURL, auth: resolvedAuth)
+        }
+
+        // 6. Twitter / X 图片 CDN 自动升级为 :orig 原图
         if host.contains("twimg.com") && abs.contains("/media/") {
             let upgraded = Self.upgradeTwitterImageURL(inputURL)
             return [WebCollectRequestPayload(
@@ -76,7 +86,7 @@ public actor SiteURLParser {
             )]
         }
 
-        // 6. 通用图片直链或普通网页嗅探兜底
+        // 7. 通用图片直链或普通网页嗅探兜底
         let ext = inputURL.pathExtension.lowercased()
         if StorageService.supportedExtensions.contains(ext) {
             let originReferer = "\(inputURL.scheme ?? "https")://\(host)/"
@@ -89,7 +99,7 @@ public actor SiteURLParser {
             )]
         }
 
-        return try await resolveGenericWebPage(url: inputURL)
+        return try await resolveGenericWebPage(url: inputURL, auth: resolvedAuth)
     }
 
     // MARK: - 各大壁纸站专项原图穿透逻辑
@@ -148,7 +158,7 @@ public actor SiteURLParser {
         return comps.url?.absoluteString ?? url.absoluteString
     }
 
-    private func resolvePixiv(url: URL, cookie: String?) async throws -> [WebCollectRequestPayload] {
+    private func resolvePixiv(url: URL, auth: SiteAuthBundle) async throws -> [WebCollectRequestPayload] {
         let abs = url.absoluteString
 
         // 若直接传入 pximg 缩略图或原图链接
@@ -172,10 +182,33 @@ public actor SiteURLParser {
             throw URLError(.badURL)
         }
 
-        let meta = try await PlatformMetadataFetcher.shared.fetchPixivMetadata(illustId: illustId, cookie: cookie)
-        guard let origUrl = meta.originalImageUrl else {
+        let meta = try await PlatformMetadataFetcher.shared.fetchPixivMetadata(illustId: illustId, auth: auth)
+        let maxPages = auth.pixivMultiPagePolicy.maxPageCount
+        let multiURLs = await PlatformMetadataFetcher.shared.fetchPixivOriginalPageURLs(
+            illustId: illustId,
+            maxPages: maxPages,
+            auth: auth
+        )
+
+        let baseTitle = meta.originalTitle ?? "Pixiv_\(illustId)"
+        if multiURLs.count > 1 {
+            return multiURLs.enumerated().map { idx, pageImgURL in
+                WebCollectRequestPayload(
+                    imageUrl: pageImgURL,
+                    pageUrl: meta.sourcePageUrl,
+                    referer: "https://www.pixiv.net/",
+                    title: "\(baseTitle) (p\(idx))",
+                    author: meta.authorName,
+                    artworkId: illustId,
+                    platform: WallpaperSourcePlatform.pixiv.rawValue,
+                    tags: meta.tags
+                )
+            }
+        }
+
+        guard let origUrl = multiURLs.first ?? meta.originalImageUrl else {
             throw NSError(domain: "SiteURLParser", code: 403, userInfo: [
-                NSLocalizedDescriptionKey: "无法直接读取该 Pixiv 作品原图（可能受登录限制），建议在已登录的浏览器中使用 AuraWall 插件一键采集"
+                NSLocalizedDescriptionKey: "无法直接读取该 Pixiv 作品原图（可能为登录受限作品），请在「设置 -> 站点凭证」填入 Pixiv Cookie 或使用浏览器插件采集"
             ])
         }
 
@@ -183,7 +216,7 @@ public actor SiteURLParser {
             imageUrl: origUrl,
             pageUrl: meta.sourcePageUrl,
             referer: "https://www.pixiv.net/",
-            title: meta.originalTitle ?? "Pixiv_\(illustId)",
+            title: baseTitle,
             author: meta.authorName,
             artworkId: illustId,
             platform: WallpaperSourcePlatform.pixiv.rawValue,
@@ -207,7 +240,7 @@ public actor SiteURLParser {
         return nil
     }
 
-    private func resolveWallhaven(url: URL) async throws -> [WebCollectRequestPayload] {
+    private func resolveWallhaven(url: URL, auth: SiteAuthBundle) async throws -> [WebCollectRequestPayload] {
         let abs = url.absoluteString
         if abs.contains("w.wallhaven.cc/full/") {
             return [WebCollectRequestPayload(
@@ -223,40 +256,24 @@ public actor SiteURLParser {
             throw URLError(.badURL)
         }
 
-        let apiURL = URL(string: "https://wallhaven.cc/api/v1/w/\(whId)")!
-        var req = URLRequest(url: apiURL)
-        req.setValue(Self.browserUserAgent, forHTTPHeaderField: "User-Agent")
-        let (data, _) = try await URLSession.shared.data(for: req)
-
-        struct WHResp: Decodable {
-            struct DataBody: Decodable {
-                struct Uploader: Decodable { let username: String? }
-                struct TagItem: Decodable { let name: String }
-                let id: String
-                let path: String
-                let url: String?
-                let uploader: Uploader?
-                let tags: [TagItem]?
-            }
-            let data: DataBody
+        let meta = try await PlatformMetadataFetcher.shared.fetchWallhavenMetadata(wallhavenId: whId, auth: auth)
+        guard let imgUrl = meta.originalImageUrl else {
+            throw URLError(.cannotParseResponse)
         }
 
-        let decoded = try JSONDecoder().decode(WHResp.self, from: data)
-        let tags = (decoded.data.tags?.map(\.name) ?? []).prefix(8).map { String($0) }
-
         return [WebCollectRequestPayload(
-            imageUrl: decoded.data.path,
-            pageUrl: decoded.data.url ?? "https://wallhaven.cc/w/\(whId)",
+            imageUrl: imgUrl,
+            pageUrl: meta.sourcePageUrl,
             referer: "https://wallhaven.cc/",
-            title: "Wallhaven_\(whId)",
-            author: decoded.data.uploader?.username,
+            title: meta.originalTitle ?? "Wallhaven_\(whId)",
+            author: meta.authorName,
             artworkId: whId,
             platform: WallpaperSourcePlatform.wallhaven.rawValue,
-            tags: tags
+            tags: meta.tags
         )]
     }
 
-    private func resolveUnsplash(url: URL) async throws -> [WebCollectRequestPayload] {
+    private func resolveUnsplash(url: URL, auth: SiteAuthBundle) async throws -> [WebCollectRequestPayload] {
         let abs = url.absoluteString
         if url.host?.contains("images.unsplash.com") == true {
             var comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
@@ -276,15 +293,15 @@ public actor SiteURLParser {
         }
 
         // Unsplash 照片详情页提取照片 ID 并通过公开页面抓取原图地址
-        return try await resolveGenericWebPage(url: url, overridePlatform: .unsplash)
+        return try await resolveGenericWebPage(url: url, overridePlatform: .unsplash, auth: auth)
     }
 
-    private func resolveMoebooru(url: URL) async throws -> [WebCollectRequestPayload] {
+    private func resolveMoebooru(url: URL, auth: SiteAuthBundle) async throws -> [WebCollectRequestPayload] {
         let abs = url.absoluteString
         guard let regex = try? NSRegularExpression(pattern: #"/post/show/(\d+)"#),
               let match = regex.firstMatch(in: abs, range: NSRange(abs.startIndex..., in: abs)),
               let idRange = Range(match.range(at: 1), in: abs) else {
-            return try await resolveGenericWebPage(url: url, overridePlatform: .konachan)
+            return try await resolveGenericWebPage(url: url, overridePlatform: .konachan, auth: auth)
         }
         let postId = String(abs[idRange])
         let scheme = url.scheme ?? "https"
@@ -292,7 +309,7 @@ public actor SiteURLParser {
         let apiURL = URL(string: "\(scheme)://\(host)/post.json?tags=id:\(postId)")!
 
         var req = URLRequest(url: apiURL)
-        req.setValue(Self.browserUserAgent, forHTTPHeaderField: "User-Agent")
+        auth.applyMoebooruHeaders(to: &req, host: host)
         let (data, _) = try await URLSession.shared.data(for: req)
 
         struct MoePost: Decodable {
@@ -321,12 +338,84 @@ public actor SiteURLParser {
         )]
     }
 
+    private func resolveDanbooru(url: URL, auth: SiteAuthBundle) async throws -> [WebCollectRequestPayload] {
+        let abs = url.absoluteString
+        guard let regex = try? NSRegularExpression(pattern: #"/posts/(\d+)"#),
+              let match = regex.firstMatch(in: abs, range: NSRange(abs.startIndex..., in: abs)),
+              let idRange = Range(match.range(at: 1), in: abs) else {
+            return try await resolveGenericWebPage(url: url, overridePlatform: .web, auth: auth)
+        }
+        let postId = String(abs[idRange])
+        let apiURL = URL(string: "https://danbooru.donmai.us/posts/\(postId).json")!
+
+        var req = URLRequest(url: apiURL)
+        req.timeoutInterval = 12.0
+        auth.applyDanbooruHeaders(to: &req)
+
+        let (data, _) = try await URLSession.shared.data(for: req)
+        struct DanbooruPost: Decodable {
+            let id: Int
+            let file_url: String?
+            let large_file_url: String?
+            let pixiv_id: Int?
+            let tag_string_artist: String?
+            let tag_string_character: String?
+            let tag_string_copyright: String?
+            let tag_string_general: String?
+        }
+
+        let post = try JSONDecoder().decode(DanbooruPost.self, from: data)
+        guard let fileUrl = post.file_url ?? post.large_file_url else {
+            throw NSError(domain: "SiteURLParser", code: 403, userInfo: [
+                NSLocalizedDescriptionKey: "该 Danbooru 帖子原图直链受限，请在「设置 -> 站点凭证」配置 Danbooru 登录凭证"
+            ])
+        }
+
+        let artist = post.tag_string_artist?.replacingOccurrences(of: "_", with: " ")
+        var tags: [String] = []
+        for rawGroup in [post.tag_string_copyright, post.tag_string_character, post.tag_string_general] {
+            if let g = rawGroup {
+                for tok in g.split(separator: " ").prefix(4) {
+                    let clean = String(tok).replacingOccurrences(of: "_", with: " ")
+                    if !clean.isEmpty && !tags.contains(clean) { tags.append(clean) }
+                }
+            }
+        }
+
+        let charPart = post.tag_string_character?.split(separator: " ").first.map { String($0).replacingOccurrences(of: "_", with: " ") }
+        let copyPart = post.tag_string_copyright?.split(separator: " ").first.map { String($0).replacingOccurrences(of: "_", with: " ") }
+        let nameParts = [charPart, copyPart].compactMap { $0 }.filter { !$0.isEmpty }
+        var title = nameParts.isEmpty ? "Danbooru_\(postId)" : "\(nameParts.joined(separator: " · ").capitalized) (#\(postId))"
+
+        if let pxId = post.pixiv_id,
+           let pxMeta = try? await PlatformMetadataFetcher.shared.fetchPixivMetadata(illustId: String(pxId), auth: auth) {
+            if let pxTitle = pxMeta.originalTitle, !pxTitle.isEmpty {
+                title = pxTitle
+            }
+            if !pxMeta.tags.isEmpty {
+                tags = pxMeta.tags
+            }
+        }
+
+        return [WebCollectRequestPayload(
+            imageUrl: fileUrl,
+            pageUrl: "https://danbooru.donmai.us/posts/\(postId)",
+            referer: "https://danbooru.donmai.us/",
+            title: title,
+            author: artist,
+            artworkId: postId,
+            platform: WallpaperSourcePlatform.web.rawValue,
+            tags: tags
+        )]
+    }
+
     private func resolveGenericWebPage(
         url: URL,
-        overridePlatform: WallpaperSourcePlatform = .web
+        overridePlatform: WallpaperSourcePlatform = .web,
+        auth: SiteAuthBundle = .empty
     ) async throws -> [WebCollectRequestPayload] {
         var req = URLRequest(url: url)
-        req.setValue(Self.browserUserAgent, forHTTPHeaderField: "User-Agent")
+        req.setValue(auth.effectiveUserAgent, forHTTPHeaderField: "User-Agent")
         req.timeoutInterval = 10.0
 
         let (data, response) = try await URLSession.shared.data(for: req)
