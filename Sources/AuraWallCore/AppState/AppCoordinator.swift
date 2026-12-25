@@ -327,7 +327,14 @@ public final class AppCoordinator {
         didSet { savePreference(preferredAIModelTier.rawValue, forKey: "AuraWall.PreferredAIModelTier") }
     }
     public var characterConfidenceThreshold: Double = 0.50 {
-        didSet { savePreference(characterConfidenceThreshold, forKey: "AuraWall.CharacterConfidenceThreshold") }
+        didSet {
+            let clamped = min(0.75, max(0.35, characterConfidenceThreshold))
+            if characterConfidenceThreshold != clamped {
+                characterConfidenceThreshold = clamped
+                return
+            }
+            savePreference(clamped, forKey: "AuraWall.CharacterConfidenceThreshold")
+        }
     }
     public var autoReanalyzeAfterModelReady: Bool = true {
         didSet { savePreference(autoReanalyzeAfterModelReady, forKey: "AuraWall.AutoReanalyzeAfterModelReady") }
@@ -555,8 +562,8 @@ public final class AppCoordinator {
             preferredAIModelTier = legacyPrefer ? .camieV2 : .nativeVisionOnly
         }
         if let savedThresh = defaults.object(forKey: "AuraWall.CharacterConfidenceThreshold") as? Double,
-           (0.30...0.85).contains(savedThresh) {
-            characterConfidenceThreshold = savedThresh
+           savedThresh.isFinite {
+            characterConfidenceThreshold = min(0.75, max(0.35, savedThresh))
         }
         if defaults.object(forKey: "AuraWall.AutoReanalyzeAfterModelReady") != nil {
             autoReanalyzeAfterModelReady = defaults.bool(forKey: "AuraWall.AutoReanalyzeAfterModelReady")
@@ -936,15 +943,19 @@ public final class AppCoordinator {
         let sortedResult: [WallpaperItem]
         switch order {
         case .newest:
-            // reloadAllDataFromStore 默认已按 createdAt 降序取出，若已有序则直接免排
+            // reloadAllDataFromStore 默认已按 createdAt 降序取出，若元素 <= 1 或已有序则直接免排（避免空集合触发 1..<0 Range 越界）
             var alreadyOrdered = true
-            for i in 1..<base.count where base[i - 1].createdAt < base[i].createdAt {
-                alreadyOrdered = false
-                break
+            if base.count > 1 {
+                for i in 1..<base.count where base[i - 1].createdAt < base[i].createdAt {
+                    alreadyOrdered = false
+                    break
+                }
             }
             sortedResult = alreadyOrdered ? base : base.sorted { $0.createdAt > $1.createdAt }
         case .highestRes:
-            sortedResult = base.sorted { ($0.pixelWidth * $0.pixelHeight) > ($1.pixelWidth * $1.pixelHeight) }
+            sortedResult = base.sorted {
+                (Int64($0.pixelWidth) * Int64($0.pixelHeight)) > (Int64($1.pixelWidth) * Int64($1.pixelHeight))
+            }
         case .titleAZ:
             sortedResult = base.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
         case .random:
@@ -1249,7 +1260,7 @@ public final class AppCoordinator {
                 let finalBatch = batchResults
                 await MainActor.run { [weak self] in
                     guard let self = self else { return }
-                    let lookup = Dictionary(uniqueKeysWithValues: self.wallpapers.map { ($0.id, $0) })
+                    let lookup = Dictionary(self.wallpapers.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
 
                     for (itemId, maybeRes) in finalBatch {
                         self.inFlightAnalysisIds.remove(itemId)
@@ -1369,17 +1380,38 @@ public final class AppCoordinator {
 
     public func removeWatchedFolder(_ folder: SourceFolderItem, removeIndexedWallpapers: Bool = true) {
         let folderId = folder.id
+        var removedIds = Set<UUID>()
+        var removedHashes: [String] = []
         if removeIndexedWallpapers {
             for wp in wallpapers where wp.sourceFolderId == folderId {
+                removedIds.insert(wp.id)
+                removedHashes.append(wp.fileHash)
                 modelContext.delete(wp)
             }
         }
-        if case .folder(let selectedId) = selectedSection, selectedId == folderId {
+        switch selectedSection {
+        case .folder(let selectedId) where selectedId == folderId,
+             .folderSubgroup(let selectedId, _) where selectedId == folderId:
             selectedSection = .allWallpapers
+        default:
+            break
+        }
+        collapsedSidebarFolderIds.remove(folderId)
+        if !removedIds.isEmpty {
+            cleanupReferencesForDeletedWallpapers(removedIds)
         }
         modelContext.delete(folder)
         saveStore()
         refreshWatchedFolderStream()
+        if !removedHashes.isEmpty {
+            Task {
+                for h in removedHashes {
+                    await ThumbnailCache.shared.invalidateCache(for: h)
+                    await OriginalImageSearcher.shared.invalidateCache(forKey: h)
+                    await DuplicateDetectionService.shared.invalidateCachedSignature(for: h)
+                }
+            }
+        }
         showToast("已解绑监听目录")
     }
 
@@ -1496,12 +1528,17 @@ public final class AppCoordinator {
                 guard let self = self,
                       let targetFolder = self.watchedFolders.first(where: { $0.id == folderId }) else { return }
 
-                // 1. 清理已被删除的外部文件记录
+                // 1. 清理已被删除的外部文件记录，并同步剥离所有悬垂 UI/相册/规则引用
+                var deletedIds = Set<UUID>()
                 for wp in self.wallpapers where wp.sourceFolderId == folderId {
                     let stdPath = URL(fileURLWithPath: wp.filePath).standardizedFileURL.path
                     if !scannedPathSet.contains(stdPath) && !FileManager.default.fileExists(atPath: wp.filePath) {
+                        deletedIds.insert(wp.id)
                         self.modelContext.delete(wp)
                     }
+                }
+                if !deletedIds.isEmpty {
+                    self.cleanupReferencesForDeletedWallpapers(deletedIds)
                 }
 
                 // 2. 一次性批量入库新发现图片
@@ -1577,22 +1614,108 @@ public final class AppCoordinator {
         }
         let deletedId = item.id
         let deletedHash = item.fileHash
-        if selectedWallpaperId == deletedId {
-            selectedWallpaperId = nil
-        }
-        multiSelectedWallpaperIds.remove(deletedId)
-        for album in albums where album.wallpaperIds.contains(deletedId) {
-            album.wallpaperIds.removeAll { $0 == deletedId }
-        }
+        cleanupReferencesForDeletedWallpapers([deletedId])
         modelContext.delete(item)
         saveStore()
-        pruneDuplicateGroupsContainingDeletedIds([deletedId])
+        QuickLookPreviewCoordinator.shared.syncWithCoordinatorState()
         Task {
             await ThumbnailCache.shared.invalidateCache(for: deletedHash)
             await OriginalImageSearcher.shared.invalidateCache(forKey: deletedHash)
             await DuplicateDetectionService.shared.invalidateCachedSignature(for: deletedHash)
         }
         showToast("已删除壁纸")
+    }
+
+    /// 统一清理即将从 SwiftData 删除的壁纸在选中态、打开弹窗、相册、规则与重复组中的所有引用（杜绝已删除 @Model 悬垂访问）
+    private func cleanupReferencesForDeletedWallpapers(
+        _ deletedIds: Set<UUID>,
+        replacementByVictimId: [UUID: WallpaperItem] = [:]
+    ) {
+        guard !deletedIds.isEmpty else { return }
+
+        if let curSelected = selectedWallpaperId, deletedIds.contains(curSelected) {
+            selectedWallpaperId = replacementByVictimId[curSelected]?.id
+        }
+
+        multiSelectedWallpaperIds.subtract(deletedIds)
+        if multiSelectedWallpaperIds.count == 1 && manualMergeSheetGroup != nil {
+            multiSelectedWallpaperIds.removeAll()
+        }
+
+        if let searching = searchingOriginalWallpaper, deletedIds.contains(searching.id) {
+            searchingOriginalWallpaper = replacementByVictimId[searching.id]
+        }
+
+        if let manualGroup = manualMergeSheetGroup {
+            let kept = manualGroup.members.filter { !deletedIds.contains($0.wallpaperId) }
+            if kept.count < 2 {
+                manualMergeSheetGroup = nil
+            } else if kept.count != manualGroup.members.count {
+                let rec = kept.first?.wallpaperId ?? manualGroup.recommendedMasterId
+                manualMergeSheetGroup = DuplicateGroup(
+                    id: manualGroup.id,
+                    matchKind: manualGroup.matchKind,
+                    similarityPercent: manualGroup.similarityPercent,
+                    members: kept,
+                    recommendedMasterId: rec
+                )
+            }
+        }
+
+        if let pending = pendingMetadataMutation {
+            let targetWpId: UUID? = {
+                switch pending {
+                case .removeTag(let wpId, _, _),
+                     .addManualTag(let wpId, _, _),
+                     .changeStyleCategory(let wpId, _, _, _, _),
+                     .reanalyzeSingleWallpaper(let wpId, _, _, _),
+                     .syncPlatformMetadata(let wpId, _, _):
+                    return wpId
+                case .reanalyzeEntireLibrary:
+                    return nil
+                }
+            }()
+            if let wpId = targetWpId, deletedIds.contains(wpId) {
+                pendingMetadataMutation = nil
+            }
+        }
+
+        for album in albums where album.wallpaperIds.contains(where: { deletedIds.contains($0) }) {
+            var updated: [UUID] = []
+            var seen = Set<UUID>()
+            for rawId in album.wallpaperIds {
+                if deletedIds.contains(rawId) {
+                    if let replacement = replacementByVictimId[rawId], !seen.contains(replacement.id) {
+                        seen.insert(replacement.id)
+                        updated.append(replacement.id)
+                    }
+                } else if !seen.contains(rawId) {
+                    seen.insert(rawId)
+                    updated.append(rawId)
+                }
+            }
+            album.wallpaperIds = updated
+        }
+
+        for rule in rules {
+            if let targetWpId = rule.targetWallpaperId, deletedIds.contains(targetWpId) {
+                rule.targetWallpaperId = replacementByVictimId[targetWpId]?.id
+            }
+            if rule.excludedWallpaperIds.contains(where: { deletedIds.contains($0) }) {
+                rule.excludedWallpaperIds.removeAll { deletedIds.contains($0) }
+            }
+        }
+
+        for (screenId, activeId) in activeScreenWallpapers where deletedIds.contains(activeId) {
+            if let replacement = replacementByVictimId[activeId] {
+                activeScreenWallpapers[screenId] = replacement.id
+            } else {
+                activeScreenWallpapers.removeValue(forKey: screenId)
+                activeScreenScalingModes.removeValue(forKey: screenId)
+            }
+        }
+
+        pruneDuplicateGroupsContainingDeletedIds(deletedIds)
     }
 
     public func addManualTag(_ tagName: String, to item: WallpaperItem) {
@@ -2820,9 +2943,12 @@ public final class AppCoordinator {
                 payload.imageUrl.contains("unsplash") ? .unsplash :
                 payload.imageUrl.contains("konachan") ? .konachan : .web
             )
-            let displayTitle = (payload.title?.isEmpty == false)
-                ? payload.title!
-                : (URL(string: payload.imageUrl)?.deletingPathExtension().lastPathComponent ?? "采集原图")
+            let displayTitle: String
+            if let rawTitle = payload.title, !rawTitle.isEmpty {
+                displayTitle = rawTitle
+            } else {
+                displayTitle = URL(string: payload.imageUrl)?.deletingPathExtension().lastPathComponent ?? "采集原图"
+            }
 
             let taskItem = CollectDownloadTaskItem(
                 title: displayTitle,
@@ -3309,12 +3435,10 @@ public final class AppCoordinator {
             if duplicateOther.isFavorite {
                 currentTarget.isFavorite = true
             }
-            for album in albums where album.wallpaperIds.contains(duplicateOther.id) {
-                album.wallpaperIds.removeAll { $0 == duplicateOther.id }
-                if !album.wallpaperIds.contains(targetId) {
-                    album.wallpaperIds.append(targetId)
-                }
-            }
+            cleanupReferencesForDeletedWallpapers(
+                [duplicateOther.id],
+                replacementByVictimId: [duplicateOther.id: currentTarget]
+            )
             if duplicateOther.storageType == .managed &&
                duplicateOther.fileURL.standardizedFileURL != finalURL.standardizedFileURL {
                 try? FileManager.default.removeItem(at: duplicateOther.fileURL)
@@ -3894,7 +4018,8 @@ public final class AppCoordinator {
     /// 零磁盘 IO 在内存中刷新所有重复组的存储位置偏好推荐主图
     private func recalculateDuplicateRecommendationsInMemory() {
         let snapMap = Dictionary(
-            uniqueKeysWithValues: wallpapers.map { ($0.id, DuplicateCandidateSnapshot.from($0)) }
+            wallpapers.map { ($0.id, DuplicateCandidateSnapshot.from($0)) },
+            uniquingKeysWith: { first, _ in first }
         )
         duplicateGroups = duplicateGroups.map {
             $0.recalculated(using: snapMap, storagePreference: duplicateStoragePreference)
@@ -4022,10 +4147,10 @@ public final class AppCoordinator {
     /// 将某组标记为「非重复 / 均保留（如画师表情差分套图）」，记入白名单后续扫描不再打扰
     public func ignoreDuplicateGroup(_ group: DuplicateGroup) {
         let memberIds = group.members.map(\.wallpaperId)
-        let lookup = Dictionary(uniqueKeysWithValues: wallpapers.map { ($0.id, $0) })
+        let lookup = Dictionary(wallpapers.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         var updatedIgnored = ignoredDuplicatePairKeys
 
-        for a in 0..<(memberIds.count - 1) {
+        for a in 0..<memberIds.count {
             for b in (a + 1)..<memberIds.count {
                 let idA = memberIds[a]
                 let idB = memberIds[b]
@@ -4107,12 +4232,13 @@ public final class AppCoordinator {
             return DuplicateMergeOutcome(mergedGroupCount: 0, removedCopyCount: 0, reclaimedBytes: 0, inheritedTagCount: 0)
         }
 
-        let lookup = Dictionary(uniqueKeysWithValues: wallpapers.map { ($0.id, $0) })
+        let lookup = Dictionary(wallpapers.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         var mergedGroups = 0
         var totalRemovedCopies = 0
         var totalReclaimedBytes: Int64 = 0
         var totalInheritedTags = 0
         var allVictimIds = Set<UUID>()
+        var replacementByVictimId: [UUID: WallpaperItem] = [:]
         var invalidatedHashes: [String] = []
         var updatedIgnoredExternal = mergedIgnoredExternalRecords
         var affectedFolderIds = Set<UUID>()
@@ -4221,6 +4347,7 @@ public final class AppCoordinator {
             let masterStdPath = master.fileURL.standardizedFileURL.path
             for victim in victims {
                 allVictimIds.insert(victim.id)
+                replacementByVictimId[victim.id] = master
                 totalRemovedCopies += 1
                 invalidatedHashes.append(victim.fileHash)
                 if let fId = victim.sourceFolderId {
@@ -4266,21 +4393,23 @@ public final class AppCoordinator {
             mergedIgnoredExternalRecords = updatedIgnoredExternal
         }
 
-        multiSelectedWallpaperIds.subtract(allVictimIds)
+        cleanupReferencesForDeletedWallpapers(
+            allVictimIds,
+            replacementByVictimId: replacementByVictimId
+        )
         if multiSelectedWallpaperIds.count <= 1 {
             multiSelectedWallpaperIds.removeAll()
         }
 
         // 单次批量提交 SwiftData 并刷新外部监听目录计数
         saveStore()
+        QuickLookPreviewCoordinator.shared.syncWithCoordinatorState()
         if !affectedFolderIds.isEmpty {
             for folder in watchedFolders where affectedFolderIds.contains(folder.id) {
                 folder.indexedCount = wallpapers.filter { $0.sourceFolderId == folder.id }.count
             }
             try? modelContext.save()
         }
-
-        pruneDuplicateGroupsContainingDeletedIds(allVictimIds)
 
         // 若当前桌面曾显示被淘汰的低清副本，热刷新渲染为保留的高清主图
         if !isInMemoryOnly && !desktopRefreshMasters.isEmpty {

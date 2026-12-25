@@ -6,6 +6,7 @@ import CoreServices
 public final class FolderMonitor: @unchecked Sendable {
     private var streamRef: FSEventStreamRef?
     private let queue = DispatchQueue(label: "com.aurawall.foldermonitor", qos: .utility)
+    private let queueSpecificKey = DispatchSpecificKey<Bool>()
     private var watchedPaths: [String] = []
     private let onFoldersChanged: @Sendable ([String]) -> Void
     private var pendingChangedPaths = Set<String>()
@@ -13,10 +14,26 @@ public final class FolderMonitor: @unchecked Sendable {
 
     public init(onFoldersChanged: @escaping @Sendable ([String]) -> Void) {
         self.onFoldersChanged = onFoldersChanged
+        self.queue.setSpecific(key: queueSpecificKey, value: true)
     }
 
     deinit {
-        stopMonitoring()
+        debounceWorkItem?.cancel()
+        debounceWorkItem = nil
+        if let stream = streamRef {
+            streamRef = nil
+            if DispatchQueue.getSpecific(key: queueSpecificKey) == true {
+                FSEventStreamStop(stream)
+                FSEventStreamInvalidate(stream)
+                FSEventStreamRelease(stream)
+            } else {
+                queue.sync {
+                    FSEventStreamStop(stream)
+                    FSEventStreamInvalidate(stream)
+                    FSEventStreamRelease(stream)
+                }
+            }
+        }
     }
 
     /// 更新当前需要实时监听的本地文件夹路径集合
@@ -37,11 +54,16 @@ public final class FolderMonitor: @unchecked Sendable {
         }
     }
 
-    /// 停止所有监听
+    /// 停止所有监听（支持在自身串行队列或外部任意线程安全调用，杜绝自同步死锁）
     public func stopMonitoring() {
-        queue.sync {
+        if DispatchQueue.getSpecific(key: queueSpecificKey) == true {
             teardownStreamOnQueue()
             watchedPaths = []
+        } else {
+            queue.sync {
+                teardownStreamOnQueue()
+                watchedPaths = []
+            }
         }
     }
 

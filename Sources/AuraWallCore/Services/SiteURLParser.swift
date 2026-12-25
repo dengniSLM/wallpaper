@@ -306,7 +306,9 @@ public actor SiteURLParser {
         let postId = String(abs[idRange])
         let scheme = url.scheme ?? "https"
         let host = url.host ?? "konachan.com"
-        let apiURL = URL(string: "\(scheme)://\(host)/post.json?tags=id:\(postId)")!
+        guard let apiURL = URL(string: "\(scheme)://\(host)/post.json?tags=id:\(postId)") else {
+            throw URLError(.badURL)
+        }
 
         var req = URLRequest(url: apiURL)
         auth.applyMoebooruHeaders(to: &req, host: host)
@@ -346,7 +348,9 @@ public actor SiteURLParser {
             return try await resolveGenericWebPage(url: url, overridePlatform: .web, auth: auth)
         }
         let postId = String(abs[idRange])
-        let apiURL = URL(string: "https://danbooru.donmai.us/posts/\(postId).json")!
+        guard let apiURL = URL(string: "https://danbooru.donmai.us/posts/\(postId).json") else {
+            throw URLError(.badURL)
+        }
 
         var req = URLRequest(url: apiURL)
         req.timeoutInterval = 12.0

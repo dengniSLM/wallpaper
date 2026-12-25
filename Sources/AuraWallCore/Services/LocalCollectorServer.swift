@@ -31,16 +31,29 @@ public final class LocalCollectorServer: @unchecked Sendable {
         stop()
     }
 
+    public static let maxPayloadBytes: Int = 25 * 1024 * 1024
+
+    public enum HTTPParseOutcome: Equatable, Sendable {
+        case incomplete
+        case malformed(reason: String)
+        case payloadTooLarge
+        case complete(method: String, path: String, body: Data)
+    }
+
     public func start(port: UInt16 = LocalCollectorServer.defaultPort) {
         queue.async { [weak self] in
             guard let self = self, !self.isRunning else { return }
+            guard let endpointPort = NWEndpoint.Port(rawValue: port) else {
+                self.isRunning = false
+                return
+            }
             do {
                 let params = NWParameters.tcp
                 params.allowLocalEndpointReuse = true
                 // 严格限制仅本地回环接口 127.0.0.1 访问，确保零局域网暴露安全
                 params.requiredLocalEndpoint = NWEndpoint.hostPort(
                     host: NWEndpoint.Host("127.0.0.1"),
-                    port: NWEndpoint.Port(rawValue: port)!
+                    port: endpointPort
                 )
 
                 let nwListener = try NWListener(using: params)
@@ -93,14 +106,23 @@ public final class LocalCollectorServer: @unchecked Sendable {
             }
 
             // 保护上限 25MB（防止异常大包，同时足够承载单张插件回传的 Base64 原图兜底）
-            if buffer.count > 25 * 1024 * 1024 {
+            if buffer.count > Self.maxPayloadBytes {
                 self.sendJSONResponse(on: connection, status: "413 Payload Too Large", json: #"{"ok":false,"error":"payload_too_large"}"#)
                 return
             }
 
-            if let parsed = Self.tryParseHTTPRequest(from: buffer) {
-                self.routeHTTPRequest(method: parsed.method, path: parsed.path, body: parsed.body, on: connection)
+            switch Self.parseHTTPRequest(from: buffer) {
+            case .complete(let method, let path, let body):
+                self.routeHTTPRequest(method: method, path: path, body: body, on: connection)
                 return
+            case .payloadTooLarge:
+                self.sendJSONResponse(on: connection, status: "413 Payload Too Large", json: #"{"ok":false,"error":"payload_too_large"}"#)
+                return
+            case .malformed:
+                self.sendJSONResponse(on: connection, status: "400 Bad Request", json: #"{"ok":false,"error":"malformed_http_request"}"#)
+                return
+            case .incomplete:
+                break
             }
 
             if isComplete || error != nil {
@@ -112,21 +134,25 @@ public final class LocalCollectorServer: @unchecked Sendable {
         }
     }
 
-    private static func tryParseHTTPRequest(from data: Data) -> (method: String, path: String, body: Data)? {
+    public static func parseHTTPRequest(from data: Data) -> HTTPParseOutcome {
         let separator = Data("\r\n\r\n".utf8)
         guard let headerEndRange = data.range(of: separator) else {
-            return nil
+            return .incomplete
         }
 
         let headerData = data.subdata(in: 0..<headerEndRange.lowerBound)
         guard let headerStr = String(data: headerData, encoding: .utf8) else {
-            return nil
+            return .malformed(reason: "invalid_header_encoding")
         }
 
         let lines = headerStr.components(separatedBy: "\r\n")
-        guard let requestLine = lines.first else { return nil }
+        guard let requestLine = lines.first else {
+            return .malformed(reason: "missing_request_line")
+        }
         let parts = requestLine.split(separator: " ")
-        guard parts.count >= 2 else { return nil }
+        guard parts.count >= 2 else {
+            return .malformed(reason: "invalid_request_line")
+        }
 
         let method = String(parts[0]).uppercased()
         let path = String(parts[1])
@@ -135,19 +161,29 @@ public final class LocalCollectorServer: @unchecked Sendable {
         for line in lines.dropFirst() {
             let kv = line.split(separator: ":", maxSplits: 1)
             if kv.count == 2 && kv[0].trimmingCharacters(in: .whitespaces).lowercased() == "content-length" {
-                contentLength = Int(kv[1].trimmingCharacters(in: .whitespaces)) ?? 0
+                let rawLen = kv[1].trimmingCharacters(in: .whitespaces)
+                guard let parsedLen = Int(rawLen), parsedLen >= 0 else {
+                    return .malformed(reason: "invalid_content_length")
+                }
+                if parsedLen > maxPayloadBytes {
+                    return .payloadTooLarge
+                }
+                contentLength = parsedLen
             }
         }
 
         let bodyStart = headerEndRange.upperBound
+        guard bodyStart <= data.count else {
+            return .incomplete
+        }
         let receivedBodyCount = data.count - bodyStart
         guard receivedBodyCount >= contentLength else {
             // Body 尚未接收完整，继续读取下一个 TCP 分片
-            return nil
+            return .incomplete
         }
 
         let body = data.subdata(in: bodyStart..<(bodyStart + contentLength))
-        return (method, path, body)
+        return .complete(method: method, path: path, body: body)
     }
 
     // MARK: - 路由分发（支持 Chromium MV3 Private Network CORS）

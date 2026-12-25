@@ -6,6 +6,7 @@ import AppKit
 public struct OriginalSearchSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Bindable var coordinator: AppCoordinator
+    private let targetWallpaperId: UUID
     let wallpaper: WallpaperItem
     private let hasPresetMatches: Bool
 
@@ -26,6 +27,7 @@ public struct OriginalSearchSheet: View {
         initialShowApiKeyConfig: Bool = false
     ) {
         self.coordinator = coordinator
+        self.targetWallpaperId = wallpaper.id
         self.wallpaper = wallpaper
         self.hasPresetMatches = (presetMatches != nil)
         if let preset = presetMatches {
@@ -47,54 +49,68 @@ public struct OriginalSearchSheet: View {
         self._showApiKeyConfig = State(initialValue: initialShowApiKeyConfig)
     }
 
+    /// 优先从协调器存活列表中读取实体（若为未入库的独立预览实例则回退初始引用；若在图库中已被后台移除则安全关闭）
+    private var liveWallpaper: WallpaperItem? {
+        if let found = coordinator.wallpapers.first(where: { $0.id == targetWallpaperId }) {
+            return found
+        }
+        return wallpaper.modelContext == nil ? wallpaper : nil
+    }
+
     public var body: some View {
-        let localQuality = LocalImageQualitySummary.from(wallpaper: wallpaper)
+        Group {
+            if let activeWallpaper = liveWallpaper {
+                let localQuality = LocalImageQualitySummary.from(wallpaper: activeWallpaper)
 
-        VStack(spacing: 0) {
-            topHeaderBar
-            Divider()
+                VStack(spacing: 0) {
+                    topHeaderBar
+                    Divider()
 
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    currentLocalImageSummaryCard(localQuality: localQuality)
-                    inAppAutomatedMatchesSection(localQuality: localQuality)
-                    externalVisualEnginesSection
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 16) {
+                            currentLocalImageSummaryCard(localQuality: localQuality)
+                            inAppAutomatedMatchesSection(localQuality: localQuality)
+                            externalVisualEnginesSection
+                        }
+                        .padding(18)
+                    }
                 }
-                .padding(18)
+                .sheet(item: $comparingMatch) { selectedMatch in
+                    OriginalMatchComparisonSheet(
+                        coordinator: coordinator,
+                        wallpaper: activeWallpaper,
+                        localQuality: localQuality,
+                        match: selectedMatch
+                    )
+                }
+                .alert(
+                    "确认采纳该来源的命名与标签？",
+                    isPresented: Binding(
+                        get: { pendingAdoptMatch != nil },
+                        set: { if !$0 { pendingAdoptMatch = nil } }
+                    ),
+                    presenting: pendingAdoptMatch
+                ) { match in
+                    Button("确认采纳") {
+                        pendingAdoptMatch = nil
+                        coordinator.adoptSearchMatchMetadata(match, for: activeWallpaper)
+                    }
+                    Button("取消", role: .cancel) {
+                        pendingAdoptMatch = nil
+                    }
+                } message: { match in
+                    Text("将把《\(activeWallpaper.displayTitle)》的原始命名更新为「\(match.title)」，并合并 \(match.tags.count) 个原站标签（同时自动校准题材分类，保留手动与文件夹标签）。")
+                }
+                .task {
+                    if !hasPresetMatches && !hasImmediateMemoryCache {
+                        await performInAppDeepSearch(forceRefresh: false)
+                    }
+                }
+            } else {
+                Color.clear.onAppear { dismiss() }
             }
         }
         .frame(width: 780, height: 700)
-        .sheet(item: $comparingMatch) { selectedMatch in
-            OriginalMatchComparisonSheet(
-                coordinator: coordinator,
-                wallpaper: wallpaper,
-                localQuality: localQuality,
-                match: selectedMatch
-            )
-        }
-        .alert(
-            "确认采纳该来源的命名与标签？",
-            isPresented: Binding(
-                get: { pendingAdoptMatch != nil },
-                set: { if !$0 { pendingAdoptMatch = nil } }
-            ),
-            presenting: pendingAdoptMatch
-        ) { match in
-            Button("确认采纳") {
-                pendingAdoptMatch = nil
-                coordinator.adoptSearchMatchMetadata(match, for: wallpaper)
-            }
-            Button("取消", role: .cancel) {
-                pendingAdoptMatch = nil
-            }
-        } message: { match in
-            Text("将把《\(wallpaper.displayTitle)》的原始命名更新为「\(match.title)」，并合并 \(match.tags.count) 个原站标签（同时自动校准题材分类，保留手动与文件夹标签）。")
-        }
-        .task {
-            if !hasPresetMatches && !hasImmediateMemoryCache {
-                await performInAppDeepSearch(forceRefresh: false)
-            }
-        }
     }
 
     // MARK: - 1. 顶部标题栏
