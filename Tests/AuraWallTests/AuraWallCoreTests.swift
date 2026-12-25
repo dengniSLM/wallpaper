@@ -2050,5 +2050,38 @@ final class AuraWallCoreTests: XCTestCase {
         let randToken2 = currentToken()
         XCTAssertNotEqual(randToken1, randToken2, "重复点击随机排序时必须递增签名以触发网格洗牌重排动画")
     }
+
+    // MARK: - 18. 左侧三段式导航边栏目录树折叠状态与列表标题消歧测试
+
+    @MainActor
+    func testSidebarThreeTierCollapsibleStateAndDisplayTitles() {
+        let coord = AppCoordinator(inMemoryOnly: true)
+        let folderA = UUID()
+        let folderB = UUID()
+
+        // 默认监听目录子树与智能题材分组均处于展开态
+        XCTAssertTrue(coord.isSidebarStylesExpanded)
+        XCTAssertTrue(coord.isFolderSubtreeExpanded(folderA))
+        XCTAssertTrue(coord.isFolderSubtreeExpanded(folderB))
+
+        // 独立折叠单个监听目录的子文件夹树，不影响其他监听目录
+        coord.toggleFolderSubtreeExpanded(folderA)
+        XCTAssertFalse(coord.isFolderSubtreeExpanded(folderA))
+        XCTAssertTrue(coord.isFolderSubtreeExpanded(folderB))
+
+        // 再次点击恢复展开
+        coord.toggleFolderSubtreeExpanded(folderA)
+        XCTAssertTrue(coord.isFolderSubtreeExpanded(folderA))
+
+        // 智能题材分组折叠与展开切换
+        coord.isSidebarStylesExpanded.toggle()
+        XCTAssertFalse(coord.isSidebarStylesExpanded)
+        coord.isSidebarStylesExpanded.toggle()
+        XCTAssertTrue(coord.isSidebarStylesExpanded)
+
+        // 网页采集入库视图标题与网页原图采集工作台清晰消歧
+        coord.selectedSection = .recentWeb
+        XCTAssertEqual(coord.currentGalleryDisplayTitle, "采集入库图")
+    }
 }
 

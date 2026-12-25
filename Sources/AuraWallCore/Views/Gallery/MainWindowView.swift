@@ -33,7 +33,7 @@ public struct MainWindowView: View {
             HStack(spacing: 0) {
                 if isShowingSidebar {
                     sidebarContent
-                        .frame(width: 220)
+                        .frame(width: 236)
                         .background(AuraWallSurfaceColors.sidebarBackground)
 
                     Divider().opacity(0.65)
@@ -64,22 +64,26 @@ public struct MainWindowView: View {
                 }
                 .sharedBackgroundVisibility(.hidden)
 
-                ToolbarSpacer(.fixed, placement: .primaryAction)
+                if isGalleryMode {
+                    ToolbarSpacer(.fixed, placement: .primaryAction)
 
-                ToolbarItemGroup(placement: .primaryAction) {
-                    toolbarTrailingUtilityButtons
+                    ToolbarItem(placement: .primaryAction) {
+                        inspectorToggleToolbarButton
+                    }
                 }
             } else {
                 ToolbarItem(placement: .primaryAction) {
                     ToolbarRotationCapsuleView(coordinator: coordinator)
                 }
 
-                ToolbarItemGroup(placement: .primaryAction) {
-                    toolbarTrailingUtilityButtons
+                if isGalleryMode {
+                    ToolbarItem(placement: .primaryAction) {
+                        inspectorToggleToolbarButton
+                    }
                 }
             }
         }
-        // 设定黄金最小窗口尺寸 (220 左栏 + 684 画廊 + 296 检视器 = 1200)，配合流式换行从物理上杜绝任何边缘裁切
+        // 设定黄金最小窗口尺寸 (236 左栏 + 668 画廊 + 296 检视器 = 1200)，配合流式换行从物理上杜绝任何边缘裁切
         .frame(minWidth: 1200, minHeight: 700)
         .overlay {
             // 全局拖拽导入高亮蒙层（零跨窗口 CABackdropLayer 阻塞）
@@ -148,276 +152,322 @@ public struct MainWindowView: View {
         }
     }
 
-    @ViewBuilder
-    private var toolbarTrailingUtilityButtons: some View {
+    private var inspectorToggleToolbarButton: some View {
         Button {
-            openImportImagesPanel()
-        } label: {
-            Label("导入壁纸", systemImage: "plus.rectangle.on.folder")
-        }
-        .help("导入本地图片或文件夹到托管图库")
-
-        if isGalleryMode {
-            Button {
-                withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
-                    coordinator.isShowingInspector.toggle()
-                }
-            } label: {
-                Label("详情检视", systemImage: "sidebar.trailing")
-                    .foregroundStyle(coordinator.isShowingInspector ? Color.accentColor : Color.primary)
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
+                coordinator.isShowingInspector.toggle()
             }
-            .help(coordinator.isShowingInspector ? "收起右侧壁纸详情检视面板" : "展开右侧壁纸详情检视面板")
+        } label: {
+            Label("详情检视", systemImage: "sidebar.trailing")
+                .foregroundStyle(coordinator.isShowingInspector ? Color.accentColor : Color.primary)
+        }
+        .help(coordinator.isShowingInspector ? "收起右侧壁纸详情检视面板" : "展开右侧壁纸详情检视面板")
+    }
+
+    private func selectSidebarSection(_ tag: AppCoordinator.SidebarSection) {
+        let targetIsNonGallery: Bool = {
+            switch tag {
+            case .rulesEngine, .webCollector, .settings:
+                return true
+            default:
+                return false
+            }
+        }()
+        withAnimation(targetIsNonGallery ? AuraWallAnimation.pillMicro : AuraWallAnimation.galleryFilter) {
+            coordinator.selectedSection = tag
         }
     }
 
-    // MARK: - 左侧智能分组导航边栏（高对比度现代玻璃胶囊导航，聚焦与后台状态均 100% 清晰）
+    // MARK: - 左侧三段式智能导航边栏（上部纯净图库滚动树 + 底部常驻工作台与系统底座）
 
     private var sidebarContent: some View {
-        ScrollView(.vertical, showsIndicators: false) {
-            VStack(alignment: .leading, spacing: 16) {
-                HStack(spacing: 10) {
-                    AuraWallLogoView(size: 30)
+        VStack(spacing: 0) {
+            // 上部：专注图库浏览与目录/相册/题材分类的可滚动区
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 14) {
+                    // 1. 图库核心概览
+                    VStack(alignment: .leading, spacing: 2) {
+                        sidebarGroupHeader("图库")
 
-                    VStack(alignment: .leading, spacing: 1.5) {
-                        Text("AuraWall")
-                            .font(.system(size: 13.5, weight: .bold))
-                        Text("灵境壁纸 · 智能调度")
-                            .font(.system(size: 10.5, weight: .medium))
-                            .foregroundStyle(.secondary)
+                        sidebarRow(
+                            title: "全部壁纸",
+                            icon: "photo.on.rectangle.angled",
+                            color: .secondary,
+                            badge: coordinator.availableWallpaperCount,
+                            tag: .allWallpapers
+                        )
+                        sidebarRow(
+                            title: "我的收藏",
+                            icon: "heart.fill",
+                            color: coordinator.favoriteWallpaperCount > 0 ? .pink.opacity(0.85) : .secondary,
+                            badge: coordinator.favoriteWallpaperCount,
+                            tag: .favorites
+                        )
+                        sidebarRow(
+                            title: "当前桌面使用中",
+                            icon: "desktopcomputer",
+                            color: coordinator.activeDesktopWallpaperIds.isEmpty ? .secondary : .green.opacity(0.85),
+                            badge: coordinator.activeDesktopWallpaperIds.count,
+                            tag: .activeOnDesktop
+                        )
+                        sidebarRow(
+                            title: "采集入库图",
+                            icon: "globe.asia.australia.fill",
+                            color: .secondary,
+                            badge: coordinator.recentWebWallpaperCount,
+                            tag: .recentWeb
+                        )
                     }
 
-                    Spacer(minLength: 4)
+                    // 2. 本地实时监听目录（提权上移 + 非空时标题内联添加 + 子目录树独立折叠）
+                    VStack(alignment: .leading, spacing: 2) {
+                        sidebarGroupHeader(
+                            "本地目录",
+                            actionIcon: coordinator.watchedFolders.isEmpty ? nil : "folder.badge.plus",
+                            actionHelp: "绑定本地实时监听文件夹（原位引用不占双倍空间）",
+                            action: coordinator.watchedFolders.isEmpty ? nil : { openBindFolderPanel() }
+                        )
 
-                    PulseDotView(color: coordinator.isEnginePaused ? .orange : .green)
-                        .help(coordinator.isEnginePaused ? "规则调度引擎已暂停" : "规则调度引擎运行中")
+                        if coordinator.watchedFolders.isEmpty {
+                            SidebarEmptyHintButton(
+                                icon: "folder.badge.plus",
+                                title: "绑定监听文件夹..."
+                            ) {
+                                openBindFolderPanel()
+                            }
+                        } else {
+                            ForEach(coordinator.watchedFolders, id: \.id) { folder in
+                                watchedFolderTreeBlock(folder)
+                            }
+                        }
+                    }
+
+                    // 3. 我的相册（非空时标题内联新建 + 空状态单入口极简收纳）
+                    VStack(alignment: .leading, spacing: 2) {
+                        sidebarGroupHeader(
+                            "我的相册",
+                            actionIcon: coordinator.albums.isEmpty ? nil : "plus",
+                            actionHelp: "新建固定壁纸相册",
+                            action: coordinator.albums.isEmpty ? nil : {
+                                newAlbumName = ""
+                                showingNewAlbumSheet = true
+                            }
+                        )
+
+                        if coordinator.albums.isEmpty {
+                            SidebarEmptyHintButton(
+                                icon: "plus.rectangle.on.rectangle",
+                                title: "新建精选相册..."
+                            ) {
+                                newAlbumName = ""
+                                showingNewAlbumSheet = true
+                            }
+                        } else {
+                            ForEach(coordinator.albums, id: \.id) { album in
+                                sidebarRow(
+                                    title: album.name,
+                                    icon: album.iconName,
+                                    color: .secondary,
+                                    badge: album.wallpaperIds.count,
+                                    tag: .album(album.id)
+                                )
+                                .contextMenu {
+                                    Button("删除相册", role: .destructive) {
+                                        coordinator.deleteAlbum(album)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // 4. 智能题材（移至滚动区末尾 + 自动隐藏 0 张空项 + 支持一键折叠降噪）
+                    let counts = coordinator.styleCounts
+                    let visibleStyles = WallpaperStyleCategory.allCases.filter { style in
+                        (counts[style] ?? 0) > 0 || coordinator.selectedSection == .style(style)
+                    }
+                    if !visibleStyles.isEmpty {
+                        VStack(alignment: .leading, spacing: 2) {
+                            SidebarCollapsibleHeader(
+                                title: "智能题材",
+                                isExpanded: coordinator.isSidebarStylesExpanded,
+                                collapsedSummary: "\(visibleStyles.count) 类"
+                            ) {
+                                withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) {
+                                    coordinator.isSidebarStylesExpanded.toggle()
+                                }
+                            }
+
+                            if coordinator.isSidebarStylesExpanded {
+                                ForEach(visibleStyles) { style in
+                                    sidebarRow(
+                                        title: style.rawValue,
+                                        icon: style.iconName,
+                                        color: .secondary,
+                                        badge: counts[style] ?? 0,
+                                        tag: .style(style)
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
                 .padding(.horizontal, 8)
-                .padding(.vertical, 6)
-                .background(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(Color.primary.opacity(0.035))
-                )
-
-                sidebarGroup("图库与探索") {
-                    sidebarRow(
-                        title: "全部壁纸",
-                        icon: "photo.on.rectangle.angled",
-                        color: .blue,
-                        badge: coordinator.availableWallpaperCount,
-                        tag: .allWallpapers
-                    )
-                    sidebarRow(
-                        title: "我的收藏",
-                        icon: "heart.fill",
-                        color: .pink,
-                        badge: coordinator.favoriteWallpaperCount,
-                        tag: .favorites
-                    )
-                    sidebarRow(
-                        title: "网页原图入库",
-                        icon: "globe.asia.australia.fill",
-                        color: .cyan,
-                        badge: coordinator.recentWebWallpaperCount,
-                        tag: .recentWeb
-                    )
-                    sidebarRow(
-                        title: "当前桌面使用中",
-                        icon: "desktopcomputer",
-                        color: .green,
-                        badge: coordinator.activeDesktopWallpaperIds.count,
-                        tag: .activeOnDesktop
-                    )
-                }
-
-                sidebarGroup("自动化与原图采集") {
-                    sidebarCustomRow(
-                        title: "智能条件规则",
-                        icon: "bolt.badge.clock.fill",
-                        color: .orange,
-                        tag: .rulesEngine
-                    ) {
-                        Circle()
-                            .fill(
-                                coordinator.isEnginePaused
-                                ? Color.orange
-                                : (coordinator.rotationSourceMode == .smartRules ? Color.green : Color.secondary.opacity(0.35))
-                            )
-                            .frame(width: 7, height: 7)
-                    }
-
-                    sidebarCustomRow(
-                        title: "网页原图采集",
-                        icon: "arrow.down.circle.fill",
-                        color: .blue,
-                        tag: .webCollector
-                    ) {
-                        let activeJobs = coordinator.downloadTasks.filter {
-                            $0.status == .resolving || $0.status == .downloading || $0.status == .analyzing
-                        }.count
-                        if activeJobs > 0 {
-                            Text("\(activeJobs)")
-                                .font(.system(size: 10, weight: .bold))
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 1)
-                                .background(Capsule().fill(Color.accentColor))
-                                .foregroundStyle(.white)
-                        }
-                    }
-
-                    sidebarRow(
-                        title: "应用设置中心",
-                        icon: "gearshape.fill",
-                        color: .gray,
-                        badge: coordinator.configuredCredentialSitesCount,
-                        tag: .settings
-                    )
-                }
-
-                sidebarGroup("智能题材样式") {
-                    let counts = coordinator.styleCounts
-                    ForEach(WallpaperStyleCategory.allCases) { style in
-                        let count = counts[style] ?? 0
-                        sidebarRow(
-                            title: style.rawValue,
-                            icon: style.iconName,
-                            color: .indigo,
-                            badge: count,
-                            tag: .style(style)
-                        )
-                    }
-                }
-
-                sidebarGroup("我的固定相册") {
-                    ForEach(coordinator.albums, id: \.id) { album in
-                        sidebarRow(
-                            title: album.name,
-                            icon: album.iconName,
-                            color: .purple,
-                            badge: album.wallpaperIds.count,
-                            tag: .album(album.id)
-                        )
-                        .contextMenu {
-                            Button("删除相册", role: .destructive) {
-                                coordinator.deleteAlbum(album)
-                            }
-                        }
-                    }
-
-                    Button {
-                        newAlbumName = ""
-                        showingNewAlbumSheet = true
-                    } label: {
-                        HStack(spacing: 7) {
-                            Image(systemName: "plus.circle")
-                                .font(.system(size: 12))
-                            Text("新建固定相册...")
-                                .font(.system(size: 12))
-                            Spacer()
-                        }
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                    }
-                    .buttonStyle(.plain)
-                }
-
-                sidebarGroup("本地实时监听目录") {
-                    ForEach(coordinator.watchedFolders, id: \.id) { folder in
-                        sidebarRow(
-                            title: folder.displayName,
-                            icon: "folder.fill",
-                            color: .teal,
-                            badge: folder.indexedCount,
-                            tag: .folder(folder.id)
-                        )
-                        .contextMenu {
-                            Button("立即重新扫描同步") {
-                                coordinator.syncSingleWatchedFolder(folder, silent: false)
-                            }
-                            Button("在 Finder 中打开") {
-                                NSWorkspace.shared.open(URL(fileURLWithPath: folder.folderPath))
-                            }
-                            Divider()
-                            Button("解除监听绑定", role: .destructive) {
-                                coordinator.removeWatchedFolder(folder)
-                            }
-                        }
-
-                        // 自动列出该监听目录下的子文件夹分类（例如：图片、21：9、竖版图片、头像）
-                        let subs = coordinator.subfolderCounts(for: folder.id)
-                        ForEach(subs, id: \.name) { sub in
-                            let subTag = AppCoordinator.SidebarSection.folderSubgroup(folder.id, sub.name)
-                            let isSelected = (coordinator.selectedSection == subTag)
-                            Button {
-                                withAnimation(AuraWallAnimation.galleryFilter) {
-                                    coordinator.selectedSection = subTag
-                                }
-                            } label: {
-                                HStack(spacing: 6) {
-                                    Image(systemName: "arrow.turn.down.right")
-                                        .font(.system(size: 10))
-                                        .foregroundStyle(isSelected ? .white.opacity(0.85) : .secondary)
-                                        .padding(.leading, 12)
-                                    Image(systemName: "folder")
-                                        .font(.system(size: 11))
-                                        .foregroundStyle(isSelected ? .white : .teal)
-                                    Text(sub.name)
-                                        .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
-                                        .foregroundStyle(isSelected ? .white : .primary)
-                                        .lineLimit(1)
-                                    Spacer(minLength: 4)
-                                    Text("\(sub.count)")
-                                        .font(.system(size: 10, weight: .medium, design: .rounded))
-                                        .foregroundStyle(isSelected ? .white : .secondary)
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 1)
-                                        .background(
-                                            Capsule()
-                                                .fill(isSelected ? Color.white.opacity(0.22) : Color.primary.opacity(0.06))
-                                        )
-                                }
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 5)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                        .fill(isSelected ? Color.accentColor : Color.clear)
-                                )
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-
-                    Button {
-                        openBindFolderPanel()
-                    } label: {
-                        HStack(spacing: 7) {
-                            Image(systemName: "folder.badge.plus")
-                                .font(.system(size: 12))
-                            Text("绑定监听文件夹...")
-                                .font(.system(size: 12))
-                            Spacer()
-                        }
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                    }
-                    .buttonStyle(.plain)
-                }
-
-                Divider().opacity(0.5)
-
-                sidebarRow(
-                    title: "已屏蔽列表",
-                    icon: "eye.slash.fill",
-                    color: .secondary,
-                    badge: coordinator.blockedWallpaperCount,
-                    tag: .blocked
-                )
+                .padding(.top, 10)
+                .padding(.bottom, 12)
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 12)
+
+            // 下部：常驻固定工作台与系统底座（不随上方图库目录滚动消失）
+            sidebarPinnedFooter
         }
+    }
+
+    @ViewBuilder
+    private func watchedFolderTreeBlock(_ folder: SourceFolderItem) -> some View {
+        let subs = coordinator.subfolderCounts(for: folder.id)
+        let hasSubs = !subs.isEmpty
+        let isExpanded = coordinator.isFolderSubtreeExpanded(folder.id)
+
+        SidebarFolderParentRow(
+            title: folder.displayName,
+            badge: folder.indexedCount,
+            isSelected: coordinator.selectedSection == .folder(folder.id),
+            hasSubfolders: hasSubs,
+            isExpanded: isExpanded,
+            onSelect: {
+                selectSidebarSection(.folder(folder.id))
+            },
+            onToggleExpand: {
+                withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) {
+                    coordinator.toggleFolderSubtreeExpanded(folder.id)
+                }
+            }
+        )
+        .contextMenu {
+            Button("立即重新扫描同步") {
+                coordinator.syncSingleWatchedFolder(folder, silent: false)
+            }
+            Button("在 Finder 中打开") {
+                NSWorkspace.shared.open(URL(fileURLWithPath: folder.folderPath))
+            }
+            if hasSubs {
+                Button(isExpanded ? "收起子文件夹" : "展开子文件夹") {
+                    withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) {
+                        coordinator.toggleFolderSubtreeExpanded(folder.id)
+                    }
+                }
+            }
+            Divider()
+            Button("解除监听绑定", role: .destructive) {
+                coordinator.removeWatchedFolder(folder)
+            }
+        }
+
+        if hasSubs && isExpanded {
+            HStack(alignment: .top, spacing: 0) {
+                // 垂直树状缩进导引细线，替代笨重占宽的转弯箭头图标
+                Rectangle()
+                    .fill(Color.primary.opacity(0.11))
+                    .frame(width: 1)
+                    .padding(.leading, 15)
+                    .padding(.trailing, 5)
+                    .padding(.vertical, 3)
+
+                VStack(alignment: .leading, spacing: 1.5) {
+                    ForEach(subs, id: \.name) { sub in
+                        let subTag = AppCoordinator.SidebarSection.folderSubgroup(folder.id, sub.name)
+                        SidebarNavRowButton(
+                            title: sub.name,
+                            icon: "folder",
+                            iconColor: .secondary,
+                            isSelected: coordinator.selectedSection == subTag,
+                            compact: true,
+                            action: { selectSidebarSection(subTag) }
+                        ) {
+                            sidebarCountPill(sub.count, isSelected: coordinator.selectedSection == subTag)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private var sidebarPinnedFooter: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Divider().opacity(0.6)
+
+            VStack(alignment: .leading, spacing: 2) {
+                sidebarCustomRow(
+                    title: "智能条件规则",
+                    icon: "bolt.badge.clock.fill",
+                    color: .secondary,
+                    tag: .rulesEngine
+                ) {
+                    let isSmartActive = !coordinator.isEnginePaused && coordinator.rotationSourceMode == .smartRules
+                    Circle()
+                        .fill(
+                            coordinator.isEnginePaused
+                            ? Color.orange
+                            : (isSmartActive ? Color.green : Color.secondary.opacity(0.38))
+                        )
+                        .frame(width: 7, height: 7)
+                        .help(
+                            coordinator.isEnginePaused
+                            ? "自动轮播已暂停"
+                            : (isSmartActive ? "智能条件规则引擎运行中" : "当前处于直连列表轮播模式")
+                        )
+                }
+
+                sidebarCustomRow(
+                    title: "网页原图采集",
+                    icon: "arrow.down.circle.fill",
+                    color: .secondary,
+                    tag: .webCollector
+                ) {
+                    let activeJobs = coordinator.downloadTasks.filter {
+                        $0.status == .resolving || $0.status == .downloading || $0.status == .analyzing
+                    }.count
+                    if activeJobs > 0 {
+                        let isSelected = (coordinator.selectedSection == .webCollector)
+                        Text("\(activeJobs)")
+                            .font(.system(size: 10, weight: .bold, design: .rounded))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1)
+                            .background(
+                                Capsule().fill(isSelected ? Color.white.opacity(0.24) : Color.accentColor)
+                            )
+                            .foregroundStyle(.white)
+                    }
+                }
+            }
+            .padding(.horizontal, 8)
+
+            // 底部双胶囊系统栏：左侧「应用设置」（去除误导数字徽章）+ 右侧「已屏蔽」
+            HStack(spacing: 6) {
+                SidebarFooterPillButton(
+                    title: "应用设置",
+                    icon: "gearshape.fill",
+                    badge: nil,
+                    isSelected: coordinator.selectedSection == .settings,
+                    expandsHorizontally: true
+                ) {
+                    selectSidebarSection(.settings)
+                }
+
+                SidebarFooterPillButton(
+                    title: "已屏蔽",
+                    icon: "eye.slash.fill",
+                    badge: coordinator.blockedWallpaperCount > 0 ? coordinator.blockedWallpaperCount : nil,
+                    isSelected: coordinator.selectedSection == .blocked,
+                    expandsHorizontally: false
+                ) {
+                    selectSidebarSection(.blocked)
+                }
+                .help("查看已屏蔽不再参与轮播的壁纸")
+            }
+            .padding(.horizontal, 8)
+            .padding(.bottom, 9)
+        }
+        .background(Color.primary.opacity(0.016))
     }
 
     // MARK: - 右侧主内容动态分发
@@ -451,15 +501,37 @@ public struct MainWindowView: View {
         }
     }
 
-    private func sidebarGroup<Content: View>(_ header: String, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(header)
+    private func sidebarGroupHeader(
+        _ title: String,
+        actionIcon: String? = nil,
+        actionHelp: String? = nil,
+        action: (() -> Void)? = nil
+    ) -> some View {
+        HStack(spacing: 4) {
+            Text(title)
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(.secondary)
-                .padding(.horizontal, 10)
-                .padding(.bottom, 3)
-            content()
+
+            Spacer(minLength: 4)
+
+            if let actionIcon, let action {
+                SidebarHeaderIconButton(icon: actionIcon, helpText: actionHelp ?? title, action: action)
+            }
         }
+        .padding(.horizontal, 8)
+        .padding(.bottom, 2)
+    }
+
+    private func sidebarCountPill(_ count: Int, isSelected: Bool) -> some View {
+        Text("\(count)")
+            .font(.system(size: 10, weight: .medium, design: .rounded))
+            .foregroundStyle(isSelected ? .white : .secondary)
+            .padding(.horizontal, 5.5)
+            .padding(.vertical, 1)
+            .background(
+                Capsule()
+                    .fill(isSelected ? Color.white.opacity(0.22) : Color.primary.opacity(0.065))
+            )
     }
 
     private func sidebarRow(
@@ -471,16 +543,7 @@ public struct MainWindowView: View {
     ) -> some View {
         sidebarCustomRow(title: title, icon: icon, color: color, tag: tag) {
             if badge > 0 {
-                let isSelected = (coordinator.selectedSection == tag)
-                Text("\(badge)")
-                    .font(.system(size: 10, weight: .medium, design: .rounded))
-                    .foregroundStyle(isSelected ? .white : .secondary)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 1)
-                    .background(
-                        Capsule()
-                            .fill(isSelected ? Color.white.opacity(0.22) : Color.primary.opacity(0.07))
-                    )
+                sidebarCountPill(badge, isSelected: coordinator.selectedSection == tag)
             }
         }
     }
@@ -492,41 +555,15 @@ public struct MainWindowView: View {
         tag: AppCoordinator.SidebarSection,
         @ViewBuilder trailing: () -> Trailing
     ) -> some View {
-        let isSelected = (coordinator.selectedSection == tag)
-        return Button {
-            let targetIsNonGallery: Bool = {
-                switch tag {
-                case .rulesEngine, .webCollector, .settings:
-                    return true
-                default:
-                    return false
-                }
-            }()
-            withAnimation(targetIsNonGallery ? AuraWallAnimation.pillMicro : AuraWallAnimation.galleryFilter) {
-                coordinator.selectedSection = tag
-            }
-        } label: {
-            HStack(spacing: 8) {
-                Image(systemName: icon)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(isSelected ? .white : color)
-                    .frame(width: 18)
-                Text(title)
-                    .font(.system(size: 13, weight: isSelected ? .semibold : .regular))
-                    .foregroundStyle(isSelected ? .white : .primary)
-                    .lineLimit(1)
-                Spacer(minLength: 4)
-                trailing()
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(isSelected ? Color.accentColor : Color.clear)
-            )
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
+        SidebarNavRowButton(
+            title: title,
+            icon: icon,
+            iconColor: color,
+            isSelected: coordinator.selectedSection == tag,
+            compact: false,
+            action: { selectSidebarSection(tag) },
+            trailing: trailing
+        )
     }
 
     // MARK: - 新建相册弹窗与文件选择面板
@@ -559,26 +596,11 @@ public struct MainWindowView: View {
     }
 
     public func openImportImagesPanel() {
-        let panel = NSOpenPanel()
-        panel.title = "选择要导入托管图库的图片或壁纸文件夹"
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = true
-        panel.allowsMultipleSelection = true
-        panel.allowedContentTypes = [.image, .folder]
-        if panel.runModal() == .OK, !panel.urls.isEmpty {
-            coordinator.importURLsToManagedLibrary(panel.urls)
-        }
+        coordinator.presentImportImagesPanel()
     }
 
     public func openBindFolderPanel() {
-        let panel = NSOpenPanel()
-        panel.title = "选择需要实时监听绑定的本地壁纸目录（不复制原图）"
-        panel.canChooseFiles = false
-        panel.canChooseDirectories = true
-        panel.allowsMultipleSelection = false
-        if panel.runModal() == .OK, let url = panel.url {
-            coordinator.addWatchedFolder(url: url)
-        }
+        coordinator.presentBindFolderPanel()
     }
 
     private func handleDroppedFileProviders(_ providers: [NSItemProvider]) -> Bool {
@@ -594,5 +616,312 @@ public struct MainWindowView: View {
             }
         }
         return true
+    }
+}
+
+// MARK: - 侧边栏高质感微交互子组件（悬停高亮、折叠目录树与底部固定底座胶囊）
+
+private struct SidebarNavRowButton<Trailing: View>: View {
+    let title: String
+    let icon: String
+    let iconColor: Color
+    let isSelected: Bool
+    let compact: Bool
+    let action: () -> Void
+    let trailing: Trailing
+
+    @State private var isHovering: Bool = false
+
+    init(
+        title: String,
+        icon: String,
+        iconColor: Color,
+        isSelected: Bool,
+        compact: Bool,
+        action: @escaping () -> Void,
+        @ViewBuilder trailing: () -> Trailing
+    ) {
+        self.title = title
+        self.icon = icon
+        self.iconColor = iconColor
+        self.isSelected = isSelected
+        self.compact = compact
+        self.action = action
+        self.trailing = trailing()
+    }
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: compact ? 6.5 : 7.5) {
+                Image(systemName: icon)
+                    .font(.system(size: compact ? 11 : 12, weight: .medium))
+                    .foregroundStyle(isSelected ? .white : iconColor)
+                    .frame(width: compact ? 15 : 17)
+
+                Text(title)
+                    .font(.system(size: compact ? 12 : 12.5, weight: isSelected ? .semibold : .regular))
+                    .foregroundStyle(isSelected ? .white : .primary)
+                    .lineLimit(1)
+
+                Spacer(minLength: 4)
+
+                trailing
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, compact ? 4.5 : 5.5)
+            .background(
+                RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                    .fill(
+                        isSelected
+                        ? Color.accentColor
+                        : (isHovering ? Color.primary.opacity(0.055) : Color.clear)
+                    )
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovering = $0 }
+    }
+}
+
+private struct SidebarFolderParentRow: View {
+    let title: String
+    let badge: Int
+    let isSelected: Bool
+    let hasSubfolders: Bool
+    let isExpanded: Bool
+    let onSelect: () -> Void
+    let onToggleExpand: () -> Void
+
+    @State private var isHoveringRow: Bool = false
+    @State private var isHoveringChevron: Bool = false
+
+    var body: some View {
+        HStack(spacing: 1.5) {
+            if hasSubfolders {
+                Button(action: onToggleExpand) {
+                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(isSelected ? .white.opacity(0.9) : .secondary)
+                        .frame(width: 14, height: 22)
+                        .background(
+                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                .fill(
+                                    isHoveringChevron
+                                    ? (isSelected ? Color.white.opacity(0.18) : Color.primary.opacity(0.08))
+                                    : Color.clear
+                                )
+                        )
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .onHover { isHoveringChevron = $0 }
+                .help(isExpanded ? "收起子文件夹" : "展开子文件夹")
+            }
+
+            Button(action: onSelect) {
+                HStack(spacing: 5.5) {
+                    Image(systemName: "folder.fill")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(isSelected ? .white : Color.accentColor.opacity(0.82))
+                        .frame(width: 15)
+
+                    Text(title)
+                        .font(.system(size: 12.5, weight: isSelected ? .semibold : .regular))
+                        .foregroundStyle(isSelected ? .white : .primary)
+                        .lineLimit(1)
+
+                    Spacer(minLength: 4)
+
+                    if badge > 0 {
+                        Text("\(badge)")
+                            .font(.system(size: 10, weight: .medium, design: .rounded))
+                            .foregroundStyle(isSelected ? .white : .secondary)
+                            .padding(.horizontal, 5.5)
+                            .padding(.vertical, 1)
+                            .background(
+                                Capsule()
+                                    .fill(isSelected ? Color.white.opacity(0.22) : Color.primary.opacity(0.065))
+                            )
+                    }
+                }
+                .padding(.vertical, 5.5)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.leading, hasSubfolders ? 3 : 8)
+        .padding(.trailing, 8)
+        .background(
+            RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                .fill(
+                    isSelected
+                    ? Color.accentColor
+                    : (isHoveringRow ? Color.primary.opacity(0.055) : Color.clear)
+                )
+        )
+        .onHover { isHoveringRow = $0 }
+    }
+}
+
+private struct SidebarHeaderIconButton: View {
+    let icon: String
+    let helpText: String
+    let action: () -> Void
+
+    @State private var isHovering: Bool = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(isHovering ? Color.primary : Color.secondary)
+                .frame(width: 20, height: 18)
+                .background(
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .fill(isHovering ? Color.primary.opacity(0.09) : Color.clear)
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovering = $0 }
+        .help(helpText)
+    }
+}
+
+private struct SidebarCollapsibleHeader: View {
+    let title: String
+    let isExpanded: Bool
+    let collapsedSummary: String
+    let onToggle: () -> Void
+
+    @State private var isHovering: Bool = false
+
+    var body: some View {
+        Button(action: onToggle) {
+            HStack(spacing: 4) {
+                Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 11)
+
+                Text(title)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(isHovering ? .primary : .secondary)
+
+                Spacer(minLength: 4)
+
+                if !isExpanded {
+                    Text(collapsedSummary)
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.tertiary)
+                }
+            }
+            .padding(.horizontal, 6)
+            .padding(.vertical, 3)
+            .background(
+                RoundedRectangle(cornerRadius: 5.5, style: .continuous)
+                    .fill(isHovering ? Color.primary.opacity(0.05) : Color.clear)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovering = $0 }
+        .help(isExpanded ? "点击收起「\(title)」分组" : "点击展开「\(title)」分组")
+    }
+}
+
+private struct SidebarEmptyHintButton: View {
+    let icon: String
+    let title: String
+    let action: () -> Void
+
+    @State private var isHovering: Bool = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                Image(systemName: icon)
+                    .font(.system(size: 11))
+                Text(title)
+                    .font(.system(size: 11.5))
+                Spacer(minLength: 2)
+            }
+            .foregroundStyle(isHovering ? .primary : .secondary)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(isHovering ? Color.primary.opacity(0.05) : Color.primary.opacity(0.024))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .strokeBorder(style: StrokeStyle(lineWidth: 0.8, dash: [4, 3]))
+                    .foregroundStyle(Color.primary.opacity(0.14))
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovering = $0 }
+    }
+}
+
+private struct SidebarFooterPillButton: View {
+    let title: String
+    let icon: String
+    let badge: Int?
+    let isSelected: Bool
+    let expandsHorizontally: Bool
+    let action: () -> Void
+
+    @State private var isHovering: Bool = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Image(systemName: icon)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(isSelected ? .white : .secondary)
+
+                Text(title)
+                    .font(.system(size: 12, weight: isSelected ? .semibold : .medium))
+                    .foregroundStyle(isSelected ? .white : .primary.opacity(0.88))
+                    .lineLimit(1)
+
+                if let badge, badge > 0 {
+                    Text("\(badge)")
+                        .font(.system(size: 9.5, weight: .semibold, design: .rounded))
+                        .foregroundStyle(isSelected ? .white : .secondary)
+                        .padding(.horizontal, 4.5)
+                        .padding(.vertical, 0.5)
+                        .background(
+                            Capsule()
+                                .fill(isSelected ? Color.white.opacity(0.22) : Color.primary.opacity(0.08))
+                        )
+                }
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 6)
+            .frame(maxWidth: expandsHorizontally ? .infinity : nil, alignment: .center)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(
+                        isSelected
+                        ? Color.accentColor
+                        : (isHovering ? Color.primary.opacity(0.085) : Color.primary.opacity(0.045))
+                    )
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(
+                        isSelected ? Color.clear : Color.primary.opacity(0.07),
+                        lineWidth: 1
+                    )
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .fixedSize(horizontal: !expandsHorizontally, vertical: false)
+        .onHover { isHovering = $0 }
     }
 }
