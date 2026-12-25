@@ -1648,7 +1648,7 @@ public final class AppCoordinator {
     }
 
     /// 当用户切换 macOS 桌面空间（Spaces）时，若新空间未开启「在所有空间中显示」导致仍停留在旧壁纸或残留系统轮播，
-    /// 自动将 AuraWall 当前为各显示器分配的壁纸同步补刷至当前激活空间
+    /// 自动将 AuraWall 当前为各显示器分配的壁纸后台静默同步补刷至当前激活空间（规避 WallpaperAgent 跨空间返回默认空间 URL 的误判）
     @discardableResult
     public func synchronizeActiveWallpapersForCurrentSpaceIfNeeded() -> Int {
         guard syncWallpaperAcrossSpaces, !activeScreenWallpapers.isEmpty else { return 0 }
@@ -1662,16 +1662,17 @@ public final class AppCoordinator {
                   let nsScreen = WallpaperApplier.shared.findNSScreen(matching: sc) else {
                 continue
             }
-            if WallpaperApplier.shared.isScreenDisplayingWallpaper(fileURL: item.fileURL, on: nsScreen) {
-                continue
-            }
+            let alreadyMatching = WallpaperApplier.shared.isScreenDisplayingWallpaper(fileURL: item.fileURL, on: nsScreen)
             let scaling = activeScreenScalingModes[sc.id] ?? activeRule?.scalingMode ?? fallbackScalingMode
+            // 若系统明确报告当前空间 URL 不同，使用柔和渐变补刷；即使系统跨空间报告相同，也在后台零动画补发一次同步以确保当前激活空间真正落盘
+            let spaceTransition: WallpaperTransitionStyle? = alreadyMatching ? WallpaperTransitionStyle.none : nil
             if WallpaperApplier.shared.applyWallpaper(
                 fileURL: item.fileURL,
                 primaryHex: item.primaryHex,
                 scalingMode: scaling,
                 preferDarkBackdrop: preferDark,
-                to: nsScreen
+                to: nsScreen,
+                transition: spaceTransition
             ) {
                 syncedCount += 1
             }

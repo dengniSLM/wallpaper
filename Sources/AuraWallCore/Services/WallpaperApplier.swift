@@ -3,7 +3,7 @@ import AppKit
 import QuartzCore
 import ImageIO
 
-// MARK: - macOS 原生多显示器壁纸渲染器（含桌面夹层零闪烁交叉渐变引擎）
+// MARK: - macOS 原生多显示器壁纸渲染器（零主线程阻塞 · 后台最新状态合并同步 · 桌面夹层防回闪交叉渐变引擎）
 
 @MainActor
 public final class WallpaperApplier {
@@ -12,14 +12,25 @@ public final class WallpaperApplier {
     /// 全局壁纸切换渐变过渡档位（由 AppCoordinator 偏好设置实时同步，默认 0.45 秒柔和渐变）
     public var transitionStyle: WallpaperTransitionStyle = .smooth
 
-    /// 是否处于单元测试环境（测试运行期间自动跳过真实全屏过渡窗口弹出，避免干扰宿主桌面）
+    /// 是否处于单元测试环境（测试运行期间跳过真实全屏过渡窗口与宿主系统桌面篡改，避免污染宿主桌面）
     private let isRunningTests: Bool = {
         let env = ProcessInfo.processInfo.environment
         return env["XCTestConfigurationFilePath"] != nil || env["XCTestBundlePath"] != nil
     }()
 
-    /// 各显示器对应的桌面夹层过渡状态（Key: NSScreenNumber，动画结束后自动隐藏并释放全部纹理显存）
+    /// 各显示器最近一次已请求应用的目标壁纸轻量元数据（常驻零图像字节，用于高频连点与防延迟误判）
+    private var lastAppliedByScreen: [UInt32: LastAppliedMetadata] = [:]
+    /// 各显示器对应的桌面夹层过渡状态（Key: NSScreenNumber，底层稳定就位后自动隐藏并释放全部纹理显存）
     private var transitionStates: [UInt32: ScreenTransitionState] = [:]
+
+    /// 全局单调递增的切换世代号（用于防回闪回收门控校验）
+    private var latestGlobalGeneration: UInt64 = 0
+    /// 待后台提交给 NSWorkspace 的每块显示器最新作业（高频连点时自动原地覆盖合并，避免 WallpaperAgent 积压队列）
+    private var pendingJobsByScreen: [UInt32: PendingSystemWallpaperJob] = [:]
+    private var pendingScreenOrder: [UInt32] = []
+    private var isSystemSyncWorkerRunning: Bool = false
+    private var activeAnimationEndDeadline: Date = .distantPast
+    private var globalOverlayRecycleTask: Task<Void, Never>?
     private var screenParamsObserver: NSObjectProtocol?
 
     private init() {
@@ -34,7 +45,7 @@ public final class WallpaperApplier {
         }
     }
 
-    /// 为单个 NSScreen 设置桌面壁纸（支持充满裁剪 / 完整适应+主色调氛围留白 / 居中，以及桌面夹层平滑交叉渐变）
+    /// 为单个 NSScreen 设置桌面壁纸（主线程 0ms 瞬时启动 GPU 交叉渐变，后台异步合并提交系统壁纸并在底层就位后防回闪回收）
     @discardableResult
     public func applyWallpaper(
         fileURL: URL,
@@ -48,48 +59,83 @@ public final class WallpaperApplier {
             return false
         }
 
+        let screenNum = Self.extractScreenNumber(from: screen)
+        let targetStandard = fileURL.resolvingSymlinksInPath().standardizedFileURL
         let baseColor = NSColor(hexString: primaryHex) ?? NSColor(srgbRed: 0.12, green: 0.13, blue: 0.16, alpha: 1.0)
         let backdropColor = baseColor.ambientBackdropColor(preferDark: preferDarkBackdrop)
         let options = Self.buildDesktopImageOptions(scalingMode: scalingMode, backdropColor: backdropColor)
 
+        if isRunningTests {
+            lastAppliedByScreen[screenNum] = LastAppliedMetadata(
+                standardizedFileURL: targetStandard,
+                scalingMode: scalingMode,
+                backdropColor: backdropColor
+            )
+            return true
+        }
+
+        latestGlobalGeneration &+= 1
+        let currentGen = latestGlobalGeneration
+        globalOverlayRecycleTask?.cancel()
+        globalOverlayRecycleTask = nil
+
         let effectiveStyle = overrideTransition ?? transitionStyle
         let shouldAnimate = shouldPerformCrossfade(
-            targetFileURL: fileURL,
+            targetStandardURL: targetStandard,
+            targetScalingMode: scalingMode,
             targetOptions: options,
             style: effectiveStyle,
+            screenNumber: screenNum,
             on: screen
         )
 
-        // 若启用渐变，在替换底层系统壁纸前先捕获当前旧桌面视觉规格与目标新桌面规格
-        var preparedCrossfade: (oldSpec: BackdropRenderSpec, newSpec: BackdropRenderSpec)? = nil
-        if shouldAnimate {
-            preparedCrossfade = prepareCrossfadeSpecs(
-                targetFileURL: fileURL,
-                targetScalingMode: scalingMode,
-                targetBackdropColor: backdropColor,
+        // 1. 第 0 毫秒立即在桌面与桌面图标夹层呈现双层纹理并启动 GPU 交叉淡出，主线程绝不等待慢速 XPC
+        if shouldAnimate,
+           let specs = prepareCrossfadeSpecs(
+               targetFileURL: targetStandard,
+               targetScalingMode: scalingMode,
+               targetBackdropColor: backdropColor,
+               screenNumber: screenNum,
+               on: screen
+           ) {
+            presentAndStartCrossfade(
+                oldSpec: specs.oldSpec,
+                newSpec: specs.newSpec,
+                duration: effectiveStyle.durationSeconds,
+                screenNumber: screenNum,
                 on: screen
             )
         }
 
-        // 若有可用双层规格，先将夹层窗口无感贴合在系统壁纸正上方、桌面图标正下方，遮蔽底层解码跳变
-        if let specs = preparedCrossfade {
-            presentOverlayBeforeSwitch(oldSpec: specs.oldSpec, newSpec: specs.newSpec, on: screen)
-        }
+        // 2. 计算刷新 URL（仅当同一张图变更缩放模式时生成滚动保留软链接）并更新内存最新目标记录
+        let effectiveURL = resolveRefreshableURLIfNeeded(
+            for: fileURL,
+            targetStandardURL: targetStandard,
+            scalingMode: scalingMode,
+            screenNumber: screenNum,
+            screen: screen
+        )
+        lastAppliedByScreen[screenNum] = LastAppliedMetadata(
+            standardizedFileURL: targetStandard,
+            scalingMode: scalingMode,
+            backdropColor: backdropColor
+        )
 
-        let effectiveURL = resolveRefreshableURLIfNeeded(for: fileURL, screen: screen)
-
-        do {
-            try NSWorkspace.shared.setDesktopImageURL(effectiveURL, for: screen, options: options)
-            if preparedCrossfade != nil {
-                animateOverlayCrossfadeAndRecycle(duration: effectiveStyle.durationSeconds, on: screen)
-            }
-            return true
-        } catch {
-            if preparedCrossfade != nil {
-                teardownOverlayImmediately(on: screen)
-            }
-            return false
+        // 3. 推入后台最新状态合并队列（若 WallpaperAgent 因系统设置打开而慢达数秒，中间连点自动合并为最新一张）
+        let job = PendingSystemWallpaperJob(
+            screenNumber: screenNum,
+            screen: screen,
+            effectiveURL: effectiveURL,
+            options: options,
+            generation: currentGen
+        )
+        if pendingJobsByScreen[screenNum] == nil {
+            pendingScreenOrder.append(screenNum)
         }
+        pendingJobsByScreen[screenNum] = job
+        ensureSystemSyncWorkerRunning()
+
+        return true
     }
 
     /// 为所有当前连接的显示器统一应用同一张壁纸
@@ -161,27 +207,48 @@ public final class WallpaperApplier {
         return currentStandard == targetStandard
     }
 
-    // MARK: - 软链接防缓存与桌面夹层交叉渐变实现
+    // MARK: - 软链接防缓存、后台合并同步队列与桌面夹层防回闪控制
 
-    /// 规避 macOS Dock 缓存：当用户对当前正在显示的同一张图片切换缩放模式（如从充满切换为适应留白）时，
-    /// 通过轻量软链接别名确保系统立即刷新渲染参数
-    private func resolveRefreshableURLIfNeeded(for fileURL: URL, screen: NSScreen) -> URL {
-        guard isScreenDisplayingWallpaper(fileURL: fileURL, on: screen) else {
+    /// 规避 macOS Dock 缓存：仅当对当前屏幕正在显示的同一张图片变更缩放模式时，创建轻量软链接别名并保留最近历史软链接（防止异步读取期内被误删）
+    private func resolveRefreshableURLIfNeeded(
+        for fileURL: URL,
+        targetStandardURL: URL,
+        scalingMode: WallpaperScalingMode,
+        screenNumber: UInt32,
+        screen: NSScreen
+    ) -> URL {
+        let isSameImage: Bool
+        if let last = lastAppliedByScreen[screenNumber] {
+            isSameImage = (last.standardizedFileURL == targetStandardURL && last.scalingMode != scalingMode)
+        } else {
+            isSameImage = isScreenDisplayingWallpaper(fileURL: fileURL, on: screen)
+        }
+        guard isSameImage else {
             return fileURL
         }
 
         let aliasDir = StorageService.shared.appSupportDirectory.appendingPathComponent("ActiveLinks", isDirectory: true)
         try? FileManager.default.createDirectory(at: aliasDir, withIntermediateDirectories: true)
 
-        // 清理旧软链接
-        if let oldFiles = try? FileManager.default.contentsOfDirectory(at: aliasDir, includingPropertiesForKeys: nil) {
-            for old in oldFiles {
-                try? FileManager.default.removeItem(at: old)
+        // 滚动保留最近 12 个软链接，避免删除 WallpaperAgent 后台仍在异步读取的软链接文件
+        if let existingFiles = try? FileManager.default.contentsOfDirectory(
+            at: aliasDir,
+            includingPropertiesForKeys: [.creationDateKey],
+            options: [.skipsHiddenFiles]
+        ), existingFiles.count > 12 {
+            let sorted = existingFiles.sorted { a, b in
+                let da = (try? a.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast
+                let db = (try? b.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast
+                return da < db
+            }
+            for stale in sorted.prefix(existingFiles.count - 12) {
+                try? FileManager.default.removeItem(at: stale)
             }
         }
 
         let ext = fileURL.pathExtension.isEmpty ? "jpg" : fileURL.pathExtension
-        let aliasURL = aliasDir.appendingPathComponent("refresh_\(Int(Date().timeIntervalSince1970 * 1000)).\(ext)")
+        let uniqueSuffix = "\(Int(Date().timeIntervalSince1970 * 1000))_\(screenNumber)"
+        let aliasURL = aliasDir.appendingPathComponent("refresh_\(uniqueSuffix).\(ext)")
         do {
             try FileManager.default.createSymbolicLink(at: aliasURL, withDestinationURL: fileURL)
             return aliasURL
@@ -196,9 +263,11 @@ public final class WallpaperApplier {
 
     /// 判定本次壁纸切换是否应当执行桌面夹层渐变动画
     private func shouldPerformCrossfade(
-        targetFileURL: URL,
+        targetStandardURL: URL,
+        targetScalingMode: WallpaperScalingMode,
         targetOptions: [NSWorkspace.DesktopImageOptionKey: Any],
         style: WallpaperTransitionStyle,
+        screenNumber: UInt32,
         on screen: NSScreen
     ) -> Bool {
         guard !isRunningTests else { return false }
@@ -206,8 +275,15 @@ public final class WallpaperApplier {
         // 尊重 macOS 辅助功能「减弱动态效果」系统偏好
         guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return false }
 
-        // 若目标图片与当前屏幕正在显示的图片完全相同，且缩放裁剪参数也一致，则画面无变化，跳过冗余过渡
-        if isScreenDisplayingWallpaper(fileURL: targetFileURL, on: screen) {
+        if let last = lastAppliedByScreen[screenNumber] {
+            if last.standardizedFileURL == targetStandardURL && last.scalingMode == targetScalingMode {
+                return false
+            }
+            return true
+        }
+
+        // 首次切换回退检查系统当前壁纸与缩放参数
+        if isScreenDisplayingWallpaper(fileURL: targetStandardURL, on: screen) {
             let currentOpts = NSWorkspace.shared.desktopImageOptions(for: screen) ?? [:]
             let curScaling = (currentOpts[.imageScaling] as? NSNumber)?.uintValue
                 ?? NSImageScaling.scaleProportionallyUpOrDown.rawValue
@@ -231,16 +307,28 @@ public final class WallpaperApplier {
         targetFileURL: URL,
         targetScalingMode: WallpaperScalingMode,
         targetBackdropColor: NSColor,
+        screenNumber: UInt32,
         on screen: NSScreen
     ) -> (oldSpec: BackdropRenderSpec, newSpec: BackdropRenderSpec)? {
-        let screenNum = Self.extractScreenNumber(from: screen)
-
-        // 1. 解析旧画面：若上一轮过渡动画尚未结束（用户高频连续点击切图），直接复用上一轮的目标画面接力，杜绝跳帧
+        // 1. 解析旧画面：
+        //    - 若上一轮夹层仍在屏幕上（高频连点或正在等待后台 WallpaperAgent 落盘），直接复用内存中的 activeTargetSpec 无缝接力；
+        //    - 否则优先读取本进程准确记录的 lastAppliedByScreen（规避 WallpaperAgent 跨空间或延迟返回旧路径）；
+        //    - 首次运行回退读取 NSWorkspace.shared.desktopImageURL。
         var resolvedOldSpec: BackdropRenderSpec? = nil
-        if let activeState = transitionStates[screenNum],
+        if let activeState = transitionStates[screenNumber],
            activeState.window.isVisible,
            let inFlightSpec = activeState.activeTargetSpec {
             resolvedOldSpec = inFlightSpec
+        } else if let last = lastAppliedByScreen[screenNumber],
+                  let oldLoaded = Self.loadScreenSizedImage(from: last.standardizedFileURL, for: screen) {
+            let (scaling, clip) = Self.nsScalingAndClipping(for: last.scalingMode)
+            resolvedOldSpec = BackdropRenderSpec(
+                cgImage: oldLoaded.cgImage,
+                dpiPointScale: oldLoaded.dpiPointScale,
+                scaling: scaling,
+                allowClipping: clip,
+                fillColor: last.backdropColor
+            )
         } else if let currentURL = NSWorkspace.shared.desktopImageURL(for: screen),
                   let oldLoaded = Self.loadScreenSizedImage(from: currentURL, for: screen) {
             let opts = NSWorkspace.shared.desktopImageOptions(for: screen) ?? [:]
@@ -262,25 +350,12 @@ public final class WallpaperApplier {
 
         guard let oldSpec = resolvedOldSpec else { return nil }
 
-        // 2. 解析新画面（同样使用 ImageIO 一步硬件降采样至显示器物理像素上限）
+        // 2. 解析新画面（使用 ImageIO 一步硬件降采样至显示器物理像素上限）
         guard let newLoaded = Self.loadScreenSizedImage(from: targetFileURL, for: screen) else {
             return nil
         }
 
-        let newScaling: NSImageScaling
-        let newAllowClipping: Bool
-        switch targetScalingMode {
-        case .fill:
-            newScaling = .scaleProportionallyUpOrDown
-            newAllowClipping = true
-        case .fitWithDominantColor:
-            newScaling = .scaleProportionallyUpOrDown
-            newAllowClipping = false
-        case .center:
-            newScaling = .scaleNone
-            newAllowClipping = false
-        }
-
+        let (newScaling, newAllowClipping) = Self.nsScalingAndClipping(for: targetScalingMode)
         let newSpec = BackdropRenderSpec(
             cgImage: newLoaded.cgImage,
             dpiPointScale: newLoaded.dpiPointScale,
@@ -291,65 +366,133 @@ public final class WallpaperApplier {
         return (oldSpec, newSpec)
     }
 
-    /// 在系统替换壁纸前将双层夹层窗口静态铺设于桌面与桌面图标之间
-    private func presentOverlayBeforeSwitch(
+    private static func nsScalingAndClipping(for mode: WallpaperScalingMode) -> (NSImageScaling, Bool) {
+        switch mode {
+        case .fill:
+            return (.scaleProportionallyUpOrDown, true)
+        case .fitWithDominantColor:
+            return (.scaleProportionallyUpOrDown, false)
+        case .center:
+            return (.scaleNone, false)
+        }
+    }
+
+    /// 第 0 毫秒将双层夹层窗口铺设于桌面与桌面图标之间并立即启动 GPU Core Animation 交叉淡出
+    private func presentAndStartCrossfade(
         oldSpec: BackdropRenderSpec,
         newSpec: BackdropRenderSpec,
+        duration: TimeInterval,
+        screenNumber: UInt32,
         on screen: NSScreen
     ) {
-        let screenNum = Self.extractScreenNumber(from: screen)
         let state: ScreenTransitionState
-        if let existing = transitionStates[screenNum] {
-            existing.cleanupTask?.cancel()
-            existing.cleanupTask = nil
+        if let existing = transitionStates[screenNumber] {
             state = existing
         } else {
             let created = ScreenTransitionState(screenFrame: screen.frame)
-            transitionStates[screenNum] = created
+            transitionStates[screenNumber] = created
             state = created
         }
 
         state.activeTargetSpec = newSpec
         state.window.setFrame(screen.frame, display: false)
+        // 若上一轮正在执行末尾窗口隐退动画，立即中断恢复完全不透明
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0
+            state.window.animator().alphaValue = 1.0
+        }
+        state.window.alphaValue = 1.0
+
         state.backdropView.configureLayers(
             oldSpec: oldSpec,
             newSpec: newSpec,
             bounds: CGRect(origin: .zero, size: screen.frame.size),
             backingScale: screen.backingScaleFactor
         )
-        state.window.alphaValue = 1.0
         state.window.orderFrontRegardless()
         CATransaction.flush()
-    }
-
-    /// 执行 GPU Core Animation 交叉淡出并在底层壁纸稳定就位后彻底清空纹理显存
-    private func animateOverlayCrossfadeAndRecycle(duration: TimeInterval, on screen: NSScreen) {
-        let screenNum = Self.extractScreenNumber(from: screen)
-        guard let state = transitionStates[screenNum] else { return }
 
         state.backdropView.startOldLayerFadeOut(duration: duration)
-
-        // 预留 120ms 收尾缓冲确保 macOS WallpaperAgent 已完成底层高清原图合成，随后隐藏夹层并释放 CGImage
-        let holdNanoseconds = UInt64(max(0.1, duration + 0.12) * 1_000_000_000)
-        state.cleanupTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: holdNanoseconds)
-            guard !Task.isCancelled, let self = self else { return }
-            guard let active = self.transitionStates[screenNum] else { return }
-            active.window.orderOut(nil)
-            active.backdropView.releaseLayerContents()
-            active.activeTargetSpec = nil
-            active.cleanupTask = nil
+        let deadline = Date().addingTimeInterval(duration)
+        if deadline > activeAnimationEndDeadline {
+            activeAnimationEndDeadline = deadline
         }
     }
 
-    private func teardownOverlayImmediately(on screen: NSScreen) {
-        let screenNum = Self.extractScreenNumber(from: screen)
-        guard let state = transitionStates[screenNum] else { return }
-        state.cleanupTask?.cancel()
-        state.cleanupTask = nil
-        state.window.orderOut(nil)
-        state.backdropView.releaseLayerContents()
-        state.activeTargetSpec = nil
+    /// 启动后台单通道串行合并工作者：将耗时的 NSWorkspace.setDesktopImageURL 隔离在后台线程，不卡主线程且自动合并高频连点
+    private func ensureSystemSyncWorkerRunning() {
+        guard !isSystemSyncWorkerRunning else { return }
+        isSystemSyncWorkerRunning = true
+
+        Task { @MainActor [weak self] in
+            guard let self = self else { return }
+            while !self.pendingScreenOrder.isEmpty {
+                let nextScreenNum = self.pendingScreenOrder.removeFirst()
+                guard let job = self.pendingJobsByScreen.removeValue(forKey: nextScreenNum) else {
+                    continue
+                }
+                let box = SystemWallpaperXPCBox(
+                    url: job.effectiveURL,
+                    screen: job.screen,
+                    options: job.options
+                )
+                await Task.detached(priority: .utility) {
+                    try? NSWorkspace.shared.setDesktopImageURL(box.url, for: box.screen, options: box.options)
+                }.value
+            }
+
+            self.isSystemSyncWorkerRunning = false
+            self.scheduleOverlayRecycleWhenSafe(settledGeneration: self.latestGlobalGeneration)
+        }
+    }
+
+    /// 防回闪安全回收门控：必须等待前台渐变结束 + 所有后台 setDesktopImageURL 彻底排空 + 1.5s 底层渲染稳定期后，
+    /// 才将夹层窗口柔和淡出并释放全部 CGImage 显存，彻底杜绝 WallpaperAgent 慢速响应期内撤窗闪回旧壁纸
+    private func scheduleOverlayRecycleWhenSafe(settledGeneration: UInt64) {
+        globalOverlayRecycleTask?.cancel()
+        globalOverlayRecycleTask = Task { @MainActor [weak self] in
+            guard let self = self else { return }
+
+            let remainingAnim = self.activeAnimationEndDeadline.timeIntervalSinceNow
+            if remainingAnim > 0 {
+                try? await Task.sleep(nanoseconds: UInt64(remainingAnim * 1_000_000_000))
+            }
+            guard !Task.isCancelled,
+                  self.latestGlobalGeneration == settledGeneration,
+                  !self.isSystemSyncWorkerRunning,
+                  self.pendingJobsByScreen.isEmpty else { return }
+
+            // 等待 macOS WallpaperImageExtension 完成底层 acquire -> Displaying image 桌面图层渲染
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            guard !Task.isCancelled,
+                  self.latestGlobalGeneration == settledGeneration,
+                  !self.isSystemSyncWorkerRunning,
+                  self.pendingJobsByScreen.isEmpty else { return }
+
+            let visibleStates = self.transitionStates.values.filter { $0.window.isVisible }
+            guard !visibleStates.isEmpty else { return }
+
+            NSAnimationContext.runAnimationGroup({ ctx in
+                ctx.duration = 0.22
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                for st in visibleStates {
+                    st.window.animator().alphaValue = 0.0
+                }
+            }, completionHandler: nil)
+
+            try? await Task.sleep(nanoseconds: 240_000_000)
+            guard !Task.isCancelled,
+                  self.latestGlobalGeneration == settledGeneration,
+                  !self.isSystemSyncWorkerRunning,
+                  self.pendingJobsByScreen.isEmpty else { return }
+
+            for st in self.transitionStates.values {
+                st.window.orderOut(nil)
+                st.window.alphaValue = 1.0
+                st.backdropView.releaseLayerContents()
+                st.activeTargetSpec = nil
+            }
+        }
     }
 
     private func pruneDisconnectedScreenOverlays() {
@@ -358,8 +501,9 @@ public final class WallpaperApplier {
         })
         let staleKeys = transitionStates.keys.filter { !liveNumbers.contains($0) }
         for key in staleKeys {
+            lastAppliedByScreen.removeValue(forKey: key)
+            pendingJobsByScreen.removeValue(forKey: key)
             if let removed = transitionStates.removeValue(forKey: key) {
-                removed.cleanupTask?.cancel()
                 removed.window.orderOut(nil)
                 removed.backdropView.releaseLayerContents()
                 removed.window.close()
@@ -412,7 +556,27 @@ public final class WallpaperApplier {
     }
 }
 
-// MARK: - 桌面夹层渲染规格与无边框穿透过渡窗口
+// MARK: - 后台 XPC 传输盒、桌面夹层渲染规格与无边框穿透过渡窗口
+
+private struct LastAppliedMetadata {
+    let standardizedFileURL: URL
+    let scalingMode: WallpaperScalingMode
+    let backdropColor: NSColor
+}
+
+private struct PendingSystemWallpaperJob {
+    let screenNumber: UInt32
+    let screen: NSScreen
+    let effectiveURL: URL
+    let options: [NSWorkspace.DesktopImageOptionKey: Any]
+    let generation: UInt64
+}
+
+private struct SystemWallpaperXPCBox: @unchecked Sendable {
+    let url: URL
+    let screen: NSScreen
+    let options: [NSWorkspace.DesktopImageOptionKey: Any]
+}
 
 private struct BackdropRenderSpec {
     let cgImage: CGImage
@@ -427,7 +591,6 @@ private final class ScreenTransitionState {
     let window: NSWindow
     let backdropView: DesktopCrossfadeBackdropView
     var activeTargetSpec: BackdropRenderSpec?
-    var cleanupTask: Task<Void, Never>?
 
     init(screenFrame: NSRect) {
         let view = DesktopCrossfadeBackdropView(frame: NSRect(origin: .zero, size: screenFrame.size))
