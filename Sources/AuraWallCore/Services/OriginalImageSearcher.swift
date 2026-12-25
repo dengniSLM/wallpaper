@@ -1,6 +1,7 @@
 import Foundation
 import AppKit
 import ImageIO
+import CryptoKit
 
 // MARK: - 本地图片真实画质摘要与下载前多维画质对比模型
 
@@ -64,9 +65,60 @@ public struct MatchQualityAssessment: Equatable, Sendable {
     }
 }
 
+/// 单项画质维度量化对比胶囊模型（用于在 UI 上直观呈现「本地 vs 候选源」的分辨率、无损格式与码率胜负）
+public struct QualityMetricChip: Equatable, Sendable, Identifiable {
+    public enum Tone: Equatable, Sendable {
+        case better   // 显著优于本地（绿色高亮）
+        case equal    // 与本地持平（中性）
+        case worse    // 低于本地（次要/弱化）
+        case neutral  // 规格展示
+    }
+
+    public let id: String
+    public let iconName: String
+    public let text: String
+    public let tone: Tone
+
+    public init(id: String, iconName: String, text: String, tone: Tone) {
+        self.id = id
+        self.iconName = iconName
+        self.text = text
+        self.tone = tone
+    }
+}
+
+/// 全网搜原图持久化缓存条目（内存同步直出 + 磁盘 JSON 持久化）
+public struct OriginalSearchCacheEntry: Codable, Equatable, Sendable {
+    public let cacheKey: String
+    public let matches: [OriginalSearchMatch]
+    public let searchedAt: Date
+    public let authFingerprint: String
+
+    public init(
+        cacheKey: String,
+        matches: [OriginalSearchMatch],
+        searchedAt: Date = Date(),
+        authFingerprint: String = ""
+    ) {
+        self.cacheKey = cacheKey
+        self.matches = matches
+        self.searchedAt = searchedAt
+        self.authFingerprint = authFingerprint
+    }
+
+    /// 判断缓存是否仍在有效期内（有命中结果保留 30 天，0 命中空结果保留 24 小时）
+    public func isValid(forAuthFingerprint expectedFingerprint: String, now: Date = Date()) -> Bool {
+        if !expectedFingerprint.isEmpty && !authFingerprint.isEmpty && authFingerprint != expectedFingerprint {
+            return false
+        }
+        let ttl: TimeInterval = matches.isEmpty ? (24 * 3600) : (30 * 24 * 3600)
+        return now.timeIntervalSince(searchedAt) < ttl
+    }
+}
+
 // MARK: - 全网逆向「搜原图」匹配结果模型
 
-public struct OriginalSearchMatch: Identifiable, Equatable, Sendable {
+public struct OriginalSearchMatch: Identifiable, Codable, Equatable, Sendable {
     public let id: UUID
     public let engineBadge: String          // 例如 "Pixiv 原始出处" / "Danbooru 无损源" / "Yande.re 高清源" / "Trace.moe 动漫溯源"
     public let similarityPercent: Int       // 相似度百分比 (0...100)
@@ -244,15 +296,28 @@ public struct OriginalSearchMatch: Identifiable, Equatable, Sendable {
             )
         }
 
-        // 3d. 双方同尺寸且均为有损编码（如均为 JPG）：仅当本地存在明显二次重度高损压缩（低 BPP 糊图）且原站保留高码率细节时才提示升级
+        // 3d. 双方同尺寸且均为有损编码（如均为 JPG）：识别门户网站/社交平台二次压缩（如 1080P 仅 500KB）vs 原站高码率母版
         if local.encoding.isLossy, let remoteBytes = fileSizeBytes, remoteBytes > 0 {
             let localBPP = local.bitsPerPixel
             let remoteBPP = Double(remoteBytes * 8) / remotePixels
-            if localBPP > 0 && localBPP < 0.95 && remoteBPP >= max(0.90, localBPP * 1.45) {
+            let localSizeStr = ByteCountFormatter.string(fromByteCount: local.fileSizeBytes, countStyle: .file)
+            let remoteSizeStr = ByteCountFormatter.string(fromByteCount: remoteBytes, countStyle: .file)
+
+            if localBPP > 0 && localBPP < 3.4 &&
+               remoteBPP >= max(1.10, localBPP * 1.35) &&
+               (local.fileSizeBytes == 0 || (remoteBytes - local.fileSizeBytes) >= 85_000) {
                 return MatchQualityAssessment(
                     recommendation: .upgradeRecommended,
                     badgeText: "✦ 高保真母版 · 建议覆盖",
-                    reasonDetail: "同尺寸下本地图片疑似经历过社交/网页二次高损压缩，原站母版保留了更丰富的高频纹理细节"
+                    reasonDetail: "同分辨率下该源码率显著更高（\(remoteSizeStr) vs 本地 \(localSizeStr)），保留了更丰富的高频纹理与更少压缩噪点"
+                )
+            }
+
+            if local.fileSizeBytes > 0 && remoteBPP > 0 && remoteBPP <= localBPP * 0.72 {
+                return MatchQualityAssessment(
+                    recommendation: .skipDownload,
+                    badgeText: "压缩损耗更重 · 无需下载",
+                    reasonDetail: "该源有损压缩率更高（\(remoteSizeStr) < 本地 \(localSizeStr)），当前本地图片细节保留更佳"
                 )
             }
         }
@@ -262,6 +327,133 @@ public struct OriginalSearchMatch: Identifiable, Equatable, Sendable {
             badgeText: "✓ 画质已持平 · 无需下载",
             reasonDetail: "来源分辨率与编码品质 (\(rw)×\(rh)\(fmtSuffix)) 与本地图片相当，无需重复下载"
         )
+    }
+
+    /// 生成面向卡片直观展示的「本地 vs 该源」多维量化画质对比胶囊列表（分辨率 / 编码无损度 / 体积与码率）
+    public func qualityComparisonChips(against local: LocalImageQualitySummary) -> [QualityMetricChip] {
+        var chips: [QualityMetricChip] = []
+        let lw = max(1, local.pixelWidth)
+        let lh = max(1, local.pixelHeight)
+        let localPixels = Double(lw * lh)
+
+        // 1. 分辨率与画幅完整度对比
+        if let rw = pixelWidth, let rh = pixelHeight, rw > 0, rh > 0 {
+            let remotePixels = Double(rw * rh)
+            let pixelRatio = remotePixels / localPixels
+            let widthRatio = Double(rw) / Double(lw)
+            let heightRatio = Double(rh) / Double(lh)
+
+            if pixelRatio < 0.94 || (widthRatio < 0.94 && heightRatio <= 1.02) || (heightRatio < 0.94 && widthRatio <= 1.02) {
+                chips.append(QualityMetricChip(
+                    id: "res",
+                    iconName: "arrow.down.right.and.arrow.up.left",
+                    text: "\(rw)×\(rh) (低于本地 \(lw)×\(lh))",
+                    tone: .worse
+                ))
+            } else if pixelRatio >= 1.06 && widthRatio >= 0.96 && heightRatio >= 0.96 {
+                let isUncropped = (widthRatio >= 1.06 && heightRatio < 1.04) || (heightRatio >= 1.06 && widthRatio < 1.04)
+                let label = isUncropped
+                    ? "\(rw)×\(rh) (↑ 未裁切完整画幅)"
+                    : String(format: "%d×%d (↑ %.1f× 像素提升)", rw, rh, pixelRatio)
+                chips.append(QualityMetricChip(
+                    id: "res",
+                    iconName: "arrow.up.left.and.arrow.down.right",
+                    text: label,
+                    tone: .better
+                ))
+            } else if pixelRatio >= 1.18 {
+                chips.append(QualityMetricChip(
+                    id: "res",
+                    iconName: "arrow.up.left.and.arrow.down.right",
+                    text: String(format: "%d×%d (↑ %.1f× 像素提升)", rw, rh, pixelRatio),
+                    tone: .better
+                ))
+            } else {
+                chips.append(QualityMetricChip(
+                    id: "res",
+                    iconName: "aspectratio",
+                    text: "\(rw)×\(rh) (分辨率同级)",
+                    tone: .equal
+                ))
+            }
+        }
+
+        // 2. 编码无损世代对比
+        if remoteEncoding != .unknown {
+            if local.encoding.isLossy && remoteEncoding.isLossless {
+                chips.append(QualityMetricChip(
+                    id: "fmt",
+                    iconName: "sparkles",
+                    text: "\(remoteEncoding.badgeLabel) (↑ 优于本地\(local.encoding.badgeLabel))",
+                    tone: .better
+                ))
+            } else if local.encoding.isLossless && remoteEncoding.isLossy {
+                chips.append(QualityMetricChip(
+                    id: "fmt",
+                    iconName: "exclamationmark.triangle",
+                    text: "\(remoteEncoding.badgeLabel) (↓ 不如本地\(local.encoding.badgeLabel))",
+                    tone: .worse
+                ))
+            } else if local.encoding.isLossless && remoteEncoding.isLossless {
+                chips.append(QualityMetricChip(
+                    id: "fmt",
+                    iconName: "checkmark.seal",
+                    text: "\(remoteEncoding.badgeLabel) (同为真无损)",
+                    tone: .equal
+                ))
+            } else {
+                chips.append(QualityMetricChip(
+                    id: "fmt",
+                    iconName: "doc.richtext",
+                    text: remoteEncoding.badgeLabel,
+                    tone: .neutral
+                ))
+            }
+        }
+
+        // 3. 文件体积与有损码率密度对比
+        if let remoteBytes = fileSizeBytes, remoteBytes > 0 {
+            let remoteSizeStr = ByteCountFormatter.string(fromByteCount: remoteBytes, countStyle: .file)
+            let localSizeStr = ByteCountFormatter.string(fromByteCount: local.fileSizeBytes, countStyle: .file)
+            let rw = pixelWidth ?? 0
+            let rh = pixelHeight ?? 0
+            let sameScale = rw > 0 && rh > 0 && abs(Double(rw * rh) / localPixels - 1.0) <= 0.06
+
+            if sameScale && local.encoding.isLossy && remoteEncoding.isLossy && local.fileSizeBytes > 0 {
+                let ratio = Double(remoteBytes) / Double(local.fileSizeBytes)
+                if local.bitsPerPixel < 3.4 && ratio >= 1.35 && (remoteBytes - local.fileSizeBytes) >= 85_000 {
+                    chips.append(QualityMetricChip(
+                        id: "size",
+                        iconName: "waveform.path.ecg",
+                        text: "\(remoteSizeStr) (↑ 高码率 > 本地 \(localSizeStr))",
+                        tone: .better
+                    ))
+                } else if ratio <= 0.72 {
+                    chips.append(QualityMetricChip(
+                        id: "size",
+                        iconName: "arrow.down.circle",
+                        text: "\(remoteSizeStr) (↓ 低于本地 \(localSizeStr))",
+                        tone: .worse
+                    ))
+                } else {
+                    chips.append(QualityMetricChip(
+                        id: "size",
+                        iconName: "internaldrive",
+                        text: "\(remoteSizeStr) (本地 \(localSizeStr))",
+                        tone: .neutral
+                    ))
+                }
+            } else {
+                chips.append(QualityMetricChip(
+                    id: "size",
+                    iconName: "internaldrive",
+                    text: "文件 \(remoteSizeStr)",
+                    tone: .neutral
+                ))
+            }
+        }
+
+        return chips
     }
 }
 
@@ -296,6 +488,43 @@ public enum ExternalVisualSearchEngine: String, CaseIterable, Identifiable, Send
     }
 }
 
+// MARK: - 线程安全一级内存缓存容器（支持 SwiftUI 弹窗第 0 帧零闪烁同步命中）
+
+private final class ThreadSafeSearchMemoryCache: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: [String: OriginalSearchCacheEntry] = [:]
+    private let maxEntries: Int = 500
+
+    func get(_ key: String) -> OriginalSearchCacheEntry? {
+        lock.lock()
+        defer { lock.unlock() }
+        return storage[key]
+    }
+
+    func set(_ entry: OriginalSearchCacheEntry, forKey key: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        if storage.count >= maxEntries && storage[key] == nil {
+            if let oldestKey = storage.min(by: { $0.value.searchedAt < $1.value.searchedAt })?.key {
+                storage.removeValue(forKey: oldestKey)
+            }
+        }
+        storage[key] = entry
+    }
+
+    func remove(_ key: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        storage.removeValue(forKey: key)
+    }
+
+    func removeAll() {
+        lock.lock()
+        defer { lock.unlock() }
+        storage.removeAll()
+    }
+}
+
 // MARK: - 全网多引擎逆向搜原图核心服务
 
 public actor OriginalImageSearcher {
@@ -306,14 +535,232 @@ public actor OriginalImageSearcher {
 
     private static let userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_5) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Safari/605.1.15"
 
+    private nonisolated let memoryCache = ThreadSafeSearchMemoryCache()
+    private var inFlightSearchTasks: [String: Task<OriginalSearchCacheEntry, Error>] = [:]
+
+    private struct CachedYandexCBIRToken: Sendable {
+        let cbirId: String?
+        let publicImgPath: String?
+        let uploadedAt: Date
+    }
+    private var yandexCBIRCache: [String: CachedYandexCBIRToken] = [:]
+
     private init() {}
 
-    /// 在 App 内并发执行多通道原图搜索（IQDB 八大图站聚合 -> Danbooru/Yande.re/Konachan -> Pixiv 四级穿透 + 可选 SauceNAO API + Trace.moe 番剧识别）
-    public func searchOriginalSources(
+    // MARK: - 双级持久化搜原图缓存（一级同步内存 + 二级磁盘 JSON）
+
+    /// 同步读取一级内存缓存（耗时 < 0.005ms，供弹窗初始化第 0 帧零闪烁直出）
+    nonisolated public func cachedSearchEntryInMemory(
+        cacheKey: String,
+        auth: SiteAuthBundle = .empty
+    ) -> OriginalSearchCacheEntry? {
+        let normalizedKey = cacheKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalizedKey.isEmpty,
+              let entry = memoryCache.get(normalizedKey),
+              entry.isValid(forAuthFingerprint: auth.searchCacheAuthFingerprint) else {
+            return nil
+        }
+        return entry
+    }
+
+    /// 读取有效搜原图缓存（先查内存，未命中则查本地磁盘缓存并自动回填内存）
+    public func cachedSearchEntry(
+        for localFileURL: URL? = nil,
+        cacheKey: String? = nil,
+        auth: SiteAuthBundle = .empty
+    ) -> OriginalSearchCacheEntry? {
+        guard let resolvedKey = Self.resolveCacheKey(explicitKey: cacheKey, fileURL: localFileURL) else {
+            return nil
+        }
+        let expectedAuth = auth.searchCacheAuthFingerprint
+        if let mem = memoryCache.get(resolvedKey), mem.isValid(forAuthFingerprint: expectedAuth) {
+            return mem
+        }
+        let diskURL = Self.diskCacheFileURL(forKey: resolvedKey)
+        guard FileManager.default.fileExists(atPath: diskURL.path),
+              let data = try? Data(contentsOf: diskURL),
+              let decoded = try? JSONDecoder().decode(OriginalSearchCacheEntry.self, from: data) else {
+            return nil
+        }
+        guard decoded.isValid(forAuthFingerprint: expectedAuth) else {
+            return nil
+        }
+        memoryCache.set(decoded, forKey: resolvedKey)
+        return decoded
+    }
+
+    /// 写入搜原图结果至内存与磁盘双级缓存
+    public func storeSearchCacheEntry(_ entry: OriginalSearchCacheEntry) {
+        let key = entry.cacheKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { return }
+        memoryCache.set(entry, forKey: key)
+        let diskURL = Self.diskCacheFileURL(forKey: key)
+        if let encoded = try? JSONEncoder().encode(entry) {
+            try? encoded.write(to: diskURL, options: .atomic)
+        }
+    }
+
+    /// 原位覆盖升级原图后，将旧文件哈希下的搜原图缓存平滑迁移至新文件哈希（避免升级后关掉再打开重复检索）
+    public func migrateCache(fromKey oldKey: String, toKey newKey: String) {
+        let cleanOld = oldKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanNew = newKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanOld.isEmpty, !cleanNew.isEmpty, cleanOld != cleanNew else { return }
+
+        var existing = memoryCache.get(cleanOld)
+        if existing == nil {
+            let oldDiskURL = Self.diskCacheFileURL(forKey: cleanOld)
+            if let data = try? Data(contentsOf: oldDiskURL),
+               let decoded = try? JSONDecoder().decode(OriginalSearchCacheEntry.self, from: data) {
+                existing = decoded
+            }
+        }
+        if let sourceEntry = existing {
+            let migrated = OriginalSearchCacheEntry(
+                cacheKey: cleanNew,
+                matches: sourceEntry.matches,
+                searchedAt: sourceEntry.searchedAt,
+                authFingerprint: sourceEntry.authFingerprint
+            )
+            storeSearchCacheEntry(migrated)
+        }
+        if let cbir = yandexCBIRCache[cleanOld] {
+            yandexCBIRCache[cleanNew] = cbir
+        }
+        invalidateCache(forKey: cleanOld)
+    }
+
+    /// 精确清理单张壁纸对应的搜原图缓存
+    public func invalidateCache(forKey cacheKey: String) {
+        let clean = cacheKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        memoryCache.remove(clean)
+        yandexCBIRCache.removeValue(forKey: clean)
+        let diskURL = Self.diskCacheFileURL(forKey: clean)
+        try? FileManager.default.removeItem(at: diskURL)
+    }
+
+    /// 统计当前搜原图磁盘缓存占用字节数
+    public func diskCacheSizeBytes() -> Int64 {
+        let dir = StorageService.shared.originalSearchCacheDirectory
+        guard let files = try? FileManager.default.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.fileSizeKey],
+            options: [.skipsHiddenFiles]
+        ) else { return 0 }
+
+        var total: Int64 = 0
+        for file in files {
+            if let size = (try? file.resourceValues(forKeys: [.fileSizeKey]))?.fileSize {
+                total += Int64(size)
+            }
+        }
+        return total
+    }
+
+    /// 清空全部搜原图内存与磁盘缓存
+    public func clearAllCaches() {
+        memoryCache.removeAll()
+        yandexCBIRCache.removeAll()
+        let dir = StorageService.shared.originalSearchCacheDirectory
+        try? FileManager.default.removeItem(at: dir)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    }
+
+    private static func resolveCacheKey(explicitKey: String?, fileURL: URL?) -> String? {
+        if let explicit = explicitKey?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
+            return explicit
+        }
+        if let url = fileURL,
+           let extFp = StorageService.shared.computeExternalReferenceFingerprint(for: url) {
+            return extFp.fingerprint
+        }
+        return fileURL?.standardizedFileURL.path
+    }
+
+    private static func diskCacheFileURL(forKey cacheKey: String) -> URL {
+        let digest = SHA256.hash(data: Data(cacheKey.utf8))
+        let hex = digest.map { String(format: "%02x", $0) }.joined()
+        return StorageService.shared.originalSearchCacheDirectory.appendingPathComponent("\(hex).json")
+    }
+
+    // MARK: - 多通道搜原图执行与画质优先智能排序
+
+    /// 带双级缓存与在途并发合并的原图检索接口（返回完整缓存条目与检索时间戳）
+    public func searchOriginalSourcesWithCache(
         for localFileURL: URL,
+        cacheKey: String? = nil,
+        forceRefresh: Bool = false,
         sauceNAOApiKey: String? = nil,
         pixivCookie: String? = nil,
         auth: SiteAuthBundle? = nil
+    ) async throws -> (entry: OriginalSearchCacheEntry, hitCache: Bool) {
+        let resolvedAuth = auth ?? SiteAuthBundle(
+            pixivRaw: pixivCookie ?? "",
+            sauceNAORaw: sauceNAOApiKey ?? ""
+        )
+        let resolvedKey = Self.resolveCacheKey(explicitKey: cacheKey, fileURL: localFileURL) ?? localFileURL.standardizedFileURL.path
+        let authFp = resolvedAuth.searchCacheAuthFingerprint
+
+        if !forceRefresh,
+           let cached = cachedSearchEntry(for: localFileURL, cacheKey: resolvedKey, auth: resolvedAuth) {
+            return (cached, true)
+        }
+
+        let inFlightKey = "\(resolvedKey)|\(authFp)"
+        if forceRefresh {
+            inFlightSearchTasks[inFlightKey]?.cancel()
+            inFlightSearchTasks.removeValue(forKey: inFlightKey)
+        } else if let runningTask = inFlightSearchTasks[inFlightKey] {
+            let entry = try await runningTask.value
+            return (entry, false)
+        }
+
+        let task = Task<OriginalSearchCacheEntry, Error> {
+            let found = try await self.executeLiveOriginalSearch(for: localFileURL, auth: resolvedAuth)
+            let newEntry = OriginalSearchCacheEntry(
+                cacheKey: resolvedKey,
+                matches: found,
+                searchedAt: Date(),
+                authFingerprint: authFp
+            )
+            self.storeSearchCacheEntry(newEntry)
+            return newEntry
+        }
+
+        inFlightSearchTasks[inFlightKey] = task
+        do {
+            let entry = try await task.value
+            inFlightSearchTasks.removeValue(forKey: inFlightKey)
+            return (entry, false)
+        } catch {
+            inFlightSearchTasks.removeValue(forKey: inFlightKey)
+            throw error
+        }
+    }
+
+    /// 在 App 内并发执行多通道原图搜索（默认自动启用双级缓存，传 forceRefresh: true 可强制重搜）
+    public func searchOriginalSources(
+        for localFileURL: URL,
+        cacheKey: String? = nil,
+        forceRefresh: Bool = false,
+        sauceNAOApiKey: String? = nil,
+        pixivCookie: String? = nil,
+        auth: SiteAuthBundle? = nil
+    ) async throws -> [OriginalSearchMatch] {
+        let result = try await searchOriginalSourcesWithCache(
+            for: localFileURL,
+            cacheKey: cacheKey,
+            forceRefresh: forceRefresh,
+            sauceNAOApiKey: sauceNAOApiKey,
+            pixivCookie: pixivCookie,
+            auth: auth
+        )
+        return result.entry.matches
+    }
+
+    private func executeLiveOriginalSearch(
+        for localFileURL: URL,
+        auth: SiteAuthBundle
     ) async throws -> [OriginalSearchMatch] {
         guard let queryJPEG = Self.makeSearchThumbnailJPEG(at: localFileURL, maxPixel: 400, quality: 0.85) else {
             throw NSError(domain: "OriginalImageSearcher", code: -1, userInfo: [
@@ -321,61 +768,137 @@ public actor OriginalImageSearcher {
             ])
         }
 
-        let resolvedAuth = auth ?? SiteAuthBundle(
-            pixivRaw: pixivCookie ?? "",
-            sauceNAORaw: sauceNAOApiKey ?? ""
-        )
-
-        async let iqdbTask = searchViaIQDBAndDeepResolve(jpegData: queryJPEG, auth: resolvedAuth)
-        async let sauceTask = searchViaSauceNAOAPI(jpegData: queryJPEG, auth: resolvedAuth)
+        async let iqdbTask = searchViaIQDBAndDeepResolve(jpegData: queryJPEG, auth: auth)
+        async let sauceTask = searchViaSauceNAOAPI(jpegData: queryJPEG, auth: auth)
         async let traceTask = searchViaTraceMoe(jpegData: queryJPEG)
 
         let iqdbResults = (try? await iqdbTask) ?? []
         let sauceResults = (try? await sauceTask) ?? []
         let traceResults = (try? await traceTask) ?? []
 
-        // 合并去重并按「有直链高清原图优先 + 相似度与分辨率从高到低」排序
-        var merged: [OriginalSearchMatch] = []
-        var seenURLs = Set<String>()
+        // 1. 强化多维去重（同一原图直链、同一站点帖子 ID 或规范化出处 URL 合并保留信息更完整的一条）
+        let deduplicated = Self.deduplicateMatches(sauceResults + iqdbResults + traceResults)
 
-        for item in (sauceResults + iqdbResults + traceResults) {
-            let dedupKey = (item.hdImageUrl ?? item.sourcePageUrl).lowercased()
-            if !seenURLs.contains(dedupKey) {
-                seenURLs.insert(dedupKey)
-                merged.append(item)
-            }
+        // 2. 并发执行超轻量 32KB 文件头预检，在排序前补全每个可下载源的精确像素尺寸、真无损魔数编码与字节密度
+        let enriched = await enrichMatchesWithRemoteSpecs(deduplicated, auth: auth)
+
+        // 3. 按「真实画质硬指标优先（分辨率 > 无损编码世代 > 有损码率密度 > 原始画师首发平台 > 相似度）」拍定最优顺序
+        return Self.sortMatchesByQuality(enriched)
+    }
+
+    /// 候选结果规范化去重：若两条记录指向同一原图或同一图站帖子，保留含高清直链/规格信息更完整的一条
+    public static func deduplicateMatches(_ rawMatches: [OriginalSearchMatch]) -> [OriginalSearchMatch] {
+        var result: [OriginalSearchMatch] = []
+        var keyToIndex: [String: Int] = [:]
+
+        func normalizeURLKey(_ urlStr: String) -> String {
+            var s = urlStr.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if s.hasPrefix("https://") { s.removeFirst(8) }
+            else if s.hasPrefix("http://") { s.removeFirst(7) }
+            if s.hasPrefix("www.") { s.removeFirst(4) }
+            while s.hasSuffix("/") { s.removeLast() }
+            return s
         }
 
-        merged.sort { lhs, rhs in
-            // 优先将穿透找到的 Pixiv 原始画师出处排在第一位
-            let lhsPixiv = (lhs.platform == .pixiv && lhs.hdImageUrl != nil) ? 1 : 0
-            let rhsPixiv = (rhs.platform == .pixiv && rhs.hdImageUrl != nil) ? 1 : 0
-            if lhsPixiv != rhsPixiv { return lhsPixiv > rhsPixiv }
+        func completenessScore(_ item: OriginalSearchMatch) -> Int {
+            var score = 0
+            if item.hdImageUrl != nil { score += 100 }
+            if item.pixelWidth != nil && item.pixelHeight != nil { score += 30 }
+            if item.fileSizeBytes != nil { score += 20 }
+            if item.remoteEncoding != .unknown { score += 15 }
+            if item.authorName?.isEmpty == false { score += 10 }
+            score += min(item.tags.count, 10)
+            return score
+        }
 
+        for item in rawMatches {
+            var candidateKeys: [String] = []
+            if let hd = item.hdImageUrl, !hd.isEmpty {
+                candidateKeys.append("hd:" + normalizeURLKey(hd))
+            }
+            candidateKeys.append("page:" + normalizeURLKey(item.sourcePageUrl))
+            if let artId = item.artworkId, !artId.isEmpty {
+                let hostKey = URL(string: item.sourcePageUrl)?.host?.lowercased().replacingOccurrences(of: "www.", with: "") ?? item.platform.rawValue
+                candidateKeys.append("art:\(hostKey)#\(artId.lowercased())")
+            }
+
+            if let existingIdx = candidateKeys.compactMap({ keyToIndex[$0] }).first {
+                if completenessScore(item) > completenessScore(result[existingIdx]) {
+                    result[existingIdx] = item
+                }
+                for k in candidateKeys { keyToIndex[k] = existingIdx }
+            } else {
+                let newIdx = result.count
+                result.append(item)
+                for k in candidateKeys { keyToIndex[k] = newIdx }
+            }
+        }
+        return result
+    }
+
+    /// 按「哪个画质更好排最前」的多维画质智能排序算法
+    public static func sortMatchesByQuality(_ matches: [OriginalSearchMatch]) -> [OriginalSearchMatch] {
+        matches.sorted { lhs, rhs in
+            let lhsHasHD = (lhs.hdImageUrl?.isEmpty == false)
+            let rhsHasHD = (rhs.hdImageUrl?.isEmpty == false)
+
+            // 1. 优先可信同图可下载梯队（具备高清原图直链且相似度 >= 80%）> 普通可下载直链 > 仅网页溯源链接
+            let lhsTier = lhsHasHD ? (lhs.similarityPercent >= 80 ? 2 : 1) : 0
+            let rhsTier = rhsHasHD ? (rhs.similarityPercent >= 80 ? 2 : 1) : 0
+            if lhsTier != rhsTier {
+                return lhsTier > rhsTier
+            }
+
+            // 2. 在同一梯队内，若双方相似度相差悬殊（> 14%，可能其一是低相关近似构图），高相似优先
+            if abs(lhs.similarityPercent - rhs.similarityPercent) > 14 {
+                return lhs.similarityPercent > rhs.similarityPercent
+            }
+
+            // 3. 分辨率总像素比拼（相差超过 4% 即视为更高清晰度/未裁切版本，绝对优先！）
+            let lhsPixels = Int64(lhs.pixelWidth ?? 0) * Int64(lhs.pixelHeight ?? 0)
+            let rhsPixels = Int64(rhs.pixelWidth ?? 0) * Int64(rhs.pixelHeight ?? 0)
+            if lhsPixels != rhsPixels {
+                let maxPx = max(lhsPixels, rhsPixels)
+                if lhsPixels == 0 || rhsPixels == 0 || abs(lhsPixels - rhsPixels) > (maxPx * 4 / 100) {
+                    return lhsPixels > rhsPixels
+                }
+            }
+
+            // 4. 同分辨率量级下，比拼编码无损度世代（真无损 PNG/WebP > 现代有损 > 传统有损 JPG > 未知）
+            if lhs.remoteEncoding.qualityRankWeight != rhs.remoteEncoding.qualityRankWeight {
+                return lhs.remoteEncoding.qualityRankWeight > rhs.remoteEncoding.qualityRankWeight
+            }
+
+            // 5. 同分辨率且均为有损编码（如两个 JPG 源）时，码率/字节体积显著更高（高出 12% 以上）的高保真母版优先
+            if lhs.remoteEncoding.isLossy && rhs.remoteEncoding.isLossy,
+               let lBytes = lhs.fileSizeBytes, let rBytes = rhs.fileSizeBytes,
+               lBytes > 0, rBytes > 0 {
+                let maxBytes = max(lBytes, rBytes)
+                if abs(lBytes - rBytes) > (maxBytes * 12 / 100) {
+                    return lBytes > rBytes
+                }
+            }
+
+            // 6. 画质指标相当（如均为 4K 真无损 PNG）时，Pixiv 原始画师首发站优先于二传镜像站
+            let lhsPixiv = (lhs.platform == .pixiv) ? 1 : 0
+            let rhsPixiv = (rhs.platform == .pixiv) ? 1 : 0
+            if lhsPixiv != rhsPixiv {
+                return lhsPixiv > rhsPixiv
+            }
+
+            // 7. 最后按相似度与已知字节数决胜
             if lhs.similarityPercent != rhs.similarityPercent {
                 return lhs.similarityPercent > rhs.similarityPercent
             }
-            let lhsPixels = (lhs.pixelWidth ?? 0) * (lhs.pixelHeight ?? 0)
-            let rhsPixels = (rhs.pixelWidth ?? 0) * (rhs.pixelHeight ?? 0)
-            if lhsPixels != rhsPixels {
-                return lhsPixels > rhsPixels
-            }
-            if lhs.remoteEncoding.isLossless != rhs.remoteEncoding.isLossless {
-                return lhs.remoteEncoding.isLossless
-            }
-            return false
+            return (lhs.fileSizeBytes ?? 0) > (rhs.fileSizeBytes ?? 0)
         }
-
-        // 在返回结果前并发执行超轻量 32KB 文件头预检，无需下载整图即可精确补全远端真实无损编码、像素尺寸与字节密度
-        let enriched = await enrichMatchesWithRemoteSpecs(merged, auth: resolvedAuth)
-        return enriched
     }
 
-    /// 并发对前 5 条含有原图直链的候选结果做 32KB 头部流式嗅探（不跑整图流量，3.2s 超时静默兜底）
+    /// 并发对前 8 条含有原图直链的候选结果做 32KB 头部流式嗅探（不跑整图流量，3.2s 超时静默兜底）
     private func enrichMatchesWithRemoteSpecs(_ matches: [OriginalSearchMatch], auth: SiteAuthBundle) async -> [OriginalSearchMatch] {
         guard !matches.isEmpty else { return [] }
         var output = matches
-        let probeIndices = matches.indices.filter { matches[$0].hdImageUrl != nil }.prefix(5)
+        let probeIndices = matches.indices.filter { matches[$0].hdImageUrl != nil }.prefix(8)
         guard !probeIndices.isEmpty else { return output }
 
         await withTaskGroup(of: (Int, OriginalSearchMatch).self) { group in
@@ -484,43 +1007,60 @@ public actor OriginalImageSearcher {
         }
     }
 
-    // MARK: - 浏览器五大视觉引擎一键免选文件直达（基于 Yandex 官方 CBIR 通道）
+    // MARK: - 浏览器五大视觉引擎一键免选文件直达（基于 Yandex 官方 CBIR 通道 + 30 分钟特征复用缓存）
 
     public func buildExternalEngineSearchURL(
         engine: ExternalVisualSearchEngine,
-        for localFileURL: URL
+        for localFileURL: URL,
+        cacheKey: String? = nil
     ) async throws -> URL {
-        guard let uploadJPEG = Self.makeSearchThumbnailJPEG(at: localFileURL, maxPixel: 1080, quality: 0.88) else {
-            throw URLError(.cannotDecodeContentData)
-        }
+        let resolvedKey = Self.resolveCacheKey(explicitKey: cacheKey, fileURL: localFileURL) ?? localFileURL.standardizedFileURL.path
+        let token: CachedYandexCBIRToken
 
-        let endpoint = URL(string: "https://yandex.com/images-apphost/image-download?cbird=111&images_avatars_size=preview&images_avatars_namespace=images-cbir")!
-        var req = URLRequest(url: endpoint)
-        req.httpMethod = "POST"
-        req.timeoutInterval = 15.0
-        req.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
-        req.setValue("image/jpeg", forHTTPHeaderField: "Content-Type")
-        req.httpBody = uploadJPEG
-
-        let (data, _) = try await URLSession.shared.data(for: req)
-
-        struct YandexCBIRResp: Decodable {
-            struct Sizes: Decodable {
-                struct Node: Decodable { let path: String? }
-                let orig: Node?
+        if let cachedToken = yandexCBIRCache[resolvedKey],
+           Date().timeIntervalSince(cachedToken.uploadedAt) < 1800 {
+            token = cachedToken
+        } else {
+            guard let uploadJPEG = Self.makeSearchThumbnailJPEG(at: localFileURL, maxPixel: 1080, quality: 0.88) else {
+                throw URLError(.cannotDecodeContentData)
             }
-            let cbir_id: String?
-            let url: String?
-            let sizes: Sizes?
+
+            let endpoint = URL(string: "https://yandex.com/images-apphost/image-download?cbird=111&images_avatars_size=preview&images_avatars_namespace=images-cbir")!
+            var req = URLRequest(url: endpoint)
+            req.httpMethod = "POST"
+            req.timeoutInterval = 15.0
+            req.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
+            req.setValue("image/jpeg", forHTTPHeaderField: "Content-Type")
+            req.httpBody = uploadJPEG
+
+            let (data, _) = try await URLSession.shared.data(for: req)
+
+            struct YandexCBIRResp: Decodable {
+                struct Sizes: Decodable {
+                    struct Node: Decodable { let path: String? }
+                    let orig: Node?
+                }
+                let cbir_id: String?
+                let url: String?
+                let sizes: Sizes?
+            }
+
+            let parsed = try JSONDecoder().decode(YandexCBIRResp.self, from: data)
+            let freshToken = CachedYandexCBIRToken(
+                cbirId: parsed.cbir_id,
+                publicImgPath: parsed.sizes?.orig?.path ?? parsed.url,
+                uploadedAt: Date()
+            )
+            yandexCBIRCache[resolvedKey] = freshToken
+            token = freshToken
         }
 
-        let parsed = try JSONDecoder().decode(YandexCBIRResp.self, from: data)
-        if engine == .yandexMaxRes, let cbirId = parsed.cbir_id,
+        if engine == .yandexMaxRes, let cbirId = token.cbirId,
            let directYandex = URL(string: "https://yandex.com/images/search?rpt=imageview&cbir_id=\(cbirId)") {
             return directYandex
         }
 
-        guard let publicImgPath = parsed.sizes?.orig?.path ?? parsed.url,
+        guard let publicImgPath = token.publicImgPath,
               let encoded = publicImgPath.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed)?.replacingOccurrences(of: "&", with: "%26") else {
             throw URLError(.badServerResponse)
         }
@@ -571,63 +1111,105 @@ public actor OriginalImageSearcher {
         let rawHits = Self.parseIQDBHTMLMatches(html)
         guard !rawHits.isEmpty else { return [] }
 
-        var results: [OriginalSearchMatch] = []
-        var resolvedPixivIds = Set<String>()
+        let targetHits = Array(rawHits.prefix(6))
+        var indexedGroups: [(Int, [OriginalSearchMatch])] = []
 
-        for hit in rawHits.prefix(5) {
-            // 1a. 深度解析 Danbooru 帖子无损原图与上游 Pixiv ID
-            if hit.href.contains("danbooru.donmai.us/posts/"),
-               let postId = Self.firstRegexCapture(#"posts/(\d+)"#, in: hit.href),
-               let resolved = await resolveDanbooruPost(
-                   postId: postId,
-                   similarity: hit.similarity,
-                   fallbackThumb: hit.thumbnailUrl,
-                   auth: auth
-               ) {
-                if let pxMatch = resolved.upstreamPixiv, !resolvedPixivIds.contains(pxMatch.artworkId ?? "") {
-                    resolvedPixivIds.insert(pxMatch.artworkId ?? "")
-                    results.append(pxMatch)
-                }
-                results.append(resolved.booruMatch)
-                continue
-            }
-
-            // 1b. 深度解析 Yande.re / Konachan 帖子无损原图与上游 Pixiv/Twitter 出处
-            if (hit.href.contains("yande.re/post/show/") || hit.href.contains("konachan.com/post/show/") || hit.href.contains("konachan.net/post/show/")),
-               let postId = Self.firstRegexCapture(#"/post/show/(\d+)"#, in: hit.href) {
-                let host = hit.href.contains("yande.re") ? "yande.re" : "konachan.com"
-                if let resolved = await resolveMoebooruPost(
-                    host: host,
-                    postId: postId,
-                    similarity: hit.similarity,
-                    fallbackThumb: hit.thumbnailUrl,
-                    auth: auth
-                ) {
-                    if let pxMatch = resolved.upstreamPixiv, !resolvedPixivIds.contains(pxMatch.artworkId ?? "") {
-                        resolvedPixivIds.insert(pxMatch.artworkId ?? "")
-                        results.append(pxMatch)
-                    }
-                    results.append(resolved.booruMatch)
-                    continue
+        await withTaskGroup(of: (Int, [OriginalSearchMatch]).self) { group in
+            for (index, hit) in targetHits.enumerated() {
+                group.addTask {
+                    let resolvedList = await self.resolveSingleIQDBHit(hit, auth: auth)
+                    return (index, resolvedList)
                 }
             }
-
-            // 1c. 其他图站（Zerochan / e-shuushuu / Gelbooru / Anime-Pictures 等）保留原始匹配卡片供跳转或网页插件采集
-            results.append(OriginalSearchMatch(
-                engineBadge: "IQDB · \(hit.siteName)",
-                similarityPercent: hit.similarity,
-                title: "\(hit.siteName) 匹配原帖",
-                platform: .web,
-                sourcePageUrl: hit.href,
-                previewImageUrl: hit.thumbnailUrl,
-                fallbackPreviewUrl: hit.thumbnailUrl,
-                pixelWidth: hit.width,
-                pixelHeight: hit.height,
-                tags: hit.altTags
-            ))
+            for await pair in group {
+                indexedGroups.append(pair)
+            }
         }
 
-        return results
+        indexedGroups.sort { $0.0 < $1.0 }
+        return indexedGroups.flatMap(\.1)
+    }
+
+    private func resolveSingleIQDBHit(_ hit: IQDBRawHit, auth: SiteAuthBundle) async -> [OriginalSearchMatch] {
+        // 1a. 深度解析 Danbooru 帖子无损原图与上游 Pixiv ID（兼容 /posts/<id> 与旧版 /post/show/<id>）
+        if hit.href.contains("danbooru.donmai.us/"),
+           let postId = Self.firstRegexCapture(#"/post(?:s|/show)/(\d+)"#, in: hit.href),
+           let resolved = await resolveDanbooruPost(
+               postId: postId,
+               similarity: hit.similarity,
+               fallbackThumb: hit.thumbnailUrl,
+               auth: auth
+           ) {
+            return [resolved.upstreamPixiv, resolved.booruMatch].compactMap { $0 }
+        }
+
+        // 1b. 深度解析 Yande.re / Konachan 帖子无损原图与上游 Pixiv 出处
+        if (hit.href.contains("yande.re/post/show/") || hit.href.contains("konachan.com/post/show/") || hit.href.contains("konachan.net/post/show/")),
+           let postId = Self.firstRegexCapture(#"/post/show/(\d+)"#, in: hit.href) {
+            let host = hit.href.contains("yande.re") ? "yande.re" : "konachan.com"
+            if let resolved = await resolveMoebooruPost(
+                host: host,
+                postId: postId,
+                similarity: hit.similarity,
+                fallbackThumb: hit.thumbnailUrl,
+                auth: auth
+            ) {
+                return [resolved.upstreamPixiv, resolved.booruMatch].compactMap { $0 }
+            }
+        }
+
+        // 1c. 深度解析 Zerochan 官方公开 JSON 原图直链与精确体积
+        if hit.href.contains("zerochan.net/"),
+           let zcId = Self.firstRegexCapture(#"zerochan\.net/(?:full/)?(\d+)"#, in: hit.href),
+           let resolved = await resolveZerochanPost(
+               postId: zcId,
+               similarity: hit.similarity,
+               fallbackThumb: hit.thumbnailUrl
+           ) {
+            return [resolved]
+        }
+
+        // 1d. 深度解析 E-Shuushuu 官方 v1 JSON API 无损原图与上游出处
+        if hit.href.contains("e-shuushuu.net/"),
+           let esId = Self.firstRegexCapture(#"e-shuushuu\.net/images?/(\d+)"#, in: hit.href),
+           let resolved = await resolveEShuushuuPost(
+               imageId: esId,
+               similarity: hit.similarity,
+               fallbackThumb: hit.thumbnailUrl,
+               auth: auth
+           ) {
+            return [resolved.upstreamPixiv, resolved.booruMatch].compactMap { $0 }
+        }
+
+        // 1e. 深度解析 Gelbooru 原图直链与上游 Pixiv 出处（支持 s=view&id=<id> 页面提取及 md5 跨库反查）
+        if hit.href.contains("gelbooru.com/"),
+           let resolved = await resolveGelbooruHit(hit: hit, auth: auth) {
+            return [resolved.upstreamPixiv, resolved.booruMatch].compactMap { $0 }
+        }
+
+        // 1f. 其他无公开免鉴权接口图站（如 Sankaku / Anime-Pictures）尝试按缩略图 MD5 跨查 Danbooru 无损源，失败再回退为网页溯源卡片
+        if let md5 = Self.extract32HexMD5(from: hit.href) ?? hit.thumbnailUrl.flatMap({ Self.extract32HexMD5(from: $0) }),
+           let crossResolved = await resolveViaDanbooruMD5Lookup(
+               md5: md5,
+               similarity: hit.similarity,
+               fallbackThumb: hit.thumbnailUrl,
+               auth: auth
+           ) {
+            return [crossResolved.upstreamPixiv, crossResolved.booruMatch].compactMap { $0 }
+        }
+
+        return [OriginalSearchMatch(
+            engineBadge: "IQDB · \(hit.siteName)",
+            similarityPercent: hit.similarity,
+            title: "\(hit.siteName) 匹配原帖",
+            platform: .web,
+            sourcePageUrl: hit.href,
+            previewImageUrl: hit.thumbnailUrl,
+            fallbackPreviewUrl: hit.thumbnailUrl,
+            pixelWidth: hit.width,
+            pixelHeight: hit.height,
+            tags: hit.altTags
+        )]
     }
 
     public struct IQDBRawHit: Sendable {
@@ -773,9 +1355,20 @@ public actor OriginalImageSearcher {
             )
         }
 
+        let rawExt = (post.file_ext ?? (post.file_url as NSString?)?.pathExtension ?? "").lowercased()
+        let isStaticOriginal = StorageService.supportedExtensions.contains(rawExt)
+        let candidateHD: String? = {
+            if isStaticOriginal, let f = post.file_url { return f }
+            if let large = post.large_file_url,
+               StorageService.supportedExtensions.contains((large as NSString).pathExtension.lowercased()) {
+                return large
+            }
+            return nil
+        }()
+
         let booruEncoding = StorageService.detectImageEncodingQuality(
             from: Data(),
-            fallbackExtension: post.file_ext ?? (post.file_url as NSString?)?.pathExtension
+            fallbackExtension: isStaticOriginal ? rawExt : (candidateHD as NSString?)?.pathExtension
         )
         let booruMatch = OriginalSearchMatch(
             engineBadge: "Danbooru 无损高清源",
@@ -785,17 +1378,285 @@ public actor OriginalImageSearcher {
             platform: .web,
             artworkId: postId,
             sourcePageUrl: "https://danbooru.donmai.us/posts/\(postId)",
-            hdImageUrl: post.file_url ?? post.large_file_url,
+            hdImageUrl: candidateHD,
             previewImageUrl: booruPreview,
             fallbackPreviewUrl: booruFallback,
             referer: "https://danbooru.donmai.us/",
             pixelWidth: post.image_width,
             pixelHeight: post.image_height,
-            fileSizeBytes: post.file_size,
+            fileSizeBytes: isStaticOriginal ? post.file_size : nil,
             remoteEncoding: booruEncoding,
             tags: upstreamPixiv?.tags.isEmpty == false ? upstreamPixiv!.tags : tags
         )
         return (booruMatch, upstreamPixiv)
+    }
+
+    /// 通过 32 位图片 MD5 跨查 Danbooru 公开 API 获取无损原图直链与上游 Pixiv 出处
+    private func resolveViaDanbooruMD5Lookup(
+        md5: String,
+        similarity: Int,
+        fallbackThumb: String?,
+        auth: SiteAuthBundle
+    ) async -> (booruMatch: OriginalSearchMatch, upstreamPixiv: OriginalSearchMatch?)? {
+        guard let url = URL(string: "https://danbooru.donmai.us/posts.json?tags=md5:\(md5)&limit=1") else { return nil }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 8.0
+        auth.applyDanbooruHeaders(to: &req)
+
+        struct MD5HitItem: Decodable { let id: Int }
+        guard let (data, _) = try? await URLSession.shared.data(for: req),
+              let first = (try? JSONDecoder().decode([MD5HitItem].self, from: data))?.first else {
+            return nil
+        }
+        return await resolveDanbooruPost(
+            postId: String(first.id),
+            similarity: similarity,
+            fallbackThumb: fallbackThumb,
+            auth: auth
+        )
+    }
+
+    /// 深度解析 Zerochan 公开 JSON 接口（获取 full 原图直链、精确字节体积与标签）
+    private func resolveZerochanPost(
+        postId: String,
+        similarity: Int,
+        fallbackThumb: String?
+    ) async -> OriginalSearchMatch? {
+        guard let url = URL(string: "https://www.zerochan.net/\(postId)?json") else { return nil }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 10.0
+        req.setValue(SiteCredentialService.apiClientUserAgent, forHTTPHeaderField: "User-Agent")
+
+        struct ZerochanPost: Decodable {
+            let id: Int
+            let small: String?
+            let large: String?
+            let full: String?
+            let width: Int?
+            let height: Int?
+            let size: Int64?
+            let primary: String?
+            let tags: [String]?
+        }
+
+        guard let (data, _) = try? await URLSession.shared.data(for: req),
+              let post = try? JSONDecoder().decode(ZerochanPost.self, from: data),
+              let fullURL = post.full, !fullURL.isEmpty else {
+            return nil
+        }
+
+        let cleanTags = Array((post.tags ?? []).prefix(12))
+        let title = (post.primary?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+            ?? "Zerochan #\(postId)"
+        let encoding = StorageService.detectImageEncodingQuality(
+            from: Data(),
+            fallbackExtension: (fullURL as NSString).pathExtension
+        )
+
+        return OriginalSearchMatch(
+            engineBadge: "Zerochan 高清原图库",
+            similarityPercent: similarity,
+            title: title,
+            platform: .web,
+            artworkId: postId,
+            sourcePageUrl: "https://www.zerochan.net/\(postId)",
+            hdImageUrl: fullURL,
+            previewImageUrl: post.large ?? post.small ?? fallbackThumb,
+            fallbackPreviewUrl: fallbackThumb ?? post.small,
+            referer: "https://www.zerochan.net/",
+            pixelWidth: post.width,
+            pixelHeight: post.height,
+            fileSizeBytes: post.size,
+            remoteEncoding: encoding,
+            tags: cleanTags
+        )
+    }
+
+    /// 深度解析 E-Shuushuu 官方 v1 JSON API（获取无损原图直链、精确体积、画师与角色标签）
+    private func resolveEShuushuuPost(
+        imageId: String,
+        similarity: Int,
+        fallbackThumb: String?,
+        auth: SiteAuthBundle
+    ) async -> (booruMatch: OriginalSearchMatch, upstreamPixiv: OriginalSearchMatch?)? {
+        guard let url = URL(string: "https://e-shuushuu.net/api/v1/images/\(imageId)") else { return nil }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 10.0
+        req.setValue(SiteCredentialService.apiClientUserAgent, forHTTPHeaderField: "User-Agent")
+
+        struct EShuushuuTag: Decodable {
+            let title: String
+            let type_name: String?
+        }
+        struct EShuushuuPost: Decodable {
+            let image_id: Int
+            let ext: String?
+            let filesize: Int64?
+            let width: Int?
+            let height: Int?
+            let source_url: String?
+            let url: String?
+            let thumbnail_url: String?
+            let medium_url: String?
+            let tags: [EShuushuuTag]?
+        }
+
+        guard let (data, _) = try? await URLSession.shared.data(for: req),
+              let post = try? JSONDecoder().decode(EShuushuuPost.self, from: data),
+              let fullURL = post.url, !fullURL.isEmpty else {
+            return nil
+        }
+
+        let tagItems = post.tags ?? []
+        let artist = tagItems.first(where: { $0.type_name?.lowercased() == "artist" })?.title
+        let charName = tagItems.first(where: { $0.type_name?.lowercased() == "character" })?.title
+        let srcWork = tagItems.first(where: { $0.type_name?.lowercased() == "source" })?.title
+        let cleanTags = Array(tagItems.map(\.title).prefix(12))
+
+        let titleParts = [charName, srcWork].compactMap { $0 }.filter { !$0.isEmpty }
+        let baseTitle = titleParts.isEmpty ? "e-shuushuu #\(imageId)" : titleParts.joined(separator: " · ")
+        let preview = post.medium_url ?? post.thumbnail_url ?? fallbackThumb ?? fullURL
+
+        var upstreamPixiv: OriginalSearchMatch? = nil
+        if let src = post.source_url,
+           let pxId = PlatformMetadataFetcher.extractPixivIdFromSourceURL(src),
+           let pxMeta = try? await PlatformMetadataFetcher.shared.fetchPixivMetadata(illustId: pxId, auth: auth) {
+            upstreamPixiv = OriginalSearchMatch(
+                engineBadge: "✦ Pixiv 原始画师出处",
+                similarityPercent: similarity,
+                title: pxMeta.originalTitle ?? baseTitle,
+                authorName: pxMeta.authorName ?? artist,
+                platform: .pixiv,
+                artworkId: pxId,
+                sourcePageUrl: pxMeta.sourcePageUrl,
+                hdImageUrl: pxMeta.originalImageUrl,
+                previewImageUrl: pxMeta.previewImageUrl ?? preview,
+                fallbackPreviewUrl: fallbackThumb,
+                referer: "https://www.pixiv.net/",
+                pixelWidth: pxMeta.pixelWidth,
+                pixelHeight: pxMeta.pixelHeight,
+                tags: pxMeta.tags
+            )
+        }
+
+        let encoding = StorageService.detectImageEncodingQuality(
+            from: Data(),
+            fallbackExtension: post.ext ?? (fullURL as NSString).pathExtension
+        )
+        let match = OriginalSearchMatch(
+            engineBadge: "e-shuushuu 原图库",
+            similarityPercent: similarity,
+            title: upstreamPixiv?.title ?? baseTitle,
+            authorName: upstreamPixiv?.authorName ?? artist,
+            platform: .web,
+            artworkId: imageId,
+            sourcePageUrl: "https://e-shuushuu.net/images/\(imageId)",
+            hdImageUrl: fullURL,
+            previewImageUrl: preview,
+            fallbackPreviewUrl: fallbackThumb,
+            referer: "https://e-shuushuu.net/",
+            pixelWidth: post.width,
+            pixelHeight: post.height,
+            fileSizeBytes: post.filesize,
+            remoteEncoding: encoding,
+            tags: upstreamPixiv?.tags.isEmpty == false ? upstreamPixiv!.tags : cleanTags
+        )
+        return (match, upstreamPixiv)
+    }
+
+    /// 深度解析 Gelbooru 命中项（支持详情页 Original image 提取 + Pixiv 穿透 + MD5 跨查回退）
+    private func resolveGelbooruHit(
+        hit: IQDBRawHit,
+        auth: SiteAuthBundle
+    ) async -> (booruMatch: OriginalSearchMatch, upstreamPixiv: OriginalSearchMatch?)? {
+        if let postId = Self.firstRegexCapture(#"[?&]id=(\d+)"#, in: hit.href),
+           let pageURL = URL(string: "https://gelbooru.com/index.php?page=post&s=view&id=\(postId)") {
+            var req = URLRequest(url: pageURL)
+            req.timeoutInterval = 10.0
+            req.setValue(SiteCredentialService.apiClientUserAgent, forHTTPHeaderField: "User-Agent")
+
+            if let (data, _) = try? await URLSession.shared.data(for: req),
+               let html = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .ascii) {
+                let rawOriginal = Self.firstRegexCapture(#"<a\s+href=["']([^"']+)["'][^>]*>\s*Original image\s*</a>"#, in: html)
+                    ?? Self.firstRegexCapture(#"<meta\s+property=["']og:image["']\s+content=["']([^"']+)["']"#, in: html)
+
+                if var origURL = rawOriginal?.replacingOccurrences(of: "&amp;", with: "&") {
+                    if origURL.hasPrefix("//") { origURL = "https:" + origURL }
+                    // 修正部分 og:image 中双斜杠路径（如 gelbooru.com//images/...）
+                    origURL = origURL.replacingOccurrences(of: ".com//images/", with: ".com/images/")
+
+                    var parsedW = hit.width
+                    var parsedH = hit.height
+                    if let dimMatch = try? NSRegularExpression(pattern: #"Size:\s*(\d+)\s*[x×]\s*(\d+)"#, options: .caseInsensitive)
+                        .firstMatch(in: html, range: NSRange(html.startIndex..., in: html)),
+                       let wr = Range(dimMatch.range(at: 1), in: html),
+                       let hr = Range(dimMatch.range(at: 2), in: html) {
+                        parsedW = Int(html[wr]) ?? parsedW
+                        parsedH = Int(html[hr]) ?? parsedH
+                    }
+
+                    var upstreamPixiv: OriginalSearchMatch? = nil
+                    if let srcHref = Self.firstRegexCapture(#"Source:\s*<a\s+href=["']([^"']+)["']"#, in: html),
+                       let pxId = PlatformMetadataFetcher.extractPixivIdFromSourceURL(srcHref),
+                       let pxMeta = try? await PlatformMetadataFetcher.shared.fetchPixivMetadata(illustId: pxId, auth: auth) {
+                        upstreamPixiv = OriginalSearchMatch(
+                            engineBadge: "✦ Pixiv 原始画师出处",
+                            similarityPercent: hit.similarity,
+                            title: pxMeta.originalTitle ?? "Gelbooru #\(postId)",
+                            authorName: pxMeta.authorName,
+                            platform: .pixiv,
+                            artworkId: pxId,
+                            sourcePageUrl: pxMeta.sourcePageUrl,
+                            hdImageUrl: pxMeta.originalImageUrl,
+                            previewImageUrl: pxMeta.previewImageUrl ?? hit.thumbnailUrl,
+                            fallbackPreviewUrl: hit.thumbnailUrl,
+                            referer: "https://www.pixiv.net/",
+                            pixelWidth: pxMeta.pixelWidth,
+                            pixelHeight: pxMeta.pixelHeight,
+                            tags: pxMeta.tags
+                        )
+                    }
+
+                    let encoding = StorageService.detectImageEncodingQuality(
+                        from: Data(),
+                        fallbackExtension: (origURL as NSString).pathExtension
+                    )
+                    let defaultTitle = hit.altTags.prefix(3).map(\.capitalized).joined(separator: " · ")
+                    let gelMatch = OriginalSearchMatch(
+                        engineBadge: "Gelbooru 原图源",
+                        similarityPercent: hit.similarity,
+                        title: upstreamPixiv?.title ?? (defaultTitle.isEmpty ? "Gelbooru #\(postId)" : defaultTitle),
+                        authorName: upstreamPixiv?.authorName,
+                        platform: .web,
+                        artworkId: postId,
+                        sourcePageUrl: pageURL.absoluteString,
+                        hdImageUrl: origURL,
+                        previewImageUrl: hit.thumbnailUrl ?? origURL,
+                        fallbackPreviewUrl: hit.thumbnailUrl,
+                        referer: "https://gelbooru.com/",
+                        pixelWidth: parsedW,
+                        pixelHeight: parsedH,
+                        remoteEncoding: encoding,
+                        tags: upstreamPixiv?.tags.isEmpty == false ? upstreamPixiv!.tags : hit.altTags
+                    )
+                    return (gelMatch, upstreamPixiv)
+                }
+            }
+        }
+
+        if let md5 = Self.extract32HexMD5(from: hit.href) ?? hit.thumbnailUrl.flatMap({ Self.extract32HexMD5(from: $0) }) {
+            return await resolveViaDanbooruMD5Lookup(
+                md5: md5,
+                similarity: hit.similarity,
+                fallbackThumb: hit.thumbnailUrl,
+                auth: auth
+            )
+        }
+        return nil
+    }
+
+    private static func extract32HexMD5(from text: String) -> String? {
+        firstRegexCapture(#"(?:md5=|/)([0-9a-f]{32})(?:\.|&|$)"#, in: text.lowercased())
     }
 
     private func resolveMoebooruPost(

@@ -1402,6 +1402,7 @@ public final class AppCoordinator {
             try? FileManager.default.trashItem(at: item.fileURL, resultingItemURL: nil)
         }
         let deletedId = item.id
+        let deletedHash = item.fileHash
         if selectedWallpaperId == deletedId {
             selectedWallpaperId = nil
         }
@@ -1410,6 +1411,10 @@ public final class AppCoordinator {
         }
         modelContext.delete(item)
         saveStore()
+        Task {
+            await ThumbnailCache.shared.invalidateCache(for: deletedHash)
+            await OriginalImageSearcher.shared.invalidateCache(forKey: deletedHash)
+        }
         showToast("已删除壁纸")
     }
 
@@ -2709,10 +2714,11 @@ public final class AppCoordinator {
         currentTarget.storageType = finalStorageType
         saveStore()
 
-        // 失效旧/新缩略图双级缓存
+        // 失效旧/新缩略图双级缓存，并将搜原图历史缓存平滑迁移至新文件指纹（关闭再打开无需重复联网检索）
         await ThumbnailCache.shared.invalidateCache(for: oldHash)
         if newHash != oldHash {
             await ThumbnailCache.shared.invalidateCache(for: newHash)
+            await OriginalImageSearcher.shared.migrateCache(fromKey: oldHash, toKey: newHash)
         }
 
         // 重新分析高清原图的精确像素分辨率、色彩基因与题材标签

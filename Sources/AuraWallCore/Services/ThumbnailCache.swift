@@ -1,6 +1,7 @@
 import Foundation
 import AppKit
 import ImageIO
+import CryptoKit
 
 // MARK: - 双级极速硬件降采样缩略图缓存（内存 NSCache + 磁盘 JPEG 缓存）
 
@@ -78,7 +79,7 @@ public actor ThumbnailCache {
         }
     }
 
-    /// 携带防盗链 Referer 异步加载并硬件降采样远程搜图预览缩略图（支持主/备预览 URL 无缝回退）
+    /// 携带防盗链 Referer 异步加载并硬件降采样远程搜图预览缩略图（支持主/备预览 URL 无缝回退 + 二级磁盘缓存）
     public func remotePreviewImage(
         primaryURL: String?,
         fallbackURL: String? = nil,
@@ -99,7 +100,16 @@ public actor ThumbnailCache {
             return await existing.value
         }
 
+        let shouldPersistDisk = (maxPixel <= 840 && !firstKeyURL.hasPrefix("file://"))
+        let remoteDiskURL = Self.remoteDiskCacheURL(for: cacheKey)
+
         let task = Task.detached(priority: .userInitiated) { () -> NSImage? in
+            if shouldPersistDisk,
+               FileManager.default.fileExists(atPath: remoteDiskURL.path),
+               let diskImg = Self.decodeDiskCachedThumbnail(at: remoteDiskURL, maxPixel: maxPixel) {
+                return diskImg
+            }
+
             for urlStr in candidates {
                 if Task.isCancelled { return nil }
                 guard let url = URL(string: urlStr) else { continue }
@@ -114,10 +124,14 @@ public actor ThumbnailCache {
 
                 var req = URLRequest(url: url)
                 req.timeoutInterval = 12.0
-                req.setValue(
-                    "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_5) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Safari/605.1.15",
-                    forHTTPHeaderField: "User-Agent"
-                )
+                if urlStr.contains("donmai.us") {
+                    req.setValue(SiteCredentialService.apiClientUserAgent, forHTTPHeaderField: "User-Agent")
+                } else {
+                    req.setValue(
+                        "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_5) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Safari/605.1.15",
+                        forHTTPHeaderField: "User-Agent"
+                    )
+                }
                 if let ref = referer, !ref.isEmpty {
                     req.setValue(ref, forHTTPHeaderField: "Referer")
                 } else if urlStr.contains("pximg.net") {
@@ -126,6 +140,12 @@ public actor ThumbnailCache {
                     req.setValue("https://danbooru.donmai.us/", forHTTPHeaderField: "Referer")
                 } else if urlStr.contains("wallhaven.cc") {
                     req.setValue("https://wallhaven.cc/", forHTTPHeaderField: "Referer")
+                } else if urlStr.contains("gelbooru.com") {
+                    req.setValue("https://gelbooru.com/", forHTTPHeaderField: "Referer")
+                } else if urlStr.contains("zerochan.net") {
+                    req.setValue("https://www.zerochan.net/", forHTTPHeaderField: "Referer")
+                } else if urlStr.contains("e-shuushuu.net") {
+                    req.setValue("https://e-shuushuu.net/", forHTTPHeaderField: "Referer")
                 }
 
                 guard let (data, resp) = try? await URLSession.shared.data(for: req),
@@ -134,6 +154,9 @@ public actor ThumbnailCache {
                       data.count > 128,
                       let img = Self.downsampleFromData(data, maxPixel: maxPixel) else {
                     continue
+                }
+                if shouldPersistDisk {
+                    Self.writeJPEGToDisk(image: img, destination: remoteDiskURL)
                 }
                 return img
             }
@@ -442,6 +465,12 @@ public actor ThumbnailCache {
         StorageService.shared.thumbnailCacheDirectory.appendingPathComponent("\(cacheKey).jpg")
     }
 
+    private static func remoteDiskCacheURL(for cacheKey: String) -> URL {
+        let digest = SHA256.hash(data: Data(cacheKey.utf8))
+        let hex = digest.prefix(16).map { String(format: "%02x", $0) }.joined()
+        return StorageService.shared.thumbnailCacheDirectory.appendingPathComponent("remote_\(hex).jpg")
+    }
+
     private static func downsampleCGImage(at url: URL, maxPixel: Int) -> CGImage? {
         let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
         guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions as CFDictionary) else {
@@ -532,5 +561,14 @@ public actor ThumbnailCache {
         if let data = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.84]) {
             try? data.write(to: destination, options: .atomic)
         }
+    }
+
+    private static func writeJPEGToDisk(image: NSImage, destination: URL) {
+        guard let tiff = image.tiffRepresentation,
+              let rep = NSBitmapImageRep(data: tiff),
+              let data = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.84]) else {
+            return
+        }
+        try? data.write(to: destination, options: .atomic)
     }
 }

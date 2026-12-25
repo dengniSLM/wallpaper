@@ -1192,14 +1192,14 @@ public struct SettingsView: View {
 
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("硬件降采样缩略图磁盘缓存")
+                    Text("缩略图与全网搜原图磁盘缓存")
                         .font(.system(size: 12, weight: .medium))
                     if coordinator.thumbnailPrewarmRemainingCount > 0 {
                         Text("正在后台静默补齐磁盘缩略图（剩余 \(coordinator.thumbnailPrewarmRemainingCount) 张）· 当前占用 \(ByteCountFormatter.string(fromByteCount: cacheBytes, countStyle: .file))")
                             .font(.system(size: 11))
                             .foregroundStyle(Color.accentColor)
                     } else {
-                        Text("当前占用：\(ByteCountFormatter.string(fromByteCount: cacheBytes, countStyle: .file))（已缓存 \(cachedThumbCount) 张极速小图，启动与入库后自动在后台补齐）")
+                        Text("当前占用：\(ByteCountFormatter.string(fromByteCount: cacheBytes, countStyle: .file))（已缓存 \(cachedThumbCount) 张极速小图及搜原图历史记录，启动与入库后自动补齐）")
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                     }
@@ -1220,12 +1220,13 @@ public struct SettingsView: View {
                     .controlSize(.small)
                     .disabled(coordinator.availableWallpaperCount == 0)
                 }
-                Button("清理缩略图缓存") {
+                Button("清理本地缓存") {
                     Task {
                         await ThumbnailCache.shared.clearAllCaches()
+                        await OriginalImageSearcher.shared.clearAllCaches()
                         refreshCacheSize()
                         await MainActor.run {
-                            coordinator.showToast("已清理所有缩略图缓存")
+                            coordinator.showToast("已清理缩略图与搜原图本地缓存")
                         }
                     }
                 }
@@ -1247,10 +1248,11 @@ public struct SettingsView: View {
 
     private func refreshCacheSize() {
         Task {
-            let bytes = await ThumbnailCache.shared.diskCacheSizeBytes()
+            let thumbBytes = await ThumbnailCache.shared.diskCacheSizeBytes()
+            let searchBytes = await OriginalImageSearcher.shared.diskCacheSizeBytes()
             let count = await ThumbnailCache.shared.cachedGridThumbnailCount()
             await MainActor.run {
-                cacheBytes = bytes
+                cacheBytes = thumbBytes + searchBytes
                 cachedThumbCount = count
             }
         }
