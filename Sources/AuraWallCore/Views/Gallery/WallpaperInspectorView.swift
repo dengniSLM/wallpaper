@@ -45,6 +45,9 @@ public struct WallpaperInspectorView: View {
         .overlay(alignment: .leading) {
             Divider().opacity(0.6)
         }
+        .onChange(of: coordinator.manualTagAddedToken) { _, _ in
+            newTagInput = ""
+        }
     }
 
     // MARK: - 1. 屏幕填充实时预览框（支持超宽带鱼屏与超长竖图严丝合缝裁剪/留白）
@@ -363,14 +366,14 @@ public struct WallpaperInspectorView: View {
 
                 if item.artworkId != nil {
                     Button {
-                        coordinator.syncSinglePlatformMetadata(for: item, silent: false)
+                        coordinator.requestSyncSinglePlatformMetadata(for: item)
                     } label: {
                         Label("同步原站标签", systemImage: "arrow.triangle.2.circlepath")
                             .font(.system(size: 11))
                             .frame(maxWidth: .infinity)
                     }
                     .controlSize(.small)
-                    .help("从 Pixiv / Wallhaven / Konachan 拉取作品原始命名、画师名与官方中文标签")
+                    .help("从 Pixiv / Wallhaven / Konachan 拉取作品原始命名、画师名与官方中文标签（需二次确认）")
                 }
             }
             .padding(.top, 4)
@@ -413,22 +416,21 @@ public struct WallpaperInspectorView: View {
                     .fixedSize()
 
                 Button {
-                    coordinator.reanalyzeWallpaper(item)
+                    coordinator.requestReanalyzeWallpaper(item)
                 } label: {
                     Image(systemName: "wand.and.stars")
                         .font(.system(size: 11, weight: .semibold))
                 }
                 .buttonStyle(.borderless)
                 .foregroundStyle(.pink)
-                .help("重新执行本地 AI 题材分类与角色/美学标签识别（保留手动与原站标签）")
+                .help("重新执行本地 AI 题材分类与角色/美学标签识别（保留手动与原站标签，需二次确认）")
 
                 Spacer(minLength: 4)
                 Picker("", selection: Binding(
                     get: { item.styleCategory },
                     set: { newCat in
-                        item.styleCategory = newCat
-                        try? coordinator.modelContext.save()
-                        coordinator.reloadAllDataFromStore()
+                        guard newCat != item.styleCategory else { return }
+                        coordinator.requestStyleCategoryChange(to: newCat, for: item)
                     }
                 )) {
                     ForEach(WallpaperStyleCategory.allCases) { cat in
@@ -438,9 +440,10 @@ public struct WallpaperInspectorView: View {
                 .labelsHidden()
                 .controlSize(.small)
                 .frame(width: 106)
+                .id("\(item.id.uuidString)-\(item.styleCategoryRaw)-\(coordinator.metadataMutationRevision)")
             }
 
-            // 标签流展示（点击标签一键相关搜索，右侧独立 × 移除标签）
+            // 标签流展示（点击标签一键相关搜索，右侧独立 × 移除标签并弹出二次确认）
             let tags = item.tags
             if !tags.isEmpty {
                 FlowTagLayout(spacing: 6) {
@@ -460,7 +463,7 @@ public struct WallpaperInspectorView: View {
                                 coordinator.showToast("已复制标签「\(entry.name)」")
                             },
                             onRemove: {
-                                coordinator.removeTag(entry, from: item)
+                                coordinator.requestRemoveTag(entry, from: item)
                             }
                         )
                     }
@@ -516,9 +519,9 @@ public struct WallpaperInspectorView: View {
     }
 
     private func submitNewTag(for item: WallpaperItem) {
-        guard !newTagInput.trimmingCharacters(in: .whitespaces).isEmpty else { return }
-        coordinator.addManualTag(newTagInput, to: item)
-        newTagInput = ""
+        let trimmed = newTagInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        coordinator.requestAddManualTag(trimmed, to: item)
     }
 
     private func tagColor(for source: TagSourceType) -> Color {
@@ -646,18 +649,27 @@ private struct InspectorInteractiveTagChip: View {
                 Image(systemName: "xmark")
                     .font(.system(size: 8, weight: .bold))
                     .foregroundStyle(
-                        isActive
-                        ? Color.white.opacity(isHoveringRemove ? 1.0 : 0.78)
-                        : (isHoveringRemove ? Color.primary : Color.secondary)
+                        isHoveringRemove
+                        ? (isActive ? Color.white : Color.red)
+                        : (isActive ? Color.white.opacity(0.76) : Color.secondary)
                     )
-                    .padding(.leading, 2.5)
-                    .padding(.trailing, 7.5)
-                    .padding(.vertical, 3.5)
+                    .padding(3)
+                    .background(
+                        Circle()
+                            .fill(
+                                isHoveringRemove
+                                ? (isActive ? Color.black.opacity(0.26) : Color.red.opacity(0.15))
+                                : Color.clear
+                            )
+                    )
+                    .padding(.leading, 1)
+                    .padding(.trailing, 5.5)
+                    .padding(.vertical, 2)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .onHover { isHoveringRemove = $0 }
-            .help("移除标签「\(entry.name)」")
+            .help("移除标签「\(entry.name)」（将弹出确认提示）")
         }
         .foregroundStyle(fgColor)
         .background(

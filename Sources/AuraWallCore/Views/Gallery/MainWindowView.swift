@@ -122,6 +122,30 @@ public struct MainWindowView: View {
         .sheet(item: $coordinator.searchingOriginalWallpaper) { targetWP in
             OriginalSearchSheet(coordinator: coordinator, wallpaper: targetWP)
         }
+        .alert(
+            coordinator.pendingMetadataMutation?.alertTitle ?? "确认变更",
+            isPresented: Binding(
+                get: { coordinator.pendingMetadataMutation != nil },
+                set: { isPresented in
+                    if !isPresented && coordinator.pendingMetadataMutation != nil {
+                        coordinator.cancelPendingMetadataMutation()
+                    }
+                }
+            ),
+            presenting: coordinator.pendingMetadataMutation
+        ) { mutation in
+            Button(
+                mutation.confirmButtonTitle,
+                role: mutation.isDestructive ? .destructive : nil
+            ) {
+                coordinator.confirmMetadataMutation(mutation)
+            }
+            Button("取消", role: .cancel) {
+                coordinator.cancelPendingMetadataMutation()
+            }
+        } message: { mutation in
+            Text(mutation.alertMessage)
+        }
     }
 
     @ViewBuilder

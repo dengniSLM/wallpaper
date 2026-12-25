@@ -533,9 +533,9 @@ struct WallpaperCardView: View, Equatable {
 
         if item.artworkId != nil {
             Button {
-                coordinator.syncSinglePlatformMetadata(for: item, silent: false)
+                coordinator.requestSyncSinglePlatformMetadata(for: item)
             } label: {
-                Label("同步原站原始命名与标签", systemImage: "arrow.triangle.2.circlepath")
+                Label("同步原站原始命名与标签...", systemImage: "arrow.triangle.2.circlepath")
             }
         }
 
