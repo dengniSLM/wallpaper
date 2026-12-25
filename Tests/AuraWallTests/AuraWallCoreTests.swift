@@ -254,16 +254,229 @@ final class AuraWallCoreTests: XCTestCase {
         XCTAssertEqual(kcInferred?.artworkId, "314632")
         XCTAssertEqual(kcInferred?.inlineTags, ["azur lane", "dress"])
 
-        // IQDB 反向搜原图 HTML 解析验证
+        // IQDB 反向搜原图 HTML 解析验证（含相对路径缩略预览图提取）
         let mockIQDB = """
-        <table><tr><th>Best match</th></tr><tr><td class='image'><a href="//danbooru.donmai.us/posts/3422402"><img alt="Tags: furai scenery"></a></td></tr><tr><td>2000×1240 [Safe]</td></tr><tr><td>95% similarity</td></tr></table>
+        <table><tr><th>Best match</th></tr><tr><td class='image'><a href="//danbooru.donmai.us/posts/3422402"><img src='/thu/thu_abc123.jpg' alt="Tags: furai scenery"></a></td></tr><tr><td>2000×1240 [Safe]</td></tr><tr><td>95% similarity</td></tr></table>
         """
         let hits = OriginalImageSearcher.parseIQDBHTMLMatches(mockIQDB)
         XCTAssertEqual(hits.count, 1)
         XCTAssertEqual(hits.first?.href, "https://danbooru.donmai.us/posts/3422402")
+        XCTAssertEqual(hits.first?.thumbnailUrl, "https://iqdb.org/thu/thu_abc123.jpg")
         XCTAssertEqual(hits.first?.similarity, 95)
         XCTAssertEqual(hits.first?.width, 2000)
         XCTAssertEqual(hits.first?.height, 1240)
+        XCTAssertEqual(OriginalImageSearcher.sauceNAOApiKeyObtainURL.absoluteString, "https://saucenao.com/user.php?page=search-api")
+    }
+
+    // MARK: - 5b. 下载前多维画质对比评估（非盲目比文件大小）与原位覆盖原图单元测试
+
+    func testMultiDimensionalImageQualityAssessment() {
+        // 1. 魔数真实编码格式识别（区分无损 PNG / 无损 VP8L WebP / 有损 VP8 WebP / 有损 JPG）
+        let pngHeader = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0])
+        XCTAssertEqual(StorageService.detectImageEncodingQuality(from: pngHeader), .lossless(formatName: "PNG"))
+
+        let jpgHeader = Data([0xFF, 0xD8, 0xFF, 0xE0, 0, 0x10, 0x4A, 0x46, 0x49, 0x46, 0, 1])
+        XCTAssertEqual(StorageService.detectImageEncodingQuality(from: jpgHeader), .lossyLegacy(formatName: "JPG"))
+
+        let losslessWebPHeader = Data("RIFF\0\0\0\0WEBPVP8L\0\0\0\0".utf8)
+        XCTAssertEqual(StorageService.detectImageEncodingQuality(from: losslessWebPHeader), .lossless(formatName: "WebP"))
+
+        let lossyWebPHeader = Data("RIFF\0\0\0\0WEBPVP8 \0\0\0\0".utf8)
+        XCTAssertEqual(StorageService.detectImageEncodingQuality(from: lossyWebPHeader), .lossyModern(formatName: "WebP"))
+
+        // 2. 场景 A：同分辨率下，本地是体积虚大的有损 JPG (4.2 MB)，来源是体积更紧凑的原站无损 PNG (3.1 MB)
+        // 验证：算法看重无损编码品质而非文件 MB 大小，必须推荐升级覆盖！
+        let bloatedLocalJPG = LocalImageQualitySummary(
+            pixelWidth: 2560,
+            pixelHeight: 1440,
+            fileSizeBytes: 4_200_000,
+            encoding: .lossyLegacy(formatName: "JPG")
+        )
+        let compactRemotePNG = OriginalSearchMatch(
+            engineBadge: "Pixiv 原始画师出处",
+            similarityPercent: 98,
+            title: "星穹原画",
+            platform: .pixiv,
+            sourcePageUrl: "https://www.pixiv.net/artworks/10001",
+            hdImageUrl: "https://i.pximg.net/img-original/img/10001_p0.png",
+            pixelWidth: 2560,
+            pixelHeight: 1440,
+            fileSizeBytes: 3_100_000,
+            remoteEncoding: .lossless(formatName: "PNG")
+        )
+        XCTAssertEqual(compactRemotePNG.assessQuality(against: bloatedLocalJPG).recommendation, .upgradeRecommended)
+
+        // 3. 场景 B：同分辨率下，本地已是无损 PNG (6.0 MB)，来源也是同尺寸无损 PNG 但体积略大 (7.2 MB)
+        // 验证：双方像素 100% 无损等价，绝不因体积差异误导下载，必须判定 skipDownload！
+        let localLossless4K = LocalImageQualitySummary(
+            pixelWidth: 3840,
+            pixelHeight: 2160,
+            fileSizeBytes: 6_000_000,
+            encoding: .lossless(formatName: "PNG")
+        )
+        let largerFileSameLossless4K = OriginalSearchMatch(
+            engineBadge: "Danbooru 无损源",
+            similarityPercent: 99,
+            title: "4K 原画",
+            platform: .web,
+            sourcePageUrl: "https://danbooru.donmai.us/posts/1",
+            hdImageUrl: "https://cdn.donmai.us/original/test.png",
+            pixelWidth: 3840,
+            pixelHeight: 2160,
+            fileSizeBytes: 7_200_000,
+            remoteEncoding: .lossless(formatName: "PNG")
+        )
+        XCTAssertEqual(largerFileSameLossless4K.assessQuality(against: localLossless4K).recommendation, .skipDownload)
+
+        // 4. 场景 C：来源图分辨率低于本地图 (1920x1080 < 3840x2160) -> 无需下载
+        let lowerResMatch = OriginalSearchMatch(
+            engineBadge: "镜像站采样版",
+            similarityPercent: 96,
+            title: "1080P 采样版",
+            platform: .web,
+            sourcePageUrl: "https://example.com/post/1",
+            hdImageUrl: "https://example.com/sample.png",
+            pixelWidth: 1920,
+            pixelHeight: 1080
+        )
+        XCTAssertEqual(lowerResMatch.assessQuality(against: localLossless4K).recommendation, .skipDownload)
+
+        // 5. 场景 D：本地图片被裁切过 (1920x1080)，来源保留了未裁切完整高度 (1920x1360) -> 推荐升级覆盖
+        let croppedLocal = LocalImageQualitySummary(
+            pixelWidth: 1920,
+            pixelHeight: 1080,
+            fileSizeBytes: 1_500_000,
+            encoding: .lossless(formatName: "PNG")
+        )
+        let uncroppedRemote = OriginalSearchMatch(
+            engineBadge: "Pixiv 原始出处",
+            similarityPercent: 93,
+            title: "完整构图版",
+            platform: .pixiv,
+            sourcePageUrl: "https://www.pixiv.net/artworks/10002",
+            hdImageUrl: "https://i.pximg.net/img-original/img/10002_p0.png",
+            pixelWidth: 1920,
+            pixelHeight: 1360
+        )
+        XCTAssertEqual(uncroppedRemote.assessQuality(against: croppedLocal).recommendation, .upgradeRecommended)
+
+        // 6. 场景 E：同尺寸均为有损 JPG，但本地遭受过重度二次压缩 (3840x2160 仅 280KB, BPP ≈ 0.27) vs 原站高保真母版 (2.6MB) -> 推荐升级
+        let heavilyCompressedLocal = LocalImageQualitySummary(
+            pixelWidth: 3840,
+            pixelHeight: 2160,
+            fileSizeBytes: 280_000,
+            encoding: .lossyLegacy(formatName: "JPG")
+        )
+        let masterRemoteJPG = OriginalSearchMatch(
+            engineBadge: "Pixiv 原始出处",
+            similarityPercent: 97,
+            title: "高码率首发原片",
+            platform: .pixiv,
+            sourcePageUrl: "https://www.pixiv.net/artworks/10003",
+            hdImageUrl: "https://i.pximg.net/img-original/img/10003_p0.jpg",
+            pixelWidth: 3840,
+            pixelHeight: 2160,
+            fileSizeBytes: 2_600_000,
+            remoteEncoding: .lossyLegacy(formatName: "JPG")
+        )
+        XCTAssertEqual(masterRemoteJPG.assessQuality(against: heavilyCompressedLocal).recommendation, .upgradeRecommended)
+    }
+
+    @MainActor
+    func testInPlaceOriginalOverwriteReplacesFileAndPreservesRelations() async throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("AuraWallOverwriteTest_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        func makeImageData(width: Int, height: Int, asPNG: Bool) -> Data {
+            let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+            let ctx = CGContext(
+                data: nil, width: width, height: height,
+                bitsPerComponent: 8, bytesPerRow: 0, space: cs,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            )!
+            ctx.setFillColor(CGColor(srgbRed: 0.16, green: 0.42, blue: 0.86, alpha: 1.0))
+            ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+            let cg = ctx.makeImage()!
+            let rep = NSBitmapImageRep(cgImage: cg)
+            if asPNG {
+                return rep.representation(using: .png, properties: [:])!
+            } else {
+                return rep.representation(using: .jpeg, properties: [.compressionFactor: 0.72])!
+            }
+        }
+
+        // 1. 先写入一张 640x360 的低清有损 .jpg 壁纸
+        let oldJPGURL = tempDir.appendingPathComponent("artwork_889900.jpg")
+        let lowResJPG = makeImageData(width: 640, height: 360, asPNG: false)
+        try lowResJPG.write(to: oldJPGURL)
+
+        let coord = AppCoordinator(inMemoryOnly: true)
+        let (oldHash, oldSize) = try StorageService.shared.computeFastFileHash(for: oldJPGURL)
+        let item = WallpaperItem(
+            title: "artwork_889900",
+            filePath: oldJPGURL.path,
+            fileHash: oldHash,
+            fileSizeBytes: oldSize,
+            storageType: .managed,
+            pixelWidth: 640,
+            pixelHeight: 360,
+            tags: [
+                WallpaperTagEntry(name: "我的手动标签", source: .manual),
+                WallpaperTagEntry(name: "横屏精选", source: .folder)
+            ],
+            isFavorite: true
+        )
+        let album = AlbumItem(name: "最爱插画集", wallpaperIds: [item.id])
+        coord.modelContext.insert(item)
+        coord.modelContext.insert(album)
+        try coord.modelContext.save()
+        coord.reloadAllDataFromStore()
+
+        let originalId = item.id
+        XCTAssertEqual(coord.wallpapers.count, 1)
+
+        // 2. 模拟搜出 1920x1080 无损 PNG 真原图并执行原位覆盖
+        let hdPNGData = makeImageData(width: 1920, height: 1080, asPNG: true)
+        let match = OriginalSearchMatch(
+            engineBadge: "✦ Pixiv 原始画师出处",
+            similarityPercent: 98,
+            title: "蒼穹の彼方",
+            authorName: "TestPainter",
+            platform: .pixiv,
+            artworkId: "889900",
+            sourcePageUrl: "https://www.pixiv.net/artworks/889900",
+            hdImageUrl: "https://i.pximg.net/img-original/img/889900_p0.png",
+            pixelWidth: 1920,
+            pixelHeight: 1080,
+            remoteEncoding: .lossless(formatName: "PNG"),
+            tags: ["青空", "幻想风景"]
+        )
+
+        let upgraded = try await coord.applyInPlaceOriginalOverwrite(
+            forWallpaperId: originalId,
+            newData: hdPNGData,
+            detectedExtension: "png",
+            match: match
+        )
+
+        // 3. 验证没有产生多余重复条目，旧 .jpg 已清理且同目录自动升级为 .png，收藏/相册/自定义标签 100% 保留
+        XCTAssertEqual(coord.wallpapers.count, 1)
+        XCTAssertEqual(upgraded.id, originalId)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: oldJPGURL.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: upgraded.fileURL.path))
+        XCTAssertEqual(upgraded.fileURL.pathExtension, "png")
+        XCTAssertEqual(upgraded.pixelWidth, 1920)
+        XCTAssertEqual(upgraded.pixelHeight, 1080)
+        XCTAssertEqual(upgraded.originalTitle, "蒼穹の彼方")
+        XCTAssertEqual(upgraded.authorName, "TestPainter")
+        XCTAssertTrue(upgraded.isFavorite)
+        XCTAssertEqual(coord.albums.first?.wallpaperIds, [originalId])
+
+        let tagNames = Set(upgraded.tags.map(\.name))
+        XCTAssertTrue(tagNames.contains("我的手动标签"))
+        XCTAssertTrue(tagNames.contains("横屏精选"))
+        XCTAssertTrue(tagNames.contains("青空"))
     }
 
     // MARK: - 5b. 多站点完整 Cookie / cURL / Headers / JSON / Netscape 智能解析测试
@@ -577,9 +790,57 @@ final class AuraWallCoreTests: XCTestCase {
         }
         try snapshotView(MainWindowView(coordinator: coord), width: 1360, height: 840, filename: "08_ultrawide_aspect.png")
 
-        // 9. 全网搜原图与原始出处溯源面板渲染测试
+        // 9. 全网搜原图与原始出处溯源面板渲染测试（含左侧预览图、画质高于本地推荐覆盖卡片、画质不如本地免下载卡片及 SauceNAO 获取链接）
         if let sampleWP = coord.wallpapers.first {
-            try snapshotView(OriginalSearchSheet(coordinator: coord, wallpaper: sampleWP), width: 700, height: 640, filename: "09_original_search_sheet.png")
+            let previewURL1 = sampleWP.fileURL.absoluteString
+            let previewURL2 = (coord.wallpapers.dropFirst().first ?? sampleWP).fileURL.absoluteString
+            _ = await ThumbnailCache.shared.remotePreviewImage(primaryURL: previewURL1, maxPixel: 480)
+            _ = await ThumbnailCache.shared.remotePreviewImage(primaryURL: previewURL2, maxPixel: 480)
+            let mockMatches: [OriginalSearchMatch] = [
+                OriginalSearchMatch(
+                    engineBadge: "✦ Pixiv 原始画师出处",
+                    similarityPercent: 98,
+                    title: "星降る夜の約束（原画师无损母版）",
+                    authorName: "藤原あき",
+                    platform: .pixiv,
+                    artworkId: "108452310",
+                    sourcePageUrl: "https://www.pixiv.net/artworks/108452310",
+                    hdImageUrl: "https://i.pximg.net/img-original/img/108452310_p0.png",
+                    previewImageUrl: previewURL1,
+                    pixelWidth: sampleWP.pixelWidth * 2,
+                    pixelHeight: sampleWP.pixelHeight * 2,
+                    fileSizeBytes: 14_820_000,
+                    remoteEncoding: .lossless(formatName: "PNG"),
+                    tags: ["星空", "夜景", "无损原画", "4K超清"]
+                ),
+                OriginalSearchMatch(
+                    engineBadge: "Danbooru 镜像收录",
+                    similarityPercent: 95,
+                    title: "星降る夜の約束 (采样预览版)",
+                    authorName: "藤原あき",
+                    platform: .web,
+                    artworkId: "6412098",
+                    sourcePageUrl: "https://danbooru.donmai.us/posts/6412098",
+                    hdImageUrl: "https://cdn.donmai.us/sample/sample-123.jpg",
+                    previewImageUrl: previewURL2,
+                    pixelWidth: max(800, sampleWP.pixelWidth / 2),
+                    pixelHeight: max(600, sampleWP.pixelHeight / 2),
+                    fileSizeBytes: 640_000,
+                    remoteEncoding: .lossyLegacy(formatName: "JPG"),
+                    tags: ["星空", "采样版"]
+                )
+            ]
+            try snapshotView(
+                OriginalSearchSheet(
+                    coordinator: coord,
+                    wallpaper: sampleWP,
+                    presetMatches: mockMatches,
+                    initialShowApiKeyConfig: true
+                ),
+                width: 760,
+                height: 680,
+                filename: "09_original_search_sheet.png"
+            )
         }
     }
 }

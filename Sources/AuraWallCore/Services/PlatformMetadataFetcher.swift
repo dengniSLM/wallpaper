@@ -10,8 +10,33 @@ public struct FetchedPlatformMetadata: Sendable {
     public let tags: [String]
     public let sourcePageUrl: String
     public let originalImageUrl: String?
+    public let previewImageUrl: String?
     public let pixelWidth: Int?
     public let pixelHeight: Int?
+
+    public init(
+        platform: WallpaperSourcePlatform,
+        artworkId: String,
+        originalTitle: String?,
+        authorName: String?,
+        tags: [String],
+        sourcePageUrl: String,
+        originalImageUrl: String?,
+        previewImageUrl: String? = nil,
+        pixelWidth: Int?,
+        pixelHeight: Int?
+    ) {
+        self.platform = platform
+        self.artworkId = artworkId
+        self.originalTitle = originalTitle
+        self.authorName = authorName
+        self.tags = tags
+        self.sourcePageUrl = sourcePageUrl
+        self.originalImageUrl = originalImageUrl
+        self.previewImageUrl = previewImageUrl
+        self.pixelWidth = pixelWidth
+        self.pixelHeight = pixelHeight
+    }
 }
 
 // MARK: - 多平台（Pixiv / Wallhaven / Konachan / Yande.re）原始标题与标签自动拉取器
@@ -76,6 +101,8 @@ public actor PlatformMetadataFetcher {
                 struct Urls: Decodable {
                     let original: String?
                     let regular: String?
+                    let small: String?
+                    let thumb_mini: String?
                 }
                 struct TagsWrap: Decodable {
                     struct TagNode: Decodable {
@@ -132,6 +159,7 @@ public actor PlatformMetadataFetcher {
             tags: extractedTags,
             sourcePageUrl: "https://www.pixiv.net/artworks/\(cleanId)",
             originalImageUrl: body.urls?.original ?? body.urls?.regular,
+            previewImageUrl: body.urls?.regular ?? body.urls?.small ?? body.urls?.thumb_mini ?? body.urls?.original,
             pixelWidth: body.width,
             pixelHeight: body.height
         )
@@ -214,6 +242,11 @@ public actor PlatformMetadataFetcher {
             struct DataBody: Decodable {
                 struct Uploader: Decodable { let username: String? }
                 struct TagNode: Decodable { let name: String }
+                struct Thumbs: Decodable {
+                    let large: String?
+                    let original: String?
+                    let small: String?
+                }
                 let id: String
                 let path: String?
                 let url: String?
@@ -221,6 +254,7 @@ public actor PlatformMetadataFetcher {
                 let dimension_y: Int?
                 let uploader: Uploader?
                 let tags: [TagNode]?
+                let thumbs: Thumbs?
             }
             let data: DataBody
         }
@@ -245,6 +279,7 @@ public actor PlatformMetadataFetcher {
             tags: tagList,
             sourcePageUrl: decoded.data.url ?? "https://wallhaven.cc/w/\(cleanId)",
             originalImageUrl: decoded.data.path,
+            previewImageUrl: decoded.data.thumbs?.large ?? decoded.data.thumbs?.original ?? decoded.data.thumbs?.small ?? decoded.data.path,
             pixelWidth: decoded.data.dimension_x,
             pixelHeight: decoded.data.dimension_y
         )
@@ -303,6 +338,7 @@ public actor PlatformMetadataFetcher {
             tags: extractedTags,
             sourcePageUrl: pageURLString,
             originalImageUrl: fullImg,
+            previewImageUrl: fullImg,
             pixelWidth: nil,
             pixelHeight: nil
         )
@@ -333,6 +369,8 @@ public actor PlatformMetadataFetcher {
             let author: String?
             let source: String?
             let file_url: String?
+            let sample_url: String?
+            let preview_url: String?
             let width: Int?
             let height: Int?
             let tags: String?
@@ -363,6 +401,7 @@ public actor PlatformMetadataFetcher {
                 tags: combinedTags,
                 sourcePageUrl: pxMeta.sourcePageUrl,
                 originalImageUrl: post.file_url ?? pxMeta.originalImageUrl,
+                previewImageUrl: post.sample_url ?? post.preview_url ?? pxMeta.previewImageUrl ?? post.file_url,
                 pixelWidth: post.width ?? pxMeta.pixelWidth,
                 pixelHeight: post.height ?? pxMeta.pixelHeight
             )
@@ -383,6 +422,7 @@ public actor PlatformMetadataFetcher {
             tags: tagList,
             sourcePageUrl: (post.source?.hasPrefix("http") == true) ? post.source! : "https://\(host)/post/show/\(cleanId)",
             originalImageUrl: post.file_url,
+            previewImageUrl: post.sample_url ?? post.preview_url ?? post.file_url,
             pixelWidth: post.width,
             pixelHeight: post.height
         )

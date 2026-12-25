@@ -58,7 +58,7 @@ public enum CredentialSite: String, CaseIterable, Identifiable, Codable, Sendabl
         case .wallhaven:
             return "支持粘贴完整浏览器登录 Cookie 或 32 位官方 API Key（自动识别）；解锁 Sketchy / NSFW 受限分级 4K/8K 原图解析与更高请求配额。"
         case .sauceNAO:
-            return "支持粘贴免费注册的 API Key（或含 api_key=... 的链接自动提取）；在「全网搜原图」中激活亿级 Pixiv 与插画数据库精准直搜。"
+            return "支持粘贴免费注册的 API Key（或含 api_key=... 的链接自动提取），在「全网搜原图」中激活亿级 Pixiv 与插画数据库精准直搜。获取方式：点击右上角「获取免费 Key」访问 saucenao.com/user.php?page=search-api，注册并登录后在 Account → api 页面免费复制。"
         case .danbooru:
             return "支持粘贴完整浏览器 Cookie（含 _danbooru2_session）或「用户名:APIKey」；解锁帖子直链无损原图下载并提升搜原图上游穿透率。"
         case .moebooru:
