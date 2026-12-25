@@ -46,6 +46,7 @@ public final class AppCoordinator {
     /// 统一设置中心分区标签页
     public enum SettingsTab: String, CaseIterable, Identifiable {
         case general = "通用与调度"
+        case aiEngine = "AI 视觉与角色"
         case credentials = "站点凭证与鉴权"
         case storage = "图库与存储目录"
         case services = "采集服务与缓存"
@@ -55,6 +56,7 @@ public final class AppCoordinator {
         public var iconName: String {
             switch self {
             case .general: return "slider.horizontal.3"
+            case .aiEngine: return "sparkles"
             case .credentials: return "key.fill"
             case .storage: return "externaldrive.fill.badge.checkmark"
             case .services: return "bolt.shield.fill"
@@ -162,6 +164,21 @@ public final class AppCoordinator {
     public var collectorServerPort: Int = Int(LocalCollectorServer.defaultPort) {
         didSet { savePreference(collectorServerPort, forKey: "AuraWall.CollectorServerPort") }
     }
+
+    // MARK: - 本地 AI 视觉与二次元角色识别模型偏好与状态
+    public var preferCoreMLModel: Bool = true {
+        didSet { savePreference(preferCoreMLModel, forKey: "AuraWall.PreferCoreMLModel") }
+    }
+    public var characterConfidenceThreshold: Double = 0.52 {
+        didSet { savePreference(characterConfidenceThreshold, forKey: "AuraWall.CharacterConfidenceThreshold") }
+    }
+    public var autoReanalyzeAfterModelReady: Bool = true {
+        didSet { savePreference(autoReanalyzeAfterModelReady, forKey: "AuraWall.AutoReanalyzeAfterModelReady") }
+    }
+    public private(set) var wdTaggerStatus: WDTaggerModelStatus = .notInstalled
+    public private(set) var batchReanalyzeTotalCount: Int = 0
+    private var batchAnalysisTask: Task<Void, Never>?
+    private var pendingAutoReanalyzeOnModelInstall: Bool = false
 
     // MARK: - 多站点原始凭证、多 P 采集策略与验证状态管理
     private let isInMemoryOnly: Bool
@@ -284,12 +301,17 @@ public final class AppCoordinator {
         if !inMemoryOnly {
             self.bootstrapFirstLaunchExperienceIfNeeded()
             self.upgradeExistingLibraryPlatformInferences()
+            self.setupWDTaggerStatusSubscription()
             self.setupFolderMonitoring()
             self.setupEnvironmentAndRuleEngine()
             self.setupLocalCollectorServer()
             self.resumePendingImageAnalyses()
             self.startBackgroundPlatformMetadataSync()
             self.refreshClipboardDetection()
+        } else {
+            self.wdTaggerStatus = WDTaggerService.isModelInstalledOnDisk
+                ? .ready(diskSizeBytes: 286_600_000, isLoadedInMemory: false)
+                : .notInstalled
         }
     }
 
@@ -320,6 +342,16 @@ public final class AppCoordinator {
         if let savedPort = defaults.object(forKey: "AuraWall.CollectorServerPort") as? Int,
            (1024...65535).contains(savedPort) {
             collectorServerPort = savedPort
+        }
+        if defaults.object(forKey: "AuraWall.PreferCoreMLModel") != nil {
+            preferCoreMLModel = defaults.bool(forKey: "AuraWall.PreferCoreMLModel")
+        }
+        if let savedThresh = defaults.object(forKey: "AuraWall.CharacterConfidenceThreshold") as? Double,
+           (0.30...0.85).contains(savedThresh) {
+            characterConfidenceThreshold = savedThresh
+        }
+        if defaults.object(forKey: "AuraWall.AutoReanalyzeAfterModelReady") != nil {
+            autoReanalyzeAfterModelReady = defaults.bool(forKey: "AuraWall.AutoReanalyzeAfterModelReady")
         }
 
         isEnginePaused = defaults.bool(forKey: "AuraWall.EnginePaused")
@@ -736,7 +768,7 @@ public final class AppCoordinator {
         }
     }
 
-    private func enqueueAnalysis(for items: [WallpaperItem]) {
+    private func enqueueAnalysis(for items: [WallpaperItem], isFullLibraryReanalyze: Bool = false) {
         let candidates = items.filter { !inFlightAnalysisIds.contains($0.id) }
         guard !candidates.isEmpty else { return }
 
@@ -750,21 +782,46 @@ public final class AppCoordinator {
         var jobs: [AnalysisJob] = []
         for item in candidates {
             inFlightAnalysisIds.insert(item.id)
+            // 仅把非 AI 视觉标签（手动、目录、原站标签）作为辅助提示词，防止历史旧视觉标签自我强化污染
+            let cleanHints = item.tags
+                .filter { $0.source == .manual || $0.source == .folder || $0.source == .web }
+                .map(\.name)
             jobs.append(AnalysisJob(
                 id: item.id,
                 fileURL: item.fileURL,
                 platform: item.sourcePlatform,
-                hintTags: item.tags.map(\.name)
+                hintTags: cleanHints
             ))
         }
         analyzingCount += jobs.count
+        if isFullLibraryReanalyze {
+            batchReanalyzeTotalCount = analyzingCount
+        }
 
-        // 后台流式批量执行色彩与 Vision 分析，每满 24 张批量写库一次，彻底消除主线程高频 save 卡顿
-        Task.detached(priority: .utility) { [weak self] in
+        let useCoreML = preferCoreMLModel
+        let charThresh = characterConfidenceThreshold
+
+        // 后台流式批量执行色彩、角色识别与场景分流，每满 24 张批量写库一次，彻底消除主线程高频 save 卡顿
+        let workerTask = Task.detached(priority: .utility) { [weak self] in
             let batchSize = 24
             var cursor = 0
 
             while cursor < jobs.count {
+                if Task.isCancelled {
+                    let remainingSlice = Array(jobs[cursor..<jobs.count])
+                    await MainActor.run { [weak self] in
+                        guard let self = self else { return }
+                        for job in remainingSlice {
+                            self.inFlightAnalysisIds.remove(job.id)
+                        }
+                        self.analyzingCount = max(0, self.analyzingCount - remainingSlice.count)
+                        if self.analyzingCount == 0 {
+                            self.batchReanalyzeTotalCount = 0
+                        }
+                    }
+                    break
+                }
+
                 let end = min(cursor + batchSize, jobs.count)
                 let slice = Array(jobs[cursor..<end])
                 cursor = end
@@ -778,7 +835,9 @@ public final class AppCoordinator {
                             let res = await ImageAnalyzer.shared.analyzeImage(
                                 at: job.fileURL,
                                 sourcePlatform: job.platform,
-                                hintTags: job.hintTags
+                                hintTags: job.hintTags,
+                                preferCoreMLModel: useCoreML,
+                                characterThreshold: charThresh
                             )
                             return (job.id, res)
                         }
@@ -798,26 +857,44 @@ public final class AppCoordinator {
                         self.analyzingCount = max(0, self.analyzingCount - 1)
                         guard let res = maybeRes, let target = lookup[itemId] else { continue }
 
-                        target.pixelWidth = res.pixelWidth
-                        target.pixelHeight = res.pixelHeight
-                        target.aspectCategory = res.aspectCategory
-                        target.resolutionTier = res.resolutionTier
-                        target.primaryHex = res.primaryHex
-                        target.paletteHexList = res.paletteHexList
-                        target.standardColor = res.standardColor
-                        target.brightnessLevel = res.brightness
-                        target.warmthLevel = res.warmth
-                        target.styleCategory = res.styleCategory
-
-                        var mergedTags = target.tags
-                        mergedTags.append(contentsOf: res.visionTags)
-                        target.tags = mergedTags
-                        target.isAnalyzed = true
+                        Self.applyAnalysisResult(res, to: target)
+                    }
+                    if self.analyzingCount == 0 {
+                        self.batchReanalyzeTotalCount = 0
                     }
                     try? self.modelContext.save()
                 }
             }
         }
+
+        if isFullLibraryReanalyze {
+            batchAnalysisTask = workerTask
+        }
+    }
+
+    private static func applyAnalysisResult(_ res: ImageAnalysisResult, to target: WallpaperItem) {
+        target.pixelWidth = res.pixelWidth
+        target.pixelHeight = res.pixelHeight
+        target.aspectCategory = res.aspectCategory
+        target.resolutionTier = res.resolutionTier
+        target.primaryHex = res.primaryHex
+        target.paletteHexList = res.paletteHexList
+        target.standardColor = res.standardColor
+        target.brightnessLevel = res.brightness
+        target.warmthLevel = res.warmth
+        target.styleCategory = res.styleCategory
+
+        // 清理旧的自动识别标签（.vision / .character），100% 保留用户手动、目录与原站标签，并将角色标签排在醒目位置
+        let preservedUserAndWeb = target.tags.filter {
+            $0.source == .manual || $0.source == .folder || $0.source == .web
+        }
+        let newCharacters = res.visionTags.filter { $0.source == .character }
+        let newVisions = res.visionTags.filter { $0.source != .character }
+        let manualAndFolder = preservedUserAndWeb.filter { $0.source == .manual || $0.source == .folder }
+        let webOnly = preservedUserAndWeb.filter { $0.source == .web }
+
+        target.tags = manualAndFolder + newCharacters + webOnly + newVisions
+        target.isAnalyzed = true
     }
 
     // MARK: - 外部文件夹绑定与 FSEvents 实时增量同步
@@ -1588,13 +1665,15 @@ public final class AppCoordinator {
                     let analysis = await ImageAnalyzer.shared.analyzeImage(
                         at: savedURL,
                         sourcePlatform: platform,
-                        hintTags: webTagNames
+                        hintTags: webTagNames,
+                        preferCoreMLModel: self.preferCoreMLModel,
+                        characterThreshold: self.characterConfidenceThreshold
                     )
 
-                    var combinedTags = webTagNames.map { WallpaperTagEntry(name: $0, source: .web) }
-                    if let vTags = analysis?.visionTags {
-                        combinedTags.append(contentsOf: vTags)
-                    }
+                    let charTags = (analysis?.visionTags ?? []).filter { $0.source == .character }
+                    let visTags = (analysis?.visionTags ?? []).filter { $0.source != .character }
+                    let webTags = webTagNames.map { WallpaperTagEntry(name: $0, source: .web) }
+                    let combinedTags = charTags + webTags + visTags
 
                     let dims = (analysis?.pixelWidth ?? 1920, analysis?.pixelHeight ?? 1080)
                     let wp = WallpaperItem(
@@ -1840,11 +1919,32 @@ public final class AppCoordinator {
             target.originalImageUrl = origImg
         }
 
-        // 将拉取到的原站标签置顶插入标签列表前排（保留用户手动标签与文件夹标签）
+        // 将拉取到的原站标签置顶插入标签列表前排（保留手动标签、文件夹标签与已识别的角色标签）
         let webEntries = meta.tags.map { WallpaperTagEntry(name: $0, source: .web) }
         let manualAndFolder = target.tags.filter { $0.source == .manual || $0.source == .folder }
-        let visionOnly = target.tags.filter { $0.source == .vision }
-        target.tags = manualAndFolder + webEntries + visionOnly
+        var characterEntries = target.tags.filter { $0.source == .character }
+        var visionOnly = target.tags.filter { $0.source == .vision }
+
+        // 从新拉取的原站标签中提取潜在角色并校准分类
+        let extSig = AnimeTagKnowledgeBase.evaluateExternalTagSignals(meta.tags, sourcePlatform: target.sourcePlatform)
+        for charName in extSig.detectedCharacters where !characterEntries.contains(where: { $0.name == charName }) {
+            characterEntries.append(WallpaperTagEntry(name: charName, source: .character))
+        }
+
+        let mergedCandidate = manualAndFolder + characterEntries + webEntries + visionOnly
+        let recalibrated = ImageAnalyzer.recalibrateStyleWithUpdatedTags(
+            currentStyle: target.styleCategory,
+            existingTags: mergedCandidate,
+            sourcePlatform: target.sourcePlatform
+        )
+        if recalibrated != target.styleCategory {
+            target.styleCategory = recalibrated
+            if recalibrated != .architecture {
+                visionOnly.removeAll { $0.name == "建筑美学" || $0.name == "城市街景" }
+            }
+        }
+
+        target.tags = manualAndFolder + characterEntries + webEntries + visionOnly
         target.isMetadataFetched = true
         target.rebuildSearchableText()
     }
@@ -1867,8 +1967,18 @@ public final class AppCoordinator {
         if !match.tags.isEmpty {
             let webEntries = match.tags.map { WallpaperTagEntry(name: $0, source: .web) }
             let manualAndFolder = item.tags.filter { $0.source == .manual || $0.source == .folder }
+            var characterEntries = item.tags.filter { $0.source == .character }
             let visionOnly = item.tags.filter { $0.source == .vision }
-            item.tags = manualAndFolder + webEntries + visionOnly
+            let extSig = AnimeTagKnowledgeBase.evaluateExternalTagSignals(match.tags, sourcePlatform: match.platform)
+            for charName in extSig.detectedCharacters where !characterEntries.contains(where: { $0.name == charName }) {
+                characterEntries.append(WallpaperTagEntry(name: charName, source: .character))
+            }
+            item.tags = manualAndFolder + characterEntries + webEntries + visionOnly
+            item.styleCategory = ImageAnalyzer.recalibrateStyleWithUpdatedTags(
+                currentStyle: item.styleCategory,
+                existingTags: item.tags,
+                sourcePlatform: item.sourcePlatform
+            )
         }
         item.isMetadataFetched = true
         item.rebuildSearchableText()
@@ -2275,6 +2385,139 @@ public final class AppCoordinator {
         for site in targets {
             validateSiteCredential(site, silentToast: true)
         }
+    }
+
+    // MARK: - 本地 AI 角色与场景识别引擎生命周期管理 + 单张/全库重新智能分析
+
+    private func setupWDTaggerStatusSubscription() {
+        Task { [weak self] in
+            await WDTaggerService.shared.addStatusListener { [weak self] newStatus in
+                Task { @MainActor [weak self] in
+                    guard let self = self else { return }
+                    let wasInstalling = self.pendingAutoReanalyzeOnModelInstall
+                    self.wdTaggerStatus = newStatus
+
+                    if wasInstalling, case .ready = newStatus {
+                        self.pendingAutoReanalyzeOnModelInstall = false
+                        if self.autoReanalyzeAfterModelReady && !self.wallpapers.isEmpty {
+                            self.showToast("WD-SwinV2 角色模型已就绪，正在自动升级全库壁纸标签...")
+                            self.reanalyzeEntireLibrary(silentStartToast: true)
+                        } else {
+                            self.showToast("✓ WD-SwinV2-v3 角色与场景模型已编译就绪")
+                        }
+                    } else if wasInstalling, case .failed(let msg) = newStatus {
+                        self.pendingAutoReanalyzeOnModelInstall = false
+                        self.showToast("模型安装失败：\(msg)")
+                    }
+                }
+            }
+        }
+    }
+
+    public func startWDTaggerModelDownload() {
+        pendingAutoReanalyzeOnModelInstall = true
+        preferCoreMLModel = true
+        Task {
+            await WDTaggerService.shared.startDownloadAndCompile()
+        }
+    }
+
+    public func cancelWDTaggerModelDownload() {
+        pendingAutoReanalyzeOnModelInstall = false
+        Task {
+            await WDTaggerService.shared.cancelDownload()
+        }
+        showToast("已取消模型下载")
+    }
+
+    public func uninstallWDTaggerModel() {
+        pendingAutoReanalyzeOnModelInstall = false
+        Task {
+            await WDTaggerService.shared.uninstallModel()
+        }
+        showToast("已移除扩展 CoreML 模型并释放磁盘空间")
+    }
+
+    /// 已识别包含二次元角色标签的壁纸数量
+    public var characterTaggedWallpaperCount: Int {
+        wallpapers.filter { !$0.isGlobalBlocked && $0.tags.contains(where: { $0.source == .character }) }.count
+    }
+
+    /// 对单张壁纸立即重新执行本地 AI 题材分类与角色/美学标签识别
+    public func reanalyzeWallpaper(_ item: WallpaperItem) {
+        guard !inFlightAnalysisIds.contains(item.id) else {
+            showToast("该壁纸正在后台识别中...")
+            return
+        }
+        guard StorageService.shared.isSupportedImageFile(item.fileURL) else {
+            showToast("文件未下载至本地或不存在，已跳过云端占位项")
+            return
+        }
+
+        let itemId = item.id
+        let fileURL = item.fileURL
+        let platform = item.sourcePlatform
+        let cleanHints = item.tags
+            .filter { $0.source == .manual || $0.source == .folder || $0.source == .web }
+            .map(\.name)
+        let useCoreML = preferCoreMLModel
+        let charThresh = characterConfidenceThreshold
+
+        inFlightAnalysisIds.insert(itemId)
+        analyzingCount += 1
+
+        Task { @MainActor [weak self] in
+            let res = await ImageAnalyzer.shared.analyzeImage(
+                at: fileURL,
+                sourcePlatform: platform,
+                hintTags: cleanHints,
+                preferCoreMLModel: useCoreML,
+                characterThreshold: charThresh
+            )
+            guard let self = self else { return }
+            self.inFlightAnalysisIds.remove(itemId)
+            self.analyzingCount = max(0, self.analyzingCount - 1)
+
+            guard let res = res,
+                  let target = self.wallpapers.first(where: { $0.id == itemId }) else {
+                self.showToast("重新识别失败：无法读取本地图像")
+                return
+            }
+
+            Self.applyAnalysisResult(res, to: target)
+            self.saveStore()
+
+            let roles = res.visionTags.filter { $0.source == .character }.map(\.name)
+            if !roles.isEmpty {
+                self.showToast("已归类「\(res.styleCategory.rawValue)」· 识别角色：\(roles.joined(separator: "、"))")
+            } else {
+                self.showToast("已刷新分类为「\(res.styleCategory.rawValue)」与智能标签")
+            }
+        }
+    }
+
+    /// 对全图库执行一键重新智能分析（100% 保留手动、文件夹与原站标签，仅升级题材分类、角色与 AI 视觉标签）
+    public func reanalyzeEntireLibrary(silentStartToast: Bool = false) {
+        let validTargets = wallpapers.filter { !$0.isGlobalBlocked }
+        guard !validTargets.isEmpty else {
+            showToast("当前图库中没有可分析的壁纸")
+            return
+        }
+
+        batchAnalysisTask?.cancel()
+        enqueueAnalysis(for: validTargets, isFullLibraryReanalyze: true)
+        if !silentStartToast {
+            let engineLabel = (preferCoreMLModel && wdTaggerStatus.isReady)
+                ? "WD-SwinV2 角色与场景引擎"
+                : "原生多信号视觉引擎"
+            showToast("已启动全库重新智能打标（\(engineLabel)，共 \(validTargets.count) 张）")
+        }
+    }
+
+    public func cancelBatchAnalysis() {
+        batchAnalysisTask?.cancel()
+        batchAnalysisTask = nil
+        showToast("已停止后台批量重打标任务")
     }
 
     // MARK: - 全局丝滑轻提示 Toast

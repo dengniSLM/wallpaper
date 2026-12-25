@@ -731,9 +731,12 @@ final class AuraWallCoreTests: XCTestCase {
         coord.selectedSection = .webCollector
         try snapshotView(MainWindowView(coordinator: coord), width: 1240, height: 760, filename: "04_web_collector.png")
 
-        // 5. 应用设置中心 — Tab 1: 通用与调度
+        // 5. 应用设置中心 — Tab 1: 通用与调度 & Tab 2: AI 视觉与角色模型
         coord.openSettings(tab: .general)
         try snapshotView(MainWindowView(coordinator: coord), width: 1240, height: 800, filename: "05_settings.png")
+
+        coord.openSettings(tab: .aiEngine)
+        try snapshotView(MainWindowView(coordinator: coord), width: 1200, height: 780, filename: "05a_settings_ai_engine.png")
 
         // 5b. 应用设置中心 — Tab 2: 站点凭证与鉴权（展示自动解析徽章、在线可用绿色反馈与缺少字段静态提醒）
         coord.setRawCredential(
@@ -772,16 +775,16 @@ final class AuraWallCoreTests: XCTestCase {
             firstPortrait.sourcePageUrl = "https://www.pixiv.net/artworks/94115694"
             firstPortrait.tags = [
                 WallpaperTagEntry(name: "竖版图片", source: .folder),
+                WallpaperTagEntry(name: "光辉", source: .character),
                 WallpaperTagEntry(name: "碧蓝航线", source: .web),
-                WallpaperTagEntry(name: "光辉(碧蓝航线)", source: .web),
-                WallpaperTagEntry(name: "夏日少女", source: .web),
-                WallpaperTagEntry(name: "插画艺术", source: .vision)
+                WallpaperTagEntry(name: "白发", source: .vision),
+                WallpaperTagEntry(name: "阳光海滩", source: .vision)
             ]
             coord.selectedWallpaperId = firstPortrait.id
         }
         coord.selectedSection = .allWallpapers
         coord.galleryFilter.aspectCategories = [.portrait]
-        try snapshotView(MainWindowView(coordinator: coord), width: 1360, height: 840, filename: "07_portrait_aspect_and_pixiv_meta.png")
+        try snapshotView(MainWindowView(coordinator: coord), width: 1360, height: 980, filename: "07_portrait_aspect_and_pixiv_meta.png")
 
         // 8. 点击顶部「21:9 宽屏」比例后的超宽带鱼屏修长卡片列表
         coord.galleryFilter.aspectCategories = [.ultrawide]
@@ -842,6 +845,204 @@ final class AuraWallCoreTests: XCTestCase {
                 filename: "09_original_search_sheet.png"
             )
         }
+    }
+
+    // MARK: - 视觉分类重构、零子串碰撞、二次元主体分流与角色汉化专项测试
+
+    func testNativeVisionIdentifierZeroSubstringCollision() {
+        // 1. 此前因包含 "sky" / "mountain" 被截胡判成自然风景的犬种与摩天大楼
+        XCTAssertEqual(ImageAnalyzer.mapNativeVisionIdentifier("husky")?.category, .floraFauna)
+        XCTAssertEqual(ImageAnalyzer.mapNativeVisionIdentifier("husky")?.chineseTag, "汪星人")
+        XCTAssertEqual(ImageAnalyzer.mapNativeVisionIdentifier("bernese_mountain")?.category, .floraFauna)
+        XCTAssertEqual(ImageAnalyzer.mapNativeVisionIdentifier("bernese_mountain")?.chineseTag, "汪星人")
+        XCTAssertEqual(ImageAnalyzer.mapNativeVisionIdentifier("skyscraper")?.category, .architecture)
+        XCTAssertEqual(ImageAnalyzer.mapNativeVisionIdentifier("skyscraper")?.chineseTag, "城市街景")
+
+        // 2. 此前因包含 "art" 被误判成动漫插画的公寓大楼与购物车
+        XCTAssertEqual(ImageAnalyzer.mapNativeVisionIdentifier("apartment")?.category, .architecture)
+        XCTAssertNil(ImageAnalyzer.mapNativeVisionIdentifier("shopping_cart"))
+        XCTAssertNil(ImageAnalyzer.mapNativeVisionIdentifier("artichoke"))
+
+        // 3. 此前因包含 "sea" / "star" / "dog" / "interior" 串味的家具与食物生活词必须全部过滤
+        XCTAssertNil(ImageAnalyzer.mapNativeVisionIdentifier("toilet_seat"))
+        XCTAssertNil(ImageAnalyzer.mapNativeVisionIdentifier("car_seat"))
+        XCTAssertNil(ImageAnalyzer.mapNativeVisionIdentifier("seat"))
+        XCTAssertNil(ImageAnalyzer.mapNativeVisionIdentifier("hotdog"))
+        XCTAssertNil(ImageAnalyzer.mapNativeVisionIdentifier("mustard"))
+        XCTAssertNil(ImageAnalyzer.mapNativeVisionIdentifier("starfish"))
+        XCTAssertNil(ImageAnalyzer.mapNativeVisionIdentifier("interior_room"))
+        XCTAssertNil(ImageAnalyzer.mapNativeVisionIdentifier("bedroom"))
+        XCTAssertNil(ImageAnalyzer.mapNativeVisionIdentifier("bedding"))
+    }
+
+    func testShibaInuAndAnimeLibraryGirlMisclassificationFixes() {
+        // 1. 复现用户截图中床上张嘴柴犬表情包（前 8 名全是床单/房间层级词，animal 排第 10 名）
+        let shibaNative = ImageAnalyzer.NativeVisionSignals(
+            rawConfidences: [
+                "bedding": 0.55, "housewares": 0.55, "material": 0.51, "textile": 0.51,
+                "bedroom": 0.39, "interior_room": 0.39, "pillow": 0.30, "tool": 0.30,
+                "structure": 0.28, "animal": 0.28, "mammal": 0.28
+            ]
+        )
+        let shibaResult = ImageAnalyzer.arbitrateStyleAndTags(
+            wdPrediction: nil,
+            nativeSignals: shibaNative,
+            colorEntropyLow: false,
+            brightness: .neutral,
+            sourcePlatform: .local,
+            hintTags: ["头像"]
+        )
+        XCTAssertEqual(shibaResult.style, .floraFauna, "床上柴犬表情包应归入动物植物，不得因卧室背景被误判为城市建筑")
+        XCTAssertFalse(shibaResult.tags.contains(where: { $0.name == "建筑美学" }))
+
+        // 2. 复现截图左上角 47.jpg（图书馆书架前的二次元白发猫耳少女）
+        let libraryGirlNative = ImageAnalyzer.NativeVisionSignals(
+            rawConfidences: [
+                "structure": 0.89, "bookshelf": 0.89, "window": 0.57, "book": 0.48,
+                "interior_room": 0.44, "library": 0.44, "people": 0.21, "adult": 0.21,
+                "art": 0.13, "illustrations": 0.13
+            ]
+        )
+        let girlResult = ImageAnalyzer.arbitrateStyleAndTags(
+            wdPrediction: nil,
+            nativeSignals: libraryGirlNative,
+            colorEntropyLow: false,
+            brightness: .dark,
+            sourcePlatform: .local,
+            hintTags: []
+        )
+        XCTAssertEqual(girlResult.style, .anime, "图书馆角色主体插画应归入动漫插画而非城市建筑")
+        XCTAssertFalse(girlResult.tags.contains(where: { $0.name == "建筑美学" }))
+
+        // 3. 纯白底二次元头像（colorEntropyLow == true）不得反客为主篡改为极简抽象
+        let whiteBgAvatarNative = ImageAnalyzer.NativeVisionSignals(
+            rawConfidences: ["people": 0.18, "illustrations": 0.22]
+        )
+        let avatarResult = ImageAnalyzer.arbitrateStyleAndTags(
+            wdPrediction: nil,
+            nativeSignals: whiteBgAvatarNative,
+            colorEntropyLow: true,
+            brightness: .light,
+            sourcePlatform: .local,
+            hintTags: ["头像"]
+        )
+        XCTAssertEqual(avatarResult.style, .anime)
+    }
+
+    func testWDTaggerSubjectPriorityRoutingAndCharacterTranslation() {
+        // 1. 权威角色词库翻译校验
+        XCTAssertEqual(AnimeTagKnowledgeBase.translateCharacterTag("hatsune_miku"), "初音未来")
+        XCTAssertEqual(AnimeTagKnowledgeBase.translateCharacterTag("frieren"), "芙莉莲")
+        XCTAssertEqual(AnimeTagKnowledgeBase.translateCharacterTag("firefly_(honkai:_star_rail)"), "流萤")
+        XCTAssertEqual(AnimeTagKnowledgeBase.translateCharacterTag("gotoh_hitori"), "后藤一里")
+        XCTAssertEqual(AnimeTagKnowledgeBase.translateCharacterTag("custom_unknown_hero_(game)"), "Custom Unknown Hero")
+
+        let emptyNative = ImageAnalyzer.NativeVisionSignals()
+
+        // 2. 二次元无人星空场景（即使来自 Pixiv，无人纯景也应分流至星空夜景而非塞进动漫插画）
+        let starryWD = WDTaggerPrediction(
+            generalScores: ["no_humans": 0.91, "scenery": 0.88, "starry_sky": 0.93, "milky_way": 0.78, "outdoors": 0.85],
+            characterHits: [],
+            ratingScores: ["general": 0.99]
+        )
+        let starryOutcome = ImageAnalyzer.arbitrateStyleAndTags(
+            wdPrediction: starryWD,
+            nativeSignals: emptyNative,
+            colorEntropyLow: false,
+            brightness: .dark,
+            sourcePlatform: .pixiv,
+            hintTags: []
+        )
+        XCTAssertEqual(starryOutcome.style, .nightSky)
+        XCTAssertTrue(starryOutcome.tags.contains(where: { $0.name == "璀璨星空" }))
+
+        // 3. 二次元无人古街/居酒屋建筑场景 -> 分流至城市建筑
+        let streetWD = WDTaggerPrediction(
+            generalScores: ["no_humans": 0.89, "scenery": 0.82, "cityscape": 0.84, "street": 0.79, "city_lights": 0.65],
+            characterHits: [],
+            ratingScores: ["general": 0.99]
+        )
+        let streetOutcome = ImageAnalyzer.arbitrateStyleAndTags(
+            wdPrediction: streetWD,
+            nativeSignals: emptyNative,
+            colorEntropyLow: false,
+            brightness: .dark,
+            sourcePlatform: .pixiv,
+            hintTags: []
+        )
+        XCTAssertEqual(streetOutcome.style, .architecture)
+
+        // 4. 二次元角色主体（芙莉莲在图书馆） -> 归入动漫插画 + 置顶角色标签 + 保留场景与特征中文标签
+        let frierenWD = WDTaggerPrediction(
+            generalScores: ["1girl": 0.98, "solo": 0.94, "white_hair": 0.91, "pointy_ears": 0.89, "library": 0.68, "upper_body": 0.75],
+            characterHits: [WDTaggerCharacterHit(rawTag: "frieren", chineseName: "芙莉莲", confidence: 0.92)],
+            ratingScores: ["general": 0.98]
+        )
+        let frierenOutcome = ImageAnalyzer.arbitrateStyleAndTags(
+            wdPrediction: frierenWD,
+            nativeSignals: emptyNative,
+            colorEntropyLow: false,
+            brightness: .neutral,
+            sourcePlatform: .pixiv,
+            hintTags: []
+        )
+        XCTAssertEqual(frierenOutcome.style, .anime)
+        XCTAssertEqual(frierenOutcome.tags.first, WallpaperTagEntry(name: "芙莉莲", source: .character))
+        XCTAssertTrue(frierenOutcome.tags.contains(where: { $0.name == "白发" }))
+        XCTAssertTrue(frierenOutcome.tags.contains(where: { $0.name == "精灵耳" }))
+
+        // 5. 柴犬主体图 -> 归入动物植物并打出「柴犬」标签
+        let shibaWD = WDTaggerPrediction(
+            generalScores: ["no_humans": 0.85, "animal_focus": 0.88, "dog": 0.92, "shiba_inu": 0.86, "bedroom": 0.45],
+            characterHits: [],
+            ratingScores: ["general": 0.99]
+        )
+        let shibaWDOutcome = ImageAnalyzer.arbitrateStyleAndTags(
+            wdPrediction: shibaWD,
+            nativeSignals: emptyNative,
+            colorEntropyLow: false,
+            brightness: .neutral,
+            sourcePlatform: .local,
+            hintTags: []
+        )
+        XCTAssertEqual(shibaWDOutcome.style, .floraFauna)
+        XCTAssertTrue(shibaWDOutcome.tags.contains(where: { $0.name == "柴犬" }))
+    }
+
+    func testMetadataRecalibrationAndRGB448Preprocessing() {
+        // 1. 原站异步拉回 "no_humans" + "cityscape" 标签后，自动从旧分类校准为城市建筑
+        let updatedTags = [
+            WallpaperTagEntry(name: "no_humans", source: .web),
+            WallpaperTagEntry(name: "cityscape", source: .web),
+            WallpaperTagEntry(name: "街景", source: .web)
+        ]
+        let recalibrated = ImageAnalyzer.recalibrateStyleWithUpdatedTags(
+            currentStyle: .anime,
+            existingTags: updatedTags,
+            sourcePlatform: .pixiv
+        )
+        XCTAssertEqual(recalibrated, .architecture)
+
+        // 2. 验证 448x448 纯白居中留白预处理张量尺寸与边界白色像素填充 (255.0)
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
+        let ctx = CGContext(
+            data: nil,
+            width: 200,
+            height: 100,
+            bitsPerComponent: 8,
+            bytesPerRow: 200 * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        )!
+        ctx.setFillColor(red: 0.2, green: 0.4, blue: 0.8, alpha: 1.0)
+        ctx.fill(CGRect(x: 0, y: 0, width: 200, height: 100))
+        let cg = ctx.makeImage()!
+
+        let planar = WDTaggerService.renderPaddedRGB448(from: cg)
+        XCTAssertNotNil(planar)
+        XCTAssertEqual(planar?.count, 3 * 448 * 448)
+        // 2:1 横图居中贴在 448x448 画布后，顶部第 (0, 0) 像素必须为纯白留白 (R=255)
+        XCTAssertEqual(planar?.first, 255.0)
     }
 }
 
