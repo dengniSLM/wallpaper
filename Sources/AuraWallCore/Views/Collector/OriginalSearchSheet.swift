@@ -118,7 +118,7 @@ public struct OriginalSearchSheet: View {
                 .keyboardShortcut(.cancelAction)
         }
         .padding(15)
-        .background(.ultraThinMaterial)
+        .background(AuraWallSurfaceColors.toolbarBackground)
     }
 
     // MARK: - 2. 当前本地图片信息对照卡片
@@ -504,8 +504,12 @@ public struct OriginalSearchSheet: View {
                     }
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2.5)
-                    .background(Capsule().fill(.ultraThinMaterial))
-                    .foregroundStyle(.primary)
+                    .background(
+                        Capsule()
+                            .fill(Color.black.opacity(0.62))
+                            .overlay(Capsule().strokeBorder(Color.white.opacity(0.24), lineWidth: 0.6))
+                    )
+                    .foregroundStyle(.white)
                     .padding(5)
                 }
             }
@@ -975,7 +979,7 @@ private struct OriginalMatchComparisonSheet: View {
                     .keyboardShortcut(.cancelAction)
             }
             .padding(14)
-            .background(.ultraThinMaterial)
+            .background(AuraWallSurfaceColors.toolbarBackground)
 
             Divider()
 
@@ -1111,7 +1115,7 @@ private struct OriginalMatchComparisonSheet: View {
                 }
             }
             .padding(14)
-            .background(.ultraThinMaterial)
+            .background(AuraWallSurfaceColors.toolbarBackground)
         }
         .frame(width: 860, height: 560)
     }

@@ -41,7 +41,7 @@ public struct WallpaperInspectorView: View {
         }
         .frame(width: 296)
         .clipped()
-        .background(.ultraThinMaterial)
+        .background(AuraWallSurfaceColors.inspectorBackground)
         .overlay(alignment: .leading) {
             Divider().opacity(0.6)
         }
@@ -673,7 +673,6 @@ private struct InspectorInteractiveTagChip: View {
                     lineWidth: 1
                 )
         )
-        .shadow(color: isActive ? baseColor.opacity(0.24) : .clear, radius: 3, x: 0, y: 1)
         .contextMenu {
             Button {
                 onSearch(false)

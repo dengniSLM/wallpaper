@@ -1802,5 +1802,95 @@ final class AuraWallCoreTests: XCTestCase {
             XCTAssertEqual(padR, (124.0 / 255.0 - 0.485) / 0.229, accuracy: 0.02)
         }
     }
+
+    // MARK: - 15. 120Hz/144Hz 窗口拖拽零跨窗口模糊回读（Zero .behindWindow NSVisualEffectView）视图树断言
+
+    @MainActor
+    func testMainWindowZeroBehindWindowBackdropViews() {
+        _ = NSApplication.shared
+        let coord = AppCoordinator(inMemoryOnly: true)
+        let sampleItem = WallpaperItem(
+            title: "高刷零回读测试壁纸",
+            filePath: "/tmp/zero_backdrop_test.png",
+            fileHash: "hash_zero_backdrop",
+            pixelWidth: 3840,
+            pixelHeight: 2160,
+            standardColor: .blue,
+            brightness: .dark,
+            styleCategory: .nature,
+            tags: [WallpaperTagEntry(name: "星空", source: .vision)],
+            isAnalyzed: true
+        )
+        coord.modelContext.insert(sampleItem)
+        try? coord.modelContext.save()
+        coord.reloadAllDataFromStore()
+        coord.selectedWallpaperId = sampleItem.id
+        coord.isShowingInspector = true
+
+        // 1. 验证所有语义分层表面色在浅色与深色外观下均为 100% 不透明 (alpha == 1.0)
+        let surfaceColors: [NSColor] = [
+            AuraWallSurfaceColors.nsCanvasBackground,
+            AuraWallSurfaceColors.nsSidebarBackground,
+            AuraWallSurfaceColors.nsInspectorBackground,
+            AuraWallSurfaceColors.nsToolbarBackground,
+            AuraWallSurfaceColors.nsElevatedCardBackground
+        ]
+        for appearanceName in [NSAppearance.Name.aqua, .darkAqua] {
+            if let app = NSAppearance(named: appearanceName) {
+                app.performAsCurrentDrawingAppearance {
+                    for color in surfaceColors {
+                        let resolved = color.usingColorSpace(.sRGB)
+                        XCTAssertNotNil(resolved)
+                        XCTAssertEqual(resolved?.alphaComponent ?? 0, 1.0, accuracy: 0.0001)
+                    }
+                }
+            }
+        }
+
+        // 2. 挂载真实 AppKit 窗口并遍历四大核心页面，断言内容区中 0 个 .behindWindow NSVisualEffectView
+        let win = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1280, height: 800),
+            styleMask: [.titled, .closable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        win.isReleasedWhenClosed = false
+        let hosting = NSHostingView(rootView: MainWindowView(coordinator: coord))
+        hosting.frame = NSRect(x: 0, y: 0, width: 1280, height: 800)
+        win.contentView = hosting
+
+        func countBehindWindowVisualEffects(in root: NSView) -> Int {
+            var count = 0
+            if let vfx = root as? NSVisualEffectView, vfx.blendingMode == .behindWindow {
+                count += 1
+            }
+            for child in root.subviews {
+                count += countBehindWindowVisualEffects(in: child)
+            }
+            return count
+        }
+
+        let sectionsToVerify: [AppCoordinator.SidebarSection] = [
+            .allWallpapers,
+            .rulesEngine,
+            .webCollector,
+            .settings
+        ]
+        for section in sectionsToVerify {
+            coord.selectedSection = section
+            hosting.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+            hosting.layoutSubtreeIfNeeded()
+            XCTAssertEqual(
+                countBehindWindowVisualEffects(in: hosting),
+                0,
+                "主窗口页面 \(section) 内容区不应包含触发跨窗口帧缓冲回读的 .behindWindow NSVisualEffectView"
+            )
+        }
+
+        XCTAssertEqual(win.backgroundColor, AuraWallSurfaceColors.nsCanvasBackground)
+        win.contentView = nil
+        win.close()
+    }
 }
 
