@@ -380,7 +380,7 @@ public enum PowerSourceMode: String, Codable, CaseIterable, Identifiable, Sendab
 
     public var displayName: String {
         switch self {
-        case .acPower: return "外接电源供电"
+        case .acPower: return "外接电源"
         case .battery: return "电池供电"
         }
     }

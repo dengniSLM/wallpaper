@@ -8,6 +8,7 @@ public struct MainWindowView: View {
     @Bindable var coordinator: AppCoordinator
 
     @State private var isDropTargeted: Bool = false
+    @State private var isShowingSidebar: Bool = true
     @State private var showingNewAlbumSheet: Bool = false
     @State private var newAlbumName: String = ""
 
@@ -25,80 +26,100 @@ public struct MainWindowView: View {
     }
 
     public var body: some View {
-        NavigationSplitView {
-            sidebarContent
-                .navigationSplitViewColumnWidth(min: 205, ideal: 220, max: 260)
-        } detail: {
-            detailContent
-                .frame(minWidth: 610, maxWidth: .infinity, maxHeight: .infinity)
-                .toolbar {
-                    if isGalleryMode {
-                        ToolbarItemGroup(placement: .automatic) {
-                            // 卡片缩放滑块（置于宽阔的顶部窗口工具栏，释放下方筛选栏空间）
-                            HStack(spacing: 5) {
-                                Image(systemName: "square.grid.3x3")
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(.secondary)
-                                Slider(value: $coordinator.gridCardMinWidth, in: 170...360)
-                                    .frame(width: 72)
-                                Image(systemName: "square.grid.2x2")
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(.secondary)
-                            }
-                            .help("调整壁纸预览卡片大小")
+        VStack(spacing: 0) {
+            // 顶部贯穿全窗口的平整分隔线，与下方左右分栏垂直分割线严丝合缝直角正交，彻底消除 NavigationSplitView 左上角怪异半圆弧与点击热区错位
+            Divider().opacity(0.65)
 
-                            // 排序方式菜单
-                            Menu {
-                                ForEach(AppCoordinator.SortOrder.allCases) { order in
-                                    Button {
-                                        if order == .random {
-                                            coordinator.reshuffleRandomSort()
-                                        } else {
-                                            coordinator.sortOrder = order
-                                        }
-                                    } label: {
-                                        HStack {
-                                            Text(order.rawValue)
-                                            if coordinator.sortOrder == order {
-                                                Image(systemName: "checkmark")
-                                            }
-                                        }
+            HStack(spacing: 0) {
+                if isShowingSidebar {
+                    sidebarContent
+                        .frame(width: 220)
+                        .background(Color(nsColor: .underPageBackgroundColor).opacity(0.45))
+
+                    Divider().opacity(0.65)
+                }
+
+                detailContent
+                    .frame(minWidth: 610, maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .toolbar {
+            ToolbarItem(placement: .navigation) {
+                Button {
+                    withAnimation(.spring(response: 0.26, dampingFraction: 0.85)) {
+                        isShowingSidebar.toggle()
+                    }
+                } label: {
+                    Label("侧边栏", systemImage: "sidebar.leading")
+                }
+                .help("显示或隐藏左侧分类导航栏")
+            }
+
+            if isGalleryMode {
+                ToolbarItemGroup(placement: .automatic) {
+                    HStack(spacing: 5) {
+                        Image(systemName: "square.grid.3x3")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                        Slider(value: $coordinator.gridCardMinWidth, in: 170...360)
+                            .frame(width: 72)
+                        Image(systemName: "square.grid.2x2")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                    .help("调整壁纸预览卡片大小")
+
+                    Menu {
+                        ForEach(AppCoordinator.SortOrder.allCases) { order in
+                            Button {
+                                if order == .random {
+                                    coordinator.reshuffleRandomSort()
+                                } else {
+                                    coordinator.sortOrder = order
+                                }
+                            } label: {
+                                HStack {
+                                    Text(order.rawValue)
+                                    if coordinator.sortOrder == order {
+                                        Image(systemName: "checkmark")
                                     }
                                 }
-                            } label: {
-                                Label(coordinator.sortOrder.rawValue, systemImage: "arrow.up.arrow.down")
                             }
-                            .help("切换图库排序方式")
                         }
+                    } label: {
+                        Label(coordinator.sortOrder.rawValue, systemImage: "arrow.up.arrow.down")
                     }
-
-                    ToolbarItemGroup(placement: .primaryAction) {
-                        Button {
-                            openImportImagesPanel()
-                        } label: {
-                            Label("导入壁纸", systemImage: "plus.rectangle.on.folder")
-                        }
-                        .help("导入本地图片或文件夹到托管图库")
-
-                        Button {
-                            coordinator.switchNextWallpaper(reason: "工具栏手动切换下一张")
-                        } label: {
-                            Label("换下一张", systemImage: "shuffle")
-                        }
-                        .help("在当前生效规则下立即切换下一张壁纸")
-
-                        if isGalleryMode {
-                            Button {
-                                withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
-                                    coordinator.isShowingInspector.toggle()
-                                }
-                            } label: {
-                                Label("详情检视", systemImage: "sidebar.trailing")
-                            }
-                            .help("显示或隐藏右侧壁纸详情检视面板")
-                        }
-                    }
+                    .fixedSize()
+                    .help("切换图库排序方式")
                 }
+            }
+
+            ToolbarItemGroup(placement: .primaryAction) {
+                Button {
+                    openImportImagesPanel()
+                } label: {
+                    Label("导入壁纸", systemImage: "plus.rectangle.on.folder")
+                }
+                .help("导入本地图片或文件夹到托管图库")
+
+                Button {
+                    coordinator.switchNextWallpaper(reason: "工具栏手动切换下一张")
+                } label: {
+                    Label("换下一张", systemImage: "shuffle")
+                }
+                .help("在当前生效规则下立即切换下一张壁纸")
+
+                if isGalleryMode {
+                    Button {
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
+                            coordinator.isShowingInspector.toggle()
+                        }
+                    } label: {
+                        Label("详情检视", systemImage: "sidebar.trailing")
+                    }
+                    .help("显示或隐藏右侧壁纸详情检视面板")
+                }
+            }
         }
         // 设定黄金最小窗口尺寸 (220 左栏 + 684 画廊 + 296 检视器 = 1200)，配合流式换行从物理上杜绝任何边缘裁切
         .frame(minWidth: 1200, minHeight: 700)

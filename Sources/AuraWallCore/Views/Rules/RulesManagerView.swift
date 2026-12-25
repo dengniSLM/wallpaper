@@ -81,6 +81,7 @@ public struct RulesManagerView: View {
             } label: {
                 Label("从场景模板添加", systemImage: "sparkles")
             }
+            .fixedSize()
 
             Button {
                 isCreatingNewRule = true
@@ -126,6 +127,7 @@ public struct RulesManagerView: View {
                     .font(.system(size: 11))
                 }
                 .controlSize(.small)
+                .fixedSize()
 
                 Button {
                     coordinator.contextMonitor.forceRefresh()
