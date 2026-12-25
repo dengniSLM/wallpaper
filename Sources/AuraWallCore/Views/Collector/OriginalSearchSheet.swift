@@ -11,6 +11,8 @@ public struct OriginalSearchSheet: View {
 
     @State private var isSearchingInternal: Bool = false
     @State private var matches: [OriginalSearchMatch]
+    @State private var cachedSearchedAt: Date?
+    @State private var hasImmediateMemoryCache: Bool
     @State private var searchError: String? = nil
     @State private var launchingEngine: ExternalVisualSearchEngine? = nil
     @State private var showApiKeyConfig: Bool
@@ -25,7 +27,22 @@ public struct OriginalSearchSheet: View {
         self.coordinator = coordinator
         self.wallpaper = wallpaper
         self.hasPresetMatches = (presetMatches != nil)
-        self._matches = State(initialValue: presetMatches ?? [])
+        if let preset = presetMatches {
+            self._matches = State(initialValue: OriginalImageSearcher.sortMatchesByQuality(preset))
+            self._cachedSearchedAt = State(initialValue: nil)
+            self._hasImmediateMemoryCache = State(initialValue: false)
+        } else if let memCached = OriginalImageSearcher.shared.cachedSearchEntryInMemory(
+            cacheKey: wallpaper.fileHash,
+            auth: coordinator.currentSiteAuthBundle
+        ) {
+            self._matches = State(initialValue: memCached.matches)
+            self._cachedSearchedAt = State(initialValue: memCached.searchedAt)
+            self._hasImmediateMemoryCache = State(initialValue: true)
+        } else {
+            self._matches = State(initialValue: [])
+            self._cachedSearchedAt = State(initialValue: nil)
+            self._hasImmediateMemoryCache = State(initialValue: false)
+        }
         self._showApiKeyConfig = State(initialValue: initialShowApiKeyConfig)
     }
 
@@ -37,7 +54,7 @@ public struct OriginalSearchSheet: View {
             Divider()
 
             ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
+                VStack(alignment: .leading, spacing: 16) {
                     currentLocalImageSummaryCard(localQuality: localQuality)
                     inAppAutomatedMatchesSection(localQuality: localQuality)
                     externalVisualEnginesSection
@@ -45,7 +62,7 @@ public struct OriginalSearchSheet: View {
                 .padding(18)
             }
         }
-        .frame(width: 760, height: 680)
+        .frame(width: 780, height: 700)
         .sheet(item: $comparingMatch) { selectedMatch in
             OriginalMatchComparisonSheet(
                 coordinator: coordinator,
@@ -55,8 +72,8 @@ public struct OriginalSearchSheet: View {
             )
         }
         .task {
-            if !hasPresetMatches {
-                await performInAppDeepSearch()
+            if !hasPresetMatches && !hasImmediateMemoryCache {
+                await performInAppDeepSearch(forceRefresh: false)
             }
         }
     }
@@ -88,13 +105,14 @@ public struct OriginalSearchSheet: View {
             .controlSize(.small)
 
             Button {
-                Task { await performInAppDeepSearch() }
+                Task { await performInAppDeepSearch(forceRefresh: true) }
             } label: {
                 Label("重新检索", systemImage: "arrow.clockwise")
                     .font(.system(size: 11))
             }
             .controlSize(.small)
             .disabled(isSearchingInternal)
+            .help("忽略本地缓存并重新向各大无损图站发起实时检索")
 
             Button("关闭") { dismiss() }
                 .keyboardShortcut(.cancelAction)
@@ -213,7 +231,7 @@ public struct OriginalSearchSheet: View {
                             .controlSize(.small)
 
                         Button("保存并重新检索") {
-                            Task { await performInAppDeepSearch() }
+                            Task { await performInAppDeepSearch(forceRefresh: true) }
                         }
                         .controlSize(.small)
                         .disabled(isSearchingInternal)
@@ -230,32 +248,51 @@ public struct OriginalSearchSheet: View {
         .glassCard(cornerRadius: 12)
     }
 
-    // MARK: - 3. App 内置自动化无损原图直搜结果区
+    // MARK: - 3. App 内置自动化无损原图直搜结果区（含全场最佳画质对比推荐横幅）
 
     private func inAppAutomatedMatchesSection(localQuality: LocalImageQualitySummary) -> some View {
         let missingSauceKey = coordinator.sauceNAOApiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let bestUpgradeMatch = matches.first {
+            $0.hdImageUrl != nil && $0.assessQuality(against: localQuality).recommendation == .upgradeRecommended
+        }
+        let hasDownloadableMatches = matches.contains { $0.hdImageUrl != nil }
 
         return VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Label("内置多图站穿透检索与画质诊断（IQDB / Danbooru / Yande.re / Konachan -> Pixiv / SauceNAO）", systemImage: "bolt.badge.clock.fill")
+            HStack(spacing: 8) {
+                Label("多源画质对比与无损图站穿透（自动按画质从高到低排序）", systemImage: "bolt.badge.clock.fill")
                     .font(.system(size: 13, weight: .bold))
-                Spacer()
+
+                Spacer(minLength: 4)
+
                 if isSearchingInternal {
                     HStack(spacing: 6) {
                         ProgressView().controlSize(.mini)
-                        Text("正在跨库检索并预检远端原图画质...")
+                        Text("正在跨库检索并对比远端画质...")
                             .font(.system(size: 11))
                             .foregroundStyle(Color.accentColor)
                     }
+                } else if let cachedDate = cachedSearchedAt {
+                    HStack(spacing: 4) {
+                        Image(systemName: "clock.arrow.circlepath")
+                            .font(.system(size: 10, weight: .semibold))
+                        Text("已缓存 · \(Self.formatCacheAge(cachedDate))")
+                            .font(.system(size: 10.5, weight: .medium))
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Capsule().fill(Color.primary.opacity(0.06)))
+                    .foregroundStyle(.secondary)
+                    .help("结果已由本地缓存秒速加载，点击右上角「重新检索」可强制刷新")
                 }
             }
 
             if isSearchingInternal && matches.isEmpty {
                 VStack(spacing: 10) {
                     ProgressView()
-                    Text("正在生成 25KB 视觉特征并并发检索高清无损图站、预检远端原图规格...")
+                    Text("正在生成 25KB 视觉特征并并发穿透 Danbooru / Yande.re / Konachan / Zerochan / Gelbooru -> Pixiv，对比各源真实画质...")
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
                 }
                 .frame(maxWidth: .infinity)
                 .padding(28)
@@ -296,15 +333,137 @@ public struct OriginalSearchSheet: View {
                 .padding(20)
                 .glassCard(cornerRadius: 12)
             } else {
+                // 全场画质 PK 选优结论横幅（一眼看清哪个更好、是否值得下，支持一键下载最优源）
+                if let best = bestUpgradeMatch {
+                    bestUpgradeRecommendationBanner(best: best, localQuality: localQuality)
+                } else if hasDownloadableMatches {
+                    alreadyOptimalQualityBanner(localQuality: localQuality)
+                }
+
                 ForEach(matches) { match in
-                    matchResultCard(match, localQuality: localQuality)
+                    matchResultCard(
+                        match,
+                        localQuality: localQuality,
+                        isTopRecommended: (match.id == bestUpgradeMatch?.id)
+                    )
                 }
             }
         }
     }
 
-    private func matchResultCard(_ match: OriginalSearchMatch, localQuality: LocalImageQualitySummary) -> some View {
+    /// 顶部「全场最佳画质源」对比选优横幅
+    private func bestUpgradeRecommendationBanner(
+        best: OriginalSearchMatch,
+        localQuality: LocalImageQualitySummary
+    ) -> some View {
+        let assessment = best.assessQuality(against: localQuality)
+        let isDownloadingBest = coordinator.upgradingOriginalMatchIds.contains(best.id)
+        let isUpgradingAny = coordinator.upgradingWallpaperIds.contains(wallpaper.id)
+        let localFmt = localQuality.encoding != .unknown ? " · \(localQuality.encoding.badgeLabel)" : ""
+        let localSpecText = "\(wallpaper.pixelWidth)×\(wallpaper.pixelHeight)\(localFmt) · \(wallpaper.formattedFileSize)"
+        let remoteSpecText = best.formattedDimensions ?? "高清无损源"
+
+        return HStack(spacing: 12) {
+            ZStack {
+                Circle()
+                    .fill(Color.green.opacity(0.16))
+                    .frame(width: 36, height: 36)
+                Image(systemName: "crown.fill")
+                    .font(.system(size: 15, weight: .bold))
+                    .foregroundStyle(.green)
+            }
+
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text("智能选优结论：推荐下载「\(best.engineBadge)」")
+                        .font(.system(size: 12.5, weight: .bold))
+                        .foregroundStyle(.primary)
+                    if matches.count > 1 {
+                        Text("共对比 \(matches.count) 个候选源")
+                            .font(.system(size: 10, weight: .semibold))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1.5)
+                            .background(Capsule().fill(Color.green.opacity(0.14)))
+                            .foregroundStyle(.green)
+                    }
+                }
+
+                HStack(spacing: 6) {
+                    Text("本地 \(localSpecText)")
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                    Image(systemName: "arrow.right")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(.green)
+                    Text("最佳源 \(remoteSpecText)")
+                        .font(.system(size: 11, weight: .bold, design: .monospaced))
+                        .foregroundStyle(.green)
+                }
+                .lineLimit(1)
+
+                Text(assessment.reasonDetail)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 6)
+
+            if isDownloadingBest {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.small)
+                    Text("正在覆盖...")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Color.accentColor)
+                }
+            } else {
+                Button {
+                    coordinator.downloadHDOriginalFromMatch(best, replaceItem: wallpaper)
+                } label: {
+                    Label("一键下载最佳原图", systemImage: "arrow.down.circle.fill")
+                        .font(.system(size: 11.5, weight: .semibold))
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.green)
+                .controlSize(.regular)
+                .disabled(isUpgradingAny)
+            }
+        }
+        .padding(12)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(Color.green.opacity(0.08))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color.green.opacity(0.38), lineWidth: 1)
+        )
+    }
+
+    /// 当本地图片已达到或超越所有候选源时的清爽确认横幅
+    private func alreadyOptimalQualityBanner(localQuality: LocalImageQualitySummary) -> some View {
+        let localFmt = localQuality.encoding != .unknown ? " · \(localQuality.encoding.badgeLabel)" : ""
+        return HStack(spacing: 10) {
+            Image(systemName: "checkmark.seal.fill")
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(.green)
+            Text("画质对比结论：当前本地图片（\(wallpaper.pixelWidth)×\(wallpaper.pixelHeight)\(localFmt)）已达到或优于全部候选源画质，无需重复下载，仅按需同步标题与标签即可。")
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+        }
+        .padding(11)
+        .glassCard(cornerRadius: 11)
+    }
+
+    private func matchResultCard(
+        _ match: OriginalSearchMatch,
+        localQuality: LocalImageQualitySummary,
+        isTopRecommended: Bool = false
+    ) -> some View {
         let assessment = match.assessQuality(against: localQuality)
+        let comparisonChips = match.qualityComparisonChips(against: localQuality)
         let isUpgrade = (assessment.recommendation == .upgradeRecommended)
         let shouldSkip = (assessment.recommendation == .skipDownload)
         let isDownloadingThisMatch = coordinator.upgradingOriginalMatchIds.contains(match.id)
@@ -330,8 +489,10 @@ public struct OriginalSearchSheet: View {
                         .overlay(
                             RoundedRectangle(cornerRadius: 9, style: .continuous)
                                 .strokeBorder(
-                                    isUpgrade ? Color.green.opacity(0.55) : Color.primary.opacity(0.12),
-                                    lineWidth: isUpgrade ? 1.5 : 1
+                                    isTopRecommended
+                                    ? Color.green.opacity(0.75)
+                                    : (isUpgrade ? Color.green.opacity(0.45) : Color.primary.opacity(0.12)),
+                                    lineWidth: isTopRecommended ? 2 : (isUpgrade ? 1.5 : 1)
                                 )
                         )
 
@@ -351,9 +512,22 @@ public struct OriginalSearchSheet: View {
             .buttonStyle(.plain)
             .help("点击放大并与本地原图并排对比画幅与细节")
 
-            // 右侧：来源元数据、下载前画质诊断与智能操作栏
+            // 右侧：来源元数据、多维量化画质对比与智能操作栏
             VStack(alignment: .leading, spacing: 7) {
-                HStack(spacing: 6) {
+                FlowTagLayout(spacing: 6) {
+                    if isTopRecommended {
+                        HStack(spacing: 3) {
+                            Image(systemName: "crown.fill")
+                                .font(.system(size: 9, weight: .bold))
+                            Text("最佳画质首选")
+                                .font(.system(size: 10, weight: .bold))
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Capsule().fill(Color.green))
+                        .foregroundStyle(.white)
+                    }
+
                     Text(match.engineBadge)
                         .font(.system(size: 10, weight: .bold))
                         .padding(.horizontal, 8)
@@ -380,16 +554,6 @@ public struct OriginalSearchSheet: View {
                             )
                         )
                         .foregroundStyle(isUpgrade ? .green : (shouldSkip ? .secondary : .blue))
-
-                    Spacer(minLength: 4)
-
-                    if let dims = match.formattedDimensions {
-                        Text(dims)
-                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(isUpgrade ? .green : .secondary)
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
-                    }
                 }
 
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
@@ -402,6 +566,15 @@ public struct OriginalSearchSheet: View {
                             .font(.system(size: 11.5, weight: .medium))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
+                    }
+                }
+
+                // 本地 vs 候选源 量化画质对比胶囊栏（分辨率 / 编码无损度 / 文件体积与码率）
+                if !comparisonChips.isEmpty {
+                    FlowTagLayout(spacing: 6) {
+                        ForEach(comparisonChips) { chip in
+                            metricComparisonChipView(chip)
+                        }
                     }
                 }
 
@@ -444,8 +617,11 @@ public struct OriginalSearchSheet: View {
                             Button {
                                 coordinator.downloadHDOriginalFromMatch(match, replaceItem: wallpaper)
                             } label: {
-                                Label("下载并覆盖本地原图", systemImage: "arrow.down.circle.fill")
-                                    .font(.system(size: 11, weight: .semibold))
+                                Label(
+                                    isTopRecommended ? "下载最佳原图并覆盖" : "下载并覆盖本地原图",
+                                    systemImage: "arrow.down.circle.fill"
+                                )
+                                .font(.system(size: 11, weight: .semibold))
                             }
                             .buttonStyle(.borderedProminent)
                             .controlSize(.small)
@@ -498,7 +674,37 @@ public struct OriginalSearchSheet: View {
             }
         }
         .padding(13)
-        .glassCard(cornerRadius: 12, isHighlighted: isUpgrade)
+        .glassCard(cornerRadius: 12, isHighlighted: isTopRecommended || isUpgrade)
+    }
+
+    private func metricComparisonChipView(_ chip: QualityMetricChip) -> some View {
+        let fgColor: Color = {
+            switch chip.tone {
+            case .better: return .green
+            case .equal: return .primary.opacity(0.78)
+            case .worse: return .secondary
+            case .neutral: return .secondary
+            }
+        }()
+        let bgColor: Color = {
+            switch chip.tone {
+            case .better: return Color.green.opacity(0.13)
+            case .equal: return Color.primary.opacity(0.07)
+            case .worse: return Color.orange.opacity(0.10)
+            case .neutral: return Color.primary.opacity(0.05)
+            }
+        }()
+
+        return HStack(spacing: 4) {
+            Image(systemName: chip.iconName)
+                .font(.system(size: 9.5, weight: .semibold))
+            Text(chip.text)
+                .font(.system(size: 10.5, weight: chip.tone == .better ? .semibold : .medium, design: .monospaced))
+        }
+        .padding(.horizontal, 7.5)
+        .padding(.vertical, 2.5)
+        .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(bgColor))
+        .foregroundStyle(fgColor)
     }
 
     // MARK: - 4. 五大全球视觉搜索引擎一键浏览器直达区
@@ -557,17 +763,33 @@ public struct OriginalSearchSheet: View {
         }
     }
 
-    // MARK: - 搜索执行动作
+    // MARK: - 搜索执行动作（优先命中双级本地缓存，支持一键强制刷新）
 
-    private func performInAppDeepSearch() async {
-        isSearchingInternal = true
+    private func performInAppDeepSearch(forceRefresh: Bool) async {
         searchError = nil
+        let authSnapshot = coordinator.currentSiteAuthBundle
+
+        if !forceRefresh,
+           let diskOrMemCached = await OriginalImageSearcher.shared.cachedSearchEntry(
+               for: wallpaper.fileURL,
+               cacheKey: wallpaper.fileHash,
+               auth: authSnapshot
+           ) {
+            matches = diskOrMemCached.matches
+            cachedSearchedAt = diskOrMemCached.searchedAt
+            return
+        }
+
+        isSearchingInternal = true
         do {
-            let found = try await OriginalImageSearcher.shared.searchOriginalSources(
+            let result = try await OriginalImageSearcher.shared.searchOriginalSourcesWithCache(
                 for: wallpaper.fileURL,
-                auth: coordinator.currentSiteAuthBundle
+                cacheKey: wallpaper.fileHash,
+                forceRefresh: forceRefresh,
+                auth: authSnapshot
             )
-            matches = found
+            matches = result.entry.matches
+            cachedSearchedAt = result.entry.searchedAt
         } catch {
             searchError = "检索异常：\(error.localizedDescription)"
         }
@@ -577,18 +799,33 @@ public struct OriginalSearchSheet: View {
     private func launchExternalEngine(_ engine: ExternalVisualSearchEngine) {
         launchingEngine = engine
         let fileURL = wallpaper.fileURL
+        let fileHash = wallpaper.fileHash
         Task { @MainActor in
             defer { launchingEngine = nil }
             do {
                 let targetURL = try await OriginalImageSearcher.shared.buildExternalEngineSearchURL(
                     engine: engine,
-                    for: fileURL
+                    for: fileURL,
+                    cacheKey: fileHash
                 )
                 NSWorkspace.shared.open(targetURL)
                 coordinator.showToast("已在浏览器打开 \(engine.rawValue)")
             } catch {
                 coordinator.showToast("启动外部搜图失败：\(error.localizedDescription)")
             }
+        }
+    }
+
+    private static func formatCacheAge(_ date: Date) -> String {
+        let elapsed = max(0, Int(Date().timeIntervalSince(date)))
+        if elapsed < 45 {
+            return "刚刚"
+        } else if elapsed < 3600 {
+            return "\(elapsed / 60) 分钟前"
+        } else if elapsed < 86400 {
+            return "\(elapsed / 3600) 小时前"
+        } else {
+            return "\(elapsed / 86400) 天前"
         }
     }
 }
@@ -672,14 +909,30 @@ public struct RemoteMatchPreviewView: View {
     }
 }
 
-// MARK: - 本地图 vs 搜出原图 并排大图预览对比弹窗
+// MARK: - 本地图 vs 搜出原图 并排大图预览对比弹窗（支持多倍率细节纹理检视）
 
 private struct OriginalMatchComparisonSheet: View {
+    private enum ZoomScaleOption: CGFloat, CaseIterable, Identifiable {
+        case fit = 1.0
+        case zoom15x = 1.75
+        case zoom25x = 2.5
+
+        var id: CGFloat { rawValue }
+        var label: String {
+            switch self {
+            case .fit: return "适应窗口"
+            case .zoom15x: return "1.75× 细节"
+            case .zoom25x: return "2.5× 纹理"
+            }
+        }
+    }
+
     @Environment(\.dismiss) private var dismiss
     @Bindable var coordinator: AppCoordinator
     let wallpaper: WallpaperItem
     let localQuality: LocalImageQualitySummary
     let match: OriginalSearchMatch
+    @State private var zoomOption: ZoomScaleOption = .fit
 
     var body: some View {
         let assessment = match.assessQuality(against: localQuality)
@@ -688,16 +941,29 @@ private struct OriginalMatchComparisonSheet: View {
         let isUpgrading = coordinator.upgradingWallpaperIds.contains(wallpaper.id)
 
         VStack(spacing: 0) {
-            HStack {
-                Label("本地图片 vs 全网搜源结果 并排预览对比", systemImage: "rectangle.split.2x1.fill")
+            HStack(spacing: 12) {
+                Label("本地图片 vs 候选源画质细节并排对比", systemImage: "rectangle.split.2x1.fill")
                     .font(.system(size: 14, weight: .bold))
+
                 Spacer()
+
+                Picker("缩放比例", selection: $zoomOption) {
+                    ForEach(ZoomScaleOption.allCases) { opt in
+                        Text(opt.label).tag(opt)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 220)
+                .controlSize(.small)
+
                 Text(assessment.badgeText)
                     .font(.system(size: 11, weight: .bold))
                     .padding(.horizontal, 9)
                     .padding(.vertical, 3)
                     .background(Capsule().fill(isUpgrade ? Color.green.opacity(0.17) : Color.secondary.opacity(0.13)))
                     .foregroundStyle(isUpgrade ? .green : .secondary)
+
                 Button("关闭") { dismiss() }
                     .keyboardShortcut(.cancelAction)
             }
@@ -718,20 +984,41 @@ private struct OriginalMatchComparisonSheet: View {
                             .foregroundStyle(.secondary)
                     }
 
-                    Color.clear
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .overlay {
-                            AsyncThumbnailView(
-                                fileURL: wallpaper.fileURL,
-                                fileHash: wallpaper.fileHash,
-                                primaryHex: wallpaper.primaryHex,
-                                tier: .preview,
-                                contentMode: .fit
-                            )
-                            .padding(8)
+                    GeometryReader { geo in
+                        if zoomOption == .fit {
+                            Color.clear
+                                .frame(width: geo.size.width, height: geo.size.height)
+                                .overlay {
+                                    AsyncThumbnailView(
+                                        fileURL: wallpaper.fileURL,
+                                        fileHash: wallpaper.fileHash,
+                                        primaryHex: wallpaper.primaryHex,
+                                        tier: .preview,
+                                        contentMode: .fit
+                                    )
+                                    .padding(8)
+                                }
+                        } else {
+                            ScrollView([.horizontal, .vertical]) {
+                                Color.clear
+                                    .frame(
+                                        width: geo.size.width * zoomOption.rawValue,
+                                        height: geo.size.height * zoomOption.rawValue
+                                    )
+                                    .overlay {
+                                        AsyncThumbnailView(
+                                            fileURL: wallpaper.fileURL,
+                                            fileHash: wallpaper.fileHash,
+                                            primaryHex: wallpaper.primaryHex,
+                                            tier: .preview,
+                                            contentMode: .fit
+                                        )
+                                    }
+                            }
                         }
-                        .background(RoundedRectangle(cornerRadius: 10).fill(Color.black.opacity(0.18)))
-                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
+                    .background(RoundedRectangle(cornerRadius: 10).fill(Color.black.opacity(0.18)))
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
 
                 // 右栏：搜出的远端来源图
@@ -746,20 +1033,41 @@ private struct OriginalMatchComparisonSheet: View {
                             .foregroundStyle(isUpgrade ? .green : .secondary)
                     }
 
-                    Color.clear
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .overlay {
-                            RemoteMatchPreviewView(
-                                primaryURL: match.previewImageUrl ?? match.hdImageUrl,
-                                fallbackURL: match.fallbackPreviewUrl,
-                                referer: match.referer,
-                                maxPixel: 1400,
-                                contentMode: .fit
-                            )
-                            .padding(8)
+                    GeometryReader { geo in
+                        if zoomOption == .fit {
+                            Color.clear
+                                .frame(width: geo.size.width, height: geo.size.height)
+                                .overlay {
+                                    RemoteMatchPreviewView(
+                                        primaryURL: match.previewImageUrl ?? match.hdImageUrl,
+                                        fallbackURL: match.fallbackPreviewUrl,
+                                        referer: match.referer,
+                                        maxPixel: 1600,
+                                        contentMode: .fit
+                                    )
+                                    .padding(8)
+                                }
+                        } else {
+                            ScrollView([.horizontal, .vertical]) {
+                                Color.clear
+                                    .frame(
+                                        width: geo.size.width * zoomOption.rawValue,
+                                        height: geo.size.height * zoomOption.rawValue
+                                    )
+                                    .overlay {
+                                        RemoteMatchPreviewView(
+                                            primaryURL: match.previewImageUrl ?? match.hdImageUrl,
+                                            fallbackURL: match.fallbackPreviewUrl,
+                                            referer: match.referer,
+                                            maxPixel: 1600,
+                                            contentMode: .fit
+                                        )
+                                    }
+                            }
                         }
-                        .background(RoundedRectangle(cornerRadius: 10).fill(Color.black.opacity(0.18)))
-                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
+                    .background(RoundedRectangle(cornerRadius: 10).fill(Color.black.opacity(0.18)))
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
             }
             .padding(16)
@@ -798,6 +1106,6 @@ private struct OriginalMatchComparisonSheet: View {
             .padding(14)
             .background(.ultraThinMaterial)
         }
-        .frame(width: 820, height: 520)
+        .frame(width: 860, height: 560)
     }
 }

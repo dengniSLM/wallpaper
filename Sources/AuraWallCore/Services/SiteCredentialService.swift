@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 // MARK: - 支持凭证配置与鉴权校验的第三方壁纸/搜源站点
 
@@ -280,6 +281,18 @@ public struct SiteAuthBundle: Sendable {
         sauceNAOParsed.extractedApiKey
     }
 
+    /// 生成供搜原图缓存校验的不可逆凭证签名（当用户新增/更换 SauceNAO Key 或图站凭证时自动刷新缓存，不落盘明文密钥）
+    public var searchCacheAuthFingerprint: String {
+        let rawSignature = [
+            "sauce:\(effectiveSauceNAOApiKey ?? "")",
+            "pixiv:\(pixivCookieHeader ?? "")",
+            "danbooru:\(danbooruParsed.extractedUsername ?? "")|\(danbooruParsed.extractedApiKey ?? "")|\(danbooruParsed.normalizedCookieHeader)",
+            "moebooru:\(moebooruParsed.normalizedCookieHeader)"
+        ].joined(separator: ";")
+        let digest = SHA256.hash(data: Data(rawSignature.utf8))
+        return digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+    }
+
     public func applyPixivHeaders(to request: inout URLRequest, referer: String = "https://www.pixiv.net/") {
         request.setValue(effectiveUserAgent, forHTTPHeaderField: "User-Agent")
         request.setValue(referer, forHTTPHeaderField: "Referer")
@@ -298,7 +311,11 @@ public struct SiteAuthBundle: Sendable {
     }
 
     public func applyDanbooruHeaders(to request: inout URLRequest) {
-        request.setValue(effectiveUserAgent, forHTTPHeaderField: "User-Agent")
+        let danbooruUA = SiteCredentialService.effectiveDanbooruUserAgent(
+            parsed: danbooruParsed,
+            custom: customUserAgent
+        )
+        request.setValue(danbooruUA, forHTTPHeaderField: "User-Agent")
         SiteCredentialService.applyDanbooruAuth(parsed: danbooruParsed, to: &request)
     }
 
@@ -312,8 +329,18 @@ public struct SiteAuthBundle: Sendable {
 
     /// 下载原图文件时按目标 CDN / 站点域名安全匹配注入 Cookie（绝不跨域泄露凭证）
     public func applyScopedDownloadAuth(to request: inout URLRequest, targetURL: URL) {
-        request.setValue(effectiveUserAgent, forHTTPHeaderField: "User-Agent")
         let host = (targetURL.host ?? "").lowercased()
+        if host.contains("donmai.us") {
+            let danbooruUA = SiteCredentialService.effectiveDanbooruUserAgent(
+                parsed: danbooruParsed,
+                custom: customUserAgent
+            )
+            request.setValue(danbooruUA, forHTTPHeaderField: "User-Agent")
+            SiteCredentialService.applyDanbooruAuth(parsed: danbooruParsed, to: &request)
+            return
+        }
+
+        request.setValue(effectiveUserAgent, forHTTPHeaderField: "User-Agent")
         if host.contains("pixiv.net") || host.contains("pximg.net") {
             if let c = pixivCookieHeader {
                 request.setValue(c, forHTTPHeaderField: "Cookie")
@@ -324,8 +351,6 @@ public struct SiteAuthBundle: Sendable {
                 discoveredApiKey: wallhavenDiscoveredApiKey,
                 to: &request
             )
-        } else if host.contains("donmai.us") {
-            SiteCredentialService.applyDanbooruAuth(parsed: danbooruParsed, to: &request)
         } else if host.contains("konachan.") || host.contains("yande.re") {
             if !moebooruParsed.normalizedCookieHeader.isEmpty {
                 request.setValue(moebooruParsed.normalizedCookieHeader, forHTTPHeaderField: "Cookie")
@@ -341,6 +366,24 @@ public actor SiteCredentialService {
 
     public static let defaultUserAgent =
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_5) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Safari/605.1.15"
+
+    /// 面向要求非浏览器标识的公开 JSON API（如 Danbooru API / CDN）的标准客户端 User-Agent
+    public static let apiClientUserAgent = "AuraWall/1.0 (macOS Wallpaper Manager)"
+
+    /// Danbooru 专用 User-Agent 选择策略：仅在携带浏览器 cf_clearance Cookie 时保持对应浏览器 UA，其余 API / CDN 请求一律使用规范客户端 UA 以避免 403 拦截
+    public static func effectiveDanbooruUserAgent(parsed: ParsedSiteCredential, custom: String? = nil) -> String {
+        if let c = custom?.trimmingCharacters(in: .whitespacesAndNewlines), !c.isEmpty {
+            return c
+        }
+        let hasCloudflareClearance = parsed.cookiePairs.contains { $0.name.lowercased() == "cf_clearance" }
+        if hasCloudflareClearance {
+            if let e = parsed.extractedUserAgent?.trimmingCharacters(in: .whitespacesAndNewlines), !e.isEmpty {
+                return e
+            }
+            return defaultUserAgent
+        }
+        return apiClientUserAgent
+    }
 
     /// Set-Cookie 响应头中常见的非键值对属性名（当用户误粘贴 Set-Cookie 时自动剥离）
     private static let ignoredCookieAttributeNames: Set<String> = [
@@ -980,7 +1023,10 @@ public actor SiteCredentialService {
 
         var req = URLRequest(url: url)
         req.timeoutInterval = 12.0
-        req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        let effectiveUA = (userAgent == Self.defaultUserAgent)
+            ? Self.effectiveDanbooruUserAgent(parsed: parsed)
+            : userAgent
+        req.setValue(effectiveUA, forHTTPHeaderField: "User-Agent")
         Self.applyDanbooruAuth(parsed: parsed, to: &req)
 
         do {

@@ -793,16 +793,33 @@ final class AuraWallCoreTests: XCTestCase {
         }
         try snapshotView(MainWindowView(coordinator: coord), width: 1360, height: 840, filename: "08_ultrawide_aspect.png")
 
-        // 9. 全网搜原图与原始出处溯源面板渲染测试（含左侧预览图、画质高于本地推荐覆盖卡片、画质不如本地免下载卡片及 SauceNAO 获取链接）
+        // 9. 全网搜原图与原始出处溯源面板渲染测试（验证一级内存缓存第 0 帧直出、全场最佳画质推荐横幅、四维量化对比胶囊与低画质免下载卡片）
         if let sampleWP = coord.wallpapers.first {
             let previewURL1 = sampleWP.fileURL.absoluteString
             let previewURL2 = (coord.wallpapers.dropFirst().first ?? sampleWP).fileURL.absoluteString
             _ = await ThumbnailCache.shared.remotePreviewImage(primaryURL: previewURL1, maxPixel: 480)
             _ = await ThumbnailCache.shared.remotePreviewImage(primaryURL: previewURL2, maxPixel: 480)
             let mockMatches: [OriginalSearchMatch] = [
+                // 故意将低画质高相似度的源放在数组第 1 个，验证面板与排序引擎自动把 4K 无损原图提至榜首推荐
+                OriginalSearchMatch(
+                    engineBadge: "Gelbooru 镜像收录",
+                    similarityPercent: 99,
+                    title: "星降る夜の約束 (二次压缩版)",
+                    authorName: "藤原あき",
+                    platform: .web,
+                    artworkId: "6412098",
+                    sourcePageUrl: "https://gelbooru.com/index.php?page=post&s=view&id=6412098",
+                    hdImageUrl: "https://img4.gelbooru.com/images/sample-123.jpg",
+                    previewImageUrl: previewURL2,
+                    pixelWidth: max(800, sampleWP.pixelWidth / 2),
+                    pixelHeight: max(600, sampleWP.pixelHeight / 2),
+                    fileSizeBytes: 536_000,
+                    remoteEncoding: .lossyLegacy(formatName: "JPG"),
+                    tags: ["星空", "采样版"]
+                ),
                 OriginalSearchMatch(
                     engineBadge: "✦ Pixiv 原始画师出处",
-                    similarityPercent: 98,
+                    similarityPercent: 97,
                     title: "星降る夜の約束（原画师无损母版）",
                     authorName: "藤原あき",
                     platform: .pixiv,
@@ -815,33 +832,27 @@ final class AuraWallCoreTests: XCTestCase {
                     fileSizeBytes: 14_820_000,
                     remoteEncoding: .lossless(formatName: "PNG"),
                     tags: ["星空", "夜景", "无损原画", "4K超清"]
-                ),
-                OriginalSearchMatch(
-                    engineBadge: "Danbooru 镜像收录",
-                    similarityPercent: 95,
-                    title: "星降る夜の約束 (采样预览版)",
-                    authorName: "藤原あき",
-                    platform: .web,
-                    artworkId: "6412098",
-                    sourcePageUrl: "https://danbooru.donmai.us/posts/6412098",
-                    hdImageUrl: "https://cdn.donmai.us/sample/sample-123.jpg",
-                    previewImageUrl: previewURL2,
-                    pixelWidth: max(800, sampleWP.pixelWidth / 2),
-                    pixelHeight: max(600, sampleWP.pixelHeight / 2),
-                    fileSizeBytes: 640_000,
-                    remoteEncoding: .lossyLegacy(formatName: "JPG"),
-                    tags: ["星空", "采样版"]
                 )
             ]
+            let sortedMock = OriginalImageSearcher.sortMatchesByQuality(mockMatches)
+            let snapshotCacheEntry = OriginalSearchCacheEntry(
+                cacheKey: sampleWP.fileHash,
+                matches: sortedMock,
+                searchedAt: Date().addingTimeInterval(-180),
+                authFingerprint: coord.currentSiteAuthBundle.searchCacheAuthFingerprint
+            )
+            await OriginalImageSearcher.shared.storeSearchCacheEntry(snapshotCacheEntry)
+            defer {
+                Task { await OriginalImageSearcher.shared.invalidateCache(forKey: sampleWP.fileHash) }
+            }
+
             try snapshotView(
                 OriginalSearchSheet(
                     coordinator: coord,
-                    wallpaper: sampleWP,
-                    presetMatches: mockMatches,
-                    initialShowApiKeyConfig: true
+                    wallpaper: sampleWP
                 ),
-                width: 760,
-                height: 680,
+                width: 780,
+                height: 700,
                 filename: "09_original_search_sheet.png"
             )
         }
@@ -1350,6 +1361,156 @@ final class AuraWallCoreTests: XCTestCase {
 
         await ThumbnailCache.shared.invalidateCache(for: hash1)
         await ThumbnailCache.shared.invalidateCache(for: hash2)
+    }
+
+    func testOriginalSearchCachePersistenceAndQualityRanking() async throws {
+        // 1. 验证 Danbooru 专用客户端 User-Agent 规则（无 cf_clearance 时用规范客户端 UA 避免 403，有 cf_clearance 时保留浏览器 UA）
+        let emptyDanbooru = SiteCredentialService.parse(rawInput: "", for: .danbooru)
+        XCTAssertEqual(
+            SiteCredentialService.effectiveDanbooruUserAgent(parsed: emptyDanbooru),
+            SiteCredentialService.apiClientUserAgent
+        )
+        let cfCookieDanbooru = SiteCredentialService.parse(
+            rawInput: "cf_clearance=abc123; _danbooru2_session=xyz789",
+            for: .danbooru
+        )
+        XCTAssertEqual(
+            SiteCredentialService.effectiveDanbooruUserAgent(parsed: cfCookieDanbooru),
+            SiteCredentialService.defaultUserAgent
+        )
+
+        // 2. 验证门户二次压缩 1080P JPG (536KB, BPP ≈ 2.11) vs 原站高码率 JPG (1.9MB) 的画质诊断与对比胶囊
+        let portalCompressed1080P = LocalImageQualitySummary(
+            pixelWidth: 1920,
+            pixelHeight: 1080,
+            fileSizeBytes: 548_864, // 536 KB
+            encoding: .lossyLegacy(formatName: "JPG")
+        )
+        let highBitrateRemoteJPG = OriginalSearchMatch(
+            engineBadge: "Danbooru 无损高清源",
+            similarityPercent: 98,
+            title: "高码率原版 JPG",
+            platform: .web,
+            artworkId: "9001",
+            sourcePageUrl: "https://danbooru.donmai.us/posts/9001",
+            hdImageUrl: "https://cdn.donmai.us/original/high_bitrate.jpg",
+            pixelWidth: 1920,
+            pixelHeight: 1080,
+            fileSizeBytes: 1_950_000,
+            remoteEncoding: .lossyLegacy(formatName: "JPG")
+        )
+        let jpgAssessment = highBitrateRemoteJPG.assessQuality(against: portalCompressed1080P)
+        XCTAssertEqual(jpgAssessment.recommendation, .upgradeRecommended)
+        let chips = highBitrateRemoteJPG.qualityComparisonChips(against: portalCompressed1080P)
+        XCTAssertTrue(chips.contains(where: { $0.id == "size" && $0.tone == .better }))
+
+        // 3. 验证多候选源「哪个画质更好排最前」智能排序与规范化去重
+        let webOnlyHit = OriginalSearchMatch(
+            engineBadge: "IQDB · sankaku",
+            similarityPercent: 99,
+            title: "仅网页无直链",
+            platform: .web,
+            sourcePageUrl: "https://chan.sankakucomplex.com/post/show/1",
+            pixelWidth: 3840,
+            pixelHeight: 2160
+        )
+        let duplicateDanbooru = OriginalSearchMatch(
+            engineBadge: "IQDB · danbooru.donmai.us",
+            similarityPercent: 98,
+            title: "danbooru 网页兜底",
+            platform: .web,
+            artworkId: "9001",
+            sourcePageUrl: "http://danbooru.donmai.us/posts/9001/"
+        )
+        let lowBitrate1080JPG = OriginalSearchMatch(
+            engineBadge: "Gelbooru 原图源",
+            similarityPercent: 99,
+            title: "低码率 JPG",
+            platform: .web,
+            artworkId: "777",
+            sourcePageUrl: "https://gelbooru.com/index.php?page=post&s=view&id=777",
+            hdImageUrl: "https://img4.gelbooru.com/images/low.jpg",
+            pixelWidth: 1920,
+            pixelHeight: 1080,
+            fileSizeBytes: 520_000,
+            remoteEncoding: .lossyLegacy(formatName: "JPG")
+        )
+        let lossless1080PNG = OriginalSearchMatch(
+            engineBadge: "Yande.re 无损原图库",
+            similarityPercent: 96,
+            title: "1080P 无损 PNG",
+            platform: .konachan,
+            artworkId: "888",
+            sourcePageUrl: "https://yande.re/post/show/888",
+            hdImageUrl: "https://files.yande.re/image/lossless1080.png",
+            pixelWidth: 1920,
+            pixelHeight: 1080,
+            fileSizeBytes: 2_800_000,
+            remoteEncoding: .lossless(formatName: "PNG")
+        )
+        let lossless4KPixiv = OriginalSearchMatch(
+            engineBadge: "✦ Pixiv 原始画师出处",
+            similarityPercent: 95,
+            title: "4K 无损母版",
+            platform: .pixiv,
+            artworkId: "12345678",
+            sourcePageUrl: "https://www.pixiv.net/artworks/12345678",
+            hdImageUrl: "https://i.pximg.net/img-original/img/12345678_p0.png",
+            pixelWidth: 3840,
+            pixelHeight: 2160,
+            fileSizeBytes: 12_400_000,
+            remoteEncoding: .lossless(formatName: "PNG")
+        )
+
+        let deduped = OriginalImageSearcher.deduplicateMatches([
+            webOnlyHit, duplicateDanbooru, lowBitrate1080JPG, highBitrateRemoteJPG, lossless1080PNG, lossless4KPixiv
+        ])
+        XCTAssertEqual(deduped.count, 5, "同一 Danbooru 帖子应去重合并并保留带高清直链的完整记录")
+
+        let ranked = OriginalImageSearcher.sortMatchesByQuality(deduped)
+        XCTAssertEqual(ranked[0].id, lossless4KPixiv.id, "4K 真无损原图应排在全场第 1 位")
+        XCTAssertEqual(ranked[1].id, lossless1080PNG.id, "1080P 真无损 PNG 应优于同尺寸有损 JPG")
+        XCTAssertEqual(ranked[2].id, highBitrateRemoteJPG.id, "同尺寸高码率母版 JPG 应优于低码率二次压缩 JPG")
+        XCTAssertEqual(ranked[3].id, lowBitrate1080JPG.id)
+        XCTAssertEqual(ranked[4].id, webOnlyHit.id, "无直链纯网页卡片应排在所有可下载直链之后")
+
+        // 4. 验证搜原图双级缓存读写、凭证变更自动失效及原位覆盖迁移
+        let keyA = "unit_test_search_cache_key_\(UUID().uuidString)"
+        let keyB = "unit_test_search_cache_upgraded_\(UUID().uuidString)"
+        defer {
+            Task {
+                await OriginalImageSearcher.shared.invalidateCache(forKey: keyA)
+                await OriginalImageSearcher.shared.invalidateCache(forKey: keyB)
+            }
+        }
+
+        let noKeyAuth = SiteAuthBundle.empty
+        let withSauceAuth = SiteAuthBundle(sauceNAORaw: "mock_sauce_api_key_123456")
+        XCTAssertNotEqual(noKeyAuth.searchCacheAuthFingerprint, withSauceAuth.searchCacheAuthFingerprint)
+
+        let entry = OriginalSearchCacheEntry(
+            cacheKey: keyA,
+            matches: [lossless4KPixiv, lossless1080PNG],
+            searchedAt: Date(),
+            authFingerprint: noKeyAuth.searchCacheAuthFingerprint
+        )
+        await OriginalImageSearcher.shared.storeSearchCacheEntry(entry)
+
+        // 同步一级内存命中
+        let memHit = OriginalImageSearcher.shared.cachedSearchEntryInMemory(cacheKey: keyA, auth: noKeyAuth)
+        XCTAssertEqual(memHit?.matches.count, 2)
+        XCTAssertEqual(memHit?.matches.first?.remoteEncoding, .lossless(formatName: "PNG"))
+
+        // 当用户新增了 SauceNAO API Key 后，旧无密钥缓存应自动判定需刷新
+        let mismatchedAuthHit = await OriginalImageSearcher.shared.cachedSearchEntry(cacheKey: keyA, auth: withSauceAuth)
+        XCTAssertNil(mismatchedAuthHit, "配置新站点密钥后应自动绕过旧凭证指纹缓存以解锁更全结果")
+
+        // 原位覆盖升级文件后迁移缓存至新文件指纹
+        await OriginalImageSearcher.shared.migrateCache(fromKey: keyA, toKey: keyB)
+        let oldAfterMigrate = await OriginalImageSearcher.shared.cachedSearchEntry(cacheKey: keyA, auth: noKeyAuth)
+        let newAfterMigrate = await OriginalImageSearcher.shared.cachedSearchEntry(cacheKey: keyB, auth: noKeyAuth)
+        XCTAssertNil(oldAfterMigrate)
+        XCTAssertEqual(newAfterMigrate?.matches.first?.id, lossless4KPixiv.id)
     }
 }
 

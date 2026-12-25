@@ -6,7 +6,7 @@ import CoreGraphics
 
 // MARK: - 图像编码无损度与品质分类（用于画质对比，基于文件魔数而非盲信后缀名）
 
-public enum ImageEncodingQuality: Equatable, Sendable {
+public enum ImageEncodingQuality: Codable, Equatable, Sendable {
     case lossless(formatName: String)    // PNG, 无损 WebP (VP8L), TIFF, BMP
     case lossyModern(formatName: String) // HEIC/HEIF, 有损高效率 WebP
     case lossyLegacy(formatName: String) // JPEG (存在 DCT 块效应与色度抽样有损压缩)
@@ -21,6 +21,16 @@ public enum ImageEncodingQuality: Equatable, Sendable {
         switch self {
         case .lossyModern, .lossyLegacy: return true
         case .lossless, .unknown: return false
+        }
+    }
+
+    /// 编码世代画质权重（真无损 > 现代高效有损 > 传统有损 > 未知）
+    public var qualityRankWeight: Int {
+        switch self {
+        case .lossless: return 3
+        case .lossyModern: return 2
+        case .lossyLegacy: return 1
+        case .unknown: return 0
         }
     }
 
@@ -88,6 +98,16 @@ public final class StorageService: Sendable {
         let dir = caches
             .appendingPathComponent("AuraWall", isDirectory: true)
             .appendingPathComponent("Thumbnails", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    /// 全网搜原图结果磁盘缓存目录 ~/Library/Caches/AuraWall/OriginalSearch
+    public var originalSearchCacheDirectory: URL {
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
+        let dir = caches
+            .appendingPathComponent("AuraWall", isDirectory: true)
+            .appendingPathComponent("OriginalSearch", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
     }

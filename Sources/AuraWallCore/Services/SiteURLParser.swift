@@ -340,7 +340,7 @@ public actor SiteURLParser {
 
     private func resolveDanbooru(url: URL, auth: SiteAuthBundle) async throws -> [WebCollectRequestPayload] {
         let abs = url.absoluteString
-        guard let regex = try? NSRegularExpression(pattern: #"/posts/(\d+)"#),
+        guard let regex = try? NSRegularExpression(pattern: #"/post(?:s|/show)/(\d+)"#),
               let match = regex.firstMatch(in: abs, range: NSRange(abs.startIndex..., in: abs)),
               let idRange = Range(match.range(at: 1), in: abs) else {
             return try await resolveGenericWebPage(url: url, overridePlatform: .web, auth: auth)
