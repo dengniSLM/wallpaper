@@ -592,12 +592,19 @@ public struct OriginalSearchSheet: View {
                 if !match.tags.isEmpty {
                     FlowTagLayout(spacing: 5) {
                         ForEach(Array(match.tags.prefix(9)), id: \.self) { tag in
-                            Text("#\(tag)")
-                                .font(.system(size: 10))
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 2)
-                                .background(Capsule().fill(Color.blue.opacity(0.10)))
-                                .foregroundStyle(.blue)
+                            Button {
+                                dismiss()
+                                coordinator.searchByTag(tag, anchorItem: wallpaper)
+                            } label: {
+                                Text("#\(tag)")
+                                    .font(.system(size: 10))
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2)
+                                    .background(Capsule().fill(Color.blue.opacity(0.10)))
+                                    .foregroundStyle(.blue)
+                            }
+                            .buttonStyle(.plain)
+                            .help("点击在本地图库中搜索「\(tag)」相关壁纸")
                         }
                     }
                 }
