@@ -196,6 +196,8 @@ public final class AppCoordinator {
     public private(set) var nextRotationDate: Date? = nil
     /// 每块屏幕 ID -> 当前应用的 WallpaperItem ID
     public private(set) var activeScreenWallpapers: [String: UUID] = [:]
+    /// 每块屏幕 ID -> 最近一次应用的缩放填充模式（用于跨桌面空间补刷时保持一致）
+    public private(set) var activeScreenScalingModes: [String: WallpaperScalingMode] = [:]
 
     /// 默认兜底池与全局交互偏好配置
     public var fallbackFollowAppearance: Bool = true {
@@ -209,6 +211,19 @@ public final class AppCoordinator {
     }
     public var fallbackScalingMode: WallpaperScalingMode = .fill {
         didSet { savePreference(fallbackScalingMode.rawValue, forKey: "AuraWall.FallbackScalingMode") }
+    }
+    /// 桌面壁纸切换时的柔和渐变过渡动画档位（默认 0.45 秒柔和交叉渐变）
+    public var transitionStyle: WallpaperTransitionStyle = .smooth {
+        didSet {
+            savePreference(transitionStyle.rawValue, forKey: "AuraWall.TransitionStyle")
+            WallpaperApplier.shared.transitionStyle = transitionStyle
+        }
+    }
+    /// 切换 macOS 多桌面空间（Spaces）时自动检测并同步当前壁纸（防止未开启系统「在所有空间中显示」时壁纸不一致或残留系统轮播）
+    public var syncWallpaperAcrossSpaces: Bool = true {
+        didSet {
+            savePreference(syncWallpaperAcrossSpaces, forKey: "AuraWall.SyncWallpaperAcrossSpaces")
+        }
     }
     public var batteryPowerSaverEnabled: Bool = true {
         didSet { savePreference(batteryPowerSaverEnabled, forKey: "AuraWall.BatteryPowerSaver") }
@@ -426,6 +441,14 @@ public final class AppCoordinator {
         if let rawScale = defaults.string(forKey: "AuraWall.FallbackScalingMode"),
            let mode = WallpaperScalingMode(rawValue: rawScale) {
             fallbackScalingMode = mode
+        }
+        if let rawTransition = defaults.string(forKey: "AuraWall.TransitionStyle"),
+           let style = WallpaperTransitionStyle(rawValue: rawTransition) {
+            transitionStyle = style
+        }
+        WallpaperApplier.shared.transitionStyle = transitionStyle
+        if defaults.object(forKey: "AuraWall.SyncWallpaperAcrossSpaces") != nil {
+            syncWallpaperAcrossSpaces = defaults.bool(forKey: "AuraWall.SyncWallpaperAcrossSpaces")
         }
         if defaults.object(forKey: "AuraWall.BatteryPowerSaver") != nil {
             batteryPowerSaverEnabled = defaults.bool(forKey: "AuraWall.BatteryPowerSaver")
@@ -1576,15 +1599,74 @@ public final class AppCoordinator {
     // MARK: - 自动化规则引擎编排与桌面壁纸应用
 
     private func setupEnvironmentAndRuleEngine() {
+        WallpaperApplier.shared.transitionStyle = transitionStyle
         contextMonitor.onEnvironmentChanged = { [weak self] _, reason in
             guard let self = self else { return }
             self.evaluateAndApplyRules(reason: reason, forceSwitch: false)
         }
+        contextMonitor.onActiveSpaceChanged = { [weak self] in
+            guard let self = self else { return }
+            self.synchronizeActiveWallpapersForCurrentSpaceIfNeeded()
+        }
         contextMonitor.startMonitoring()
 
+        // 启动时自动认领当前屏幕正在展示的图库壁纸（便于重启后「桌面使用中」与跨空间同步立即可用）
+        reconcileInitialDesktopWallpapers()
         // 初始化读取当前屏幕状态并执行首次规则评估（不强行覆盖用户当前桌面，除非规则状态明确命中且未暂停）
         evaluateCurrentWinningRuleOnly()
         scheduleRotationTimer()
+    }
+
+    /// 启动时比对当前显示器实际系统壁纸与本地图库记录，无感恢复 activeScreenWallpapers 映射
+    private func reconcileInitialDesktopWallpapers() {
+        guard !wallpapers.isEmpty else { return }
+        var pathIndex: [String: UUID] = [:]
+        for wp in wallpapers where !wp.isGlobalBlocked {
+            let stdPath = wp.fileURL.resolvingSymlinksInPath().standardizedFileURL.path
+            pathIndex[stdPath] = wp.id
+        }
+        for sc in environment.screens where activeScreenWallpapers[sc.id] == nil {
+            guard let nsScreen = WallpaperApplier.shared.findNSScreen(matching: sc),
+                  let currentURL = NSWorkspace.shared.desktopImageURL(for: nsScreen) else {
+                continue
+            }
+            let currentStd = currentURL.resolvingSymlinksInPath().standardizedFileURL.path
+            if let matchedId = pathIndex[currentStd] {
+                activeScreenWallpapers[sc.id] = matchedId
+            }
+        }
+    }
+
+    /// 当用户切换 macOS 桌面空间（Spaces）时，若新空间未开启「在所有空间中显示」导致仍停留在旧壁纸或残留系统轮播，
+    /// 自动将 AuraWall 当前为各显示器分配的壁纸同步补刷至当前激活空间
+    @discardableResult
+    public func synchronizeActiveWallpapersForCurrentSpaceIfNeeded() -> Int {
+        guard syncWallpaperAcrossSpaces, !activeScreenWallpapers.isEmpty else { return 0 }
+        let preferDark = (environment.appearance == .dark)
+        var syncedCount = 0
+
+        for sc in environment.screens {
+            guard let targetId = activeScreenWallpapers[sc.id],
+                  let item = wallpapers.first(where: { $0.id == targetId }),
+                  !item.isGlobalBlocked,
+                  let nsScreen = WallpaperApplier.shared.findNSScreen(matching: sc) else {
+                continue
+            }
+            if WallpaperApplier.shared.isScreenDisplayingWallpaper(fileURL: item.fileURL, on: nsScreen) {
+                continue
+            }
+            let scaling = activeScreenScalingModes[sc.id] ?? activeRule?.scalingMode ?? fallbackScalingMode
+            if WallpaperApplier.shared.applyWallpaper(
+                fileURL: item.fileURL,
+                primaryHex: item.primaryHex,
+                scalingMode: scaling,
+                preferDarkBackdrop: preferDark,
+                to: nsScreen
+            ) {
+                syncedCount += 1
+            }
+        }
+        return syncedCount
     }
 
     private func evaluateCurrentWinningRuleOnly() {
@@ -1945,6 +2027,7 @@ public final class AppCoordinator {
             )
             if ok {
                 activeScreenWallpapers[screenInfo.id] = item.id
+                activeScreenScalingModes[screenInfo.id] = scaling
                 item.lastUsedAt = Date()
                 try? modelContext.save()
                 showToast("已应用至「\(screenInfo.localizedName)」")
@@ -1959,6 +2042,7 @@ public final class AppCoordinator {
             if ok {
                 for sc in environment.screens {
                     activeScreenWallpapers[sc.id] = item.id
+                    activeScreenScalingModes[sc.id] = scaling
                 }
                 item.lastUsedAt = Date()
                 try? modelContext.save()
@@ -2004,6 +2088,7 @@ public final class AppCoordinator {
             ) {
                 for sc in screens {
                     activeScreenWallpapers[sc.id] = chosen.id
+                    activeScreenScalingModes[sc.id] = scalingMode
                 }
                 chosen.lastUsedAt = Date()
                 try? modelContext.save()
@@ -2050,6 +2135,7 @@ public final class AppCoordinator {
                     to: nsScreen
                 ) {
                     activeScreenWallpapers[sc.id] = chosen.id
+                    activeScreenScalingModes[sc.id] = scalingMode
                     usedInThisRound.insert(chosen.id)
                     chosen.lastUsedAt = Date()
                 }
@@ -2102,6 +2188,7 @@ public final class AppCoordinator {
                 to: nsScreen
             ) {
                 activeScreenWallpapers[sc.id] = chosen.id
+                activeScreenScalingModes[sc.id] = scalingMode
                 usedInThisRound.insert(chosen.id)
                 chosen.lastUsedAt = Date()
             }

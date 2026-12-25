@@ -9,6 +9,8 @@ import IOKit.ps
 public final class ContextMonitor {
     public private(set) var currentSnapshot: EnvironmentSnapshot
     public var onEnvironmentChanged: ((EnvironmentSnapshot, String) -> Void)?
+    /// 当用户在 macOS 调度中心切换桌面空间（Spaces）时触发
+    public var onActiveSpaceChanged: (() -> Void)?
 
     /// 可选手动天气模拟覆盖（方便用户一键预览测试雨天/雪天等氛围规则，nil 表示使用真实天气）
     public var simulatedWeatherOverride: WeatherConditionType? {
@@ -112,7 +114,19 @@ public final class ContextMonitor {
             workspaceObservers.append(obs)
         }
 
-        // 6. 每 30 秒轻量心跳：检测时间段跨界、电源切换与定期天气更新
+        // 6. 监听 macOS 多桌面空间（Spaces）切换，在未开启系统「在所有空间中显示」时自动同步接管壁纸
+        let spaceObs = wsCenter.addObserver(
+            forName: NSWorkspace.activeSpaceDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.onActiveSpaceChanged?()
+            }
+        }
+        workspaceObservers.append(spaceObs)
+
+        // 7. 每 30 秒轻量心跳：检测时间段跨界、电源切换与定期天气更新
         minuteHeartbeatTimer = Timer.scheduledTimer(withTimeInterval: 30.0, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.refreshSnapshot(reason: "定时环境巡检", alwaysNotifyOnMinuteChange: true)
