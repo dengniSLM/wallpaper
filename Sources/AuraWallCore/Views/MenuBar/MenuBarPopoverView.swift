@@ -1,0 +1,346 @@
+import SwiftUI
+import AppKit
+
+// MARK: - 顶部菜单栏常驻快捷微交互面板
+
+public struct MenuBarPopoverView: View {
+    @Bindable var coordinator: AppCoordinator
+    public var onOpenMainWindow: () -> Void
+
+    @State private var showQuickURLInput: Bool = false
+    @State private var quickURLText: String = ""
+
+    public init(coordinator: AppCoordinator, onOpenMainWindow: @escaping () -> Void) {
+        self.coordinator = coordinator
+        self.onOpenMainWindow = onOpenMainWindow
+    }
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            topHeaderBar
+            activeScreensPreviewCard
+            ruleHitAndCountdownBanner
+            quickActionsGrid
+            clipboardCollectorBanner
+            Divider().opacity(0.6)
+            bottomFooterBar
+        }
+        .padding(14)
+        .frame(width: 356)
+        .onAppear {
+            coordinator.refreshClipboardDetection()
+        }
+    }
+
+    // MARK: - 1. 顶部品牌与引擎状态栏
+
+    private var topHeaderBar: some View {
+        HStack {
+            HStack(spacing: 7) {
+                Image(systemName: "sparkles.rectangle.stack.fill")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(Color.accentColor)
+                Text("AuraWall")
+                    .font(.system(size: 14, weight: .bold))
+            }
+
+            Spacer()
+
+            Button {
+                coordinator.isEnginePaused.toggle()
+            } label: {
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(coordinator.isEnginePaused ? Color.orange : Color.green)
+                        .frame(width: 6, height: 6)
+                    Text(coordinator.isEnginePaused ? "引擎已暂停" : "自动调度中")
+                        .font(.system(size: 10, weight: .semibold))
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3.5)
+                .background(Capsule().fill(Color.primary.opacity(0.06)))
+            }
+            .buttonStyle(.plain)
+            .help("点击暂停或恢复自动壁纸规则引擎")
+        }
+    }
+
+    // MARK: - 2. 当前屏幕壁纸微缩卡片
+
+    private var activeScreensPreviewCard: some View {
+        Group {
+            if let current = coordinator.primaryActiveWallpaper {
+                ZStack(alignment: .bottomLeading) {
+                    AsyncThumbnailView(
+                        fileURL: current.fileURL,
+                        fileHash: current.fileHash,
+                        primaryHex: current.primaryHex,
+                        tier: .grid,
+                        contentMode: .fill
+                    )
+                    .frame(height: 138)
+                    .clipped()
+
+                    LinearGradient(
+                        colors: [.clear, .black.opacity(0.75)],
+                        startPoint: .center,
+                        endPoint: .bottom
+                    )
+
+                    HStack(alignment: .bottom) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(current.title)
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .lineLimit(1)
+                            Text("\(current.formattedDimensions) · \(current.styleCategory.rawValue) · \(current.standardColor.displayName)系")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.white.opacity(0.82))
+                        }
+                        Spacer()
+                        if coordinator.environment.screens.count > 1 {
+                            Text("\(coordinator.environment.screens.count) 台显示器")
+                                .font(.system(size: 10, weight: .semibold))
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2.5)
+                                .background(Capsule().fill(.ultraThinMaterial))
+                        }
+                    }
+                    .padding(10)
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.1), lineWidth: 1)
+                )
+            }
+        }
+    }
+
+    // MARK: - 3. 当前命中规则与下次轮换倒计时透明展示
+
+    private var ruleHitAndCountdownBanner: some View {
+        HStack(spacing: 8) {
+            Image(systemName: coordinator.isWallpaperLocked ? "lock.fill" : "bolt.fill")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(coordinator.isWallpaperLocked ? .orange : Color.accentColor)
+
+            VStack(alignment: .leading, spacing: 2) {
+                if let lockText = coordinator.lockStatusDescription {
+                    Text(lockText)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.orange)
+                } else {
+                    let ruleLabel = coordinator.activeRule.map { "当前由【\($0.name)】触发" } ?? "当前由【默认兜底池】驱动"
+                    Text(ruleLabel)
+                        .font(.system(size: 11, weight: .semibold))
+                        .lineLimit(1)
+                }
+
+                Text(countdownSubtitle)
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer()
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(Color.primary.opacity(0.045))
+        )
+    }
+
+    private var countdownSubtitle: String {
+        if coordinator.isEnginePaused {
+            return "自动轮换已暂停，可随时手动换下一张"
+        }
+        if coordinator.isWallpaperLocked {
+            return "解锁后将自动恢复按条件规则轮换"
+        }
+        if let nextDate = coordinator.nextRotationDate {
+            let remainingSeconds = max(0, Int(nextDate.timeIntervalSinceNow))
+            let mins = max(1, Int(ceil(Double(remainingSeconds) / 60.0)))
+            return "距下次自动轮换约 \(mins) 分钟 · 外观：\(coordinator.environment.appearance.displayName)"
+        }
+        return "当前规则固定展示，随环境变化时自动切换"
+    }
+
+    // MARK: - 4. 四大日常高频快捷微交互
+
+    private var quickActionsGrid: some View {
+        VStack(spacing: 8) {
+            HStack(spacing: 8) {
+                // 一键换下一张
+                Button {
+                    coordinator.switchNextWallpaper(reason: "菜单栏手动换下一张")
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "shuffle")
+                        Text("换下一张")
+                            .font(.system(size: 12, weight: .semibold))
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 7)
+                }
+                .buttonStyle(.borderedProminent)
+
+                // 临时锁定当前壁纸 / 一键解锁
+                if coordinator.isWallpaperLocked {
+                    Button {
+                        coordinator.unlockWallpaper()
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "lock.open.fill")
+                            Text("解除锁定")
+                                .font(.system(size: 12, weight: .medium))
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 7)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(.orange)
+                } else {
+                    Menu {
+                        Button("锁定 30 分钟") { coordinator.lockCurrentWallpaper(forMinutes: 30) }
+                        Button("锁定 1 小时") { coordinator.lockCurrentWallpaper(forMinutes: 60) }
+                        Button("锁定 4 小时") { coordinator.lockCurrentWallpaper(forMinutes: 240) }
+                        Divider()
+                        Button("持续锁定直到手动解锁") { coordinator.lockCurrentWallpaper(forMinutes: nil) }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "lock")
+                            Text("锁定此图")
+                                .font(.system(size: 12, weight: .medium))
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 5)
+                    }
+                }
+            }
+
+            // 快捷正负反馈：收藏 & 在当前规则屏蔽
+            if let current = coordinator.primaryActiveWallpaper {
+                HStack(spacing: 8) {
+                    Button {
+                        coordinator.toggleFavorite(current)
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: current.isFavorite ? "heart.fill" : "heart")
+                                .foregroundStyle(current.isFavorite ? .pink : .primary)
+                            Text(current.isFavorite ? "已收藏" : "收藏此图")
+                                .font(.system(size: 11, weight: .medium))
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 5)
+                    }
+                    .buttonStyle(.bordered)
+
+                    Button {
+                        coordinator.blockCurrentWallpaperInActiveRule()
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "eye.slash")
+                            Text("在当前规则屏蔽")
+                                .font(.system(size: 11, weight: .medium))
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 5)
+                    }
+                    .buttonStyle(.bordered)
+                    .help("将此图从当前生效规则池中剔除，并立即换下一张")
+                }
+            }
+        }
+    }
+
+    // MARK: - 5. 剪贴板网页壁纸链接智能嗅探与快速下载
+
+    @ViewBuilder
+    private var clipboardCollectorBanner: some View {
+        if let detectedURL = coordinator.detectedClipboardURL {
+            HStack(spacing: 8) {
+                Image(systemName: "arrow.down.circle.fill")
+                    .foregroundStyle(Color.accentColor)
+                    .font(.system(size: 15))
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("检测到剪贴板壁纸链接")
+                        .font(.system(size: 11, weight: .semibold))
+                    Text(detectedURL.host ?? detectedURL.absoluteString)
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer()
+                Button("下载原图") {
+                    coordinator.collectFromWebURLString(detectedURL.absoluteString)
+                }
+                .controlSize(.small)
+                .buttonStyle(.borderedProminent)
+            }
+            .padding(9)
+            .background(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(Color.accentColor.opacity(0.11))
+            )
+        } else if showQuickURLInput {
+            HStack(spacing: 6) {
+                TextField("粘贴 Pixiv / Wallhaven 等链接...", text: $quickURLText)
+                    .textFieldStyle(.roundedBorder)
+                    .controlSize(.small)
+                    .font(.system(size: 11))
+                    .onSubmit {
+                        if !quickURLText.isEmpty {
+                            coordinator.collectFromWebURLString(quickURLText)
+                            quickURLText = ""
+                            showQuickURLInput = false
+                        }
+                    }
+                Button("下载") {
+                    coordinator.collectFromWebURLString(quickURLText)
+                    quickURLText = ""
+                    showQuickURLInput = false
+                }
+                .controlSize(.small)
+                .disabled(quickURLText.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
+        }
+    }
+
+    // MARK: - 6. 底部主窗口唤起与退出控制
+
+    private var bottomFooterBar: some View {
+        HStack {
+            Button {
+                onOpenMainWindow()
+            } label: {
+                Label("打开图库与规则主窗口", systemImage: "macwindow")
+                    .font(.system(size: 12, weight: .medium))
+            }
+            .buttonStyle(.plain)
+
+            Spacer()
+
+            Button {
+                withAnimation { showQuickURLInput.toggle() }
+            } label: {
+                Image(systemName: "link.badge.plus")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .help("手动粘贴网页链接下载原图")
+            .padding(.trailing, 6)
+
+            Button {
+                NSApplication.shared.terminate(nil)
+            } label: {
+                Text("退出")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+        }
+    }
+}

@@ -1,11 +1,76 @@
 import SwiftUI
+import AppKit
 import AuraWallCore
+
+// MARK: - macOS 应用生命周期代理（实现关闭主窗口不退出后台，平时优雅驻留顶部菜单栏）
+
+@MainActor
+final class AuraWallAppDelegate: NSObject, NSApplicationDelegate {
+    private var windowCloseObserver: NSObjectProtocol?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.regular)
+        NSApp.activate(ignoringOtherApps: true)
+
+        // 监听窗口关闭：当所有普通管理窗口关闭后，自动切换为菜单栏后台常驻模式（不占 Dock 图标）
+        windowCloseObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.willCloseNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                let hasVisibleMainWin = NSApp.windows.contains { win in
+                    win.isVisible && win.canBecomeMain && win.level == .normal
+                }
+                if !hasVisibleMainWin {
+                    NSApp.setActivationPolicy(.accessory)
+                }
+            }
+        }
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        // 关闭主管理窗口后继续在顶部菜单栏常驻执行自动壁纸规则与接收浏览器插件采集
+        return false
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        NSApp.setActivationPolicy(.regular)
+        NSApp.activate(ignoringOtherApps: true)
+        return true
+    }
+}
+
+// MARK: - AuraWall 原生应用主入口
 
 @main
 struct AuraWallMainApp: App {
+    @NSApplicationDelegateAdaptor(AuraWallAppDelegate.self) private var appDelegate
+    @State private var coordinator = AppCoordinator()
+    @Environment(\.openWindow) private var openWindow
+
     var body: some Scene {
-        WindowGroup {
-            Text("AuraWall Initializing...")
+        // 1. 独立主管理窗口（图库筛选、智能规则编排、网页原图采集中心）
+        Window("AuraWall · 灵境壁纸管理", id: "main-window") {
+            MainWindowView(coordinator: coordinator)
         }
+        .defaultSize(width: 1220, height: 780)
+        .windowToolbarStyle(.unified(showsTitle: true))
+
+        // 2. 顶部菜单栏常驻快捷面板
+        MenuBarExtra("AuraWall", systemImage: "sparkles.rectangle.stack.fill") {
+            MenuBarPopoverView(coordinator: coordinator) {
+                NSApp.setActivationPolicy(.regular)
+                openWindow(id: "main-window")
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                    NSApp.activate(ignoringOtherApps: true)
+                    for win in NSApp.windows where win.canBecomeMain {
+                        win.makeKeyAndOrderFront(nil)
+                    }
+                }
+            }
+        }
+        .menuBarExtraStyle(.window)
     }
 }
+

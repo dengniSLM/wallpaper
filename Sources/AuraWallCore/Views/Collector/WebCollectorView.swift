@@ -1,0 +1,279 @@
+import SwiftUI
+import AppKit
+
+// MARK: - 网页高清原图采集中心（浏览器插件联动 + URL/剪贴板解析下载 + 实时任务队列）
+
+public struct WebCollectorView: View {
+    @Bindable var coordinator: AppCoordinator
+    @State private var urlInput: String = ""
+    @State private var showAdvancedCookie: Bool = false
+
+    public init(coordinator: AppCoordinator) {
+        self.coordinator = coordinator
+    }
+
+    public var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 20) {
+                headerAndExtensionBanner
+                directURLDownloaderCard
+                downloadQueueSection
+            }
+            .padding(22)
+        }
+        .onAppear {
+            coordinator.refreshClipboardDetection()
+            if urlInput.isEmpty, let clip = coordinator.detectedClipboardURL {
+                urlInput = clip.absoluteString
+            }
+        }
+    }
+
+    // MARK: - 1. 顶部服务状态与 Chromium 浏览器插件引导卡
+
+    private var headerAndExtensionBanner: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 10) {
+                        Text("网页高清原图采集中心")
+                            .font(.system(size: 20, weight: .bold))
+
+                        HStack(spacing: 6) {
+                            PulseDotView(color: coordinator.isCollectorServerOnline ? .green : .red)
+                            Text(coordinator.isCollectorServerOnline ? "本地接收服务在线 (127.0.0.1:27182)" : "接收服务未启动")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(coordinator.isCollectorServerOnline ? .green : .red)
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 3.5)
+                        .background(Capsule().fill((coordinator.isCollectorServerOnline ? Color.green : Color.red).opacity(0.13)))
+                    }
+                    Text("自动穿透网页压缩缩略图与 Referer 防盗链，一键抓取无损原始大图并自动完成 12 色提色、Vision 打标与画师标签归档。")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
+
+            // Chromium 插件说明卡片
+            HStack(spacing: 16) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(Color.accentColor.opacity(0.14))
+                        .frame(width: 52, height: 52)
+                    Image(systemName: "puzzlepiece.extension.fill")
+                        .font(.system(size: 24))
+                        .foregroundStyle(Color.accentColor)
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("配套 Chromium 浏览器原图采集插件（Chrome / Arc / Edge / Brave）")
+                        .font(.system(size: 14, weight: .semibold))
+                    Text("直接复用你在浏览器中已登录的 Pixiv / Wallhaven 会话，网页图片悬停或右键即可一键将 img-original 真原图（含多 P 作品、画师与原站标签）直传 AuraWall 入库。")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                    Text("安装方式：打开浏览器扩展管理页 (chrome://extensions) -> 开启右上角「开发者模式」 -> 点击「加载已解压的扩展程序」选择 BrowserExtension 目录即可。")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(Color.accentColor)
+                        .padding(.top, 2)
+                }
+
+                Spacer()
+
+                Button {
+                    revealExtensionFolderInFinder()
+                } label: {
+                    Label("在 Finder 定位插件目录", systemImage: "folder.fill")
+                }
+                .buttonStyle(.borderedProminent)
+            }
+            .padding(14)
+            .glassCard(cornerRadius: 14)
+        }
+    }
+
+    // MARK: - 2. 网址与剪贴板直接解析下载卡片
+
+    private var directURLDownloaderCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("通过网页链接 / 剪贴板直接下载原始大图", systemImage: "link.badge.plus")
+                    .font(.system(size: 14, weight: .semibold))
+
+                Spacer()
+
+                // 支持站点徽章
+                HStack(spacing: 6) {
+                    ForEach(["Pixiv", "Wallhaven", "Unsplash", "Konachan", "X/Twitter", "高清直链"], id: \.self) { site in
+                        Text(site)
+                            .font(.system(size: 10, weight: .medium))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2.5)
+                            .background(Capsule().fill(Color.primary.opacity(0.06)))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+
+            HStack(spacing: 10) {
+                TextField("粘贴作品详情页网址（如 https://www.pixiv.net/artworks/... 或 https://wallhaven.cc/w/...）或缩略图链接", text: $urlInput)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 13))
+                    .onSubmit {
+                        triggerURLDownload()
+                    }
+
+                Button {
+                    if let str = NSPasteboard.general.string(forType: .string) {
+                        urlInput = str.trimmingCharacters(in: .whitespacesAndNewlines)
+                    }
+                } label: {
+                    Label("粘贴剪贴板", systemImage: "doc.on.clipboard")
+                }
+
+                Button {
+                    triggerURLDownload()
+                } label: {
+                    Label("解析并下载原图", systemImage: "arrow.down.circle.fill")
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(urlInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+
+            DisclosureGroup("高级可选：配置桌面端 Pixiv 登录 Cookie（使用浏览器插件采集时无需配置此项）", isExpanded: $showAdvancedCookie) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("若不通过浏览器插件，而是直接在上方粘贴需要登录权限的 Pixiv 链接解析，可在此填入形如 PHPSESSID=xxx; 的 Cookie 字符串：")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                    SecureField("可选：PHPSESSID=...", text: $coordinator.pixivCookie)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 12))
+                }
+                .padding(.top, 6)
+            }
+            .font(.system(size: 11))
+            .foregroundStyle(.secondary)
+        }
+        .padding(16)
+        .glassCard(cornerRadius: 14)
+    }
+
+    // MARK: - 3. 实时采集与入库队列
+
+    private var downloadQueueSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("采集与原图下载记录 (\(coordinator.downloadTasks.count))")
+                    .font(.system(size: 14, weight: .semibold))
+                Spacer()
+                if !coordinator.downloadTasks.isEmpty {
+                    Button("清理已完成记录") {
+                        coordinator.clearFinishedDownloadTasks()
+                    }
+                    .controlSize(.small)
+                }
+            }
+
+            if coordinator.downloadTasks.isEmpty {
+                VStack(spacing: 8) {
+                    Image(systemName: "arrow.down.doc")
+                        .font(.system(size: 26, weight: .light))
+                        .foregroundStyle(.tertiary)
+                    Text("暂无进行中的采集任务，通过浏览器插件一键采集或在上方粘贴链接后会在此实时显示进度")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(28)
+                .glassCard(cornerRadius: 12)
+            } else {
+                ForEach(coordinator.downloadTasks) { task in
+                    HStack(spacing: 12) {
+                        statusIcon(for: task.status)
+
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 8) {
+                                Text(task.title)
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .lineLimit(1)
+                                Text(task.platform.displayName)
+                                    .font(.system(size: 10, weight: .medium))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1.5)
+                                    .background(Capsule().fill(Color.accentColor.opacity(0.14)))
+                                    .foregroundStyle(Color.accentColor)
+                            }
+
+                            Text(task.errorMessage ?? task.sourceUrl)
+                                .font(.system(size: 11))
+                                .foregroundStyle(task.status == .failed ? .red : .secondary)
+                                .lineLimit(1)
+                        }
+
+                        Spacer()
+
+                        Text(task.status.rawValue)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(statusColor(for: task.status))
+
+                        if let wpId = task.resultingWallpaperId {
+                            Button("在图库查看") {
+                                coordinator.selectedWallpaperId = wpId
+                                coordinator.selectedSection = .allWallpapers
+                            }
+                            .controlSize(.small)
+                        }
+                    }
+                    .padding(12)
+                    .glassCard(cornerRadius: 11)
+                }
+            }
+        }
+    }
+
+    private func triggerURLDownload() {
+        let target = urlInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !target.isEmpty else { return }
+        coordinator.collectFromWebURLString(target)
+        urlInput = ""
+    }
+
+    private func revealExtensionFolderInFinder() {
+        // 优先查找应用包内 Resources/BrowserExtension 或工程目录下 BrowserExtension
+        let candidates: [URL] = [
+            Bundle.main.resourceURL?.appendingPathComponent("BrowserExtension"),
+            URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent("BrowserExtension"),
+            Bundle.main.bundleURL.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("BrowserExtension")
+        ].compactMap { $0 }
+
+        if let found = candidates.first(where: { FileManager.default.fileExists(atPath: $0.path) }) {
+            NSWorkspace.shared.activateFileViewerSelecting([found])
+        } else {
+            coordinator.showToast("插件目录位于工程根目录 BrowserExtension/")
+        }
+    }
+
+    @ViewBuilder
+    private func statusIcon(for status: CollectDownloadTaskItem.Status) -> some View {
+        switch status {
+        case .resolving, .downloading, .analyzing:
+            ProgressView().controlSize(.small).frame(width: 22, height: 22)
+        case .completed:
+            Image(systemName: "checkmark.circle.fill").foregroundStyle(.green).font(.system(size: 18))
+        case .duplicate:
+            Image(systemName: "arrow.triangle.merge").foregroundStyle(.orange).font(.system(size: 16))
+        case .failed:
+            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.red).font(.system(size: 18))
+        }
+    }
+
+    private func statusColor(for status: CollectDownloadTaskItem.Status) -> Color {
+        switch status {
+        case .resolving, .downloading, .analyzing: return .accentColor
+        case .completed: return .green
+        case .duplicate: return .orange
+        case .failed: return .red
+        }
+    }
+}
