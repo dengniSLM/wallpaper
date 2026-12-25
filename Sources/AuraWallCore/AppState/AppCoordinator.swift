@@ -122,11 +122,12 @@ public final class AppCoordinator {
     // MARK: - 环境感知与规则调度实时状态
     public let contextMonitor = ContextMonitor()
     public var environment: EnvironmentSnapshot { contextMonitor.currentSnapshot }
+    private var isSuppressingEnginePauseObserver: Bool = false
 
     public var isEnginePaused: Bool = false {
         didSet {
             savePreference(isEnginePaused, forKey: "AuraWall.EnginePaused")
-            if !isLoadingPreferences {
+            if !isLoadingPreferences && !isSuppressingEnginePauseObserver {
                 if !isEnginePaused {
                     if rotationSourceMode == .smartRules {
                         evaluateAndApplyRules(reason: "恢复自动轮播引擎", forceSwitch: false)
@@ -2221,7 +2222,9 @@ public final class AppCoordinator {
         }
 
         if isEnginePaused {
+            isSuppressingEnginePauseObserver = true
             isEnginePaused = false
+            isSuppressingEnginePauseObserver = false
         }
 
         if applyNextNow || activeScreenWallpapers.isEmpty {
@@ -2239,6 +2242,15 @@ public final class AppCoordinator {
         guard !isEnginePaused else { return }
         isEnginePaused = true
         showToast("已暂停壁纸自动轮播")
+    }
+
+    /// 暂停自动轮播并释放 AuraWall 原生桌面接管层（恢复展示 macOS 系统设置中的原生动态视频壁纸）
+    public func releaseDesktopOverlayToSystem() {
+        if !isEnginePaused {
+            isEnginePaused = true
+        }
+        WallpaperApplier.shared.releaseDesktopOverlays()
+        showToast("已暂停轮播并恢复展示 macOS 系统原生壁纸")
     }
 
     /// 在画廊筛选栏一键将「当前所选分类 / 子文件夹 / 筛选结果」设为自动轮播池并立即启动
@@ -2262,6 +2274,7 @@ public final class AppCoordinator {
             directRotationMinutes = 30
         }
 
+        isSuppressingEnginePauseObserver = true
         if playlist.baseSource == .allWallpapers && playlist.filter.isEmpty {
             rotationSourceMode = .allWallpapers
         } else if playlist.baseSource == .favorites && playlist.filter.isEmpty {
@@ -2270,8 +2283,9 @@ public final class AppCoordinator {
             customRotationPlaylist = playlist
             rotationSourceMode = .customPlaylist
         }
-
         isEnginePaused = false
+        isSuppressingEnginePauseObserver = false
+
         switchNextWallpaper(reason: "一键轮播「\(playlist.title)」")
         let intervalDesc = Self.formatRotationInterval(directRotationMinutes)
         showToast("已开启「\(playlist.title)」自动轮播（共 \(count) 张 · 每 \(intervalDesc)）")
@@ -2297,6 +2311,7 @@ public final class AppCoordinator {
             }
         }
 
+        isSuppressingEnginePauseObserver = true
         rotationSourceMode = mode
         if isWallpaperLocked {
             isIndefinitelyLocked = false
@@ -2305,6 +2320,8 @@ public final class AppCoordinator {
         if isEnginePaused {
             isEnginePaused = false
         }
+        isSuppressingEnginePauseObserver = false
+
         switchNextWallpaper(reason: "切换轮播来源至「\(activeRotationSourceTitle)」")
         showToast("已切换至「\(activeRotationSourceTitle)」轮播")
     }

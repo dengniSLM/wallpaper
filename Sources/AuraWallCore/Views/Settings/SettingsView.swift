@@ -257,13 +257,22 @@ public struct SettingsView: View {
                 Spacer(minLength: 0)
             }
 
-            HStack(spacing: 6) {
+            HStack(spacing: 8) {
                 Image(systemName: "sparkles.rectangle.stack")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
-                Text("柔和渐变夹层位于桌面图标与窗口下方且鼠标完全穿透，动画完毕自动释放零常驻内存；系统开启「减弱动态效果」时自动跳过。")
+                Text("原生桌面层位于桌面图标与小组件正下方且鼠标完全穿透，渐变后自动释放旧图并单层零闪烁托底（彻底免疫系统自带轮播冲突）。")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
+                Spacer(minLength: 8)
+                Button {
+                    coordinator.releaseDesktopOverlayToSystem()
+                } label: {
+                    Text("恢复系统原生壁纸")
+                        .font(.system(size: 11))
+                }
+                .controlSize(.mini)
+                .help("暂停 AuraWall 自动轮播并隐藏桌面接管层，以查看 macOS 系统设置中的动态视频壁纸")
             }
         }
         .padding(16)

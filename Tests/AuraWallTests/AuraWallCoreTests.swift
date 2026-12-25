@@ -2250,5 +2250,54 @@ final class AuraWallCoreTests: XCTestCase {
         XCTAssertEqual(coord.selectedWallpaperId, wp1.id)
         XCTAssertEqual(coord.keyboardScrollTargetToken, initialScrollToken + 2)
     }
+
+    // MARK: - 20. 2.8s 防抖桌面层托底与恢复轮播单次抽图验证
+
+    @MainActor
+    func testDebouncedDesktopLayerAndSingleDispatchOnResume() throws {
+        XCTAssertGreaterThanOrEqual(WallpaperApplier.systemSyncDebounceSeconds, 2.0, "向 WallpaperAgent 发送请求须维持至少 2 秒防抖以防止系统慢队列积压")
+
+        let coord = AppCoordinator(inMemoryOnly: true)
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("aurawall_single_dispatch_\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        var createdItems: [WallpaperItem] = []
+        for i in 0..<4 {
+            let p = tmpDir.appendingPathComponent("wp_\(i).png")
+            try Data([0x89, 0x50, 0x4E, 0x47]).write(to: p)
+            let item = WallpaperItem(
+                title: "测试单次抽图_\(i)",
+                filePath: p.path,
+                fileHash: "single_dispatch_hash_\(i)",
+                pixelWidth: 3840,
+                pixelHeight: 2160,
+                styleCategory: .anime,
+                isAnalyzed: true
+            )
+            coord.modelContext.insert(item)
+            createdItems.append(item)
+        }
+        try? coord.modelContext.save()
+        coord.reloadAllDataFromStore()
+
+        // 先暂停引擎并采用顺序轮播（sequentialCursor 从 0 开始，每次抽图会使活跃屏幕数前进）
+        coord.directRotationShuffle = false
+        coord.isEnginePaused = true
+        coord.selectedSection = .style(.anime)
+
+        // 点击「轮播此列表」恢复轮播：不应因 isEnginePaused.didSet + switchNextWallpaper 触发双重抽图
+        coord.toggleOrStartRotatingCurrentGallery()
+        XCTAssertFalse(coord.isEnginePaused)
+
+        let usedCount = createdItems.filter { $0.lastUsedAt != nil }.count
+        let screenCount = max(1, coord.environment.screens.count)
+        XCTAssertLessThanOrEqual(usedCount, screenCount, "单次点击开启列表轮播最多只应为每块屏幕抽取 1 张壁纸，不得双重抽图")
+
+        // 验证释放桌面接管层并恢复系统原生壁纸
+        coord.releaseDesktopOverlayToSystem()
+        XCTAssertTrue(coord.isEnginePaused)
+        XCTAssertFalse(WallpaperApplier.shared.hasActiveDesktopOverlays)
+    }
 }
 
