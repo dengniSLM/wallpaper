@@ -26,6 +26,12 @@ public struct WDTaggerCharacterHit: Sendable, Equatable {
     public let rawTag: String
     public let chineseName: String
     public let confidence: Double
+
+    public init(rawTag: String, chineseName: String, confidence: Double) {
+        self.rawTag = rawTag
+        self.chineseName = chineseName
+        self.confidence = confidence
+    }
 }
 
 public struct WDTaggerPrediction: Sendable {
@@ -33,8 +39,22 @@ public struct WDTaggerPrediction: Sendable {
     public let generalScores: [String: Double]
     /// 命中的角色识别结果（已按置信度从高到低排序）
     public let characterHits: [WDTaggerCharacterHit]
+    /// 命中的原作游戏/番剧 IP 作品识别结果（Camie-Tagger-v2 原生支持 5,364 部作品）
+    public let copyrightHits: [WDTaggerCharacterHit]
     /// 分级得分（general / sensitive / questionable / explicit）
     public let ratingScores: [String: Double]
+
+    public init(
+        generalScores: [String: Double],
+        characterHits: [WDTaggerCharacterHit],
+        copyrightHits: [WDTaggerCharacterHit] = [],
+        ratingScores: [String: Double]
+    ) {
+        self.generalScores = generalScores
+        self.characterHits = characterHits
+        self.copyrightHits = copyrightHits
+        self.ratingScores = ratingScores
+    }
 }
 
 // MARK: - WD-SwinV2-Tagger-v3 原生 CoreML 按需加载、微批推理与空闲零内存驻留服务

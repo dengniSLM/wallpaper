@@ -51,13 +51,13 @@ public actor ImageAnalyzer {
         }
     }
 
-    /// 对本地图片执行完整离线解析（尺寸 + 12色系聚类 + WD-SwinV2 CoreML 角色/题材引擎 + 原生 Vision 协同保底）
+    /// 对本地图片执行完整离线解析（尺寸 + 12色系聚类 + Camie-v2 / WD-SwinV2 多档位角色与作品引擎 + 原生 Vision 协同保底）
     public func analyzeImage(
         at url: URL,
         sourcePlatform: WallpaperSourcePlatform = .local,
         hintTags: [String] = [],
-        preferCoreMLModel: Bool = true,
-        characterThreshold: Double = 0.52
+        preferredTier: LocalAIModelTier = .camieV2,
+        characterThreshold: Double = 0.50
     ) async -> ImageAnalysisResult? {
         await acquireSlot()
         defer { releaseSlot() }
@@ -73,16 +73,40 @@ public actor ImageAnalyzer {
 
         guard let prep = prepared else { return nil }
 
-        var wdPred: WDTaggerPrediction? = nil
-        if preferCoreMLModel && WDTaggerService.isModelInstalledOnDisk {
-            wdPred = await WDTaggerService.shared.predict(
-                cgImage: prep.sampleCG,
-                characterThreshold: characterThreshold
-            )
+        var aiPred: WDTaggerPrediction? = nil
+        switch preferredTier {
+        case .camieV2:
+            if CamieTaggerService.isModelInstalledOnDisk {
+                aiPred = await CamieTaggerService.shared.predict(
+                    cgImage: prep.sampleCG,
+                    characterThreshold: characterThreshold,
+                    copyrightThreshold: max(0.45, characterThreshold - 0.02)
+                )
+            } else if WDTaggerService.isModelInstalledOnDisk {
+                aiPred = await WDTaggerService.shared.predict(
+                    cgImage: prep.sampleCG,
+                    characterThreshold: characterThreshold
+                )
+            }
+        case .wdSwinV2:
+            if WDTaggerService.isModelInstalledOnDisk {
+                aiPred = await WDTaggerService.shared.predict(
+                    cgImage: prep.sampleCG,
+                    characterThreshold: characterThreshold
+                )
+            } else if CamieTaggerService.isModelInstalledOnDisk {
+                aiPred = await CamieTaggerService.shared.predict(
+                    cgImage: prep.sampleCG,
+                    characterThreshold: characterThreshold,
+                    copyrightThreshold: max(0.45, characterThreshold - 0.02)
+                )
+            }
+        case .nativeVisionOnly:
+            aiPred = nil
         }
 
         let outcome = Self.arbitrateStyleAndTags(
-            wdPrediction: wdPred,
+            wdPrediction: aiPred,
             nativeSignals: prep.nativeSignals,
             colorEntropyLow: prep.colorMetrics.isLowComplexity,
             brightness: prep.colorMetrics.brightness,
@@ -626,12 +650,24 @@ public actor ImageAnalyzer {
         let g = wd.generalScores
         var outputTags: [WallpaperTagEntry] = []
 
-        // 1. 提取识别到的二次元角色标签（置顶展示）
-        for charHit in wd.characterHits.prefix(3) {
+        // 1. 提取识别到的二次元角色标签（置顶展示）与原作游戏/番剧 IP 标签（紧随其后）
+        var seenTagNames = Set<String>()
+        for charHit in wd.characterHits.prefix(3) where !seenTagNames.contains(charHit.chineseName) {
+            seenTagNames.insert(charHit.chineseName)
             outputTags.append(WallpaperTagEntry(name: charHit.chineseName, source: .character))
         }
-        for extChar in extSignals.detectedCharacters where !outputTags.contains(where: { $0.name == extChar }) {
+        for extChar in extSignals.detectedCharacters where !seenTagNames.contains(extChar) {
+            seenTagNames.insert(extChar)
             outputTags.append(WallpaperTagEntry(name: extChar, source: .character))
+        }
+
+        for copHit in wd.copyrightHits.prefix(2) where !seenTagNames.contains(copHit.chineseName) {
+            seenTagNames.insert(copHit.chineseName)
+            outputTags.append(WallpaperTagEntry(name: copHit.chineseName, source: .copyright))
+        }
+        for extCop in extSignals.detectedCopyrights.prefix(2) where !seenTagNames.contains(extCop) {
+            seenTagNames.insert(extCop)
+            outputTags.append(WallpaperTagEntry(name: extCop, source: .copyright))
         }
 
         // 2. 收集高置信度精选桌面壁纸中文美学标签（按概率 * 权重排序，彻底屏除低俗与生硬部位词）
@@ -659,9 +695,8 @@ public actor ImageAnalyzer {
         }
 
         candidateCurated.sort { $0.score > $1.score }
-        var seenTagNames = Set(outputTags.map(\.name))
         for item in candidateCurated {
-            if outputTags.count >= 6 { break }
+            if outputTags.count >= 7 { break }
             if !seenTagNames.contains(item.name) {
                 seenTagNames.insert(item.name)
                 outputTags.append(WallpaperTagEntry(name: item.name, source: .vision))
@@ -689,9 +724,10 @@ public actor ImageAnalyzer {
         ].compactMap { $0 }.max() ?? 0
 
         let maxCharHitProb = wd.characterHits.first?.confidence ?? 0
+        let maxCopHitProb = wd.copyrightHits.first?.confidence ?? 0
         let photoRealProb = max(g["photo_(medium)"] ?? 0, max(g["real_life"] ?? 0, g["realistic"] ?? 0))
         let isPhotographicReal = extSignals.hasExplicitPhotoReal ||
-            (photoRealProb >= 0.42 && maxCharHitProb < 0.45 && !extSignals.hasExplicitAnimeMedium)
+            (photoRealProb >= 0.42 && maxCharHitProb < 0.45 && maxCopHitProb < 0.48 && !extSignals.hasExplicitAnimeMedium)
 
         // 判断人物是否仅仅是宏大风景/星空下的微小远景背影点缀
         let isTinyFigureInGrandScenery = (sceneryProb >= 0.72 && (wideShotProb >= 0.28 || (g["from_behind"] ?? 0) >= 0.45)) &&
@@ -810,6 +846,9 @@ public actor ImageAnalyzer {
         for extChar in extSignals.detectedCharacters {
             outputTags.append(WallpaperTagEntry(name: extChar, source: .character))
         }
+        for extCop in extSignals.detectedCopyrights.prefix(2) where !outputTags.contains(where: { $0.name == extCop }) {
+            outputTags.append(WallpaperTagEntry(name: extCop, source: .copyright))
+        }
 
         let is2DAnime = !extSignals.hasExplicitPhotoReal &&
             (extSignals.hasExplicitAnimeMedium || max2DMediumScore >= 0.06)
@@ -869,7 +908,7 @@ public actor ImageAnalyzer {
         sourcePlatform: WallpaperSourcePlatform
     ) -> WallpaperStyleCategory {
         let nonVisionTagNames = existingTags
-            .filter { $0.source == .web || $0.source == .manual || $0.source == .folder || $0.source == .character }
+            .filter { $0.source == .web || $0.source == .manual || $0.source == .folder || $0.source == .character || $0.source == .copyright }
             .map(\.name)
         guard !nonVisionTagNames.isEmpty else { return currentStyle }
 

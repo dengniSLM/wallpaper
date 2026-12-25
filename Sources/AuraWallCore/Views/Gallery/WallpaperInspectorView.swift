@@ -524,6 +524,7 @@ public struct WallpaperInspectorView: View {
     private func tagColor(for source: TagSourceType) -> Color {
         switch source {
         case .character: return .pink
+        case .copyright: return .teal
         case .vision: return .purple
         case .web: return .blue
         case .folder: return .orange
@@ -592,9 +593,14 @@ private struct InspectorInteractiveTagChip: View {
     @State private var isHoveringSearch: Bool = false
     @State private var isHoveringRemove: Bool = false
 
+    private var isProminentTag: Bool {
+        entry.source == .character || entry.source == .copyright
+    }
+
     private var sourceIconName: String? {
         switch entry.source {
         case .character: return "person.fill"
+        case .copyright: return "sparkles.tv.fill"
         case .vision: return "sparkles"
         case .web: return "globe"
         case .folder: return "folder.fill"
@@ -603,7 +609,7 @@ private struct InspectorInteractiveTagChip: View {
     }
 
     var body: some View {
-        let restingFillOpacity: Double = (entry.source == .character) ? 0.17 : 0.14
+        let restingFillOpacity: Double = isProminentTag ? 0.17 : 0.14
         let bgFill: Color = isActive
             ? baseColor
             : baseColor.opacity(isHoveringSearch ? restingFillOpacity + 0.09 : restingFillOpacity)
@@ -617,10 +623,10 @@ private struct InspectorInteractiveTagChip: View {
                 HStack(spacing: 4) {
                     if let icon = sourceIconName {
                         Image(systemName: icon)
-                            .font(.system(size: entry.source == .character ? 8.5 : 8, weight: entry.source == .character ? .bold : .medium))
+                            .font(.system(size: isProminentTag ? 8.5 : 8, weight: isProminentTag ? .bold : .medium))
                     }
                     Text(entry.name)
-                        .font(.system(size: 11, weight: (isActive || entry.source == .character) ? .semibold : .regular))
+                        .font(.system(size: 11, weight: (isActive || isProminentTag) ? .semibold : .regular))
                         .lineLimit(1)
                 }
                 .padding(.leading, 8)

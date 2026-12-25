@@ -255,10 +255,36 @@ public enum WallpaperSourcePlatform: String, Codable, CaseIterable, Identifiable
 /// 标签生成来源
 public enum TagSourceType: String, Codable, Sendable {
     case character = "character" // 二次元动漫/游戏角色识别标签
-    case vision = "vision"       // 本地 AI 视觉引擎（WD-SwinV2 CoreML / macOS Vision）自动识别
+    case copyright = "copyright" // 二次元游戏/动画/漫画原作 IP 识别标签
+    case vision = "vision"       // 本地 AI 视觉引擎（Camie-v2 / WD-SwinV2 / macOS Vision）自动识别
     case web = "web"             // 原网页（如 Pixiv / Wallhaven）采集带入
     case folder = "folder"       // 外部监听文件夹名称自动映射
     case manual = "manual"       // 用户手动添加
+}
+
+/// 本地端侧 AI 视觉与角色识别模型档位
+public enum LocalAIModelTier: String, Codable, CaseIterable, Identifiable, Sendable {
+    case camieV2 = "camieV2"                   // 旗舰全能档：Camie-Tagger-v2 (26,968 角色 + 5,364 作品 IP + 70,527 标签)
+    case wdSwinV2 = "wdSwinV2"                 // 轻量均衡档：WD-SwinV2-Tagger-v3 (2,751 角色 + 8,106 标签)
+    case nativeVisionOnly = "nativeVisionOnly" // 基础零体积档：macOS 原生多信号 Vision (0 MB)
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .camieV2: return "Camie-Tagger-v2 旗舰全能引擎"
+        case .wdSwinV2: return "WD-SwinV2-v3 轻量均衡引擎"
+        case .nativeVisionOnly: return "macOS 原生多信号基础引擎"
+        }
+    }
+
+    public var shortBadge: String {
+        switch self {
+        case .camieV2: return "旗舰推荐 · 2.7万角色 + 游戏/番剧 IP"
+        case .wdSwinV2: return "轻量极速 · 2,751 角色 (CoreML)"
+        case .nativeVisionOnly: return "系统内置 · 0 MB 空间占用"
+        }
+    }
 }
 
 // MARK: - 屏幕渲染与多屏适配模式

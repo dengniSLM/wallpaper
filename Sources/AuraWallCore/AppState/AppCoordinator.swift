@@ -243,20 +243,22 @@ public final class AppCoordinator {
         didSet { savePreference(collectorServerPort, forKey: "AuraWall.CollectorServerPort") }
     }
 
-    // MARK: - 本地 AI 视觉与二次元角色识别模型偏好与状态
-    public var preferCoreMLModel: Bool = true {
-        didSet { savePreference(preferCoreMLModel, forKey: "AuraWall.PreferCoreMLModel") }
+    // MARK: - 本地 AI 视觉与二次元角色/作品 IP 识别多档位模型偏好与状态
+    public var preferredAIModelTier: LocalAIModelTier = .camieV2 {
+        didSet { savePreference(preferredAIModelTier.rawValue, forKey: "AuraWall.PreferredAIModelTier") }
     }
-    public var characterConfidenceThreshold: Double = 0.52 {
+    public var characterConfidenceThreshold: Double = 0.50 {
         didSet { savePreference(characterConfidenceThreshold, forKey: "AuraWall.CharacterConfidenceThreshold") }
     }
     public var autoReanalyzeAfterModelReady: Bool = true {
         didSet { savePreference(autoReanalyzeAfterModelReady, forKey: "AuraWall.AutoReanalyzeAfterModelReady") }
     }
+    public private(set) var camieTaggerStatus: WDTaggerModelStatus = .notInstalled
     public private(set) var wdTaggerStatus: WDTaggerModelStatus = .notInstalled
     public private(set) var batchReanalyzeTotalCount: Int = 0
     private var batchAnalysisTask: Task<Void, Never>?
-    private var pendingAutoReanalyzeOnModelInstall: Bool = false
+    private var pendingAutoReanalyzeOnCamieInstall: Bool = false
+    private var pendingAutoReanalyzeOnWDInstall: Bool = false
 
     // MARK: - 多站点原始凭证、多 P 采集策略与验证状态管理
     private let isInMemoryOnly: Bool
@@ -412,7 +414,7 @@ public final class AppCoordinator {
         if !inMemoryOnly {
             self.bootstrapFirstLaunchExperienceIfNeeded()
             self.upgradeExistingLibraryPlatformInferences()
-            self.setupWDTaggerStatusSubscription()
+            self.setupAIModelsStatusSubscription()
             self.setupFolderMonitoring()
             self.setupEnvironmentAndRuleEngine()
             self.setupLocalCollectorServer()
@@ -421,6 +423,9 @@ public final class AppCoordinator {
             self.startBackgroundPlatformMetadataSync()
             self.refreshClipboardDetection()
         } else {
+            self.camieTaggerStatus = CamieTaggerService.isModelInstalledOnDisk
+                ? .ready(diskSizeBytes: 835_000_000, isLoadedInMemory: false)
+                : .notInstalled
             self.wdTaggerStatus = WDTaggerService.isModelInstalledOnDisk
                 ? .ready(diskSizeBytes: 286_600_000, isLoadedInMemory: false)
                 : .notInstalled
@@ -463,8 +468,12 @@ public final class AppCoordinator {
            (1024...65535).contains(savedPort) {
             collectorServerPort = savedPort
         }
-        if defaults.object(forKey: "AuraWall.PreferCoreMLModel") != nil {
-            preferCoreMLModel = defaults.bool(forKey: "AuraWall.PreferCoreMLModel")
+        if let rawTier = defaults.string(forKey: "AuraWall.PreferredAIModelTier"),
+           let tier = LocalAIModelTier(rawValue: rawTier) {
+            preferredAIModelTier = tier
+        } else if defaults.object(forKey: "AuraWall.PreferCoreMLModel") != nil {
+            let legacyPrefer = defaults.bool(forKey: "AuraWall.PreferCoreMLModel")
+            preferredAIModelTier = legacyPrefer ? .camieV2 : .nativeVisionOnly
         }
         if let savedThresh = defaults.object(forKey: "AuraWall.CharacterConfidenceThreshold") as? Double,
            (0.30...0.85).contains(savedThresh) {
@@ -1051,10 +1060,10 @@ public final class AppCoordinator {
             batchReanalyzeTotalCount = analyzingCount
         }
 
-        let useCoreML = preferCoreMLModel
+        let selectedTier = preferredAIModelTier
         let charThresh = characterConfidenceThreshold
 
-        // 后台流式批量执行色彩、角色识别与场景分流，每满 24 张批量写库一次，彻底消除主线程高频 save 卡顿
+        // 后台流式批量执行色彩、角色/作品 IP 识别与场景分流，每满 24 张批量写库一次，彻底消除主线程高频 save 卡顿
         let workerTask = Task.detached(priority: .utility) { [weak self] in
             let batchSize = 24
             var cursor = 0
@@ -1089,7 +1098,7 @@ public final class AppCoordinator {
                                 at: job.fileURL,
                                 sourcePlatform: job.platform,
                                 hintTags: job.hintTags,
-                                preferCoreMLModel: useCoreML,
+                                preferredTier: selectedTier,
                                 characterThreshold: charThresh
                             )
                             return (job.id, res)
@@ -1138,16 +1147,17 @@ public final class AppCoordinator {
         target.warmthLevel = res.warmth
         target.styleCategory = res.styleCategory
 
-        // 清理旧的自动识别标签（.vision / .character），100% 保留用户手动、目录与原站标签，并将角色标签排在醒目位置
+        // 清理旧的自动识别标签（.vision / .character / .copyright），100% 保留手动、目录与原站标签，并将角色与作品 IP 标签排在醒目位置
         let preservedUserAndWeb = target.tags.filter {
             $0.source == .manual || $0.source == .folder || $0.source == .web
         }
         let newCharacters = res.visionTags.filter { $0.source == .character }
-        let newVisions = res.visionTags.filter { $0.source != .character }
+        let newCopyrights = res.visionTags.filter { $0.source == .copyright }
+        let newVisions = res.visionTags.filter { $0.source != .character && $0.source != .copyright }
         let manualAndFolder = preservedUserAndWeb.filter { $0.source == .manual || $0.source == .folder }
         let webOnly = preservedUserAndWeb.filter { $0.source == .web }
 
-        target.tags = manualAndFolder + newCharacters + webOnly + newVisions
+        target.tags = manualAndFolder + newCharacters + newCopyrights + webOnly + newVisions
         target.isAnalyzed = true
     }
 
@@ -2454,14 +2464,14 @@ public final class AppCoordinator {
                         at: savedURL,
                         sourcePlatform: platform,
                         hintTags: webTagNames,
-                        preferCoreMLModel: self.preferCoreMLModel,
+                        preferredTier: self.preferredAIModelTier,
                         characterThreshold: self.characterConfidenceThreshold
                     )
 
-                    let charTags = (analysis?.visionTags ?? []).filter { $0.source == .character }
-                    let visTags = (analysis?.visionTags ?? []).filter { $0.source != .character }
+                    let charAndCopTags = (analysis?.visionTags ?? []).filter { $0.source == .character || $0.source == .copyright }
+                    let visTags = (analysis?.visionTags ?? []).filter { $0.source != .character && $0.source != .copyright }
                     let webTags = webTagNames.map { WallpaperTagEntry(name: $0, source: .web) }
-                    let combinedTags = charTags + webTags + visTags
+                    let combinedTags = charAndCopTags + webTags + visTags
 
                     let dims = (analysis?.pixelWidth ?? 1920, analysis?.pixelHeight ?? 1080)
                     let wp = WallpaperItem(
@@ -2714,15 +2724,19 @@ public final class AppCoordinator {
         let webEntries = meta.tags.map { WallpaperTagEntry(name: $0, source: .web) }
         let manualAndFolder = target.tags.filter { $0.source == .manual || $0.source == .folder }
         var characterEntries = target.tags.filter { $0.source == .character }
+        var copyrightEntries = target.tags.filter { $0.source == .copyright }
         var visionOnly = target.tags.filter { $0.source == .vision }
 
-        // 从新拉取的原站标签中提取潜在角色并校准分类
+        // 从新拉取的原站标签中提取潜在角色/作品 IP 并校准分类
         let extSig = AnimeTagKnowledgeBase.evaluateExternalTagSignals(meta.tags, sourcePlatform: target.sourcePlatform)
         for charName in extSig.detectedCharacters where !characterEntries.contains(where: { $0.name == charName }) {
             characterEntries.append(WallpaperTagEntry(name: charName, source: .character))
         }
+        for copName in extSig.detectedCopyrights.prefix(2) where !copyrightEntries.contains(where: { $0.name == copName }) {
+            copyrightEntries.append(WallpaperTagEntry(name: copName, source: .copyright))
+        }
 
-        let mergedCandidate = manualAndFolder + characterEntries + webEntries + visionOnly
+        let mergedCandidate = manualAndFolder + characterEntries + copyrightEntries + webEntries + visionOnly
         let recalibrated = ImageAnalyzer.recalibrateStyleWithUpdatedTags(
             currentStyle: target.styleCategory,
             existingTags: mergedCandidate,
@@ -2735,7 +2749,7 @@ public final class AppCoordinator {
             }
         }
 
-        target.tags = manualAndFolder + characterEntries + webEntries + visionOnly
+        target.tags = manualAndFolder + characterEntries + copyrightEntries + webEntries + visionOnly
         target.isMetadataFetched = true
         target.rebuildSearchableText()
     }
@@ -2759,12 +2773,16 @@ public final class AppCoordinator {
             let webEntries = match.tags.map { WallpaperTagEntry(name: $0, source: .web) }
             let manualAndFolder = item.tags.filter { $0.source == .manual || $0.source == .folder }
             var characterEntries = item.tags.filter { $0.source == .character }
+            var copyrightEntries = item.tags.filter { $0.source == .copyright }
             let visionOnly = item.tags.filter { $0.source == .vision }
             let extSig = AnimeTagKnowledgeBase.evaluateExternalTagSignals(match.tags, sourcePlatform: match.platform)
             for charName in extSig.detectedCharacters where !characterEntries.contains(where: { $0.name == charName }) {
                 characterEntries.append(WallpaperTagEntry(name: charName, source: .character))
             }
-            item.tags = manualAndFolder + characterEntries + webEntries + visionOnly
+            for copName in extSig.detectedCopyrights.prefix(2) where !copyrightEntries.contains(where: { $0.name == copName }) {
+                copyrightEntries.append(WallpaperTagEntry(name: copName, source: .copyright))
+            }
+            item.tags = manualAndFolder + characterEntries + copyrightEntries + webEntries + visionOnly
             item.styleCategory = ImageAnalyzer.recalibrateStyleWithUpdatedTags(
                 currentStyle: item.styleCategory,
                 existingTags: item.tags,
@@ -2920,11 +2938,13 @@ public final class AppCoordinator {
             await OriginalImageSearcher.shared.migrateCache(fromKey: oldHash, toKey: newHash)
         }
 
-        // 重新分析高清原图的精确像素分辨率、色彩基因与题材标签
+        // 重新分析高清原图的精确像素分辨率、色彩基因与题材/角色/作品 IP 标签
         let analysis = await ImageAnalyzer.shared.analyzeImage(
             at: finalURL,
             sourcePlatform: match.platform,
-            hintTags: match.tags
+            hintTags: match.tags,
+            preferredTier: self.preferredAIModelTier,
+            characterThreshold: self.characterConfidenceThreshold
         )
         let dims = StorageService.shared.readImageDimensions(at: finalURL)
             ?? (analysis.map { ($0.pixelWidth, $0.pixelHeight) })
@@ -3179,55 +3199,132 @@ public final class AppCoordinator {
         }
     }
 
-    // MARK: - 本地 AI 角色与场景识别引擎生命周期管理 + 单张/全库重新智能分析
+    // MARK: - 本地 AI 角色、作品 IP 与场景识别多模型引擎管理 + 单张/全库重新智能分析
 
-    private func setupWDTaggerStatusSubscription() {
+    public var hasActiveExtensionAIModel: Bool {
+        switch preferredAIModelTier {
+        case .camieV2:
+            return camieTaggerStatus.isReady || wdTaggerStatus.isReady
+        case .wdSwinV2:
+            return wdTaggerStatus.isReady || camieTaggerStatus.isReady
+        case .nativeVisionOnly:
+            return false
+        }
+    }
+
+    public var activeRunningAIModelName: String {
+        switch preferredAIModelTier {
+        case .camieV2:
+            if camieTaggerStatus.isReady { return "Camie-Tagger-v2 旗舰引擎" }
+            if wdTaggerStatus.isReady { return "WD-SwinV2-v3 均衡引擎" }
+            return "重构版原生视觉引擎"
+        case .wdSwinV2:
+            if wdTaggerStatus.isReady { return "WD-SwinV2-v3 均衡引擎" }
+            if camieTaggerStatus.isReady { return "Camie-Tagger-v2 旗舰引擎" }
+            return "重构版原生视觉引擎"
+        case .nativeVisionOnly:
+            return "重构版原生视觉引擎"
+        }
+    }
+
+    private func setupAIModelsStatusSubscription() {
         Task { [weak self] in
+            await CamieTaggerService.shared.addStatusListener { [weak self] newStatus in
+                Task { @MainActor [weak self] in
+                    guard let self = self else { return }
+                    let wasInstalling = self.pendingAutoReanalyzeOnCamieInstall
+                    self.camieTaggerStatus = newStatus
+
+                    if wasInstalling, case .ready = newStatus {
+                        self.pendingAutoReanalyzeOnCamieInstall = false
+                        if self.autoReanalyzeAfterModelReady && !self.wallpapers.isEmpty {
+                            self.showToast("Camie-Tagger-v2 旗舰模型已就绪，正在自动升级全库角色与作品标签...")
+                            self.reanalyzeEntireLibrary(silentStartToast: true)
+                        } else {
+                            self.showToast("✓ Camie-Tagger-v2 旗舰角色与作品 IP 引擎已就绪")
+                        }
+                    } else if wasInstalling, case .failed(let msg) = newStatus {
+                        self.pendingAutoReanalyzeOnCamieInstall = false
+                        self.showToast("Camie 模型安装失败：\(msg)")
+                    }
+                }
+            }
+
             await WDTaggerService.shared.addStatusListener { [weak self] newStatus in
                 Task { @MainActor [weak self] in
                     guard let self = self else { return }
-                    let wasInstalling = self.pendingAutoReanalyzeOnModelInstall
+                    let wasInstalling = self.pendingAutoReanalyzeOnWDInstall
                     self.wdTaggerStatus = newStatus
 
                     if wasInstalling, case .ready = newStatus {
-                        self.pendingAutoReanalyzeOnModelInstall = false
+                        self.pendingAutoReanalyzeOnWDInstall = false
                         if self.autoReanalyzeAfterModelReady && !self.wallpapers.isEmpty {
                             self.showToast("WD-SwinV2 角色模型已就绪，正在自动升级全库壁纸标签...")
                             self.reanalyzeEntireLibrary(silentStartToast: true)
                         } else {
-                            self.showToast("✓ WD-SwinV2-v3 角色与场景模型已编译就绪")
+                            self.showToast("✓ WD-SwinV2-v3 轻量角色与场景模型已编译就绪")
                         }
                     } else if wasInstalling, case .failed(let msg) = newStatus {
-                        self.pendingAutoReanalyzeOnModelInstall = false
-                        self.showToast("模型安装失败：\(msg)")
+                        self.pendingAutoReanalyzeOnWDInstall = false
+                        self.showToast("WD 模型安装失败：\(msg)")
                     }
                 }
             }
         }
     }
 
+    public func startCamieModelDownload() {
+        pendingAutoReanalyzeOnCamieInstall = true
+        preferredAIModelTier = .camieV2
+        Task {
+            await CamieTaggerService.shared.startDownloadAndInstall()
+        }
+    }
+
+    public func cancelCamieModelDownload() {
+        pendingAutoReanalyzeOnCamieInstall = false
+        Task {
+            await CamieTaggerService.shared.cancelDownload()
+        }
+        showToast("已取消 Camie-Tagger-v2 下载")
+    }
+
+    public func uninstallCamieModel() {
+        pendingAutoReanalyzeOnCamieInstall = false
+        Task {
+            await CamieTaggerService.shared.uninstallModel()
+        }
+        if preferredAIModelTier == .camieV2 && wdTaggerStatus.isReady {
+            preferredAIModelTier = .wdSwinV2
+        }
+        showToast("已清理 Camie-Tagger-v2 模型并释放磁盘空间")
+    }
+
     public func startWDTaggerModelDownload() {
-        pendingAutoReanalyzeOnModelInstall = true
-        preferCoreMLModel = true
+        pendingAutoReanalyzeOnWDInstall = true
+        preferredAIModelTier = .wdSwinV2
         Task {
             await WDTaggerService.shared.startDownloadAndCompile()
         }
     }
 
     public func cancelWDTaggerModelDownload() {
-        pendingAutoReanalyzeOnModelInstall = false
+        pendingAutoReanalyzeOnWDInstall = false
         Task {
             await WDTaggerService.shared.cancelDownload()
         }
-        showToast("已取消模型下载")
+        showToast("已取消 WD-SwinV2 模型下载")
     }
 
     public func uninstallWDTaggerModel() {
-        pendingAutoReanalyzeOnModelInstall = false
+        pendingAutoReanalyzeOnWDInstall = false
         Task {
             await WDTaggerService.shared.uninstallModel()
         }
-        showToast("已移除扩展 CoreML 模型并释放磁盘空间")
+        if preferredAIModelTier == .wdSwinV2 && camieTaggerStatus.isReady {
+            preferredAIModelTier = .camieV2
+        }
+        showToast("已移除 WD-SwinV2 模型并释放磁盘空间")
     }
 
     /// 已识别包含二次元角色标签的壁纸数量
@@ -3235,7 +3332,12 @@ public final class AppCoordinator {
         wallpapers.filter { !$0.isGlobalBlocked && $0.tags.contains(where: { $0.source == .character }) }.count
     }
 
-    /// 对单张壁纸立即重新执行本地 AI 题材分类与角色/美学标签识别
+    /// 已识别包含游戏/番剧作品 IP 标签的壁纸数量
+    public var copyrightTaggedWallpaperCount: Int {
+        wallpapers.filter { !$0.isGlobalBlocked && $0.tags.contains(where: { $0.source == .copyright }) }.count
+    }
+
+    /// 对单张壁纸立即重新执行本地 AI 题材分类与角色/作品/美学标签识别
     public func reanalyzeWallpaper(_ item: WallpaperItem) {
         guard !inFlightAnalysisIds.contains(item.id) else {
             showToast("该壁纸正在后台识别中...")
@@ -3252,7 +3354,7 @@ public final class AppCoordinator {
         let cleanHints = item.tags
             .filter { $0.source == .manual || $0.source == .folder || $0.source == .web }
             .map(\.name)
-        let useCoreML = preferCoreMLModel
+        let selectedTier = preferredAIModelTier
         let charThresh = characterConfidenceThreshold
 
         inFlightAnalysisIds.insert(itemId)
@@ -3263,7 +3365,7 @@ public final class AppCoordinator {
                 at: fileURL,
                 sourcePlatform: platform,
                 hintTags: cleanHints,
-                preferCoreMLModel: useCoreML,
+                preferredTier: selectedTier,
                 characterThreshold: charThresh
             )
             guard let self = self else { return }
@@ -3280,15 +3382,17 @@ public final class AppCoordinator {
             self.saveStore()
 
             let roles = res.visionTags.filter { $0.source == .character }.map(\.name)
-            if !roles.isEmpty {
-                self.showToast("已归类「\(res.styleCategory.rawValue)」· 识别角色：\(roles.joined(separator: "、"))")
+            let ips = res.visionTags.filter { $0.source == .copyright }.map(\.name)
+            if !roles.isEmpty || !ips.isEmpty {
+                let detail = (roles + ips).joined(separator: " · ")
+                self.showToast("已归类「\(res.styleCategory.rawValue)」· \(detail)")
             } else {
                 self.showToast("已刷新分类为「\(res.styleCategory.rawValue)」与智能标签")
             }
         }
     }
 
-    /// 对全图库执行一键重新智能分析（100% 保留手动、文件夹与原站标签，仅升级题材分类、角色与 AI 视觉标签）
+    /// 对全图库执行一键重新智能分析（100% 保留手动、文件夹与原站标签，仅升级题材分类、角色、作品 IP 与 AI 视觉标签）
     public func reanalyzeEntireLibrary(silentStartToast: Bool = false) {
         let validTargets = wallpapers.filter { !$0.isGlobalBlocked }
         guard !validTargets.isEmpty else {
@@ -3299,10 +3403,7 @@ public final class AppCoordinator {
         batchAnalysisTask?.cancel()
         enqueueAnalysis(for: validTargets, isFullLibraryReanalyze: true)
         if !silentStartToast {
-            let engineLabel = (preferCoreMLModel && wdTaggerStatus.isReady)
-                ? "WD-SwinV2 角色与场景引擎"
-                : "原生多信号视觉引擎"
-            showToast("已启动全库重新智能打标（\(engineLabel)，共 \(validTargets.count) 张）")
+            showToast("已启动全库重新智能打标（\(activeRunningAIModelName)，共 \(validTargets.count) 张）")
         }
     }
 
