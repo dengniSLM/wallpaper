@@ -87,6 +87,11 @@ public struct WallpaperInspectorView: View {
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .strokeBorder(Color.primary.opacity(0.12), lineWidth: 1)
             )
+            .onTapGesture(count: 2) {
+                QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
+                QuickLookPreviewCoordinator.shared.presentQuickLook(for: item)
+            }
+            .help("按空格键或双击预览框可唤起系统快速查看高清原图")
 
             // 优先展示原站原始作品命名（若存在原名则同时对照显示本地文件名与画师）
             TextField("作品名称", text: Binding(

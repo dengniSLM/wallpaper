@@ -2083,5 +2083,172 @@ final class AuraWallCoreTests: XCTestCase {
         coord.selectedSection = .recentWeb
         XCTAssertEqual(coord.currentGalleryDisplayTitle, "采集入库图")
     }
+
+    // MARK: - 19. 画廊空格唤起系统原生 Quick Look 焦点守卫、触发约束与方向键连看测试
+
+    @MainActor
+    func testSpacebarQuickLookFocusGuardAndNavigation() throws {
+        let coord = AppCoordinator(inMemoryOnly: true)
+        let ql = QuickLookPreviewCoordinator()
+        ql.coordinator = coord
+
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("aurawall_ql_test_\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let img1URL = tempDir.appendingPathComponent("ql_1.png")
+        let img2URL = tempDir.appendingPathComponent("ql_2.png")
+        try Data("fake_png_bytes_1".utf8).write(to: img1URL)
+        try Data("fake_png_bytes_2".utf8).write(to: img2URL)
+
+        let now = Date()
+        let wp1 = WallpaperItem(
+            title: "星穹铁道流萤",
+            filePath: img1URL.path,
+            fileHash: "ql_hash_1",
+            pixelWidth: 3840,
+            pixelHeight: 2160,
+            standardColor: .cyan,
+            brightness: .light,
+            styleCategory: .anime,
+            isAnalyzed: true,
+            originalTitle: "蛍火の夜",
+            authorName: "ASK",
+            createdAt: now
+        )
+        let wp2 = WallpaperItem(
+            title: "深海夜幕山脉",
+            filePath: img2URL.path,
+            fileHash: "ql_hash_2",
+            pixelWidth: 3440,
+            pixelHeight: 1440,
+            standardColor: .blue,
+            brightness: .dark,
+            styleCategory: .nature,
+            isAnalyzed: true,
+            createdAt: now.addingTimeInterval(-60)
+        )
+        coord.modelContext.insert(wp1)
+        coord.modelContext.insert(wp2)
+        try coord.modelContext.save()
+        coord.reloadAllDataFromStore()
+
+        // 验证文件可用性预检与预览项标题组装
+        XCTAssertEqual(QuickLookPreviewCoordinator.checkFileAvailability(at: img1URL), .ready)
+        XCTAssertEqual(
+            QuickLookPreviewCoordinator.checkFileAvailability(at: tempDir.appendingPathComponent("not_exists.png")),
+            .missing
+        )
+        let previewItem1 = WallpaperQuickLookItem(wallpaper: wp1)
+        XCTAssertEqual(previewItem1.previewItemURL, img1URL)
+        XCTAssertEqual(previewItem1.previewItemTitle, "蛍火の夜 — @ASK (3840 × 2160)")
+
+        // 构建带真实 SwiftUI TextField 的宿主窗口以测试 AppKit Field Editor 焦点拦截
+        struct FocusProbeHostView: View {
+            @State var query: String = ""
+            var body: some View {
+                VStack {
+                    TextField("搜索标题 / 标签", text: $query)
+                    Text("画廊内容区")
+                }
+                .frame(width: 320, height: 160)
+            }
+        }
+
+        let hostWin = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 320, height: 160),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        let hostingView = NSHostingView(rootView: FocusProbeHostView())
+        hostWin.contentView = hostingView
+        hostingView.layoutSubtreeIfNeeded()
+
+        func findEditableTextField(in root: NSView) -> NSTextField? {
+            if let tf = root as? NSTextField, tf.isEditable { return tf }
+            for sub in root.subviews {
+                if let hit = findEditableTextField(in: sub) { return hit }
+            }
+            return nil
+        }
+        let searchField = try XCTUnwrap(findEditableTextField(in: hostingView))
+
+        // 1. 未选中任何壁纸时：即使焦点不在输入框，按空格也不得误触发预览
+        coord.selectedWallpaperId = nil
+        XCTAssertFalse(QuickLookPreviewCoordinator.isTextInputFocused(in: hostWin))
+        XCTAssertFalse(ql.canTriggerSpacebarQuickLook(in: hostWin, panelVisibleOverride: false))
+
+        // 2. 选中某张壁纸且焦点不在输入框时：纯空格可正常触发预览
+        coord.selectedWallpaperId = wp1.id
+        XCTAssertTrue(ql.canTriggerSpacebarQuickLook(in: hostWin, panelVisibleOverride: false))
+
+        // 排除组合修饰键（如 ⌘+Space / ⌃+Space / ⌥+Space）、长按重复与非空格键
+        XCTAssertFalse(ql.canTriggerSpacebarQuickLook(modifierFlags: [.command], in: hostWin, panelVisibleOverride: false))
+        XCTAssertFalse(ql.canTriggerSpacebarQuickLook(modifierFlags: [.control], in: hostWin, panelVisibleOverride: false))
+        XCTAssertFalse(ql.canTriggerSpacebarQuickLook(modifierFlags: [.option], in: hostWin, panelVisibleOverride: false))
+        XCTAssertFalse(ql.canTriggerSpacebarQuickLook(isARepeat: true, in: hostWin, panelVisibleOverride: false))
+        XCTAssertFalse(ql.canTriggerSpacebarQuickLook(keyCode: 36, in: hostWin, panelVisibleOverride: false))
+
+        // 3. 焦点进入搜索输入框（Field Editor 激活）时：必须严格放行空格输入，禁止触发预览！
+        XCTAssertTrue(hostWin.makeFirstResponder(searchField))
+        XCTAssertTrue(QuickLookPreviewCoordinator.isTextInputFocused(in: hostWin), "TextField 聚焦时必须识别到活跃 Field Editor")
+        XCTAssertFalse(ql.canTriggerSpacebarQuickLook(in: hostWin, panelVisibleOverride: false), "输入框聚焦时按空格绝不能触发图片预览")
+        XCTAssertFalse(ql.canNavigateSelectionWithArrows(keyCode: QuickLookPreviewCoordinator.KeyCode.rightArrow, in: hostWin))
+
+        // 模拟用户在搜索完后用鼠标单击画廊卡片：自动释放输入框光标，恢复空格预览能力
+        QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded(in: hostWin)
+        XCTAssertFalse(QuickLookPreviewCoordinator.isTextInputFocused(in: hostWin))
+        XCTAssertTrue(ql.canTriggerSpacebarQuickLook(in: hostWin, panelVisibleOverride: false))
+
+        // 4. 非画廊分区（设置 / 规则 / 网页采集）、业务弹窗以及非主窗口浮窗（如状态栏面板）守卫
+        coord.selectedSection = .settings
+        XCTAssertFalse(ql.canTriggerSpacebarQuickLook(in: hostWin, panelVisibleOverride: false))
+        coord.selectedSection = .webCollector
+        XCTAssertFalse(ql.canTriggerSpacebarQuickLook(in: hostWin, panelVisibleOverride: false))
+        coord.selectedSection = .rulesEngine
+        XCTAssertFalse(ql.canTriggerSpacebarQuickLook(in: hostWin, panelVisibleOverride: false))
+        coord.selectedSection = .allWallpapers
+        XCTAssertTrue(ql.canTriggerSpacebarQuickLook(in: hostWin, panelVisibleOverride: false))
+
+        coord.requestAddManualTag("测试弹窗锁", to: wp1)
+        XCTAssertFalse(ql.canTriggerSpacebarQuickLook(in: hostWin, panelVisibleOverride: false), "存在二次确认弹窗时禁止响应空格预览")
+        coord.cancelPendingMetadataMutation()
+
+        let utilityPanel = NSPanel(
+            contentRect: NSRect(x: 0, y: 0, width: 200, height: 200),
+            styleMask: [.nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        XCTAssertFalse(ql.canTriggerSpacebarQuickLook(in: utilityPanel, panelVisibleOverride: false), "状态栏浮窗等非主窗口不得误触发主画廊空格预览")
+
+        // 5. 若当前选中的壁纸被新的筛选条件过滤隐藏（不在当前可见画廊中），不弹出已隐藏图片；但若面板已打开则允许按空格关闭
+        coord.galleryFilter.brightnessLevels = [.dark] // wp1 为 light，被排除出当前列表
+        XCTAssertNil(coord.activeGallerySelectedWallpaper)
+        XCTAssertFalse(ql.canTriggerSpacebarQuickLook(in: hostWin, panelVisibleOverride: false))
+        XCTAssertTrue(ql.canTriggerSpacebarQuickLook(in: hostWin, panelVisibleOverride: true))
+        coord.galleryFilter = SmartFilterCriteria()
+
+        // 6. 方向键上下张壁纸切换与视口滚动信号递增验证
+        coord.sortOrder = .newest // 顺序为 [wp1, wp2]
+        coord.selectedWallpaperId = wp1.id
+        let initialScrollToken = coord.keyboardScrollTargetToken
+
+        XCTAssertFalse(ql.stepPreviewSelection(by: -1), "位于首张时向前切换应安全停留在首张")
+        XCTAssertEqual(coord.selectedWallpaperId, wp1.id)
+        XCTAssertEqual(coord.keyboardScrollTargetToken, initialScrollToken)
+
+        XCTAssertTrue(ql.stepPreviewSelection(by: 1), "向后切换应选中下一张可见壁纸")
+        XCTAssertEqual(coord.selectedWallpaperId, wp2.id)
+        XCTAssertEqual(coord.keyboardScrollTargetToken, initialScrollToken + 1)
+
+        XCTAssertFalse(ql.stepPreviewSelection(by: 1), "位于末张时向后切换应安全停留在末张")
+        XCTAssertEqual(coord.selectedWallpaperId, wp2.id)
+
+        XCTAssertTrue(ql.stepPreviewSelection(by: -1), "从末张向前切换应回到上一张")
+        XCTAssertEqual(coord.selectedWallpaperId, wp1.id)
+        XCTAssertEqual(coord.keyboardScrollTargetToken, initialScrollToken + 2)
+    }
 }
 

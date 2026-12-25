@@ -113,6 +113,8 @@ public final class AppCoordinator {
     public private(set) var metadataMutationRevision: UInt64 = 0
     /// 手动添加标签确认完成信号（仅在确认添加或提示已存在时通知检视器清空输入框，点击取消时保留已输入文本）
     public private(set) var manualTagAddedToken: UInt64 = 0
+    /// 键盘方向键切换画廊选中项时递增的滚动定位信号（仅在键盘导航切换时通知画廊按需滚入可见视口，不影响鼠标点击）
+    public private(set) var keyboardScrollTargetToken: UInt64 = 0
     private var inFlightAnalysisIds = Set<UUID>()
     private var inFlightMetadataIds = Set<UUID>()
     private var batchMetadataSyncTask: Task<Void, Never>?
@@ -709,6 +711,40 @@ public final class AppCoordinator {
     public var selectedWallpaper: WallpaperItem? {
         guard let id = selectedWallpaperId else { return nil }
         return wallpapers.first(where: { $0.id == id })
+    }
+
+    /// 当前左侧导航是否处于画廊网格浏览分区（排除智能规则、网页采集与设置中心）
+    public var isInGallerySection: Bool {
+        switch selectedSection {
+        case .rulesEngine, .webCollector, .settings:
+            return false
+        default:
+            return true
+        }
+    }
+
+    /// 当前画廊可见列表中处于显式选中状态的壁纸（若未选中任何卡片或选中项已被当前筛选排除则返回 nil）
+    public var activeGallerySelectedWallpaper: WallpaperItem? {
+        guard isInGallerySection, let selectedId = selectedWallpaperId else { return nil }
+        return filteredWallpapers.first(where: { $0.id == selectedId })
+    }
+
+    /// 在当前画廊可见列表中按步长（-1 上一张 / +1 下一张）移动选中壁纸并触发视口跟随信号
+    @discardableResult
+    public func selectAdjacentWallpaperInGallery(step: Int) -> WallpaperItem? {
+        guard isInGallerySection, step != 0 else { return nil }
+        let list = filteredWallpapers
+        guard !list.isEmpty,
+              let currentId = selectedWallpaperId,
+              let currentIndex = list.firstIndex(where: { $0.id == currentId }) else {
+            return nil
+        }
+        let targetIndex = currentIndex + step
+        guard list.indices.contains(targetIndex) else { return nil }
+        let nextItem = list[targetIndex]
+        selectedWallpaperId = nextItem.id
+        keyboardScrollTargetToken &+= 1
+        return nextItem
     }
 
     // MARK: - 画廊卡片比例与列宽动态联动（跟随顶部尺寸比例筛选与左侧子目录画幅）
