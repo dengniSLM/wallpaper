@@ -335,11 +335,24 @@ public struct WallpaperInspectorView: View {
 
     private func styleAndTagsSection(for item: WallpaperItem) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Label("题材样式与标签", systemImage: "tag.fill")
+            HStack(spacing: 6) {
+                Label("题材与标签", systemImage: "tag.fill")
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(.secondary)
-                Spacer()
+                    .lineLimit(1)
+                    .fixedSize()
+
+                Button {
+                    coordinator.reanalyzeWallpaper(item)
+                } label: {
+                    Image(systemName: "wand.and.stars")
+                        .font(.system(size: 11, weight: .semibold))
+                }
+                .buttonStyle(.borderless)
+                .foregroundStyle(.pink)
+                .help("重新执行本地 AI 题材分类与角色/美学标签识别（保留手动与原站标签）")
+
+                Spacer(minLength: 4)
                 Picker("", selection: Binding(
                     get: { item.styleCategory },
                     set: { newCat in
@@ -354,7 +367,7 @@ public struct WallpaperInspectorView: View {
                 }
                 .labelsHidden()
                 .controlSize(.small)
-                .frame(width: 115)
+                .frame(width: 106)
             }
 
             // 标签流展示
@@ -363,7 +376,10 @@ public struct WallpaperInspectorView: View {
                 FlowTagLayout(spacing: 6) {
                     ForEach(tags) { entry in
                         HStack(spacing: 4) {
-                            if entry.source == .vision {
+                            if entry.source == .character {
+                                Image(systemName: "person.fill")
+                                    .font(.system(size: 8.5, weight: .bold))
+                            } else if entry.source == .vision {
                                 Image(systemName: "sparkles")
                                     .font(.system(size: 8))
                             } else if entry.source == .web {
@@ -371,7 +387,7 @@ public struct WallpaperInspectorView: View {
                                     .font(.system(size: 8))
                             }
                             Text(entry.name)
-                                .font(.system(size: 11))
+                                .font(.system(size: 11, weight: entry.source == .character ? .semibold : .regular))
                             Button {
                                 coordinator.removeTag(entry, from: item)
                             } label: {
@@ -385,7 +401,7 @@ public struct WallpaperInspectorView: View {
                         .padding(.vertical, 3.5)
                         .background(
                             Capsule()
-                                .fill(tagColor(for: entry.source).opacity(0.14))
+                                .fill(tagColor(for: entry.source).opacity(entry.source == .character ? 0.17 : 0.14))
                         )
                         .foregroundStyle(tagColor(for: entry.source))
                     }
@@ -448,6 +464,7 @@ public struct WallpaperInspectorView: View {
 
     private func tagColor(for source: TagSourceType) -> Color {
         switch source {
+        case .character: return .pink
         case .vision: return .purple
         case .web: return .blue
         case .folder: return .orange

@@ -32,7 +32,7 @@ description: AuraWall (macOS 原生桌面壁纸管理与智能调度工具) AI A
   - `Services/`：
     - `StorageService.swift`：托管图库与外部引用路径管理、分块采样快速 SHA-256 指纹、外部引用元数据指纹、云盘 `SF_DATALESS` 仅在线文件跳过保护、本地文件名多平台（Pixiv / Wallhaven / Konachan）元数据智能推断。
     - `ThumbnailCache.swift`：双级缩略图缓存（一级线程安全 `NSCache` 同步 `cachedInMemory` 直出 + 二级磁盘缓存 + `CGImageSourceCreateThumbnailAtIndex` 硬件一步降采样）。
-    - `ImageAnalyzer.swift`：后台并发限流（6 槽位）离线分析管线，执行 **12 色系宏观汇聚投票 + 同色系代表色优选** 色彩聚类与 macOS `Vision` 离线题材打标。
+    - `ImageAnalyzer.swift`、`WDTaggerService.swift`、`AnimeTagKnowledgeBase.swift`：后台并发限流（8 槽位）离线分析管线，执行 **12 色系宏观汇聚投票 + 同色系代表色优选** 色彩聚类，以及 **WD-SwinV2-Tagger-v3 原生 CoreML（按需下载、Batch=8 硬件加速、空闲 15s 自动卸载零常驻内存，覆盖 2,751 二次元角色识别） + 重构版零碰撞 macOS `Vision` 保底** 的「按画面主体分流」双引擎打标。
     - `FolderMonitor.swift`：基于 `FSEvents` 的零轮询防抖文件夹实时同步监听器。
     - `PlatformMetadataFetcher.swift`：拉取 Pixiv（`?lang=zh` 官方中文标签翻译 + 原始命名）、Wallhaven、Konachan/Yande.re（含上游 Pixiv 穿透）元数据。
     - `OriginalImageSearcher.swift`：全网逆向「搜原图」双层服务（内置 IQDB → Danbooru / Yande.re / Konachan → Pixiv 四级穿透 + SauceNAO API + Trace.moe 番剧识别；外部 Yandex CBIR 驱动五大全球视觉引擎免选文件直达）。

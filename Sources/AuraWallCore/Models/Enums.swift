@@ -254,10 +254,11 @@ public enum WallpaperSourcePlatform: String, Codable, CaseIterable, Identifiable
 
 /// 标签生成来源
 public enum TagSourceType: String, Codable, Sendable {
-    case vision = "vision"   // macOS Vision 框架离线自动识别
-    case web = "web"         // 原网页（如 Pixiv / Wallhaven）采集带入
-    case folder = "folder"   // 外部监听文件夹名称自动映射
-    case manual = "manual"   // 用户手动添加
+    case character = "character" // 二次元动漫/游戏角色识别标签
+    case vision = "vision"       // 本地 AI 视觉引擎（WD-SwinV2 CoreML / macOS Vision）自动识别
+    case web = "web"             // 原网页（如 Pixiv / Wallhaven）采集带入
+    case folder = "folder"       // 外部监听文件夹名称自动映射
+    case manual = "manual"       // 用户手动添加
 }
 
 // MARK: - 屏幕渲染与多屏适配模式

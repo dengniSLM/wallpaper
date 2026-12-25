@@ -25,8 +25,8 @@ public struct ImageAnalysisResult: Sendable, Equatable {
 public actor ImageAnalyzer {
     public static let shared = ImageAnalyzer()
 
-    /// 限制后台同时分析的并发任务数，充分利用 Apple Silicon 多核性能并保持主线程流畅
-    private let maxConcurrentTasks = 6
+    /// 并发分析槽位数（设为 8 与 WD-SwinV2 CoreML 固定微批大小 8 对齐，最大化 Apple Silicon 吞吐率）
+    private let maxConcurrentTasks = 8
     private var activeCount = 0
     private var waiters: [CheckedContinuation<Void, Never>] = []
 
@@ -51,39 +51,86 @@ public actor ImageAnalyzer {
         }
     }
 
-    /// 对本地图片执行完整离线解析（尺寸 + 12色系聚类 + 明暗冷暖 + Vision 离线题材打标）
+    /// 对本地图片执行完整离线解析（尺寸 + 12色系聚类 + WD-SwinV2 CoreML 角色/题材引擎 + 原生 Vision 协同保底）
     public func analyzeImage(
         at url: URL,
         sourcePlatform: WallpaperSourcePlatform = .local,
-        hintTags: [String] = []
+        hintTags: [String] = [],
+        preferCoreMLModel: Bool = true,
+        characterThreshold: Double = 0.52
     ) async -> ImageAnalysisResult? {
         await acquireSlot()
         defer { releaseSlot() }
 
-        return await Task.detached(priority: .utility) {
-            Self.performSyncAnalysis(at: url, sourcePlatform: sourcePlatform, hintTags: hintTags)
+        // 严格遵守 CloudStorage 安全红线：跳过 SF_DATALESS 仅在线未下载文件
+        guard StorageService.shared.isSupportedImageFile(url) else {
+            return nil
+        }
+
+        let prepared = await Task.detached(priority: .utility) {
+            Self.prepareSampleAndNativeSignals(at: url)
         }.value
+
+        guard let prep = prepared else { return nil }
+
+        var wdPred: WDTaggerPrediction? = nil
+        if preferCoreMLModel && WDTaggerService.isModelInstalledOnDisk {
+            wdPred = await WDTaggerService.shared.predict(
+                cgImage: prep.sampleCG,
+                characterThreshold: characterThreshold
+            )
+        }
+
+        let outcome = Self.arbitrateStyleAndTags(
+            wdPrediction: wdPred,
+            nativeSignals: prep.nativeSignals,
+            colorEntropyLow: prep.colorMetrics.isLowComplexity,
+            brightness: prep.colorMetrics.brightness,
+            sourcePlatform: sourcePlatform,
+            hintTags: hintTags
+        )
+
+        return ImageAnalysisResult(
+            pixelWidth: prep.width,
+            pixelHeight: prep.height,
+            aspectCategory: prep.aspect,
+            resolutionTier: prep.resTier,
+            primaryHex: prep.colorMetrics.primaryHex,
+            paletteHexList: prep.colorMetrics.paletteHex,
+            standardColor: prep.colorMetrics.standardColor,
+            brightness: prep.colorMetrics.brightness,
+            warmth: prep.colorMetrics.warmth,
+            styleCategory: outcome.style,
+            visionTags: outcome.tags
+        )
     }
 
-    // MARK: - 同步底层分析实现
+    // MARK: - 同步底层分析实现（供内置演示集生成与离线单元测试直接调用）
 
-    public static func performSyncAnalysis(
-        at url: URL,
-        sourcePlatform: WallpaperSourcePlatform = .local,
-        hintTags: [String] = []
-    ) -> ImageAnalysisResult? {
+    private struct PreparedImageSample: @unchecked Sendable {
+        let sampleCG: CGImage
+        let width: Int
+        let height: Int
+        let aspect: AspectCategory
+        let resTier: ResolutionTier
+        let colorMetrics: ColorMetricsResult
+        let nativeSignals: NativeVisionSignals
+    }
+
+    private static func prepareSampleAndNativeSignals(at url: URL) -> PreparedImageSample? {
+        guard StorageService.shared.isSupportedImageFile(url) else { return nil }
         let dims = StorageService.shared.readImageDimensions(at: url)
         let sourceOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
         guard let imgSource = CGImageSourceCreateWithURL(url as CFURL, sourceOpts as CFDictionary) else {
             return nil
         }
 
-        // 生成 320px 降采样图同时供色彩采样与 Vision 神经网络推理使用（极低开销）
+        // 生成 512px 硬件一步降采样图，兼顾 WDTagger 448px 输入清晰度与原生 Vision 多检测器精度
         let thumbOpts: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceShouldCacheImmediately: true,
-            kCGImageSourceThumbnailMaxPixelSize: 320
+            kCGImageSourceThumbnailMaxPixelSize: 512
         ]
         guard let sampleCG = CGImageSourceCreateThumbnailAtIndex(imgSource, 0, thumbOpts as CFDictionary) else {
             return nil
@@ -93,31 +140,50 @@ public actor ImageAnalyzer {
         let height = dims?.height ?? sampleCG.height
         let aspect = AspectCategory.classify(width: width, height: height)
         let resTier = ResolutionTier.classify(width: width, height: height)
-
-        // 1. 色彩空间聚类、明暗与冷暖计算
         let colorMetrics = extractColorMetrics(from: sampleCG)
+        let nativeSignals = extractNativeVisionSignals(from: sampleCG)
 
-        // 2. macOS Vision 离线分类与题材映射
-        let visionOutcome = classifyStyleWithVision(
-            cgImage: sampleCG,
-            colorEntropyLow: colorMetrics.isLowComplexity,
-            brightness: colorMetrics.brightness,
+        return PreparedImageSample(
+            sampleCG: sampleCG,
+            width: width,
+            height: height,
+            aspect: aspect,
+            resTier: resTier,
+            colorMetrics: colorMetrics,
+            nativeSignals: nativeSignals
+        )
+    }
+
+    public static func performSyncAnalysis(
+        at url: URL,
+        sourcePlatform: WallpaperSourcePlatform = .local,
+        hintTags: [String] = []
+    ) -> ImageAnalysisResult? {
+        guard let prep = prepareSampleAndNativeSignals(at: url) else {
+            return nil
+        }
+
+        let outcome = arbitrateStyleAndTags(
+            wdPrediction: nil,
+            nativeSignals: prep.nativeSignals,
+            colorEntropyLow: prep.colorMetrics.isLowComplexity,
+            brightness: prep.colorMetrics.brightness,
             sourcePlatform: sourcePlatform,
             hintTags: hintTags
         )
 
         return ImageAnalysisResult(
-            pixelWidth: width,
-            pixelHeight: height,
-            aspectCategory: aspect,
-            resolutionTier: resTier,
-            primaryHex: colorMetrics.primaryHex,
-            paletteHexList: colorMetrics.paletteHex,
-            standardColor: colorMetrics.standardColor,
-            brightness: colorMetrics.brightness,
-            warmth: colorMetrics.warmth,
-            styleCategory: visionOutcome.style,
-            visionTags: visionOutcome.tags
+            pixelWidth: prep.width,
+            pixelHeight: prep.height,
+            aspectCategory: prep.aspect,
+            resolutionTier: prep.resTier,
+            primaryHex: prep.colorMetrics.primaryHex,
+            paletteHexList: prep.colorMetrics.paletteHex,
+            standardColor: prep.colorMetrics.standardColor,
+            brightness: prep.colorMetrics.brightness,
+            warmth: prep.colorMetrics.warmth,
+            styleCategory: outcome.style,
+            visionTags: outcome.tags
         )
     }
 
@@ -417,122 +483,646 @@ public actor ImageAnalyzer {
         return String(format: "#%02X%02X%02X", ri, gi, bi)
     }
 
-    // MARK: - macOS Vision 框架离线视觉分类与中文标签映射
+    // MARK: - 原生 Vision 多检测器信号提取与「按画面主体分流」双引擎联合裁决
 
-    private static func classifyStyleWithVision(
-        cgImage: CGImage,
+    public struct NativeVisionMapping: Sendable, Equatable {
+        public let category: WallpaperStyleCategory
+        public let chineseTag: String
+        public let semanticGroup: String
+        public let weight: Double
+        public let isAnimal: Bool
+        public let isPerson: Bool
+        public let is2DMedium: Bool
+    }
+
+    public struct NativeVisionSignals: Sendable {
+        public var rawConfidences: [String: Double] = [:]
+        public var attentionConfidences: [String: Double] = [:]
+        public var recognizedAnimalTag: String? = nil
+        public var recognizedAnimalConfidence: Double = 0
+        public var maxFaceArea: Double = 0
+        public var maxHumanArea: Double = 0
+
+        public init(
+            rawConfidences: [String: Double] = [:],
+            attentionConfidences: [String: Double] = [:],
+            recognizedAnimalTag: String? = nil,
+            recognizedAnimalConfidence: Double = 0,
+            maxFaceArea: Double = 0,
+            maxHumanArea: Double = 0
+        ) {
+            self.rawConfidences = rawConfidences
+            self.attentionConfidences = attentionConfidences
+            self.recognizedAnimalTag = recognizedAnimalTag
+            self.recognizedAnimalConfidence = recognizedAnimalConfidence
+            self.maxFaceArea = maxFaceArea
+            self.maxHumanArea = maxHumanArea
+        }
+    }
+
+    /// 一次并行提取全图分类、显著性注意力框、动物框与人脸/人体框信号
+    public static func extractNativeVisionSignals(from cgImage: CGImage) -> NativeVisionSignals {
+        var signals = NativeVisionSignals()
+        let classifyReq = VNClassifyImageRequest()
+        let animalReq = VNRecognizeAnimalsRequest()
+        let faceReq = VNDetectFaceRectanglesRequest()
+        let humanReq = VNDetectHumanRectanglesRequest()
+        let attentionReq = VNGenerateAttentionBasedSaliencyImageRequest()
+
+        let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+        do {
+            try handler.perform([classifyReq, animalReq, faceReq, humanReq, attentionReq])
+
+            // 1. 收集全图所有有效置信度分类标签（不再使用 .prefix(8) 截断，防止床单层级同义词挤掉主体动物）
+            if let observations = classifyReq.results {
+                for obs in observations where obs.confidence >= 0.06 {
+                    signals.rawConfidences[obs.identifier.lowercased()] = Double(obs.confidence)
+                }
+            }
+
+            // 2. 专用猫狗动物框识别
+            if let animals = animalReq.results {
+                for obs in animals {
+                    for label in obs.labels where Double(label.confidence) > signals.recognizedAnimalConfidence {
+                        let id = label.identifier.lowercased()
+                        signals.recognizedAnimalConfidence = Double(label.confidence)
+                        signals.recognizedAnimalTag = id.contains("dog") ? "汪星人" : (id.contains("cat") ? "喵星人" : "萌宠生灵")
+                    }
+                }
+            }
+
+            // 3. 人脸与人体显著面积统计
+            if let faces = faceReq.results {
+                for f in faces {
+                    signals.maxFaceArea = max(signals.maxFaceArea, Double(f.boundingBox.width * f.boundingBox.height))
+                }
+            }
+            if let humans = humanReq.results {
+                for h in humans {
+                    signals.maxHumanArea = max(signals.maxHumanArea, Double(h.boundingBox.width * h.boundingBox.height))
+                }
+            }
+
+            // 4. 若显著性注意力框聚焦于局部主体（面积 < 0.72），对该主体 ROI 再做一次快速分类以削弱背景杂物干扰
+            if let salientBox = attentionReq.results?.first?.salientObjects?.first?.boundingBox {
+                let boxArea = Double(salientBox.width * salientBox.height)
+                if boxArea >= 0.05 && boxArea <= 0.74 {
+                    let roiReq = VNClassifyImageRequest()
+                    roiReq.regionOfInterest = salientBox
+                    try? handler.perform([roiReq])
+                    if let roiObs = roiReq.results {
+                        for obs in roiObs where obs.confidence >= 0.08 {
+                            signals.attentionConfidences[obs.identifier.lowercased()] = Double(obs.confidence)
+                        }
+                    }
+                }
+            }
+        } catch {
+            // 极端纯色或受限沙盒环境安全降级
+        }
+        return signals
+    }
+
+    /// 融合 WD-SwinV2 CoreML 预测（可选）、原生 Vision 信号、外部原站/目录标签与色彩复杂度，按「主体优先分流法则」裁决最终分类与中文标签
+    public static func arbitrateStyleAndTags(
+        wdPrediction: WDTaggerPrediction?,
+        nativeSignals: NativeVisionSignals,
         colorEntropyLow: Bool,
         brightness: BrightnessLevel,
         sourcePlatform: WallpaperSourcePlatform,
         hintTags: [String]
     ) -> (style: WallpaperStyleCategory, tags: [WallpaperTagEntry]) {
-        var scores: [WallpaperStyleCategory: Double] = [:]
-        var extractedTags: [WallpaperTagEntry] = []
+        let extSignals = AnimeTagKnowledgeBase.evaluateExternalTagSignals(hintTags, sourcePlatform: sourcePlatform)
 
-        // 根据来源平台与外部提示词注入先验权重
-        if sourcePlatform == .pixiv || sourcePlatform == .konachan {
-            scores[.anime, default: 0] += 0.45
-        }
-        let joinedHints = hintTags.joined(separator: " ").lowercased()
-        if joinedHints.contains("anime") || joinedHints.contains("插画") || joinedHints.contains("二次元") {
-            scores[.anime, default: 0] += 0.6
-        }
-        if joinedHints.contains("极简") || joinedHints.contains("minimal") {
-            scores[.minimalist, default: 0] += 0.6
-        }
-        if joinedHints.contains("赛博") || joinedHints.contains("cyber") || joinedHints.contains("科幻") {
-            scores[.sciFi, default: 0] += 0.6
-        }
-        if joinedHints.contains("星空") || joinedHints.contains("极光") || joinedHints.contains("night") {
-            scores[.nightSky, default: 0] += 0.6
+        // 若 WD-SwinV2 CoreML 模型已产出高维预测，走高精度二次元角色识别 + 主体场景分流主路径，并用原生 Vision 辅助三次元校验
+        if let wd = wdPrediction {
+            return arbitrateWithWDTagger(
+                wd: wd,
+                nativeSignals: nativeSignals,
+                extSignals: extSignals,
+                colorEntropyLow: colorEntropyLow,
+                brightness: brightness
+            )
         }
 
-        // 执行 Apple Vision 端侧图像分类请求
-        let request = VNClassifyImageRequest()
-        let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
-        do {
-            try handler.perform([request])
-            if let observations = request.results {
-                let topObservations = observations.filter { $0.confidence >= 0.16 }.prefix(8)
-                for obs in topObservations {
-                    let id = obs.identifier.lowercased()
-                    let conf = Double(obs.confidence)
-                    if let mapped = mapVisionIdentifier(id) {
-                        scores[mapped.category, default: 0] += conf
-                        extractedTags.append(WallpaperTagEntry(name: mapped.chineseTag, source: .vision))
-                    }
-                }
-            }
-        } catch {
-            // 某些无纹理纯色几何图或沙盒受限环境下 Vision 无法提取时自动走启发式兜底
-        }
-
-        if colorEntropyLow && scores.values.max() ?? 0 < 0.35 {
-            scores[.minimalist, default: 0] += 0.55
-            extractedTags.append(WallpaperTagEntry(name: "极简光影", source: .vision))
-        }
-
-        if brightness == .dark {
-            extractedTags.append(WallpaperTagEntry(name: "暗色护眼", source: .vision))
-        } else if brightness == .light {
-            extractedTags.append(WallpaperTagEntry(name: "明亮清爽", source: .vision))
-        }
-
-        let bestStyle = scores.max(by: { $0.value < $1.value })?.key ?? (colorEntropyLow ? .minimalist : .nature)
-        return (bestStyle, Array(extractedTags.prefix(6)))
+        // 保底路径：使用彻底消除子串污染与层级截断的原生 Vision 多信号裁决
+        return arbitrateWithNativeVisionOnly(
+            nativeSignals: nativeSignals,
+            extSignals: extSignals,
+            colorEntropyLow: colorEntropyLow,
+            brightness: brightness
+        )
     }
 
-    private static func mapVisionIdentifier(_ id: String) -> (category: WallpaperStyleCategory, chineseTag: String)? {
-        // 星空夜景
-        if id.contains("night_sky") || id.contains("astronomy") || id.contains("aurora") || id.contains("star") || id.contains("galaxy") || id.contains("moon") {
-            return (.nightSky, "星空夜景")
+    // MARK: - 主路径：WD-SwinV2 CoreML (10,861 维角色 + 场景) 联合裁决
+
+    private static func arbitrateWithWDTagger(
+        wd: WDTaggerPrediction,
+        nativeSignals: NativeVisionSignals,
+        extSignals: AnimeTagKnowledgeBase.ExternalTagSignals,
+        colorEntropyLow: Bool,
+        brightness: BrightnessLevel
+    ) -> (style: WallpaperStyleCategory, tags: [WallpaperTagEntry]) {
+        let g = wd.generalScores
+        var outputTags: [WallpaperTagEntry] = []
+
+        // 1. 提取识别到的二次元角色标签（置顶展示）
+        for charHit in wd.characterHits.prefix(3) {
+            outputTags.append(WallpaperTagEntry(name: charHit.chineseName, source: .character))
         }
-        // 自然风景
-        if id.contains("mountain") || id.contains("valley") || id.contains("cliff") || id.contains("glacier") {
-            return (.nature, "山川奇景")
+        for extChar in extSignals.detectedCharacters where !outputTags.contains(where: { $0.name == extChar }) {
+            outputTags.append(WallpaperTagEntry(name: extChar, source: .character))
         }
-        if id.contains("ocean") || id.contains("sea") || id.contains("beach") || id.contains("coast") || id.contains("lake") || id.contains("water") {
-            return (.nature, "海洋湖泊")
+
+        // 2. 收集高置信度精选桌面壁纸中文美学标签（按概率 * 权重排序，彻底屏除低俗与生硬部位词）
+        var candidateCurated: [(name: String, score: Double)] = []
+        var sceneScores: [WallpaperStyleCategory: Double] = extSignals.categoryScores
+
+        for (rawTag, prob) in g {
+            guard let spec = AnimeTagKnowledgeBase.curatedGeneralTags[rawTag] else { continue }
+            if let cat = spec.category, prob >= 0.18 {
+                sceneScores[cat, default: 0] += prob * spec.weight
+            }
+            if prob >= 0.28 {
+                candidateCurated.append((spec.chineseName, prob * max(0.85, spec.weight)))
+            }
         }
-        if id.contains("sunset") || id.contains("sunrise") || id.contains("dusk") || id.contains("dawn") {
-            return (.nature, "日落晚霞")
+
+        // 原生 Vision 对三次元动物（如夸张表情包柴犬）提供联合补强信号
+        let nativeAnimalInfo = extractNativeAnimalSummary(from: nativeSignals)
+        if nativeAnimalInfo.score >= 0.22 {
+            sceneScores[.floraFauna, default: 0] += nativeAnimalInfo.score * 1.65
+            if let animalTag = nativeAnimalInfo.tag,
+               !candidateCurated.contains(where: { $0.name.contains("犬") || $0.name.contains("汪") || $0.name.contains("猫") || $0.name.contains("喵") }) {
+                candidateCurated.append((animalTag, nativeAnimalInfo.score * 1.4))
+            }
         }
-        if id.contains("sky") || id.contains("cloud") || id.contains("landscape") || id.contains("outdoor") || id.contains("snow") || id.contains("desert") {
-            return (.nature, "自然风光")
+
+        candidateCurated.sort { $0.score > $1.score }
+        var seenTagNames = Set(outputTags.map(\.name))
+        for item in candidateCurated {
+            if outputTags.count >= 6 { break }
+            if !seenTagNames.contains(item.name) {
+                seenTagNames.insert(item.name)
+                outputTags.append(WallpaperTagEntry(name: item.name, source: .vision))
+            }
         }
-        // 城市建筑
-        if id.contains("skyscraper") || id.contains("city") || id.contains("urban") || id.contains("street") {
-            return (.architecture, "城市街景")
+
+        // 3. 核心构图主体判定：人物角色主体 vs 动物主体 vs 无人场景（风景/建筑/星空/科幻/极简）
+        let noHumansProb = g["no_humans"] ?? 0
+        let sceneryProb = g["scenery"] ?? 0
+        let wideShotProb = max(g["wide_shot"] ?? 0, g["very_wide_shot"] ?? 0)
+        let animalFocusProb = g["animal_focus"] ?? 0
+        let maxAnimalSpeciesProb = [
+            g["dog"], g["shiba_inu"], g["puppy"], g["cat"], g["black_cat"], g["white_cat"],
+            g["kitten"], g["fox"], g["wolf"], g["rabbit"], g["bird"], g["owl"], g["whale"],
+            g["panda"], g["tiger"], g["deer"], g["horse"], g["penguin"], g["hamster"]
+        ].compactMap { $0 }.max() ?? 0
+
+        let maxPersonProb = [
+            g["1girl"], g["1boy"], g["2girls"], g["3girls"], g["multiple_girls"],
+            g["2boys"], g["multiple_boys"], g["solo"]
+        ].compactMap { $0 }.max() ?? 0
+
+        let closeCharacterFocusProb = [
+            g["portrait"], g["close-up"], g["upper_body"], g["cowboy_shot"], g["looking_at_viewer"]
+        ].compactMap { $0 }.max() ?? 0
+
+        let maxCharHitProb = wd.characterHits.first?.confidence ?? 0
+        let photoRealProb = max(g["photo_(medium)"] ?? 0, max(g["real_life"] ?? 0, g["realistic"] ?? 0))
+        let isPhotographicReal = extSignals.hasExplicitPhotoReal ||
+            (photoRealProb >= 0.42 && maxCharHitProb < 0.45 && !extSignals.hasExplicitAnimeMedium)
+
+        // 判断人物是否仅仅是宏大风景/星空下的微小远景背影点缀
+        let isTinyFigureInGrandScenery = (sceneryProb >= 0.72 && (wideShotProb >= 0.28 || (g["from_behind"] ?? 0) >= 0.45)) &&
+            closeCharacterFocusProb < 0.18 &&
+            maxCharHitProb < 0.45
+
+        let isAnimalPrimarySubject = (animalFocusProb >= 0.30 && maxCharHitProb < 0.48 && closeCharacterFocusProb < 0.35) ||
+            (noHumansProb >= 0.35 && (maxAnimalSpeciesProb >= 0.26 || nativeAnimalInfo.score >= 0.22)) ||
+            (maxPersonProb < 0.32 && maxCharHitProb < 0.40 && (maxAnimalSpeciesProb >= 0.28 || nativeAnimalInfo.score >= 0.22))
+
+        let hasProminentPersonSubject = !isAnimalPrimarySubject &&
+            noHumansProb < 0.45 &&
+            !isTinyFigureInGrandScenery &&
+            (maxCharHitProb >= 0.48 || maxPersonProb >= 0.45 || (extSignals.hasExplicitCharacterOrGirl && !extSignals.hasExplicitNoHumans && sceneryProb < 0.75))
+
+        let chosenStyle: WallpaperStyleCategory
+        if isAnimalPrimarySubject {
+            chosenStyle = .floraFauna
+        } else if hasProminentPersonSubject {
+            // 若机甲/宇航员等重科幻主题压倒性突出且无特定萌系角色，允许归入科幻；否则二次元角色统一归入「动漫插画」，三次元真人归入「人物肖像」
+            if (g["mecha"] ?? 0) >= 0.65 && maxCharHitProb < 0.45 {
+                chosenStyle = .sciFi
+            } else {
+                chosenStyle = isPhotographicReal ? .portraitArt : .anime
+            }
+        } else {
+            // 无人纯景或宏大场景为主体：按 星空夜景 / 科幻赛博 / 城市建筑 / 自然风景 / 动物植物 / 极简抽象 最高得分精准分流
+            var nonCharacterScores = sceneScores
+            nonCharacterScores.removeValue(forKey: .anime)
+            nonCharacterScores.removeValue(forKey: .portraitArt)
+
+            if sceneryProb >= 0.45 && (g["outdoors"] ?? 0) >= 0.40 {
+                nonCharacterScores[.nature, default: 0] += sceneryProb * 0.45
+            }
+            if colorEntropyLow && (nonCharacterScores.values.max() ?? 0) < 0.35 {
+                nonCharacterScores[.minimalist, default: 0] += 0.65
+                if !seenTagNames.contains("极简光影") {
+                    outputTags.append(WallpaperTagEntry(name: "极简光影", source: .vision))
+                }
+            }
+
+            if let best = nonCharacterScores.max(by: { $0.value < $1.value }), best.value >= 0.25 {
+                chosenStyle = best.key
+            } else if maxPersonProb >= 0.28 {
+                chosenStyle = isPhotographicReal ? .portraitArt : .anime
+            } else {
+                chosenStyle = colorEntropyLow ? .minimalist : .other
+            }
         }
-        if id.contains("building") || id.contains("architecture") || id.contains("bridge") || id.contains("tower") || id.contains("castle") || id.contains("interior") {
-            return (.architecture, "建筑美学")
+
+        appendBrightnessMoodTag(brightness: brightness, into: &outputTags)
+        return (chosenStyle, Array(outputTags.prefix(8)))
+    }
+
+    // MARK: - 保底路径：重构版 macOS 原生 Vision 零碰撞多信号裁决
+
+    private static func arbitrateWithNativeVisionOnly(
+        nativeSignals: NativeVisionSignals,
+        extSignals: AnimeTagKnowledgeBase.ExternalTagSignals,
+        colorEntropyLow: Bool,
+        brightness: BrightnessLevel
+    ) -> (style: WallpaperStyleCategory, tags: [WallpaperTagEntry]) {
+        var groupBestScore: [String: (category: WallpaperStyleCategory, tag: String, score: Double)] = [:]
+        var maxAnimalScore: Double = nativeSignals.recognizedAnimalConfidence
+        var bestAnimalTag: String? = nativeSignals.recognizedAnimalTag
+        var maxPersonScore: Double = 0
+        var max2DMediumScore: Double = extSignals.hasExplicitAnimeMedium ? 0.55 : 0
+
+        // 融合全图与显著性注意力框置信度（注意力主体框命中的物体获得 1.25x 主体显著性提权）
+        var combinedConfidences = nativeSignals.rawConfidences
+        for (id, roiConf) in nativeSignals.attentionConfidences {
+            let boosted = min(1.0, roiConf * 1.25)
+            combinedConfidences[id] = max(combinedConfidences[id] ?? 0, boosted)
         }
-        // 动漫插画
-        if id.contains("illustration") || id.contains("cartoon") || id.contains("comic") || id.contains("anime") || id.contains("drawing") || id.contains("painting") || id.contains("art") {
-            return (.anime, "插画艺术")
+
+        for (id, conf) in combinedConfidences {
+            guard let mapped = mapNativeVisionIdentifier(id) else { continue }
+            if mapped.is2DMedium {
+                max2DMediumScore = max(max2DMediumScore, conf)
+            }
+            // 普通语义分类需达到 >= 0.12（2D 媒介指示器如 illustrations 在 0.06 即可辅助区分二次元与实拍）
+            guard conf >= 0.12 || (mapped.isPerson && conf >= 0.10) else { continue }
+
+            let weighted = conf * mapped.weight
+            if mapped.isAnimal && weighted > maxAnimalScore {
+                maxAnimalScore = weighted
+                bestAnimalTag = mapped.chineseTag
+            }
+            if mapped.isPerson {
+                maxPersonScore = max(maxPersonScore, weighted)
+            }
+
+            // 同一语义组（例如同属“汪星人”或“海洋湖泊”的父子层级词）取最高值而非无上限累加，彻底消除同义词霸榜
+            if let existing = groupBestScore[mapped.semanticGroup] {
+                if weighted > existing.score {
+                    groupBestScore[mapped.semanticGroup] = (mapped.category, mapped.chineseTag, weighted)
+                }
+            } else {
+                groupBestScore[mapped.semanticGroup] = (mapped.category, mapped.chineseTag, weighted)
+            }
         }
-        // 动植物
-        if id.contains("flower") || id.contains("blossom") || id.contains("flora") {
-            return (.floraFauna, "花卉植物")
+
+        // 结合人脸/人体框面积增强人物主体置信度
+        if nativeSignals.maxFaceArea >= 0.015 || nativeSignals.maxHumanArea >= 0.08 {
+            maxPersonScore = max(maxPersonScore, 0.42)
+        } else if nativeSignals.maxFaceArea > 0.004 || nativeSignals.maxHumanArea > 0.03 {
+            maxPersonScore = max(maxPersonScore, 0.25)
         }
-        if id.contains("forest") || id.contains("tree") || id.contains("jungle") || id.contains("leaf") || id.contains("plant") {
-            return (.floraFauna, "森林绿植")
+
+        var categoryScores: [WallpaperStyleCategory: Double] = extSignals.categoryScores
+        for entry in groupBestScore.values where entry.category != .anime && entry.category != .portraitArt {
+            categoryScores[entry.category, default: 0] += entry.score
         }
-        if id.contains("cat") || id.contains("dog") || id.contains("bird") || id.contains("animal") || id.contains("wildlife") {
-            return (.floraFauna, "萌宠生灵")
+
+        var outputTags: [WallpaperTagEntry] = []
+        for extChar in extSignals.detectedCharacters {
+            outputTags.append(WallpaperTagEntry(name: extChar, source: .character))
         }
-        // 人物肖像
-        if id.contains("portrait") || id.contains("person") || id.contains("people") || id.contains("face") {
-            return (.portraitArt, "人物写真")
+
+        let is2DAnime = !extSignals.hasExplicitPhotoReal &&
+            (extSignals.hasExplicitAnimeMedium || max2DMediumScore >= 0.06)
+
+        let hasAnimalSubject = maxAnimalScore >= 0.20 && maxPersonScore < 0.28 && !extSignals.hasExplicitCharacterOrGirl
+        let hasPersonSubject = !extSignals.hasExplicitNoHumans &&
+            (maxPersonScore >= 0.16 || extSignals.hasExplicitCharacterOrGirl || (is2DAnime && maxPersonScore >= 0.10))
+
+        let chosenStyle: WallpaperStyleCategory
+        if hasAnimalSubject {
+            chosenStyle = .floraFauna
+            if let aTag = bestAnimalTag {
+                outputTags.append(WallpaperTagEntry(name: aTag, source: .vision))
+            }
+        } else if hasPersonSubject {
+            chosenStyle = is2DAnime ? .anime : .portraitArt
+            outputTags.append(WallpaperTagEntry(name: is2DAnime ? "二次元角色" : "人物写真", source: .vision))
+        } else {
+            let bestScene = categoryScores.max(by: { $0.value < $1.value })
+            if let scene = bestScene, scene.value >= 0.18 {
+                chosenStyle = scene.key
+            } else if is2DAnime && max2DMediumScore >= 0.10 {
+                chosenStyle = .anime
+                outputTags.append(WallpaperTagEntry(name: "插画艺术", source: .vision))
+            } else if colorEntropyLow {
+                chosenStyle = .minimalist
+                outputTags.append(WallpaperTagEntry(name: "极简光影", source: .vision))
+            } else {
+                chosenStyle = .other
+            }
         }
-        // 科幻赛博
-        if id.contains("neon") || id.contains("cyber") || id.contains("robot") || id.contains("spacecraft") || id.contains("electronics") || id.contains("computer") {
-            return (.sciFi, "科技霓虹")
+
+        // 按得分高低补充命中的语义中文标签
+        let sortedGroups = groupBestScore.values.sorted { $0.score > $1.score }
+        var seen = Set(outputTags.map(\.name))
+        for item in sortedGroups where item.score >= 0.16 && !item.tag.isEmpty {
+            if outputTags.count >= 5 { break }
+            // 若已明确判定为动物或角色主体，避免把弱背景书架/室内空间打成误导性的“建筑美学”
+            if (chosenStyle == .floraFauna || chosenStyle == .anime || chosenStyle == .portraitArt) &&
+               item.category == .architecture && item.score < 0.55 {
+                continue
+            }
+            if !seen.contains(item.tag) {
+                seen.insert(item.tag)
+                outputTags.append(WallpaperTagEntry(name: item.tag, source: .vision))
+            }
         }
-        // 极简抽象
-        if id.contains("pattern") || id.contains("texture") || id.contains("geometric") || id.contains("minimal") || id.contains("abstract") {
-            return (.minimalist, "几何纹理")
+
+        appendBrightnessMoodTag(brightness: brightness, into: &outputTags)
+        return (chosenStyle, Array(outputTags.prefix(7)))
+    }
+
+    /// 当异步拉取到 Pixiv / Wallhaven / Konachan 原站标签后，轻量校准既有分类（无需重跑图像解码）
+    public static func recalibrateStyleWithUpdatedTags(
+        currentStyle: WallpaperStyleCategory,
+        existingTags: [WallpaperTagEntry],
+        sourcePlatform: WallpaperSourcePlatform
+    ) -> WallpaperStyleCategory {
+        let nonVisionTagNames = existingTags
+            .filter { $0.source == .web || $0.source == .manual || $0.source == .folder || $0.source == .character }
+            .map(\.name)
+        guard !nonVisionTagNames.isEmpty else { return currentStyle }
+
+        let sig = AnimeTagKnowledgeBase.evaluateExternalTagSignals(nonVisionTagNames, sourcePlatform: sourcePlatform)
+
+        // 1. 原站标签明确指出无人纯背景/纯风景：从「动漫插画/人物肖像/其他」精准分流至对应场景分类
+        if sig.hasExplicitNoHumans {
+            let sceneOnly = sig.categoryScores.filter { $0.key != .anime && $0.key != .portraitArt }
+            if let bestScene = sceneOnly.max(by: { $0.value < $1.value }), bestScene.value >= 0.50 {
+                return bestScene.key
+            }
+            if currentStyle == .anime || currentStyle == .portraitArt || currentStyle == .other {
+                return .nature
+            }
         }
+
+        // 2. 原站标签明确包含角色名或美少女标签，且未标无人背景：纠正此前因书架/教室误判为建筑或自然的条目
+        if (!sig.detectedCharacters.isEmpty || sig.hasExplicitCharacterOrGirl) && !sig.hasExplicitNoHumans {
+            if currentStyle == .architecture || currentStyle == .nature || currentStyle == .minimalist || currentStyle == .other {
+                return sig.hasExplicitPhotoReal ? .portraitArt : .anime
+            }
+        }
+
+        // 3. 当前处于兜底分类（.other）或高分场景标签明确胜出时校准
+        if let best = sig.categoryScores.max(by: { $0.value < $1.value }),
+           (currentStyle == .other && best.value >= 0.55) || best.value >= 1.35 {
+            return best.key
+        }
+
+        return currentStyle
+    }
+
+    private static func extractNativeAnimalSummary(from signals: NativeVisionSignals) -> (score: Double, tag: String?) {
+        var bestScore = signals.recognizedAnimalConfidence
+        var bestTag = signals.recognizedAnimalTag
+
+        var merged = signals.rawConfidences
+        for (k, v) in signals.attentionConfidences {
+            merged[k] = max(merged[k] ?? 0, min(1.0, v * 1.2))
+        }
+        for (id, conf) in merged {
+            if let m = mapNativeVisionIdentifier(id), m.isAnimal, conf * m.weight > bestScore {
+                bestScore = conf * m.weight
+                bestTag = m.chineseTag
+            }
+        }
+        return (bestScore, bestTag)
+    }
+
+    private static func appendBrightnessMoodTag(
+        brightness: BrightnessLevel,
+        into tags: inout [WallpaperTagEntry]
+    ) {
+        let mood: String? = (brightness == .dark) ? "暗色护眼" : (brightness == .light ? "明亮清爽" : nil)
+        if let mood = mood, !tags.contains(where: { $0.name == mood }) {
+            tags.append(WallpaperTagEntry(name: mood, source: .vision))
+        }
+    }
+
+    // MARK: - Apple Vision 1,303 词表零碰撞精确语义映射器（按完整 ID 与下划线分词 Token 匹配）
+
+    private static let excludedNoiseIdentifiers: Set<String> = [
+        "hotdog", "mustard", "starfruit", "starfish", "eggplant", "cauliflower", "watermelon",
+        "seafood", "seabass", "seasonings", "toilet_seat", "car_seat", "seat", "shopping_cart",
+        "cart", "carton", "go_kart", "artichoke", "martini", "martial_arts", "arthropods",
+        "computer_tower", "computer_keyboard", "computer_mouse", "computer_monitor",
+        "consumer_electronics", "sandcastle", "birdhouse", "stuffed_animals", "rollercoaster",
+        "watering_can", "skydiving", "snowmobile", "snowboard", "snowboarding", "snowshoe",
+        "snowman", "snowball", "flipchart", "chart", "dartboard", "waterpolo", "watersport",
+        "watercraft", "bedding", "housewares", "bedroom", "bathroom", "bathroom_room",
+        "bathroom_faucet", "kitchen_room", "dining_room", "living_room", "interior_room",
+        "pillow", "bed", "furniture", "textile", "material", "tool", "conveyance", "portal"
+    ]
+
+    private static let dogTokens: Set<String> = [
+        "dog", "dogs", "canine", "puppy", "husky", "bulldog", "sheepdog", "bernese_mountain",
+        "pug", "retriever", "terrier", "poodle", "chihuahua", "corgi", "beagle", "dachshund",
+        "rottweiler", "dalmatian", "greyhound", "hound", "shiba"
+    ]
+
+    private static let catTokens: Set<String> = [
+        "cat", "cats", "feline", "kitten", "adult_cat", "bobcat", "lynx"
+    ]
+
+    private static let otherAnimalTokens: Set<String> = [
+        "animal", "animals", "mammal", "wildlife", "fox", "wolf", "rabbit", "bunny", "hare",
+        "deer", "horse", "pony", "bear", "polar_bear", "panda", "tiger", "lion", "leopard",
+        "cheetah", "jaguar", "squirrel", "hamster", "raccoon", "otter", "koala", "kangaroo",
+        "elephant", "giraffe", "zebra", "whale", "dolphin", "seal", "sealion", "prairie_dog"
+    ]
+
+    private static let birdAndAquaTokens: Set<String> = [
+        "bird", "birds", "owl", "eagle", "hawk", "falcon", "swan", "dove", "pigeon", "parrot",
+        "peacock", "penguin", "flamingo", "hummingbird", "duck", "goose", "butterfly",
+        "jellyfish", "seahorse", "goldfish", "koi", "coral"
+    ]
+
+    private static let flowerTokens: Set<String> = [
+        "flower", "flowers", "blossom", "flower_arrangement", "rose", "sunflower", "tulip",
+        "orchid", "lily", "lotus", "daisy", "cherry_blossom", "cornflower", "petunia",
+        "hibiscus", "dandelion", "flora"
+    ]
+
+    private static let forestPlantTokens: Set<String> = [
+        "forest", "woods", "jungle", "bamboo", "tree", "maple_tree", "oak_tree", "palm_tree",
+        "pine_tree", "eucalyptus_tree", "christmas_tree", "plant", "decorative_plant",
+        "foliage", "leaf", "leaves", "fern", "moss"
+    ]
+
+    private static let nightSkyTokens: Set<String> = [
+        "night_sky", "aurora", "galaxy", "milky_way", "astronomy", "constellation", "nebula",
+        "cosmos", "moon", "full_moon", "crescent_moon", "eclipse", "starry", "fireworks"
+    ]
+
+    private static let urbanStreetTokens: Set<String> = [
+        "cityscape", "city", "skyscraper", "skyline", "downtown", "metropolis", "urban",
+        "street", "alley", "avenue", "town"
+    ]
+
+    private static let architectureTokens: Set<String> = [
+        "architecture", "building", "apartment", "castle", "palace", "cathedral", "church",
+        "temple", "shrine", "mosque", "pagoda", "monastery", "tower", "belltower",
+        "clock_tower", "lighthouse", "bridge", "viaduct", "aqueduct", "monument", "ruins",
+        "courtyard", "train_station"
+    ]
+
+    private static let publicInteriorTokens: Set<String> = [
+        "library", "classroom", "cafe", "museum"
+    ]
+
+    private static let mountainTokens: Set<String> = [
+        "mountain", "mountains", "mountain_range", "alp", "peak", "cliff", "canyon",
+        "valley", "glacier", "volcano", "waterfall"
+    ]
+
+    private static let waterOceanTokens: Set<String> = [
+        "ocean", "sea", "beach", "coast", "coastline", "shore", "island", "lagoon", "reef",
+        "lake", "river", "stream", "creek", "pond", "water_body", "waterways", "underwater",
+        "water"
+    ]
+
+    private static let sunsetTokens: Set<String> = [
+        "sunset_sunrise", "sunset", "sunrise", "dusk", "dawn", "twilight", "horizon"
+    ]
+
+    private static let natureSkyTokens: Set<String> = [
+        "landscape", "scenery", "blue_sky", "sky", "cloud", "cloudy", "clouds", "rainbow",
+        "desert", "dune", "meadow", "grassland", "prairie", "field", "countryside", "snow",
+        "iceberg"
+    ]
+
+    private static let sciFiTokens: Set<String> = [
+        "cyberpunk", "robot", "robotics", "spacecraft", "spaceship", "rocket", "astronaut",
+        "satellite", "space_station", "neon", "futuristic", "laser"
+    ]
+
+    private static let illustration2DTokens: Set<String> = [
+        "illustrations", "illustration", "anime", "cartoon", "comic", "manga", "drawing",
+        "sketch", "painting", "watercolor", "art"
+    ]
+
+    private static let personTokens: Set<String> = [
+        "people", "person", "adult", "woman", "man", "girl", "boy", "child", "teen",
+        "baby", "portrait", "selfie"
+    ]
+
+    private static let minimalistTokens: Set<String> = [
+        "pattern", "geometric", "minimal", "minimalism", "abstract", "symmetry"
+    ]
+
+    public static func mapNativeVisionIdentifier(_ rawId: String) -> NativeVisionMapping? {
+        let id = rawId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !id.isEmpty, !excludedNoiseIdentifiers.contains(id) else {
+            return nil
+        }
+
+        let tokens = Set(id.split(separator: "_").map(String.init))
+        func matches(_ set: Set<String>) -> Bool {
+            set.contains(id) || !tokens.isDisjoint(with: set)
+        }
+
+        // 1. 动物优先匹配（确保 bernese_mountain / husky 命中汪星人而非山川或天空）
+        if matches(dogTokens) {
+            return NativeVisionMapping(category: .floraFauna, chineseTag: "汪星人", semanticGroup: "animal_dog", weight: 1.25, isAnimal: true, isPerson: false, is2DMedium: false)
+        }
+        if matches(catTokens) {
+            return NativeVisionMapping(category: .floraFauna, chineseTag: "喵星人", semanticGroup: "animal_cat", weight: 1.20, isAnimal: true, isPerson: false, is2DMedium: false)
+        }
+        if matches(birdAndAquaTokens) {
+            return NativeVisionMapping(category: .floraFauna, chineseTag: "飞鸟生灵", semanticGroup: "animal_bird_aqua", weight: 1.15, isAnimal: true, isPerson: false, is2DMedium: false)
+        }
+        if matches(otherAnimalTokens) {
+            return NativeVisionMapping(category: .floraFauna, chineseTag: "萌宠生灵", semanticGroup: "animal_general", weight: 1.15, isAnimal: true, isPerson: false, is2DMedium: false)
+        }
+
+        // 2. 城市建筑与街景（必须在 sky 之前检查 skyscraper / skyline，彻底避免被 sky 截胡）
+        if matches(urbanStreetTokens) {
+            return NativeVisionMapping(category: .architecture, chineseTag: "城市街景", semanticGroup: "arch_urban", weight: 1.15, isAnimal: false, isPerson: false, is2DMedium: false)
+        }
+        if matches(architectureTokens) {
+            return NativeVisionMapping(category: .architecture, chineseTag: "建筑美学", semanticGroup: "arch_landmark", weight: 1.10, isAnimal: false, isPerson: false, is2DMedium: false)
+        }
+        if matches(publicInteriorTokens) {
+            return NativeVisionMapping(category: .architecture, chineseTag: id == "classroom" ? "校园教室" : "人文空间", semanticGroup: "arch_public_interior", weight: 0.72, isAnimal: false, isPerson: false, is2DMedium: false)
+        }
+
+        // 3. 星空夜景（必须在 sky 之前检查 night_sky）
+        if matches(nightSkyTokens) {
+            return NativeVisionMapping(category: .nightSky, chineseTag: "星空夜景", semanticGroup: "night_sky", weight: 1.30, isAnimal: false, isPerson: false, is2DMedium: false)
+        }
+
+        // 4. 科幻赛博
+        if matches(sciFiTokens) {
+            return NativeVisionMapping(category: .sciFi, chineseTag: "科幻霓虹", semanticGroup: "sci_fi", weight: 1.25, isAnimal: false, isPerson: false, is2DMedium: false)
+        }
+
+        // 5. 自然风景与花草森林
+        if matches(sunsetTokens) {
+            return NativeVisionMapping(category: .nature, chineseTag: "日落晚霞", semanticGroup: "nature_sunset", weight: 1.15, isAnimal: false, isPerson: false, is2DMedium: false)
+        }
+        if matches(mountainTokens) {
+            return NativeVisionMapping(category: .nature, chineseTag: "山川奇景", semanticGroup: "nature_mountain", weight: 1.15, isAnimal: false, isPerson: false, is2DMedium: false)
+        }
+        if matches(waterOceanTokens) {
+            return NativeVisionMapping(category: .nature, chineseTag: "海洋湖泊", semanticGroup: "nature_water", weight: 1.10, isAnimal: false, isPerson: false, is2DMedium: false)
+        }
+        if matches(flowerTokens) {
+            return NativeVisionMapping(category: .floraFauna, chineseTag: "花卉植物", semanticGroup: "flora_flower", weight: 1.05, isAnimal: false, isPerson: false, is2DMedium: false)
+        }
+        if matches(forestPlantTokens) {
+            return NativeVisionMapping(category: .floraFauna, chineseTag: "森林绿植", semanticGroup: "flora_forest", weight: 1.00, isAnimal: false, isPerson: false, is2DMedium: false)
+        }
+        if matches(natureSkyTokens) {
+            return NativeVisionMapping(category: .nature, chineseTag: "自然风光", semanticGroup: "nature_sky", weight: 0.90, isAnimal: false, isPerson: false, is2DMedium: false)
+        }
+        if id == "outdoor" {
+            return NativeVisionMapping(category: .nature, chineseTag: "", semanticGroup: "nature_outdoor_hint", weight: 0.25, isAnimal: false, isPerson: false, is2DMedium: false)
+        }
+
+        // 6. 2D 艺术插画媒介与人物检测
+        if matches(illustration2DTokens) {
+            let weight = (id == "art") ? 0.65 : 1.15
+            return NativeVisionMapping(category: .anime, chineseTag: "插画艺术", semanticGroup: "anime_medium", weight: weight, isAnimal: false, isPerson: false, is2DMedium: true)
+        }
+        if matches(personTokens) {
+            return NativeVisionMapping(category: .portraitArt, chineseTag: "人物写真", semanticGroup: "person_subject", weight: 1.05, isAnimal: false, isPerson: true, is2DMedium: false)
+        }
+
+        // 7. 极简几何
+        if matches(minimalistTokens) {
+            return NativeVisionMapping(category: .minimalist, chineseTag: "几何纹理", semanticGroup: "minimal_geo", weight: 1.00, isAnimal: false, isPerson: false, is2DMedium: false)
+        }
+
         return nil
     }
 }
