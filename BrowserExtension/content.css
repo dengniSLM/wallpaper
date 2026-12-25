@@ -30,8 +30,10 @@
 }
 
 .aurawall-hover-collect-btn .aw-spark {
-  color: #60a5fa;
-  font-size: 13px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: #5eead4;
 }
 
 .aurawall-hover-collect-btn:hover .aw-spark,

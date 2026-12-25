@@ -255,3 +255,389 @@ public struct ToastBannerView: View {
         )
     }
 }
+
+// MARK: - AuraWall「灵境玻璃视窗 (Liquid Glass Portal)」原生矢量品牌徽标与菜单栏模板图标
+
+@MainActor
+public enum AuraWallBrandGraphics {
+    private static var logoCache: [Int: NSImage] = [:]
+    private static var cachedMenuBarIcon: NSImage?
+
+    /// 获取指定逻辑尺寸的 Retina (@2x) 灵境玻璃视窗品牌彩色徽标（内存缓存零重复渲染开销）
+    public static func brandLogoImage(pointSize: CGFloat) -> NSImage {
+        let px = max(32, Int(round(pointSize * 2.0)))
+        if let cached = logoCache[px] {
+            return cached
+        }
+        guard let cgImg = renderLiquidGlassCGImage(pixelSize: px) else {
+            return NSImage(systemSymbolName: "sparkles.rectangle.stack.fill", accessibilityDescription: "AuraWall") ?? NSImage()
+        }
+        let img = NSImage(cgImage: cgImg, size: NSSize(width: pointSize, height: pointSize))
+        logoCache[px] = img
+        return img
+    }
+
+    /// 获取 macOS 顶部状态栏专属单色镂空 Template 图标（18×18pt，自适应浅色/深色系统菜单栏）
+    public static func menuBarTemplateImage() -> NSImage {
+        if let cached = cachedMenuBarIcon {
+            return cached
+        }
+        let ptSize: CGFloat = 18
+        let img = NSImage(size: NSSize(width: ptSize, height: ptSize), flipped: false) { bounds in
+            guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
+            ctx.setAllowsAntialiasing(true)
+            ctx.setShouldAntialias(true)
+
+            let black = CGColor(gray: 0.0, alpha: 1.0)
+            // 1. 灵境桌面视窗外框（左下主体圆角框）
+            let winRect = CGRect(x: 1.6, y: 2.2, width: 13.4, height: 10.6)
+            let winPath = RoundedRectangle(cornerRadius: 3.1, style: .continuous).path(in: winRect).cgPath
+
+            ctx.addPath(winPath)
+            ctx.setStrokeColor(black)
+            ctx.setLineWidth(1.55)
+            ctx.strokePath()
+
+            // 2. 视窗内灵动极光波浪弧线
+            let wave = CGMutablePath()
+            wave.move(to: CGPoint(x: winRect.minX + 1.8, y: winRect.minY + 2.9))
+            wave.addCurve(
+                to: CGPoint(x: winRect.maxX - 2.3, y: winRect.minY + 5.0),
+                control1: CGPoint(x: winRect.minX + 4.8, y: winRect.minY + 6.4),
+                control2: CGPoint(x: winRect.minX + 8.2, y: winRect.minY + 2.3)
+            )
+            ctx.addPath(wave)
+            ctx.setStrokeColor(black)
+            ctx.setLineWidth(1.35)
+            ctx.setLineCap(.round)
+            ctx.strokePath()
+
+            // 3. 右上角破框四角星芒（使用等距圆角描边 .clear 擦除平滑呼吸间隙，杜绝尖刺分叉断口）
+            let starCenter = CGPoint(x: 14.3, y: 12.7)
+            let star = fourPointStarPath(center: starCenter, armX: 3.1, armY: 3.55, waist: 0.68)
+            ctx.saveGState()
+            ctx.setBlendMode(.clear)
+            ctx.addPath(star)
+            ctx.fillPath()
+            ctx.addPath(star)
+            ctx.setLineWidth(2.4)
+            ctx.setLineJoin(.round)
+            ctx.setLineCap(.round)
+            ctx.strokePath()
+            ctx.restoreGState()
+
+            ctx.addPath(star)
+            ctx.setFillColor(black)
+            ctx.fillPath()
+
+            return true
+        }
+        img.isTemplate = true
+        cachedMenuBarIcon = img
+        return img
+    }
+
+    // MARK: - 同源 Liquid Glass 核心矢量渲染管线
+
+    private static func fourPointStarPath(center: CGPoint, armX: CGFloat, armY: CGFloat, waist: CGFloat) -> CGPath {
+        let p = CGMutablePath()
+        p.move(to: CGPoint(x: center.x, y: center.y + armY))
+        p.addQuadCurve(to: CGPoint(x: center.x + armX, y: center.y), control: CGPoint(x: center.x + waist, y: center.y + waist))
+        p.addQuadCurve(to: CGPoint(x: center.x, y: center.y - armY), control: CGPoint(x: center.x + waist, y: center.y - waist))
+        p.addQuadCurve(to: CGPoint(x: center.x - armX, y: center.y), control: CGPoint(x: center.x - waist, y: center.y - waist))
+        p.addQuadCurve(to: CGPoint(x: center.x, y: center.y + armY), control: CGPoint(x: center.x - waist, y: center.y + waist))
+        p.closeSubpath()
+        return p
+    }
+
+    private static func strokeLinearGradient(
+        _ ctx: CGContext,
+        path: CGPath,
+        lineWidth: CGFloat,
+        colors: [CGColor],
+        locations: [CGFloat],
+        start: CGPoint,
+        end: CGPoint,
+        colorSpace: CGColorSpace
+    ) {
+        ctx.saveGState()
+        ctx.addPath(path)
+        ctx.setLineWidth(lineWidth)
+        ctx.setLineJoin(.round)
+        ctx.setLineCap(.round)
+        ctx.replacePathWithStrokedPath()
+        ctx.clip()
+        if let grad = CGGradient(colorsSpace: colorSpace, colors: colors as CFArray, locations: locations) {
+            ctx.drawLinearGradient(grad, start: start, end: end, options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
+        }
+        ctx.restoreGState()
+    }
+
+    private static func renderLiquidGlassCGImage(pixelSize: Int) -> CGImage? {
+        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(
+                  data: nil,
+                  width: pixelSize,
+                  height: pixelSize,
+                  bitsPerComponent: 8,
+                  bytesPerRow: 0,
+                  space: colorSpace,
+                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              ) else { return nil }
+
+        ctx.setAllowsAntialiasing(true)
+        ctx.setShouldAntialias(true)
+        ctx.interpolationQuality = .high
+
+        let s = CGFloat(pixelSize)
+        let isMicro = (pixelSize <= 48)
+        let pad = max(1.0, round(s * 0.03))
+        let rect = CGRect(x: pad, y: pad, width: s - pad * 2, height: s - pad * 2)
+        let w = rect.width
+        let h = rect.height
+        let bgPath = RoundedRectangle(cornerRadius: w * 0.228, style: .continuous).path(in: rect).cgPath
+
+        ctx.saveGState()
+        ctx.addPath(bgPath)
+        ctx.clip()
+
+        // 1. 黑曜午夜基底 + 环境呼吸极光
+        let baseColors = [
+            CGColor(srgbRed: 0.065, green: 0.095, blue: 0.235, alpha: 1.0),
+            CGColor(srgbRed: 0.042, green: 0.058, blue: 0.155, alpha: 1.0),
+            CGColor(srgbRed: 0.024, green: 0.030, blue: 0.085, alpha: 1.0)
+        ]
+        if let baseGrad = CGGradient(colorsSpace: colorSpace, colors: baseColors as CFArray, locations: [0.0, 0.52, 1.0]) {
+            ctx.drawLinearGradient(baseGrad, start: CGPoint(x: rect.minX, y: rect.maxY), end: CGPoint(x: rect.maxX, y: rect.minY), options: [])
+        }
+
+        ctx.saveGState()
+        ctx.setBlendMode(.screen)
+        let orbs: [(CGPoint, CGFloat, CGFloat, CGFloat, CGFloat, CGFloat)] = [
+            (CGPoint(x: rect.minX + w * 0.20, y: rect.maxY - h * 0.18), w * 0.65, 0.05, 0.74, 0.88, 0.44),
+            (CGPoint(x: rect.maxX - w * 0.16, y: rect.maxY - h * 0.22), w * 0.70, 0.52, 0.24, 0.96, 0.50),
+            (CGPoint(x: rect.maxX - w * 0.20, y: rect.minY + h * 0.16), w * 0.62, 0.95, 0.34, 0.58, 0.38)
+        ]
+        for (center, rad, r, g, b, a) in orbs {
+            let cs = [
+                CGColor(srgbRed: r, green: g, blue: b, alpha: a),
+                CGColor(srgbRed: r, green: g, blue: b, alpha: a * 0.35),
+                CGColor(srgbRed: r, green: g, blue: b, alpha: 0.0)
+            ] as CFArray
+            if let rg = CGGradient(colorsSpace: colorSpace, colors: cs, locations: [0.0, 0.48, 1.0]) {
+                ctx.drawRadialGradient(rg, startCenter: center, startRadius: 0, endCenter: center, endRadius: rad, options: [])
+            }
+        }
+        ctx.restoreGState()
+
+        // 2. 后景倾斜水晶玻璃卡
+        ctx.saveGState()
+        let backW = w * 0.64
+        let backH = h * 0.46
+        ctx.translateBy(x: rect.midX + w * 0.105, y: rect.midY + h * 0.118)
+        ctx.rotate(by: -7.0 * .pi / 180.0)
+        let backRect = CGRect(x: -backW / 2, y: -backH / 2, width: backW, height: backH)
+        let backPath = RoundedRectangle(cornerRadius: backW * 0.165, style: .continuous).path(in: backRect).cgPath
+
+        ctx.saveGState()
+        ctx.addPath(backPath)
+        ctx.clip()
+        let backColors = [
+            CGColor(srgbRed: 0.36, green: 0.72, blue: 0.98, alpha: 0.38),
+            CGColor(srgbRed: 0.64, green: 0.36, blue: 0.96, alpha: 0.40),
+            CGColor(srgbRed: 0.98, green: 0.48, blue: 0.58, alpha: 0.50)
+        ]
+        if let bg = CGGradient(colorsSpace: colorSpace, colors: backColors as CFArray, locations: [0.0, 0.48, 1.0]) {
+            ctx.drawLinearGradient(bg, start: CGPoint(x: backRect.minX, y: backRect.maxY), end: CGPoint(x: backRect.maxX, y: backRect.minY), options: [])
+        }
+        ctx.restoreGState()
+
+        strokeLinearGradient(
+            ctx, path: backPath, lineWidth: max(1.0, w * 0.013),
+            colors: [
+                CGColor(srgbRed: 0.90, green: 0.97, blue: 1.0, alpha: 0.72),
+                CGColor(srgbRed: 0.82, green: 0.64, blue: 1.0, alpha: 0.46),
+                CGColor(srgbRed: 1.0, green: 0.72, blue: 0.62, alpha: 0.36)
+            ],
+            locations: [0.0, 0.52, 1.0],
+            start: CGPoint(x: backRect.minX, y: backRect.maxY),
+            end: CGPoint(x: backRect.maxX, y: backRect.minY),
+            colorSpace: colorSpace
+        )
+        ctx.restoreGState()
+
+        // 3. 前景悬浮 Liquid Glass 灵境视窗
+        let winW = w * 0.755
+        let winH = h * 0.565
+        let winRect = CGRect(x: rect.midX - winW * 0.535, y: rect.midY - winH * 0.57, width: winW, height: winH)
+        let winRadius = winW * 0.152
+        let winPath = RoundedRectangle(cornerRadius: winRadius, style: .continuous).path(in: winRect).cgPath
+
+        ctx.saveGState()
+        ctx.setShadow(offset: CGSize(width: 0, height: -w * 0.028), blur: w * 0.055, color: CGColor(srgbRed: 0.01, green: 0.015, blue: 0.06, alpha: 0.75))
+        ctx.addPath(winPath)
+        ctx.setFillColor(CGColor(srgbRed: 0.08, green: 0.12, blue: 0.26, alpha: 0.96))
+        ctx.fillPath()
+        ctx.restoreGState()
+
+        ctx.saveGState()
+        ctx.addPath(winPath)
+        ctx.clip()
+
+        let frostColors = [
+            CGColor(srgbRed: 0.78, green: 0.92, blue: 1.0, alpha: 0.36),
+            CGColor(srgbRed: 0.34, green: 0.46, blue: 0.80, alpha: 0.22),
+            CGColor(srgbRed: 0.62, green: 0.44, blue: 0.88, alpha: 0.30)
+        ]
+        if let fg = CGGradient(colorsSpace: colorSpace, colors: frostColors as CFArray, locations: [0.0, 0.5, 1.0]) {
+            ctx.drawLinearGradient(fg, start: CGPoint(x: winRect.minX, y: winRect.maxY), end: CGPoint(x: winRect.maxX, y: winRect.minY), options: [])
+        }
+
+        let sideBezel = winW * (isMicro ? 0.048 : 0.040)
+        let topBezel = isMicro ? sideBezel : winW * 0.078
+
+        if !isMicro {
+            let dotY = winRect.maxY - topBezel * 0.50
+            let dotR = winW * 0.012
+            let dotStartX = winRect.minX + winRadius * 0.68
+            for i in 0..<3 {
+                let cx = dotStartX + CGFloat(i) * (winW * 0.035)
+                ctx.setFillColor(CGColor(srgbRed: 0.95, green: 0.98, blue: 1.0, alpha: [0.82, 0.58, 0.38][i]))
+                ctx.fillEllipse(in: CGRect(x: cx - dotR, y: dotY - dotR, width: dotR * 2, height: dotR * 2))
+            }
+        }
+
+        let artRect = CGRect(x: winRect.minX + sideBezel, y: winRect.minY + sideBezel, width: winW - sideBezel * 2, height: winH - sideBezel - topBezel)
+        let artPath = RoundedRectangle(cornerRadius: max(2.0, winRadius - sideBezel * 0.72), style: .continuous).path(in: artRect).cgPath
+
+        ctx.saveGState()
+        ctx.addPath(artPath)
+        ctx.clip()
+
+        let aw = artRect.width
+        let ah = artRect.height
+
+        let skyColors = [
+            CGColor(srgbRed: 0.035, green: 0.060, blue: 0.19, alpha: 1.0),
+            CGColor(srgbRed: 0.09, green: 0.14, blue: 0.39, alpha: 1.0),
+            CGColor(srgbRed: 0.24, green: 0.14, blue: 0.44, alpha: 1.0)
+        ]
+        if let sg = CGGradient(colorsSpace: colorSpace, colors: skyColors as CFArray, locations: [0.0, 0.56, 1.0]) {
+            ctx.drawLinearGradient(sg, start: CGPoint(x: artRect.midX, y: artRect.maxY), end: CGPoint(x: artRect.midX, y: artRect.minY), options: [])
+        }
+
+        let dawnCenter = CGPoint(x: artRect.minX + aw * 0.68, y: artRect.minY + ah * 0.28)
+        let dawnColors = [
+            CGColor(srgbRed: 1.0, green: 0.82, blue: 0.44, alpha: 0.86),
+            CGColor(srgbRed: 0.96, green: 0.40, blue: 0.66, alpha: 0.50),
+            CGColor(srgbRed: 0.46, green: 0.20, blue: 0.70, alpha: 0.0)
+        ] as CFArray
+        if let dr = CGGradient(colorsSpace: colorSpace, colors: dawnColors, locations: [0.0, 0.42, 1.0]) {
+            ctx.drawRadialGradient(dr, startCenter: dawnCenter, startRadius: 0, endCenter: dawnCenter, endRadius: aw * 0.56, options: [])
+        }
+
+        // 极光流带
+        ctx.saveGState()
+        ctx.setBlendMode(.screen)
+        let startB = CGPoint(x: artRect.minX - aw * 0.06, y: artRect.minY + ah * 0.18)
+        let endB = CGPoint(x: artRect.maxX + aw * 0.06, y: artRect.minY + ah * 0.76)
+        let c1B = CGPoint(x: artRect.minX + aw * 0.26, y: artRect.minY + ah * 0.84)
+        let c2B = CGPoint(x: artRect.minX + aw * 0.66, y: artRect.minY + ah * 0.20)
+
+        let curtain = CGMutablePath()
+        curtain.move(to: startB)
+        curtain.addCurve(to: endB, control1: c1B, control2: c2B)
+        curtain.addLine(to: CGPoint(x: artRect.maxX + aw * 0.06, y: artRect.maxY + ah * 0.04))
+        curtain.addCurve(
+            to: CGPoint(x: artRect.minX - aw * 0.06, y: artRect.minY + ah * 0.60),
+            control1: CGPoint(x: artRect.minX + aw * 0.60, y: artRect.minY + ah * 0.64),
+            control2: CGPoint(x: artRect.minX + aw * 0.22, y: artRect.maxY + ah * 0.12)
+        )
+        curtain.closeSubpath()
+
+        ctx.saveGState()
+        ctx.addPath(curtain)
+        ctx.clip()
+        let rColors = [
+            CGColor(srgbRed: 0.18, green: 0.96, blue: 0.82, alpha: 0.92),
+            CGColor(srgbRed: 0.22, green: 0.72, blue: 0.99, alpha: 0.66),
+            CGColor(srgbRed: 0.62, green: 0.36, blue: 0.98, alpha: 0.0)
+        ]
+        if let rg = CGGradient(colorsSpace: colorSpace, colors: rColors as CFArray, locations: [0.0, 0.48, 1.0]) {
+            ctx.drawLinearGradient(rg, start: CGPoint(x: artRect.midX, y: artRect.minY + ah * 0.24), end: CGPoint(x: artRect.midX, y: artRect.maxY), options: [])
+        }
+        ctx.restoreGState()
+        ctx.restoreGState()
+
+        // 近景山脊
+        let nearHill = CGMutablePath()
+        nearHill.move(to: CGPoint(x: artRect.minX, y: artRect.minY + ah * 0.25))
+        nearHill.addCurve(
+            to: CGPoint(x: artRect.maxX, y: artRect.minY + ah * 0.15),
+            control1: CGPoint(x: artRect.minX + aw * 0.32, y: artRect.minY + ah * 0.34),
+            control2: CGPoint(x: artRect.minX + aw * 0.66, y: artRect.minY + ah * 0.11)
+        )
+        nearHill.addLine(to: CGPoint(x: artRect.maxX, y: artRect.minY))
+        nearHill.addLine(to: CGPoint(x: artRect.minX, y: artRect.minY))
+        nearHill.closeSubpath()
+        ctx.addPath(nearHill)
+        ctx.setFillColor(CGColor(srgbRed: 0.032, green: 0.048, blue: 0.138, alpha: 0.96))
+        ctx.fillPath()
+
+        ctx.restoreGState() // artPath
+        ctx.restoreGState() // winPath
+
+        strokeLinearGradient(
+            ctx, path: winPath, lineWidth: max(1.0, w * 0.017),
+            colors: [
+                CGColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.94),
+                CGColor(srgbRed: 0.58, green: 0.94, blue: 1.0, alpha: 0.62),
+                CGColor(srgbRed: 0.98, green: 0.70, blue: 0.88, alpha: 0.52)
+            ],
+            locations: [0.0, 0.5, 1.0],
+            start: CGPoint(x: winRect.minX, y: winRect.maxY),
+            end: CGPoint(x: winRect.maxX, y: winRect.minY),
+            colorSpace: colorSpace
+        )
+
+        // 4. 破框灵境星芒
+        let starCenter = CGPoint(x: winRect.maxX - winW * 0.10, y: winRect.maxY - winH * 0.12)
+        let armX = w * 0.105
+        let starPath = fourPointStarPath(center: starCenter, armX: armX, armY: armX * 1.18, waist: armX * 0.16)
+        ctx.addPath(starPath)
+        ctx.setFillColor(CGColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 1.0))
+        ctx.fillPath()
+
+        ctx.restoreGState() // bgPath
+
+        strokeLinearGradient(
+            ctx, path: bgPath, lineWidth: max(1.0, w * 0.016),
+            colors: [
+                CGColor(srgbRed: 0.88, green: 0.96, blue: 1.0, alpha: 0.52),
+                CGColor(srgbRed: 0.45, green: 0.62, blue: 0.98, alpha: 0.22),
+                CGColor(srgbRed: 0.72, green: 0.42, blue: 0.88, alpha: 0.30)
+            ],
+            locations: [0.0, 0.5, 1.0],
+            start: CGPoint(x: rect.minX, y: rect.maxY),
+            end: CGPoint(x: rect.maxX, y: rect.minY),
+            colorSpace: colorSpace
+        )
+
+        return ctx.makeImage()
+    }
+}
+
+public struct AuraWallLogoView: View {
+    public var size: CGFloat = 24
+
+    public init(size: CGFloat = 24) {
+        self.size = size
+    }
+
+    public var body: some View {
+        Image(nsImage: AuraWallBrandGraphics.brandLogoImage(pointSize: size))
+            .resizable()
+            .interpolation(.high)
+            .frame(width: size, height: size)
+    }
+}

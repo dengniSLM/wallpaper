@@ -142,9 +142,8 @@ public struct MainWindowView: View {
                         .padding(16)
 
                     VStack(spacing: 12) {
-                        Image(systemName: "square.and.arrow.down.on.square.fill")
-                            .font(.system(size: 44))
-                            .foregroundStyle(Color.accentColor)
+                        AuraWallLogoView(size: 56)
+                            .shadow(color: Color.accentColor.opacity(0.28), radius: 12, x: 0, y: 6)
                         Text("松开鼠标将壁纸或文件夹导入 AuraWall 图库")
                             .font(.system(size: 16, weight: .bold))
                         Text("将自动执行指纹去重、12 色系提取与离线 Vision 题材识别")
@@ -180,6 +179,30 @@ public struct MainWindowView: View {
     private var sidebarContent: some View {
         ScrollView(.vertical, showsIndicators: false) {
             VStack(alignment: .leading, spacing: 16) {
+                HStack(spacing: 10) {
+                    AuraWallLogoView(size: 30)
+                        .shadow(color: .black.opacity(0.18), radius: 4, x: 0, y: 2)
+
+                    VStack(alignment: .leading, spacing: 1.5) {
+                        Text("AuraWall")
+                            .font(.system(size: 13.5, weight: .bold))
+                        Text("灵境壁纸 · 智能调度")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Spacer(minLength: 4)
+
+                    PulseDotView(color: coordinator.isEnginePaused ? .orange : .green)
+                        .help(coordinator.isEnginePaused ? "规则调度引擎已暂停" : "规则调度引擎运行中")
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 6)
+                .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(Color.primary.opacity(0.035))
+                )
+
                 sidebarGroup("图库与探索") {
                     sidebarRow(
                         title: "全部壁纸",

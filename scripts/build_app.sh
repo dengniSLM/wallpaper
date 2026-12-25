@@ -9,7 +9,7 @@ BUNDLE_ID="com.aurawall.macos"
 OUT_APP="$ROOT_DIR/build/${APP_NAME}.app"
 
 echo "==> [1/4] 生成高清应用图标与浏览器插件图标..."
-if [ ! -f "$ROOT_DIR/Resources/AppIcon.icns" ]; then
+if [ ! -f "$ROOT_DIR/Resources/AppIcon.icns" ] || [ "$ROOT_DIR/scripts/generate_icons.swift" -nt "$ROOT_DIR/Resources/AppIcon.icns" ]; then
     swift "$ROOT_DIR/scripts/generate_icons.swift"
 fi
 
