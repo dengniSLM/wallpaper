@@ -178,21 +178,21 @@ public struct MainWindowView: View {
                         title: "全部壁纸",
                         icon: "photo.on.rectangle.angled",
                         color: .blue,
-                        badge: coordinator.wallpapers.filter { !$0.isGlobalBlocked }.count,
+                        badge: coordinator.availableWallpaperCount,
                         tag: .allWallpapers
                     )
                     sidebarRow(
                         title: "我的收藏",
                         icon: "heart.fill",
                         color: .pink,
-                        badge: coordinator.wallpapers.filter { $0.isFavorite && !$0.isGlobalBlocked }.count,
+                        badge: coordinator.favoriteWallpaperCount,
                         tag: .favorites
                     )
                     sidebarRow(
                         title: "网页原图入库",
                         icon: "globe.asia.australia.fill",
                         color: .cyan,
-                        badge: coordinator.wallpapers.filter { $0.sourcePlatform != .local && !$0.isGlobalBlocked }.count,
+                        badge: coordinator.recentWebWallpaperCount,
                         tag: .recentWeb
                     )
                     sidebarRow(
@@ -384,7 +384,7 @@ public struct MainWindowView: View {
                     title: "已屏蔽列表",
                     icon: "eye.slash.fill",
                     color: .secondary,
-                    badge: coordinator.wallpapers.filter(\.isGlobalBlocked).count,
+                    badge: coordinator.blockedWallpaperCount,
                     tag: .blocked
                 )
             }

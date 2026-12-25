@@ -30,6 +30,13 @@ public final class WallpaperItem {
     public var tagsData: Data?
     public var searchableText: String
 
+    // 瞬态内存标签解码缓存（消除子目录过滤与检视面板高频重复 JSONDecoder 反序列化开销）
+    @Transient private var cachedDecodedTags: [WallpaperTagEntry]? = nil
+    @Transient private var cachedTagsDataSnapshot: Data? = nil
+
+    /// 全局轻量修订序列号（任意壁纸计算属性写入时 O(1) 递增，供画廊过滤缓存瞬时感知失效）
+    public nonisolated(unsafe) static var globalMutationSequence: UInt64 = 0
+
     // 用户偏好反馈
     public var isFavorite: Bool
     public var isGlobalBlocked: Bool
@@ -96,7 +103,10 @@ public final class WallpaperItem {
         self.warmthRaw = warmth.rawValue
         self.styleCategoryRaw = styleCategory.rawValue
         let deduplicatedTags = Self.deduplicateTags(tags)
-        self.tagsData = try? JSONEncoder().encode(deduplicatedTags)
+        let encodedTags = try? JSONEncoder().encode(deduplicatedTags)
+        self.tagsData = encodedTags
+        self.cachedDecodedTags = deduplicatedTags
+        self.cachedTagsDataSnapshot = encodedTags
         self.isFavorite = isFavorite
         self.isGlobalBlocked = isGlobalBlocked
         self.isAnalyzed = isAnalyzed
@@ -111,6 +121,7 @@ public final class WallpaperItem {
         self.createdAt = createdAt
         self.searchableText = ""
         self.rebuildSearchableText(tags: deduplicatedTags)
+        Self.globalMutationSequence &+= 1
     }
 
     public static func deduplicateTags(_ raw: [WallpaperTagEntry]) -> [WallpaperTagEntry] {
@@ -139,27 +150,42 @@ public final class WallpaperItem {
 
     public var aspectCategory: AspectCategory {
         get { AspectCategory(rawValue: aspectCategoryRaw) ?? AspectCategory.classify(width: pixelWidth, height: pixelHeight) }
-        set { aspectCategoryRaw = newValue.rawValue }
+        set {
+            aspectCategoryRaw = newValue.rawValue
+            Self.globalMutationSequence &+= 1
+        }
     }
 
     public var resolutionTier: ResolutionTier {
         get { ResolutionTier(rawValue: resolutionTierRaw) ?? ResolutionTier.classify(width: pixelWidth, height: pixelHeight) }
-        set { resolutionTierRaw = newValue.rawValue }
+        set {
+            resolutionTierRaw = newValue.rawValue
+            Self.globalMutationSequence &+= 1
+        }
     }
 
     public var standardColor: StandardColorCategory {
         get { StandardColorCategory(rawValue: standardColorRaw) ?? .gray }
-        set { standardColorRaw = newValue.rawValue }
+        set {
+            standardColorRaw = newValue.rawValue
+            Self.globalMutationSequence &+= 1
+        }
     }
 
     public var brightnessLevel: BrightnessLevel {
         get { BrightnessLevel(rawValue: brightnessRaw) ?? .neutral }
-        set { brightnessRaw = newValue.rawValue }
+        set {
+            brightnessRaw = newValue.rawValue
+            Self.globalMutationSequence &+= 1
+        }
     }
 
     public var warmthLevel: WarmthLevel {
         get { WarmthLevel(rawValue: warmthRaw) ?? .neutral }
-        set { warmthRaw = newValue.rawValue }
+        set {
+            warmthRaw = newValue.rawValue
+            Self.globalMutationSequence &+= 1
+        }
     }
 
     public var styleCategory: WallpaperStyleCategory {
@@ -167,6 +193,7 @@ public final class WallpaperItem {
         set {
             styleCategoryRaw = newValue.rawValue
             rebuildSearchableText()
+            Self.globalMutationSequence &+= 1
         }
     }
 
@@ -175,21 +202,29 @@ public final class WallpaperItem {
         set {
             sourcePlatformRaw = newValue.rawValue
             rebuildSearchableText()
+            Self.globalMutationSequence &+= 1
         }
     }
 
     public var tags: [WallpaperTagEntry] {
         get {
-            guard let data = tagsData,
-                  let decoded = try? JSONDecoder().decode([WallpaperTagEntry].self, from: data) else {
-                return []
+            guard let data = tagsData else { return [] }
+            if let cached = cachedDecodedTags, cachedTagsDataSnapshot == data {
+                return cached
             }
+            let decoded = (try? JSONDecoder().decode([WallpaperTagEntry].self, from: data)) ?? []
+            cachedDecodedTags = decoded
+            cachedTagsDataSnapshot = data
             return decoded
         }
         set {
             let unique = Self.deduplicateTags(newValue)
-            tagsData = try? JSONEncoder().encode(unique)
+            let encoded = try? JSONEncoder().encode(unique)
+            tagsData = encoded
+            cachedDecodedTags = unique
+            cachedTagsDataSnapshot = encoded
             rebuildSearchableText(tags: unique)
+            Self.globalMutationSequence &+= 1
         }
     }
 
