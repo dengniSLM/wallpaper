@@ -17,12 +17,7 @@ public struct MainWindowView: View {
     }
 
     private var isGalleryMode: Bool {
-        switch coordinator.selectedSection {
-        case .rulesEngine, .webCollector, .settings:
-            return false
-        default:
-            return true
-        }
+        coordinator.isInGallerySection
     }
 
     public var body: some View {
@@ -119,6 +114,21 @@ public struct MainWindowView: View {
         }
         .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
             handleDroppedFileProviders(providers)
+        }
+        .onAppear {
+            QuickLookPreviewCoordinator.shared.attach(to: coordinator)
+        }
+        .onDisappear {
+            QuickLookPreviewCoordinator.shared.detach()
+        }
+        .onChange(of: coordinator.selectedWallpaperId) { _, _ in
+            QuickLookPreviewCoordinator.shared.syncWithCoordinatorState()
+        }
+        .onChange(of: coordinator.selectedSection) { _, _ in
+            QuickLookPreviewCoordinator.shared.syncWithCoordinatorState()
+        }
+        .onChange(of: coordinator.galleryFilter) { _, _ in
+            QuickLookPreviewCoordinator.shared.syncWithCoordinatorState()
         }
         .sheet(isPresented: $showingNewAlbumSheet) {
             newAlbumDialog

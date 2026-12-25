@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import QuickLookUI
 import AuraWallCore
 
 // MARK: - macOS 应用生命周期代理（实现关闭主窗口不退出后台，平时优雅驻留顶部菜单栏）
@@ -23,10 +24,25 @@ final class AuraWallAppDelegate: NSObject, NSApplicationDelegate {
                     win.isVisible && win.canBecomeMain && win.level == .normal
                 }
                 if !hasVisibleMainWin {
+                    QuickLookPreviewCoordinator.shared.closePreviewPanelIfVisible()
                     NSApp.setActivationPolicy(.accessory)
                 }
             }
         }
+    }
+
+    // MARK: - 转发 macOS 系统级 Quick Look (空格快速预览) 响应者链控制权
+
+    override func acceptsPreviewPanelControl(_ panel: QLPreviewPanel!) -> Bool {
+        QuickLookPreviewCoordinator.shared.acceptsPreviewPanelControl(panel)
+    }
+
+    override func beginPreviewPanelControl(_ panel: QLPreviewPanel!) {
+        QuickLookPreviewCoordinator.shared.beginPreviewPanelControl(panel)
+    }
+
+    override func endPreviewPanelControl(_ panel: QLPreviewPanel!) {
+        QuickLookPreviewCoordinator.shared.endPreviewPanelControl(panel)
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {

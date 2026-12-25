@@ -74,45 +74,58 @@ public struct WallpaperGridView: View {
                 emptyStateView
                     .transition(.opacity.combined(with: .scale(scale: 0.97)))
             } else {
-                ScrollView {
-                    let selectedId = coordinator.selectedWallpaperId
-                    let activeDesktopIds = coordinator.activeDesktopWallpaperIds
-                    let columns = [
-                        GridItem(.adaptive(minimum: effectiveMinW, maximum: effectiveMinW * 1.48), spacing: 16)
-                    ]
-                    LazyVGrid(columns: columns, spacing: 18) {
-                        ForEach(items, id: \.id) { item in
-                            WallpaperCardView(
-                                item: item,
-                                cardAspectRatio: cardAspect,
-                                cardMinWidth: effectiveMinW,
-                                isSelected: selectedId == item.id,
-                                isActiveOnDesktop: activeDesktopIds.contains(item.id),
-                                coordinator: coordinator,
-                                transitionTracker: transitionTracker
-                            )
-                            .equatable()
-                            .transition(
-                                .asymmetric(
-                                    insertion: .identity,
-                                    removal: .opacity.combined(with: .scale(scale: 0.93))
+                ScrollViewReader { scrollProxy in
+                    ScrollView {
+                        let selectedId = coordinator.selectedWallpaperId
+                        let activeDesktopIds = coordinator.activeDesktopWallpaperIds
+                        let columns = [
+                            GridItem(.adaptive(minimum: effectiveMinW, maximum: effectiveMinW * 1.48), spacing: 16)
+                        ]
+                        LazyVGrid(columns: columns, spacing: 18) {
+                            ForEach(items, id: \.id) { item in
+                                WallpaperCardView(
+                                    item: item,
+                                    cardAspectRatio: cardAspect,
+                                    cardMinWidth: effectiveMinW,
+                                    isSelected: selectedId == item.id,
+                                    isActiveOnDesktop: activeDesktopIds.contains(item.id),
+                                    coordinator: coordinator,
+                                    transitionTracker: transitionTracker
                                 )
-                            )
-                            .onTapGesture {
-                                withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) {
-                                    coordinator.selectedWallpaperId = item.id
-                                    if !coordinator.isShowingInspector {
-                                        coordinator.isShowingInspector = true
+                                .equatable()
+                                .id(item.id)
+                                .transition(
+                                    .asymmetric(
+                                        insertion: .identity,
+                                        removal: .opacity.combined(with: .scale(scale: 0.93))
+                                    )
+                                )
+                                .onTapGesture {
+                                    // 单击卡片时若此前焦点停留在搜索框或检视器输入框，自动释放光标以便紧接着按空格直接预览
+                                    QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
+                                    withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) {
+                                        coordinator.selectedWallpaperId = item.id
+                                        if !coordinator.isShowingInspector {
+                                            coordinator.isShowingInspector = true
+                                        }
                                     }
                                 }
+                                .onTapGesture(count: 2) {
+                                    QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
+                                    coordinator.applyWallpaperManually(item)
+                                }
                             }
-                            .onTapGesture(count: 2) {
-                                coordinator.applyWallpaperManually(item)
+                        }
+                        .padding(18)
+                        .animation(AuraWallAnimation.galleryFilter, value: queryToken)
+                    }
+                    .onChange(of: coordinator.keyboardScrollTargetToken) { _, _ in
+                        if let targetId = coordinator.selectedWallpaperId {
+                            withAnimation(AuraWallAnimation.pillMicro) {
+                                scrollProxy.scrollTo(targetId)
                             }
                         }
                     }
-                    .padding(18)
-                    .animation(AuraWallAnimation.galleryFilter, value: queryToken)
                 }
                 .transition(.opacity)
             }
@@ -292,6 +305,11 @@ struct WallpaperCardView: View, Equatable {
                 }
                 .clipped()
                 .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                .background {
+                    if isSelected {
+                        QuickLookSelectedCardAnchor(wallpaperId: item.id)
+                    }
+                }
                 .overlay(
                     RoundedRectangle(cornerRadius: 11, style: .continuous)
                         .strokeBorder(
@@ -557,6 +575,16 @@ struct WallpaperCardView: View, Equatable {
 
     @ViewBuilder
     private var cardContextMenu: some View {
+        Button {
+            QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
+            coordinator.selectedWallpaperId = item.id
+            QuickLookPreviewCoordinator.shared.presentQuickLook(for: item)
+        } label: {
+            Label("快速查看放大预览 (空格)", systemImage: "eye")
+        }
+
+        Divider()
+
         Button {
             coordinator.applyWallpaperManually(item, scalingMode: .fill)
         } label: {
