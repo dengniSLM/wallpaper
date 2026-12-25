@@ -1,0 +1,83 @@
+---
+description: AuraWall (macOS 原生桌面壁纸管理与智能调度工具) AI Agent 架构规范、开发约束与视觉验收指南
+---
+
+# AGENTS.md — AuraWall 工程协作与架构规范
+
+本文档为在本仓库工作的 AI Coding Agent 提供项目架构上下文、常用构建测试指令、核心工程红线与视觉验收标准。修改代码前请务必遵循以下规范。
+
+---
+
+## 1. 语言、编辑与版本管理硬性准则
+
+1. **全中文输出规范**：所有分析过程、方案说明、代码注释、用户回复以及 **Git Commit Message** 必须统一使用中文；代码中的类型名、变量名、函数名等标识符保持标准英文命名。
+2. **局部增量编辑**：修改任何已存在的文件时，**必须使用局部编辑工具（如 `edit_file`）**，严禁全量覆盖重写已有文件，以免丢失既有逻辑、注释与格式；仅在创建全新文件时使用新建写入。
+3. **文档命名规范**：除 `README.md`、`AGENTS.md` 等行业强制标准约定文件名外，在 `docs/` 等目录下新建方案、报告或指南文档时统一使用**中文文件名**。
+4. **按里程碑规范提交**：完成独立功能或修复并通过编译与单元测试后，及时使用清晰的中文 Commit Message（如 `feat: ...` / `fix(ui): ...` / `perf: ...`）进行版本管理，保持工作区干净（`/.build` 与 `/build` 已由 `.gitignore` 忽略，请勿强行提交构建产物）。
+
+---
+
+## 2. 模块划分与核心职责
+
+项目采用 Swift Package Manager（`macOS 14.0+`）组织，确保所有业务逻辑与 UI 视图均可被测试 Target 直接加载验证：
+
+- **`Sources/AuraWallCore`（核心库 Target）**
+  - `Models/`：
+    - `Enums.swift`：12 标准色系、明暗度、冷暖调、画幅比例（`≥ 2.02` 判定为 `21:9` 超宽屏）、清晰度分级、缩放填充模式、环境状态枚举与 `NSColor` 氛围底色扩展。
+    - `RuleDefinitions.swift`：可序列化的动态筛选条件 `SmartFilterCriteria`、模块化触发条件集 `RuleConditionSet`（含跨午夜时间窗口）、环境快照 `EnvironmentSnapshot` 与网页采集通信载荷。
+    - `WallpaperModels.swift`：SwiftData `@Model` 实体（`WallpaperItem`、`AlbumItem`、`SourceFolderItem`、`ScheduleRuleItem`）。
+  - `Services/`：
+    - `StorageService.swift`：托管图库与外部引用路径管理、分块采样快速 SHA-256 指纹、外部引用元数据指纹、云盘 `SF_DATALESS` 仅在线文件跳过保护、本地文件名多平台（Pixiv / Wallhaven / Konachan）元数据智能推断。
+    - `ThumbnailCache.swift`：双级缩略图缓存（一级线程安全 `NSCache` 同步 `cachedInMemory` 直出 + 二级磁盘缓存 + `CGImageSourceCreateThumbnailAtIndex` 硬件一步降采样）。
+    - `ImageAnalyzer.swift`：后台并发限流（6 槽位）离线分析管线，执行 **12 色系宏观汇聚投票 + 同色系代表色优选** 色彩聚类与 macOS `Vision` 离线题材打标。
+    - `FolderMonitor.swift`：基于 `FSEvents` 的零轮询防抖文件夹实时同步监听器。
+    - `PlatformMetadataFetcher.swift`：拉取 Pixiv（`?lang=zh` 官方中文标签翻译 + 原始命名）、Wallhaven、Konachan/Yande.re（含上游 Pixiv 穿透）元数据。
+    - `OriginalImageSearcher.swift`：全网逆向「搜原图」双层服务（内置 IQDB → Danbooru / Yande.re / Konachan → Pixiv 四级穿透 + SauceNAO API + Trace.moe 番剧识别；外部 Yandex CBIR 驱动五大全球视觉引擎免选文件直达）。
+    - `ContextMonitor.swift`、`RuleEngine.swift`、`WallpaperApplier.swift`：多维系统环境实时监听（含前台应用 3.5s 防抖与系统辅助进程过滤）、纯函数优先级规则裁决与多屏比例/头像过滤、`NSWorkspace` 多屏原生渲染（含软链接防 Dock 缓存不刷新技巧）。
+    - `LocalCollectorServer.swift`、`SiteURLParser.swift`：基于 `Network.framework` 的 `127.0.0.1:27182` 本地 HTTP 接收服务（含 Chromium MV3 `Access-Control-Allow-Private-Network: true` CORS 头）与防盗链后缀自动回退下载器。
+  - `AppState/AppCoordinator.swift`：`@MainActor @Observable` 全局协调中枢。
+  - `Views/`：全部原生 SwiftUI 界面组件与顶栏菜单面板。
+- **`Sources/AuraWallApp`（可执行 App Target）**
+  - `AuraWallApp.swift`：管理独立主窗口与 `MenuBarExtra(.window)`，实现关闭主窗口自动切换 `NSApp.setActivationPolicy(.accessory)` 隐藏 Dock 图标并保持菜单栏后台常驻。
+- **`BrowserExtension/`**：标准 Manifest V3 Chromium 原图采集扩展（`background.js`、`content.js`、`popup.js`）。
+- **`Tests/AuraWallTests/AuraWallCoreTests.swift`**：核心单元测试与全界面离屏 AppKit 窗口 PNG 快照生成器。
+
+---
+
+## 3. 构建、测试与实机打包指令
+
+```bash
+# 1. 运行全套自动化单元测试（每次提交前必跑，确保 0 错误 0 警告）
+swift test
+
+# 2. 导出全页面多尺寸真实 AppKit 窗口 PNG 快照（修改任何 UI 布局后必跑！）
+AURAWALL_SNAPSHOT_DIR="/tmp/aurawall_snapshots" swift test --filter testRenderUISnapshotsIfNeeded
+
+# 3. 校验浏览器扩展 JavaScript 与 Manifest 语法
+node --check BrowserExtension/background.js && node --check BrowserExtension/content.js && node --check BrowserExtension/popup.js && python3 -m json.tool BrowserExtension/manifest.json > /dev/null
+
+# 4. 编译 Release 全量优化版并打包签名为 build/AuraWall.app
+./scripts/build_app.sh
+
+# 5. 热重启正式应用并验证本地采集服务健康状态
+pkill -x AuraWall || true
+open build/AuraWall.app
+sleep 2 && curl -s http://127.0.0.1:27182/api/v1/status
+```
+
+---
+
+## 4. 关键架构红线与防踩坑指南（必须遵守）
+
+### 4.1 SwiftUI / AppKit 布局与交互红线
+- **禁止回退使用 `NavigationSplitView` 包裹自定义 `ScrollView` 侧边栏**：在新版 macOS Liquid Glass 窗口架构下，`NSSplitViewItem` 会向自定义 `ScrollView` 注入浮动工具栏安全区偏移，导致侧边栏鼠标点击热区（Hit-Testing）向下错位约 `52pt`，并在标题栏左下角产生突兀的内凹圆弧。必须保持 `MainWindowView` 当前确定性的 **`VStack + Divider + HStack` 三栏布局**。
+- **窗口最小尺寸与防裁切约束**：主窗口保持 `.frame(minWidth: 1200, minHeight: 700)`；多胶囊筛选栏必须使用 `FlowTagLayout` 流式自动换行布局，**禁止使用会切掉半颗圆点或半截胶囊的横向 `ScrollView` 或超宽单行 `HStack`**。
+- **`Menu` 控件防拉伸**：在 macOS SwiftUI 中，所有放置在 `HStack` 或工具栏内的 `Menu` 下拉组件**必须显式附加 `.fixedSize()`**，否则会被系统拉伸占满整行剩余空白。
+- **极端比例图片预览框防溢出**：渲染超长竖图（如 `1693×4096`）或超宽带鱼屏图（`3440×1440`）的固定高度 `.fill` 容器，必须通过 `GeometryReader` 或 `Color.clear.frame(height:).overlay { AsyncThumbnailView(...) }.clipped()` 严格锁定容器边界。
+- **SF Symbols 图标校验 & 视觉快照必检**：新增或修改任何 UI 界面后，必须运行 `AURAWALL_SNAPSHOT_DIR` 快照测试并实际查看生成的 PNG 截图，确认无文字截断（`...`）、无边缘裁切、无无效 SF Symbol 空白图标。
+
+### 4.2 性能、存储与网络限流红线
+- **严禁解码原图渲染列表**：任何列表、卡片与预览视图严禁直接调用 `NSImage(contentsOf:)` 加载 4K/8K 原图，必须统一使用 `AsyncThumbnailView` 走 `ThumbnailCache` 硬件降采样。
+- **SwiftData 零 N+1 与批量提交**：`@Model` 字段底层坚持使用基础标量类型 + 计算属性包装枚举，壁纸标签内聚存储于 `WallpaperItem.tagsData`（写入时须调用 `WallpaperItem.deduplicateTags` 去重）；任何涉及百张以上的批量分析或同步任务，必须放到后台异步执行并按 **每 10~24 条分批 `modelContext.save()`**，严禁逐条在主线程高频落盘。
+- **CloudStorage 云盘安全读取**：扫描本地目录（尤其是 `~/Library/CloudStorage/OneDrive-...` 或 iCloud Drive）时，必须保留 `lstat` 对 `SF_DATALESS (0x40000000)` 标志位的检查，绝不强行读取仅在线未下载占位文件以免触发大规模云盘同步阻塞进程。
+- **第三方站点礼貌限流**：后台批量请求 Pixiv / Wallhaven / Moebooru 接口补全标签时，必须维持 `≥ 350ms` 的单任务礼貌间隔并标记 `isMetadataFetched`，防止触发远端 `429 Too Many Requests` 风控。
