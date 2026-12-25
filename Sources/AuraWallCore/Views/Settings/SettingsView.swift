@@ -204,11 +204,14 @@ public struct SettingsView: View {
             Toggle("默认兜底池自动优先抽取与当前 macOS 浅色 / 深色外观相匹配的壁纸", isOn: $coordinator.fallbackFollowAppearance)
                 .font(.system(size: 13))
 
+            Toggle("切换 macOS 桌面空间（Spaces）时自动同步当前壁纸（防止未开「在所有空间中显示」时残留旧壁纸或系统轮播）", isOn: $coordinator.syncWallpaperAcrossSpaces)
+                .font(.system(size: 13))
+
             Divider().opacity(0.45)
 
-            HStack(spacing: 24) {
-                HStack(spacing: 8) {
-                    Text("默认定时轮换间隔：")
+            HStack(spacing: 18) {
+                HStack(spacing: 6) {
+                    Text("默认轮换间隔：")
                         .font(.system(size: 12.5))
                     Picker("", selection: $coordinator.fallbackRotationMinutes) {
                         Text("不定时轮换").tag(0)
@@ -221,12 +224,12 @@ public struct SettingsView: View {
                         Text("4 小时").tag(240)
                     }
                     .labelsHidden()
-                    .frame(width: 120)
+                    .frame(width: 112)
                     .controlSize(.small)
                 }
 
-                HStack(spacing: 8) {
-                    Text("默认屏幕填充模式：")
+                HStack(spacing: 6) {
+                    Text("默认填充模式：")
                         .font(.system(size: 12.5))
                     Picker("", selection: $coordinator.fallbackScalingMode) {
                         ForEach(WallpaperScalingMode.allCases) { mode in
@@ -234,11 +237,33 @@ public struct SettingsView: View {
                         }
                     }
                     .labelsHidden()
-                    .frame(width: 215)
+                    .frame(width: 210)
                     .controlSize(.small)
                 }
 
-                Spacer()
+                HStack(spacing: 6) {
+                    Text("切换过渡动画：")
+                        .font(.system(size: 12.5))
+                    Picker("", selection: $coordinator.transitionStyle) {
+                        ForEach(WallpaperTransitionStyle.allCases) { style in
+                            Text(style.displayName).tag(style)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 168)
+                    .controlSize(.small)
+                }
+
+                Spacer(minLength: 0)
+            }
+
+            HStack(spacing: 6) {
+                Image(systemName: "sparkles.rectangle.stack")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                Text("柔和渐变夹层位于桌面图标与窗口下方且鼠标完全穿透，动画完毕自动释放零常驻内存；系统开启「减弱动态效果」时自动跳过。")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
             }
         }
         .padding(16)

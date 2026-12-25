@@ -305,6 +305,44 @@ public enum MultiScreenDispatchMode: String, Codable, CaseIterable, Identifiable
     }
 }
 
+/// 桌面壁纸切换视觉过渡动画档位
+public enum WallpaperTransitionStyle: String, Codable, CaseIterable, Identifiable, Sendable {
+    case none = "none"       // 无过渡动画（立即切换）
+    case quick = "quick"     // 轻快柔和渐变 (0.30 秒)
+    case smooth = "smooth"   // 标准柔和渐变 (0.45 秒，默认推荐)
+    case gentle = "gentle"   // 舒缓呼吸渐变 (0.75 秒)
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .none: return "无动画 (立即硬切)"
+        case .quick: return "轻快渐变 (0.30 秒)"
+        case .smooth: return "柔和渐变 (0.45 秒)"
+        case .gentle: return "舒缓渐变 (0.75 秒)"
+        }
+    }
+
+    public var shortName: String {
+        switch self {
+        case .none: return "无动画"
+        case .quick: return "0.30s"
+        case .smooth: return "0.45s"
+        case .gentle: return "0.75s"
+        }
+    }
+
+    /// 过渡淡出持续时长（秒）
+    public var durationSeconds: TimeInterval {
+        switch self {
+        case .none: return 0
+        case .quick: return 0.30
+        case .smooth: return 0.45
+        case .gentle: return 0.75
+        }
+    }
+}
+
 // MARK: - 环境感知状态枚举
 
 /// 系统外观深浅色状态
