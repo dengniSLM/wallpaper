@@ -349,7 +349,9 @@ public struct MainWindowView: View {
                             let subTag = AppCoordinator.SidebarSection.folderSubgroup(folder.id, sub.name)
                             let isSelected = (coordinator.selectedSection == subTag)
                             Button {
-                                coordinator.selectedSection = subTag
+                                withAnimation(AuraWallAnimation.galleryFilter) {
+                                    coordinator.selectedSection = subTag
+                                }
                             } label: {
                                 HStack(spacing: 6) {
                                     Image(systemName: "arrow.turn.down.right")
@@ -492,7 +494,17 @@ public struct MainWindowView: View {
     ) -> some View {
         let isSelected = (coordinator.selectedSection == tag)
         return Button {
-            coordinator.selectedSection = tag
+            let targetIsNonGallery: Bool = {
+                switch tag {
+                case .rulesEngine, .webCollector, .settings:
+                    return true
+                default:
+                    return false
+                }
+            }()
+            withAnimation(targetIsNonGallery ? AuraWallAnimation.pillMicro : AuraWallAnimation.galleryFilter) {
+                coordinator.selectedSection = tag
+            }
         } label: {
             HStack(spacing: 8) {
                 Image(systemName: icon)

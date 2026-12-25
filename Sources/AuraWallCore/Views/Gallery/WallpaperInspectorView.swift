@@ -110,7 +110,7 @@ public struct WallpaperInspectorView: View {
                         let authorActive = coordinator.isTagActivelyFiltered(author)
                         Button {
                             let isCmd = NSEvent.modifierFlags.contains(.command)
-                            withAnimation(.spring(response: 0.25, dampingFraction: 0.84)) {
+                            withAnimation(AuraWallAnimation.galleryFilter) {
                                 coordinator.searchByTag(author, append: isCmd, anchorItem: item)
                             }
                         } label: {
@@ -264,7 +264,7 @@ public struct WallpaperInspectorView: View {
                     isSelected: colorActive,
                     helpText: "点击按「\(item.standardColor.displayName)系」筛选相关壁纸"
                 ) {
-                    withAnimation(.spring(response: 0.24, dampingFraction: 0.82)) {
+                    withAnimation(AuraWallAnimation.galleryFilter) {
                         coordinator.toggleColorCategoryFilter(item.standardColor, anchorItem: item)
                     }
                 }
@@ -277,7 +277,7 @@ public struct WallpaperInspectorView: View {
                     isSelected: brightnessActive,
                     helpText: "点击按「\(item.brightnessLevel.displayName)」筛选相关壁纸"
                 ) {
-                    withAnimation(.spring(response: 0.24, dampingFraction: 0.82)) {
+                    withAnimation(AuraWallAnimation.galleryFilter) {
                         coordinator.toggleBrightnessFilter(item.brightnessLevel, anchorItem: item)
                     }
                 }
@@ -290,7 +290,7 @@ public struct WallpaperInspectorView: View {
                     isSelected: warmthActive,
                     helpText: "点击按「\(item.warmthLevel.displayName)」筛选相关壁纸"
                 ) {
-                    withAnimation(.spring(response: 0.24, dampingFraction: 0.82)) {
+                    withAnimation(AuraWallAnimation.galleryFilter) {
                         coordinator.toggleWarmthFilter(item.warmthLevel, anchorItem: item)
                     }
                 }
@@ -328,7 +328,7 @@ public struct WallpaperInspectorView: View {
                         Spacer(minLength: 4)
                         Button {
                             let isCmd = NSEvent.modifierFlags.contains(.command)
-                            withAnimation(.spring(response: 0.25, dampingFraction: 0.84)) {
+                            withAnimation(AuraWallAnimation.galleryFilter) {
                                 coordinator.searchByTag(author, append: isCmd, anchorItem: item)
                             }
                         } label: {
@@ -453,7 +453,7 @@ public struct WallpaperInspectorView: View {
                             baseColor: tagColor(for: entry.source),
                             isActive: coordinator.isTagActivelyFiltered(entry.name),
                             onSearch: { appendMode in
-                                withAnimation(.spring(response: 0.25, dampingFraction: 0.84)) {
+                                withAnimation(AuraWallAnimation.galleryFilter) {
                                     coordinator.searchByTag(entry.name, append: appendMode, anchorItem: item)
                                 }
                             },

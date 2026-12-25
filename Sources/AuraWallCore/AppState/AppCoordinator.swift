@@ -347,7 +347,7 @@ public final class AppCoordinator {
 
     // 画廊过滤、排序与侧边栏聚合统计的高速内存缓存（消除主线程近两千张壁纸的重复过滤重排）
     private var libraryContentRevision: UInt64 = 0
-    private var randomSortRevision: UInt64 = 0
+    private(set) var randomSortRevision: UInt64 = 0
 
     private struct FilteredGalleryCacheKey: Equatable {
         let contentRevision: UInt64

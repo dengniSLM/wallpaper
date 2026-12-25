@@ -1,12 +1,49 @@
 import SwiftUI
 import AppKit
 
+// MARK: - 画廊主动筛选/排序查询过渡签名与懒加载补位追踪器
+
+struct GalleryQueryAnimationToken: Equatable {
+    let section: AppCoordinator.SidebarSection
+    let filter: SmartFilterCriteria
+    let sortOrder: AppCoordinator.SortOrder
+    let randomRevision: UInt64
+    let cardAspectRatio: CGFloat
+    let effectiveMinWidth: Double
+}
+
+@MainActor
+final class GalleryFilterTransitionTracker {
+    private var lastToken: GalleryQueryAnimationToken?
+    private(set) var lastTransitionTimestamp: CFAbsoluteTime = 0
+
+    /// 同步比对画廊查询签名；首次挂载仅记录基准不触发入场动画，后续主动筛选/排序切换时开启短暂补位过渡窗口
+    func updateIfNeeded(token: GalleryQueryAnimationToken) {
+        guard let previous = lastToken else {
+            lastToken = token
+            return
+        }
+        if previous != token {
+            lastToken = token
+            lastTransitionTimestamp = CFAbsoluteTimeGetCurrent()
+        }
+    }
+
+    /// 当前是否正处于筛选/排序切换引发的新卡片补位挂载窗口期内（180ms 内按需实例化的新卡片执行柔和微上浮缩放，日常滚轮滑动恒为 false 零动画直出）
+    func shouldAnimateNewCardMount(now: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()) -> Bool {
+        guard lastTransitionTimestamp > 0 else { return false }
+        return (now - lastTransitionTimestamp) < 0.18
+    }
+}
+
 // MARK: - 高性能虚拟化壁纸画廊网格视图
 
 public struct WallpaperGridView: View {
     @Bindable var coordinator: AppCoordinator
     public var onRequestImportFiles: () -> Void
     public var onRequestBindFolder: () -> Void
+
+    @State private var transitionTracker = GalleryFilterTransitionTracker()
 
     public init(
         coordinator: AppCoordinator,
@@ -20,44 +57,67 @@ public struct WallpaperGridView: View {
 
     public var body: some View {
         let items = coordinator.filteredWallpapers
-        if items.isEmpty {
-            emptyStateView
-        } else {
-            ScrollView {
-                let effectiveMinW = coordinator.effectiveGridCardMinWidth
-                let cardAspect = coordinator.galleryCardAspectRatio
-                let selectedId = coordinator.selectedWallpaperId
-                let activeDesktopIds = coordinator.activeDesktopWallpaperIds
-                let columns = [
-                    GridItem(.adaptive(minimum: effectiveMinW, maximum: effectiveMinW * 1.48), spacing: 16)
-                ]
-                LazyVGrid(columns: columns, spacing: 18) {
-                    ForEach(items, id: \.id) { item in
-                        WallpaperCardView(
-                            item: item,
-                            cardAspectRatio: cardAspect,
-                            cardMinWidth: effectiveMinW,
-                            isSelected: selectedId == item.id,
-                            isActiveOnDesktop: activeDesktopIds.contains(item.id),
-                            coordinator: coordinator
-                        )
-                        .equatable()
-                        .onTapGesture {
-                            withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) {
-                                coordinator.selectedWallpaperId = item.id
-                                if !coordinator.isShowingInspector {
-                                    coordinator.isShowingInspector = true
+        let effectiveMinW = coordinator.effectiveGridCardMinWidth
+        let cardAspect = coordinator.galleryCardAspectRatio
+        let queryToken = GalleryQueryAnimationToken(
+            section: coordinator.selectedSection,
+            filter: coordinator.galleryFilter,
+            sortOrder: coordinator.sortOrder,
+            randomRevision: coordinator.randomSortRevision,
+            cardAspectRatio: cardAspect,
+            effectiveMinWidth: effectiveMinW
+        )
+        let _ = transitionTracker.updateIfNeeded(token: queryToken)
+
+        ZStack {
+            if items.isEmpty {
+                emptyStateView
+                    .transition(.opacity.combined(with: .scale(scale: 0.97)))
+            } else {
+                ScrollView {
+                    let selectedId = coordinator.selectedWallpaperId
+                    let activeDesktopIds = coordinator.activeDesktopWallpaperIds
+                    let columns = [
+                        GridItem(.adaptive(minimum: effectiveMinW, maximum: effectiveMinW * 1.48), spacing: 16)
+                    ]
+                    LazyVGrid(columns: columns, spacing: 18) {
+                        ForEach(items, id: \.id) { item in
+                            WallpaperCardView(
+                                item: item,
+                                cardAspectRatio: cardAspect,
+                                cardMinWidth: effectiveMinW,
+                                isSelected: selectedId == item.id,
+                                isActiveOnDesktop: activeDesktopIds.contains(item.id),
+                                coordinator: coordinator,
+                                transitionTracker: transitionTracker
+                            )
+                            .equatable()
+                            .transition(
+                                .asymmetric(
+                                    insertion: .identity,
+                                    removal: .opacity.combined(with: .scale(scale: 0.93))
+                                )
+                            )
+                            .onTapGesture {
+                                withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) {
+                                    coordinator.selectedWallpaperId = item.id
+                                    if !coordinator.isShowingInspector {
+                                        coordinator.isShowingInspector = true
+                                    }
                                 }
                             }
-                        }
-                        .onTapGesture(count: 2) {
-                            coordinator.applyWallpaperManually(item)
+                            .onTapGesture(count: 2) {
+                                coordinator.applyWallpaperManually(item)
+                            }
                         }
                     }
+                    .padding(18)
+                    .animation(AuraWallAnimation.galleryFilter, value: queryToken)
                 }
-                .padding(18)
+                .transition(.opacity)
             }
         }
+        .animation(AuraWallAnimation.galleryFilter, value: items.isEmpty)
     }
 
     // MARK: - 精美空状态引导页
@@ -81,7 +141,9 @@ public struct WallpaperGridView: View {
                     .font(.system(size: 13))
                     .foregroundStyle(.secondary)
                 Button("清空所有筛选条件") {
-                    coordinator.galleryFilter = SmartFilterCriteria()
+                    withAnimation(AuraWallAnimation.galleryFilter) {
+                        coordinator.galleryFilter = SmartFilterCriteria()
+                    }
                 }
                 .buttonStyle(.borderedProminent)
             } else if let pendingFolder = coordinator.watchedFolders.first(where: { $0.isEnabled && $0.indexedCount == 0 }) {
@@ -153,14 +215,39 @@ public struct WallpaperGridView: View {
 struct WallpaperCardView: View, Equatable {
     let item: WallpaperItem
     let cardAspectRatio: CGFloat
-    var cardMinWidth: CGFloat = 240
+    var cardMinWidth: CGFloat
     let isSelected: Bool
     let isActiveOnDesktop: Bool
     let coordinator: AppCoordinator
-    var forceHoverState: Bool = false
+    var forceHoverState: Bool
+    var transitionTracker: GalleryFilterTransitionTracker?
 
     @State private var isHovering = false
     @State private var hoverDebounceTask: Task<Void, Never>? = nil
+    @State private var hasEntered: Bool
+
+    @MainActor
+    init(
+        item: WallpaperItem,
+        cardAspectRatio: CGFloat,
+        cardMinWidth: CGFloat = 240,
+        isSelected: Bool,
+        isActiveOnDesktop: Bool,
+        coordinator: AppCoordinator,
+        forceHoverState: Bool = false,
+        transitionTracker: GalleryFilterTransitionTracker? = nil
+    ) {
+        self.item = item
+        self.cardAspectRatio = cardAspectRatio
+        self.cardMinWidth = cardMinWidth
+        self.isSelected = isSelected
+        self.isActiveOnDesktop = isActiveOnDesktop
+        self.coordinator = coordinator
+        self.forceHoverState = forceHoverState
+        self.transitionTracker = transitionTracker
+        let animateMount = transitionTracker?.shouldAnimateNewCardMount() ?? false
+        self._hasEntered = State(initialValue: !animateMount)
+    }
 
     static func == (lhs: WallpaperCardView, rhs: WallpaperCardView) -> Bool {
         lhs.item.id == rhs.item.id &&
@@ -241,6 +328,20 @@ struct WallpaperCardView: View, Equatable {
                     .fixedSize()
             }
             .padding(.horizontal, 2)
+        }
+        .opacity(hasEntered ? 1.0 : 0.0)
+        .scaleEffect(hasEntered ? 1.0 : 0.94)
+        .offset(y: hasEntered ? 0 : 6)
+        .onAppear {
+            if !hasEntered {
+                if transitionTracker?.shouldAnimateNewCardMount() == true {
+                    withAnimation(AuraWallAnimation.galleryFilter) {
+                        hasEntered = true
+                    }
+                } else {
+                    hasEntered = true
+                }
+            }
         }
         .onHover { hovering in
             hoverDebounceTask?.cancel()
@@ -504,7 +605,9 @@ struct WallpaperCardView: View, Equatable {
                 ForEach(item.tags.prefix(12)) { entry in
                     let active = coordinator.isTagActivelyFiltered(entry.name)
                     Button {
-                        coordinator.searchByTag(entry.name, anchorItem: item)
+                        withAnimation(AuraWallAnimation.galleryFilter) {
+                            coordinator.searchByTag(entry.name, anchorItem: item)
+                        }
                     } label: {
                         Label(
                             entry.name,
