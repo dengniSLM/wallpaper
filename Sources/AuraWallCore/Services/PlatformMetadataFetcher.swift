@@ -28,38 +28,41 @@ public actor PlatformMetadataFetcher {
         platform: WallpaperSourcePlatform,
         artworkId: String,
         sourcePageUrl: String? = nil,
-        pixivCookie: String? = nil
+        pixivCookie: String? = nil,
+        auth: SiteAuthBundle? = nil
     ) async throws -> FetchedPlatformMetadata {
+        let resolvedAuth = auth ?? SiteAuthBundle(pixivRaw: pixivCookie ?? "")
         switch platform {
         case .pixiv:
-            return try await fetchPixivMetadata(illustId: artworkId, cookie: pixivCookie)
+            return try await fetchPixivMetadata(illustId: artworkId, cookie: pixivCookie, auth: resolvedAuth)
         case .wallhaven:
-            return try await fetchWallhavenMetadata(wallhavenId: artworkId)
+            return try await fetchWallhavenMetadata(wallhavenId: artworkId, auth: resolvedAuth)
         case .konachan:
             let host = (sourcePageUrl?.contains("yande.re") == true) ? "yande.re" : "konachan.com"
-            return try await fetchMoebooruMetadata(host: host, postId: artworkId, pixivCookie: pixivCookie)
+            return try await fetchMoebooruMetadata(host: host, postId: artworkId, pixivCookie: pixivCookie, auth: resolvedAuth)
         default:
             throw URLError(.unsupportedURL)
         }
     }
 
-    // MARK: - 1. Pixiv 专项元数据拉取（带 ?lang=zh 官方中文标签翻译 + 原始作品命名）
+    // MARK: - 1. Pixiv 专项元数据拉取（带 ?lang=zh 官方中文标签翻译 + 原始作品命名 + 多 P 原图列表）
 
-    public func fetchPixivMetadata(illustId: String, cookie: String? = nil) async throws -> FetchedPlatformMetadata {
+    public func fetchPixivMetadata(
+        illustId: String,
+        cookie: String? = nil,
+        auth: SiteAuthBundle? = nil
+    ) async throws -> FetchedPlatformMetadata {
         let cleanId = illustId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let url = URL(string: "https://www.pixiv.net/ajax/illust/\(cleanId)?lang=zh") else {
             throw URLError(.badURL)
         }
 
+        let resolvedAuth = auth ?? SiteAuthBundle(pixivRaw: cookie ?? "")
         var req = URLRequest(url: url)
         req.timeoutInterval = 12.0
-        req.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
-        req.setValue("https://www.pixiv.net/artworks/\(cleanId)", forHTTPHeaderField: "Referer")
+        resolvedAuth.applyPixivHeaders(to: &req, referer: "https://www.pixiv.net/artworks/\(cleanId)")
         req.setValue("zh-CN,zh;q=0.9,ja;q=0.8,en;q=0.7", forHTTPHeaderField: "Accept-Language")
         req.setValue("application/json", forHTTPHeaderField: "Accept")
-        if let cookie = cookie, !cookie.isEmpty {
-            req.setValue(cookie, forHTTPHeaderField: "Cookie")
-        }
 
         let (data, resp) = try await URLSession.shared.data(for: req)
         if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
@@ -134,9 +137,55 @@ public actor PlatformMetadataFetcher {
         )
     }
 
-    // MARK: - 2. Wallhaven 专项元数据与标签拉取
+    /// 拉取 Pixiv 多 P 作品的所有高清原图直链列表（配合登录 Cookie 支持多图作品批量采集）
+    public func fetchPixivOriginalPageURLs(
+        illustId: String,
+        maxPages: Int,
+        auth: SiteAuthBundle
+    ) async -> [String] {
+        guard maxPages > 1 else { return [] }
+        let cleanId = illustId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: "https://www.pixiv.net/ajax/illust/\(cleanId)/pages?lang=zh") else {
+            return []
+        }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 12.0
+        auth.applyPixivHeaders(to: &req, referer: "https://www.pixiv.net/artworks/\(cleanId)")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
 
-    public func fetchWallhavenMetadata(wallhavenId: String) async throws -> FetchedPlatformMetadata {
+        struct PagesResp: Decodable {
+            struct PageNode: Decodable {
+                struct Urls: Decodable {
+                    let original: String?
+                    let regular: String?
+                }
+                let urls: Urls?
+            }
+            let error: Bool
+            let body: [PageNode]?
+        }
+
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              let http = resp as? HTTPURLResponse,
+              (200...299).contains(http.statusCode),
+              let decoded = try? JSONDecoder().decode(PagesResp.self, from: data),
+              !decoded.error,
+              let pages = decoded.body else {
+            return []
+        }
+
+        return pages
+            .compactMap { $0.urls?.original ?? $0.urls?.regular }
+            .prefix(maxPages)
+            .map { $0 }
+    }
+
+    // MARK: - 2. Wallhaven 专项元数据与标签拉取（支持 API Key 与登录 Cookie 网页回退）
+
+    public func fetchWallhavenMetadata(
+        wallhavenId: String,
+        auth: SiteAuthBundle = .empty
+    ) async throws -> FetchedPlatformMetadata {
         let cleanId = wallhavenId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard let url = URL(string: "https://wallhaven.cc/api/v1/w/\(cleanId)") else {
             throw URLError(.badURL)
@@ -144,9 +193,22 @@ public actor PlatformMetadataFetcher {
 
         var req = URLRequest(url: url)
         req.timeoutInterval = 12.0
-        req.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
+        auth.applyWallhavenHeaders(to: &req)
 
-        let (data, _) = try await URLSession.shared.data(for: req)
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        let statusCode = (resp as? HTTPURLResponse)?.statusCode ?? 200
+
+        // 若该壁纸为受限分级（API 要求 API Key 返回 401），但用户配置了有效的浏览器登录 Cookie，自动回退抓取详情页 HTML 原图！
+        if statusCode == 401,
+           auth.effectiveWallhavenApiKey == nil,
+           !auth.wallhavenParsed.normalizedCookieHeader.isEmpty {
+            return try await fetchWallhavenWebPageFallback(wallhavenId: cleanId, auth: auth)
+        }
+        if statusCode == 401 {
+            throw NSError(domain: "PlatformMetadataFetcher", code: 401, userInfo: [
+                NSLocalizedDescriptionKey: "该 Wallhaven 壁纸属于受限分级 (HTTP 401)，请在「设置 -> 站点凭证」中配置 Wallhaven API Key 或登录 Cookie"
+            ])
+        }
 
         struct WHResp: Decodable {
             struct DataBody: Decodable {
@@ -188,21 +250,81 @@ public actor PlatformMetadataFetcher {
         )
     }
 
+    private func fetchWallhavenWebPageFallback(
+        wallhavenId: String,
+        auth: SiteAuthBundle
+    ) async throws -> FetchedPlatformMetadata {
+        let pageURLString = "https://wallhaven.cc/w/\(wallhavenId)"
+        guard let pageURL = URL(string: pageURLString) else { throw URLError(.badURL) }
+
+        var req = URLRequest(url: pageURL)
+        req.timeoutInterval = 12.0
+        auth.applyWallhavenHeaders(to: &req)
+
+        let (data, _) = try await URLSession.shared.data(for: req)
+        guard let html = String(data: data, encoding: .utf8) else {
+            throw URLError(.cannotDecodeContentData)
+        }
+
+        let imgPattern = #"<img[^>]+id=["']wallpaper["'][^>]+src=["']([^"']+)["']"#
+        guard let regex = try? NSRegularExpression(pattern: imgPattern, options: .caseInsensitive),
+              let match = regex.firstMatch(in: html, range: NSRange(html.startIndex..., in: html)),
+              let range = Range(match.range(at: 1), in: html) else {
+            throw NSError(domain: "PlatformMetadataFetcher", code: 403, userInfo: [
+                NSLocalizedDescriptionKey: "未能通过当前 Cookie 读取该 Wallhaven 受限壁纸，请确认设置中的登录 Cookie 是否有效或改用 API Key"
+            ])
+        }
+        var fullImg = String(html[range])
+        if fullImg.hasPrefix("//") { fullImg = "https:" + fullImg }
+
+        // 提取标签与上传者
+        var extractedTags: [String] = []
+        if let tagRegex = try? NSRegularExpression(pattern: #"class=["']tagname["'][^>]*>([^<]+)<"#, options: .caseInsensitive) {
+            let matches = tagRegex.matches(in: html, range: NSRange(html.startIndex..., in: html))
+            for m in matches.prefix(12) {
+                if let r = Range(m.range(at: 1), in: html) {
+                    let t = String(html[r]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !t.isEmpty && !extractedTags.contains(t) {
+                        extractedTags.append(t)
+                    }
+                }
+            }
+        }
+
+        let title: String? = extractedTags.isEmpty
+            ? "Wallhaven_\(wallhavenId)"
+            : "\(extractedTags.prefix(3).map(\.capitalized).joined(separator: " · ")) (#\(wallhavenId))"
+
+        return FetchedPlatformMetadata(
+            platform: .wallhaven,
+            artworkId: wallhavenId,
+            originalTitle: title,
+            authorName: nil,
+            tags: extractedTags,
+            sourcePageUrl: pageURLString,
+            originalImageUrl: fullImg,
+            pixelWidth: nil,
+            pixelHeight: nil
+        )
+    }
+
     // MARK: - 3. Konachan / Yande.re (Moebooru) 元数据与上游 Pixiv 源头穿透拉取
 
     public func fetchMoebooruMetadata(
         host: String,
         postId: String,
-        pixivCookie: String? = nil
+        pixivCookie: String? = nil,
+        auth: SiteAuthBundle? = nil
     ) async throws -> FetchedPlatformMetadata {
         let cleanId = postId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let url = URL(string: "https://\(host)/post.json?tags=id:\(cleanId)") else {
             throw URLError(.badURL)
         }
 
+        let resolvedAuth = auth ?? SiteAuthBundle(pixivRaw: pixivCookie ?? "")
         var req = URLRequest(url: url)
         req.timeoutInterval = 12.0
-        req.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
+        resolvedAuth.applyMoebooruHeaders(to: &req, host: host)
 
         let (data, _) = try await URLSession.shared.data(for: req)
 
@@ -224,7 +346,7 @@ public actor PlatformMetadataFetcher {
         // 若该图站帖子的 source 记录了上游 Pixiv 作品 ID，尝试直接向上游追回 Pixiv 原始画师命名与中文标签！
         if let src = post.source,
            let pxId = Self.extractPixivIdFromSourceURL(src),
-           let pxMeta = try? await fetchPixivMetadata(illustId: pxId, cookie: pixivCookie) {
+           let pxMeta = try? await fetchPixivMetadata(illustId: pxId, auth: resolvedAuth) {
             var combinedTags = pxMeta.tags
             let booruTags = (post.tags ?? "")
                 .split(separator: " ")

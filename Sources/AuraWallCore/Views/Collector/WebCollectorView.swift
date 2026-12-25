@@ -6,7 +6,6 @@ import AppKit
 public struct WebCollectorView: View {
     @Bindable var coordinator: AppCoordinator
     @State private var urlInput: String = ""
-    @State private var showAdvancedCookie: Bool = false
 
     public init(coordinator: AppCoordinator) {
         self.coordinator = coordinator
@@ -42,7 +41,7 @@ public struct WebCollectorView: View {
 
                         HStack(spacing: 6) {
                             PulseDotView(color: coordinator.isCollectorServerOnline ? .green : .red)
-                            Text(coordinator.isCollectorServerOnline ? "本地接收服务在线 (127.0.0.1:27182)" : "接收服务未启动")
+                            Text(coordinator.isCollectorServerOnline ? "本地接收服务在线 (127.0.0.1:\(coordinator.collectorServerPort))" : "接收服务未启动")
                                 .font(.system(size: 11, weight: .semibold))
                                 .foregroundStyle(coordinator.isCollectorServerOnline ? .green : .red)
                         }
@@ -152,7 +151,7 @@ public struct WebCollectorView: View {
 
                 // 支持站点徽章
                 HStack(spacing: 6) {
-                    ForEach(["Pixiv", "Wallhaven", "Unsplash", "Konachan", "X/Twitter", "高清直链"], id: \.self) { site in
+                    ForEach(["Pixiv", "Wallhaven", "Danbooru", "Unsplash", "Konachan", "X/Twitter", "高清直链"], id: \.self) { site in
                         Text(site)
                             .font(.system(size: 10, weight: .medium))
                             .padding(.horizontal, 7)
@@ -188,19 +187,40 @@ public struct WebCollectorView: View {
                 .disabled(urlInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
 
-            DisclosureGroup("高级可选：配置桌面端 Pixiv 登录 Cookie（使用浏览器插件采集时无需配置此项）", isExpanded: $showAdvancedCookie) {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("若不通过浏览器插件，而是直接在上方粘贴需要登录权限的 Pixiv 链接解析，可在此填入形如 PHPSESSID=xxx; 的 Cookie 字符串：")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                    SecureField("可选：PHPSESSID=...", text: $coordinator.pixivCookie)
-                        .textFieldStyle(.roundedBorder)
-                        .font(.system(size: 12))
+            // 站点鉴权状态概览与一键跳转设置中心（收拢原分散的 Cookie 输入框）
+            HStack(spacing: 8) {
+                Image(systemName: "key.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                Text("直链鉴权状态：")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
+
+                ForEach([CredentialSite.pixiv, .wallhaven, .danbooru, .moebooru]) { site in
+                    let st = coordinator.validationStatus(for: site).state
+                    let dotColor: Color = (st == .valid) ? .green : (st == .parsedPending ? .blue : (st == .invalid ? .red : .secondary.opacity(0.45)))
+                    HStack(spacing: 4) {
+                        Circle().fill(dotColor).frame(width: 6, height: 6)
+                        Text(site.shortName)
+                            .font(.system(size: 10.5, weight: st == .valid ? .semibold : .regular))
+                            .foregroundStyle(st == .notConfigured ? .secondary : .primary)
+                    }
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill(Color.primary.opacity(0.05)))
                 }
-                .padding(.top, 6)
+
+                Spacer()
+
+                Button {
+                    coordinator.openSettings(tab: .credentials)
+                } label: {
+                    Label("在设置中配置 Cookie / 站点凭证", systemImage: "gearshape.fill")
+                        .font(.system(size: 11, weight: .medium))
+                }
+                .controlSize(.small)
             }
-            .font(.system(size: 11))
-            .foregroundStyle(.secondary)
+            .padding(.top, 2)
         }
         .padding(16)
         .glassCard(cornerRadius: 14)

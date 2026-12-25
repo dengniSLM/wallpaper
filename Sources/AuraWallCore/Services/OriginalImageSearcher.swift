@@ -109,7 +109,8 @@ public actor OriginalImageSearcher {
     public func searchOriginalSources(
         for localFileURL: URL,
         sauceNAOApiKey: String? = nil,
-        pixivCookie: String? = nil
+        pixivCookie: String? = nil,
+        auth: SiteAuthBundle? = nil
     ) async throws -> [OriginalSearchMatch] {
         guard let queryJPEG = Self.makeSearchThumbnailJPEG(at: localFileURL, maxPixel: 400, quality: 0.85) else {
             throw NSError(domain: "OriginalImageSearcher", code: -1, userInfo: [
@@ -117,8 +118,13 @@ public actor OriginalImageSearcher {
             ])
         }
 
-        async let iqdbTask = searchViaIQDBAndDeepResolve(jpegData: queryJPEG, pixivCookie: pixivCookie)
-        async let sauceTask = searchViaSauceNAOAPI(jpegData: queryJPEG, apiKey: sauceNAOApiKey, pixivCookie: pixivCookie)
+        let resolvedAuth = auth ?? SiteAuthBundle(
+            pixivRaw: pixivCookie ?? "",
+            sauceNAORaw: sauceNAOApiKey ?? ""
+        )
+
+        async let iqdbTask = searchViaIQDBAndDeepResolve(jpegData: queryJPEG, auth: resolvedAuth)
+        async let sauceTask = searchViaSauceNAOAPI(jpegData: queryJPEG, auth: resolvedAuth)
         async let traceTask = searchViaTraceMoe(jpegData: queryJPEG)
 
         let iqdbResults = (try? await iqdbTask) ?? []
@@ -217,7 +223,7 @@ public actor OriginalImageSearcher {
 
     // MARK: - 通道 1：IQDB 多图站聚合 + Danbooru / Yande.re / Konachan / Pixiv 四级穿透
 
-    private func searchViaIQDBAndDeepResolve(jpegData: Data, pixivCookie: String?) async throws -> [OriginalSearchMatch] {
+    private func searchViaIQDBAndDeepResolve(jpegData: Data, auth: SiteAuthBundle) async throws -> [OriginalSearchMatch] {
         let boundary = "----AuraWallIQDBBoundary\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
         var body = Data()
         body.append("--\(boundary)\r\n".data(using: .utf8)!)
@@ -229,7 +235,7 @@ public actor OriginalImageSearcher {
         var req = URLRequest(url: URL(string: "https://iqdb.org/")!)
         req.httpMethod = "POST"
         req.timeoutInterval = 18.0
-        req.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
+        req.setValue(auth.effectiveUserAgent, forHTTPHeaderField: "User-Agent")
         req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
         req.httpBody = body
 
@@ -248,7 +254,7 @@ public actor OriginalImageSearcher {
             // 1a. 深度解析 Danbooru 帖子无损原图与上游 Pixiv ID
             if hit.href.contains("danbooru.donmai.us/posts/"),
                let postId = Self.firstRegexCapture(#"posts/(\d+)"#, in: hit.href),
-               let resolved = await resolveDanbooruPost(postId: postId, similarity: hit.similarity, pixivCookie: pixivCookie) {
+               let resolved = await resolveDanbooruPost(postId: postId, similarity: hit.similarity, auth: auth) {
                 if let pxMatch = resolved.upstreamPixiv, !resolvedPixivIds.contains(pxMatch.artworkId ?? "") {
                     resolvedPixivIds.insert(pxMatch.artworkId ?? "")
                     results.append(pxMatch)
@@ -261,7 +267,7 @@ public actor OriginalImageSearcher {
             if (hit.href.contains("yande.re/post/show/") || hit.href.contains("konachan.com/post/show/") || hit.href.contains("konachan.net/post/show/")),
                let postId = Self.firstRegexCapture(#"/post/show/(\d+)"#, in: hit.href) {
                 let host = hit.href.contains("yande.re") ? "yande.re" : "konachan.com"
-                if let resolved = await resolveMoebooruPost(host: host, postId: postId, similarity: hit.similarity, pixivCookie: pixivCookie) {
+                if let resolved = await resolveMoebooruPost(host: host, postId: postId, similarity: hit.similarity, auth: auth) {
                     if let pxMatch = resolved.upstreamPixiv, !resolvedPixivIds.contains(pxMatch.artworkId ?? "") {
                         resolvedPixivIds.insert(pxMatch.artworkId ?? "")
                         results.append(pxMatch)
@@ -347,12 +353,12 @@ public actor OriginalImageSearcher {
     private func resolveDanbooruPost(
         postId: String,
         similarity: Int,
-        pixivCookie: String?
+        auth: SiteAuthBundle
     ) async -> (booruMatch: OriginalSearchMatch, upstreamPixiv: OriginalSearchMatch?)? {
         guard let url = URL(string: "https://danbooru.donmai.us/posts/\(postId).json") else { return nil }
         var req = URLRequest(url: url)
         req.timeoutInterval = 10.0
-        req.setValue("AuraWall/1.0 (macOS Wallpaper Manager)", forHTTPHeaderField: "User-Agent")
+        auth.applyDanbooruHeaders(to: &req)
 
         guard let (data, _) = try? await URLSession.shared.data(for: req) else { return nil }
 
@@ -394,7 +400,7 @@ public actor OriginalImageSearcher {
         var upstreamPixiv: OriginalSearchMatch? = nil
         let pxIdStr = post.pixiv_id.map(String.init) ?? post.source.flatMap { PlatformMetadataFetcher.extractPixivIdFromSourceURL($0) }
         if let pxId = pxIdStr,
-           let pxMeta = try? await PlatformMetadataFetcher.shared.fetchPixivMetadata(illustId: pxId, cookie: pixivCookie) {
+           let pxMeta = try? await PlatformMetadataFetcher.shared.fetchPixivMetadata(illustId: pxId, auth: auth) {
             upstreamPixiv = OriginalSearchMatch(
                 engineBadge: "✦ Pixiv 原始画师出处",
                 similarityPercent: similarity,
@@ -433,12 +439,12 @@ public actor OriginalImageSearcher {
         host: String,
         postId: String,
         similarity: Int,
-        pixivCookie: String?
+        auth: SiteAuthBundle
     ) async -> (booruMatch: OriginalSearchMatch, upstreamPixiv: OriginalSearchMatch?)? {
         guard let url = URL(string: "https://\(host)/post.json?tags=id:\(postId)") else { return nil }
         var req = URLRequest(url: url)
         req.timeoutInterval = 10.0
-        req.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
+        auth.applyMoebooruHeaders(to: &req, host: host)
 
         guard let (data, _) = try? await URLSession.shared.data(for: req) else { return nil }
 
@@ -460,7 +466,7 @@ public actor OriginalImageSearcher {
         var upstreamPixiv: OriginalSearchMatch? = nil
         if let src = post.source,
            let pxId = PlatformMetadataFetcher.extractPixivIdFromSourceURL(src),
-           let pxMeta = try? await PlatformMetadataFetcher.shared.fetchPixivMetadata(illustId: pxId, cookie: pixivCookie) {
+           let pxMeta = try? await PlatformMetadataFetcher.shared.fetchPixivMetadata(illustId: pxId, auth: auth) {
             upstreamPixiv = OriginalSearchMatch(
                 engineBadge: "✦ Pixiv 原始画师出处",
                 similarityPercent: similarity,
@@ -500,8 +506,8 @@ public actor OriginalImageSearcher {
 
     // MARK: - 通道 2：SauceNAO 官方 JSON API（填入免费 API Key 后激活亿级 Pixiv 直搜）
 
-    private func searchViaSauceNAOAPI(jpegData: Data, apiKey: String?, pixivCookie: String?) async throws -> [OriginalSearchMatch] {
-        guard let key = apiKey?.trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty else {
+    private func searchViaSauceNAOAPI(jpegData: Data, auth: SiteAuthBundle) async throws -> [OriginalSearchMatch] {
+        guard let key = auth.effectiveSauceNAOApiKey?.trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty else {
             return []
         }
 
@@ -521,7 +527,7 @@ public actor OriginalImageSearcher {
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.timeoutInterval = 15.0
-        req.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
+        req.setValue(auth.effectiveUserAgent, forHTTPHeaderField: "User-Agent")
         req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
         req.httpBody = body
 
@@ -557,7 +563,7 @@ public actor OriginalImageSearcher {
 
             if let pxId = item.data.pixiv_id {
                 let pxIdStr = String(pxId)
-                if let pxMeta = try? await PlatformMetadataFetcher.shared.fetchPixivMetadata(illustId: pxIdStr, cookie: pixivCookie) {
+                if let pxMeta = try? await PlatformMetadataFetcher.shared.fetchPixivMetadata(illustId: pxIdStr, auth: auth) {
                     matches.append(OriginalSearchMatch(
                         engineBadge: "SauceNAO · Pixiv 真原图",
                         similarityPercent: sim,
