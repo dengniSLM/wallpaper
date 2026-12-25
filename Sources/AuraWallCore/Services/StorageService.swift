@@ -4,6 +4,36 @@ import ImageIO
 import AppKit
 import CoreGraphics
 
+// MARK: - 图像编码无损度与品质分类（用于画质对比，基于文件魔数而非盲信后缀名）
+
+public enum ImageEncodingQuality: Equatable, Sendable {
+    case lossless(formatName: String)    // PNG, 无损 WebP (VP8L), TIFF, BMP
+    case lossyModern(formatName: String) // HEIC/HEIF, 有损高效率 WebP
+    case lossyLegacy(formatName: String) // JPEG (存在 DCT 块效应与色度抽样有损压缩)
+    case unknown
+
+    public var isLossless: Bool {
+        if case .lossless = self { return true }
+        return false
+    }
+
+    public var isLossy: Bool {
+        switch self {
+        case .lossyModern, .lossyLegacy: return true
+        case .lossless, .unknown: return false
+        }
+    }
+
+    public var badgeLabel: String {
+        switch self {
+        case .lossless(let fmt): return "无损 \(fmt)"
+        case .lossyModern(let fmt): return fmt
+        case .lossyLegacy(let fmt): return "有损 \(fmt)"
+        case .unknown: return "未知编码"
+        }
+    }
+}
+
 // MARK: - 混合存储与文件操作服务
 
 public final class StorageService: Sendable {
@@ -300,6 +330,73 @@ public final class StorageService: Sendable {
         return candidate
     }
 
+    /// 使用新下载的高清原图二进制数据直接原位覆盖旧壁纸文件（若格式从 .jpg 升级为无损 .png 则自动同目录更正扩展名并清理旧文件）
+    public func overwriteWallpaperFile(
+        existingURL: URL,
+        newData: Data,
+        detectedExtension: String,
+        fallbackTitle: String,
+        fallbackPlatform: WallpaperSourcePlatform
+    ) throws -> (finalURL: URL, switchedToManaged: Bool) {
+        // 先校验二进制数据确实是完整有效的图像，绝不在损坏数据时触碰用户原有图片
+        let checkOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        guard let imgSrc = CGImageSourceCreateWithData(newData as CFData, checkOpts as CFDictionary),
+              CGImageSourceGetCount(imgSrc) > 0,
+              let props = CGImageSourceCopyPropertiesAtIndex(imgSrc, 0, nil) as? [CFString: Any],
+              let w = props[kCGImagePropertyPixelWidth] as? Int,
+              let h = props[kCGImagePropertyPixelHeight] as? Int,
+              w > 0, h > 0 else {
+            throw NSError(domain: "StorageService", code: -2, userInfo: [
+                NSLocalizedDescriptionKey: "下载的原图数据不完整或格式无效，已取消覆盖以保护本地原图"
+            ])
+        }
+
+        let cleanExt = detectedExtension.isEmpty ? Self.detectImageExtension(from: newData) : detectedExtension.lowercased()
+        let oldExt = existingURL.pathExtension.lowercased()
+        let isSameExtFamily = (oldExt == cleanExt)
+            || (oldExt == "jpeg" && cleanExt == "jpg")
+            || (oldExt == "jpg" && cleanExt == "jpeg")
+            || (oldExt == "tiff" && cleanExt == "tif")
+            || (oldExt == "tif" && cleanExt == "tiff")
+
+        let parentDir = existingURL.deletingLastPathComponent()
+        let stem = existingURL.deletingPathExtension().lastPathComponent
+        var candidate: URL
+
+        if isSameExtFamily && !oldExt.isEmpty {
+            candidate = existingURL
+        } else {
+            let cleanStem = stem.isEmpty ? sanitizeFilename(fallbackTitle) : stem
+            candidate = parentDir.appendingPathComponent("\(cleanStem).\(cleanExt)")
+            var counter = 1
+            while FileManager.default.fileExists(atPath: candidate.path) &&
+                  candidate.standardizedFileURL != existingURL.standardizedFileURL {
+                let suffix = counter == 1 ? "_hd" : "_hd_\(counter)"
+                candidate = parentDir.appendingPathComponent("\(cleanStem)\(suffix).\(cleanExt)")
+                counter += 1
+            }
+        }
+
+        do {
+            try FileManager.default.createDirectory(at: parentDir, withIntermediateDirectories: true)
+            try newData.write(to: candidate, options: .atomic)
+            if candidate.standardizedFileURL != existingURL.standardizedFileURL,
+               FileManager.default.fileExists(atPath: existingURL.path) {
+                try? FileManager.default.removeItem(at: existingURL)
+            }
+            return (candidate, false)
+        } catch {
+            // 若外部目录无写入权限，优雅回退至托管图库目录
+            let managedURL = try saveDownloadedDataToManagedLibrary(
+                data: newData,
+                suggestedName: fallbackTitle,
+                fileExtension: cleanExt,
+                platform: fallbackPlatform
+            )
+            return (managedURL, true)
+        }
+    }
+
     /// 递归或单层扫描指定文件夹内的所有支持图片文件
     public func scanImageFiles(in folderURL: URL, includeSubfolders: Bool) -> [URL] {
         var results: [URL] = []
@@ -335,7 +432,7 @@ public final class StorageService: Sendable {
     /// 根据文件头魔数自动探测图片真实扩展名
     public static func detectImageExtension(from data: Data) -> String {
         guard data.count >= 12 else { return "jpg" }
-        let bytes = [UInt8](data.prefix(12))
+        let bytes = [UInt8](data.prefix(16))
         if bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47 {
             return "png"
         }
@@ -346,7 +443,78 @@ public final class StorageService: Sendable {
            bytes[8] == 0x57 && bytes[9] == 0x45 && bytes[10] == 0x42 && bytes[11] == 0x50 {
             return "webp"
         }
+        if (bytes[0] == 0x49 && bytes[1] == 0x49 && bytes[2] == 0x2A && bytes[3] == 0x00) ||
+           (bytes[0] == 0x4D && bytes[1] == 0x4D && bytes[2] == 0x00 && bytes[3] == 0x2A) {
+            return "tiff"
+        }
+        if bytes[0] == 0x42 && bytes[1] == 0x4D {
+            return "bmp"
+        }
+        if bytes.count >= 12 && bytes[4] == 0x66 && bytes[5] == 0x74 && bytes[6] == 0x79 && bytes[7] == 0x70 {
+            return "heic"
+        }
         return "jpg"
+    }
+
+    /// 基于文件前 64 字节魔数与备选扩展名精确判定图像真实编码无损度（区分无损 PNG / 无损 VP8L WebP / 有损 JPG）
+    public static func detectImageEncodingQuality(from headerData: Data, fallbackExtension: String? = nil) -> ImageEncodingQuality {
+        if headerData.count >= 12 {
+            let bytes = [UInt8](headerData.prefix(64))
+            // PNG: 89 50 4E 47
+            if bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47 {
+                return .lossless(formatName: "PNG")
+            }
+            // JPEG: FF D8 FF
+            if bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+                return .lossyLegacy(formatName: "JPG")
+            }
+            // RIFF....WEBP
+            if bytes[0] == 0x52 && bytes[1] == 0x49 && bytes[2] == 0x46 && bytes[3] == 0x46 &&
+               bytes[8] == 0x57 && bytes[9] == 0x45 && bytes[10] == 0x42 && bytes[11] == 0x50 {
+                // 检查是否为 VP8L 真无损 WebP 块
+                if headerData.prefix(64).range(of: Data("VP8L".utf8)) != nil {
+                    return .lossless(formatName: "WebP")
+                }
+                return .lossyModern(formatName: "WebP")
+            }
+            // TIFF: II*\0 或 MM\0*
+            if (bytes[0] == 0x49 && bytes[1] == 0x49 && bytes[2] == 0x2A && bytes[3] == 0x00) ||
+               (bytes[0] == 0x4D && bytes[1] == 0x4D && bytes[2] == 0x00 && bytes[3] == 0x2A) {
+                return .lossless(formatName: "TIFF")
+            }
+            // BMP: BM
+            if bytes[0] == 0x42 && bytes[1] == 0x4D {
+                return .lossless(formatName: "BMP")
+            }
+            // ISO BMFF (HEIC / HEIF / AVIF)
+            if bytes[4] == 0x66 && bytes[5] == 0x74 && bytes[6] == 0x79 && bytes[7] == 0x70 {
+                return .lossyModern(formatName: "HEIC")
+            }
+        }
+
+        if let rawExt = fallbackExtension?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !rawExt.isEmpty {
+            let cleanExt = rawExt.components(separatedBy: "?").first ?? rawExt
+            switch cleanExt {
+            case "png": return .lossless(formatName: "PNG")
+            case "tiff", "tif": return .lossless(formatName: "TIFF")
+            case "bmp": return .lossless(formatName: "BMP")
+            case "jpg", "jpeg": return .lossyLegacy(formatName: "JPG")
+            case "webp": return .lossyModern(formatName: "WebP")
+            case "heic", "heif": return .lossyModern(formatName: "HEIC")
+            default: break
+            }
+        }
+        return .unknown
+    }
+
+    /// 仅读取本地文件头 64 字节极速识别真实编码格式（耗时 < 0.05ms，零全图读取）
+    public static func inspectLocalImageEncoding(at url: URL) -> ImageEncodingQuality {
+        var header = Data()
+        if let handle = try? FileHandle(forReadingFrom: url) {
+            header = (try? handle.read(upToCount: 64)) ?? Data()
+            try? handle.close()
+        }
+        return detectImageEncodingQuality(from: header, fallbackExtension: url.pathExtension)
     }
 
     private func sanitizeFilename(_ raw: String) -> String {

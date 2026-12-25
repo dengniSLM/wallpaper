@@ -187,16 +187,16 @@ public struct WebCollectorView: View {
                 .disabled(urlInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
 
-            // 站点鉴权状态概览与一键跳转设置中心（收拢原分散的 Cookie 输入框）
+            // 站点鉴权状态概览与一键跳转设置中心（含 SauceNAO 免费 API Key 直达链接）
             HStack(spacing: 8) {
                 Image(systemName: "key.fill")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
-                Text("直链鉴权状态：")
+                Text("直链与搜源凭证：")
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(.secondary)
 
-                ForEach([CredentialSite.pixiv, .wallhaven, .danbooru, .moebooru]) { site in
+                ForEach([CredentialSite.pixiv, .wallhaven, .sauceNAO, .danbooru, .moebooru]) { site in
                     let st = coordinator.validationStatus(for: site).state
                     let dotColor: Color = (st == .valid) ? .green : (st == .parsedPending ? .blue : (st == .invalid ? .red : .secondary.opacity(0.45)))
                     HStack(spacing: 4) {
@@ -213,9 +213,17 @@ public struct WebCollectorView: View {
                 Spacer()
 
                 Button {
+                    NSWorkspace.shared.open(OriginalImageSearcher.sauceNAOApiKeyObtainURL)
+                } label: {
+                    Label("免费获取 SauceNAO Key ↗", systemImage: "arrow.up.right.square")
+                        .font(.system(size: 11))
+                }
+                .controlSize(.small)
+
+                Button {
                     coordinator.openSettings(tab: .credentials)
                 } label: {
-                    Label("在设置中配置 Cookie / 站点凭证", systemImage: "gearshape.fill")
+                    Label("配置 Cookie / 站点凭证", systemImage: "gearshape.fill")
                         .font(.system(size: 11, weight: .medium))
                 }
                 .controlSize(.small)

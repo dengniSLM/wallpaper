@@ -34,6 +34,97 @@ public actor ThumbnailCache {
         return memoryCache.object(forKey: cacheKey)
     }
 
+    /// 同步查询远程搜图预览缩略图内存缓存
+    nonisolated public func cachedRemotePreview(url: String, maxPixel: Int = 720) -> NSImage? {
+        let cacheKey = "remote_prev_\(maxPixel)_\(url)" as NSString
+        return memoryCache.object(forKey: cacheKey)
+    }
+
+    /// 精确失效单张壁纸在内存与磁盘中的旧缩略图缓存（供原位覆盖升级原图后立即刷新画面）
+    public func invalidateCache(for fileHash: String) {
+        for tier in [Tier.grid, Tier.preview] {
+            let cacheKey = "\(fileHash)_\(tier.rawValue)"
+            inFlightTasks[cacheKey]?.cancel()
+            inFlightTasks.removeValue(forKey: cacheKey)
+            memoryCache.removeObject(forKey: cacheKey as NSString)
+            let diskURL = Self.diskCacheURL(for: cacheKey)
+            try? FileManager.default.removeItem(at: diskURL)
+        }
+    }
+
+    /// 携带防盗链 Referer 异步加载并硬件降采样远程搜图预览缩略图（支持主/备预览 URL 无缝回退）
+    public func remotePreviewImage(
+        primaryURL: String?,
+        fallbackURL: String? = nil,
+        referer: String? = nil,
+        maxPixel: Int = 720
+    ) async -> NSImage? {
+        let candidates = [primaryURL, fallbackURL]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard let firstKeyURL = candidates.first else { return nil }
+
+        let cacheKey = "remote_prev_\(maxPixel)_\(firstKeyURL)"
+        let nsKey = cacheKey as NSString
+        if let cached = memoryCache.object(forKey: nsKey) {
+            return cached
+        }
+        if let existing = inFlightTasks[cacheKey] {
+            return await existing.value
+        }
+
+        let task = Task.detached(priority: .userInitiated) { () -> NSImage? in
+            for urlStr in candidates {
+                if Task.isCancelled { return nil }
+                guard let url = URL(string: urlStr) else { continue }
+
+                // 兼容 file:// 本地文件 URL（用于离线预览与 UI 快照测试）
+                if url.isFileURL {
+                    if let localImg = Self.downsampleFromOriginal(at: url, maxPixel: maxPixel) {
+                        return localImg
+                    }
+                    continue
+                }
+
+                var req = URLRequest(url: url)
+                req.timeoutInterval = 12.0
+                req.setValue(
+                    "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_5) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Safari/605.1.15",
+                    forHTTPHeaderField: "User-Agent"
+                )
+                if let ref = referer, !ref.isEmpty {
+                    req.setValue(ref, forHTTPHeaderField: "Referer")
+                } else if urlStr.contains("pximg.net") {
+                    req.setValue("https://www.pixiv.net/", forHTTPHeaderField: "Referer")
+                } else if urlStr.contains("donmai.us") {
+                    req.setValue("https://danbooru.donmai.us/", forHTTPHeaderField: "Referer")
+                } else if urlStr.contains("wallhaven.cc") {
+                    req.setValue("https://wallhaven.cc/", forHTTPHeaderField: "Referer")
+                }
+
+                guard let (data, resp) = try? await URLSession.shared.data(for: req),
+                      let http = resp as? HTTPURLResponse,
+                      (200...299).contains(http.statusCode),
+                      data.count > 128,
+                      let img = Self.downsampleFromData(data, maxPixel: maxPixel) else {
+                    continue
+                }
+                return img
+            }
+            return nil
+        }
+
+        inFlightTasks[cacheKey] = task
+        let result = await task.value
+        inFlightTasks.removeValue(forKey: cacheKey)
+
+        if let img = result {
+            let approxBytes = Int(img.size.width * img.size.height * 4)
+            memoryCache.setObject(img, forKey: nsKey, cost: max(1024, approxBytes))
+        }
+        return result
+    }
+
     /// 异步获取指定壁纸的降采样缩略图（合并并发相同请求，滚动取消友好）
     public func thumbnail(for fileURL: URL, fileHash: String, tier: Tier = .grid) async -> NSImage? {
         let cacheKey = "\(fileHash)_\(tier.rawValue)"
@@ -116,6 +207,23 @@ public actor ThumbnailCache {
     private static func downsampleFromOriginal(at url: URL, maxPixel: Int) -> NSImage? {
         let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
         guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions as CFDictionary) else {
+            return nil
+        }
+        let downsampleOptions: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixel
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, downsampleOptions as CFDictionary) else {
+            return nil
+        }
+        return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+    }
+
+    private static func downsampleFromData(_ data: Data, maxPixel: Int) -> NSImage? {
+        let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        guard let source = CGImageSourceCreateWithData(data as CFData, sourceOptions as CFDictionary) else {
             return nil
         }
         let downsampleOptions: [CFString: Any] = [

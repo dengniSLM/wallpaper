@@ -235,6 +235,8 @@ public final class AppCoordinator {
     public private(set) var metadataSyncRemainingCount: Int = 0
     public private(set) var isCollectorServerOnline: Bool = false
     public private(set) var downloadTasks: [CollectDownloadTaskItem] = []
+    public private(set) var upgradingWallpaperIds: Set<UUID> = []
+    public private(set) var upgradingOriginalMatchIds: Set<UUID> = []
     public private(set) var detectedClipboardURL: URL? = nil
     public private(set) var toastMessage: String? = nil
 
@@ -1874,7 +1876,7 @@ public final class AppCoordinator {
         showToast("已补全原始命名「\(match.title)」与原站标签")
     }
 
-    /// 从「全网搜原图」结果一键下载高清无损原图入库（可选升级替换当前低分辨率副本）
+    /// 从「全网搜原图」结果一键下载高清无损原图，并直接原位覆盖当前本地原图（不留多余重复条目）
     public func downloadHDOriginalFromMatch(_ match: OriginalSearchMatch, replaceItem: WallpaperItem?) {
         guard let hdUrl = match.hdImageUrl, !hdUrl.isEmpty else {
             if let url = URL(string: match.sourcePageUrl) {
@@ -1894,12 +1896,196 @@ public final class AppCoordinator {
             tags: match.tags
         )
 
-        if let oldItem = replaceItem {
-            // 先把原站元数据同步更新到旧条目，并启动高清原图下载入库
-            adoptSearchMatchMetadata(match, for: oldItem)
+        guard let targetItem = replaceItem else {
+            enqueueWebCollectPayloads([payload])
+            showToast("已加入高清无损原图下载队列：\(match.title)")
+            return
         }
-        enqueueWebCollectPayloads([payload])
-        showToast("已加入高清无损原图下载队列：\(match.title)")
+
+        let targetId = targetItem.id
+        let matchId = match.id
+        guard !upgradingWallpaperIds.contains(targetId) else {
+            showToast("正在下载并覆盖该壁纸原图，请稍候...")
+            return
+        }
+
+        upgradingWallpaperIds.insert(targetId)
+        upgradingOriginalMatchIds.insert(matchId)
+
+        let taskItem = CollectDownloadTaskItem(
+            title: "覆盖原图：\(match.title)",
+            sourceUrl: match.sourcePageUrl,
+            platform: match.platform,
+            status: .downloading
+        )
+        downloadTasks.insert(taskItem, at: 0)
+        let taskId = taskItem.id
+        let authSnapshot = currentSiteAuthBundle
+
+        Task { @MainActor [weak self] in
+            guard let self = self else { return }
+            defer {
+                self.upgradingWallpaperIds.remove(targetId)
+                self.upgradingOriginalMatchIds.remove(matchId)
+            }
+            do {
+                let (data, ext) = try await LocalCollectorServer.downloadOriginalImageData(for: payload, auth: authSnapshot)
+                self.updateDownloadTask(id: taskId, status: .analyzing)
+
+                let upgraded = try await self.applyInPlaceOriginalOverwrite(
+                    forWallpaperId: targetId,
+                    newData: data,
+                    detectedExtension: ext,
+                    match: match
+                )
+                self.updateDownloadTask(id: taskId, status: .completed, resultingWallpaperId: upgraded.id)
+                self.showToast("已原位覆盖原图：\(upgraded.displayTitle) (\(upgraded.formattedDimensions))")
+            } catch {
+                self.updateDownloadTask(id: taskId, status: .failed, error: error.localizedDescription)
+                self.showToast("覆盖原图失败：\(error.localizedDescription)")
+            }
+        }
+    }
+
+    /// 核心原位覆盖原图执行器：替换本地文件（自动修正如 .jpg -> .png 后缀并清理旧文件）、保留相册/收藏/自定义标签、刷新缩略图缓存及桌面壁纸
+    @discardableResult
+    public func applyInPlaceOriginalOverwrite(
+        forWallpaperId targetId: UUID,
+        newData: Data,
+        detectedExtension: String,
+        match: OriginalSearchMatch
+    ) async throws -> WallpaperItem {
+        guard let currentTarget = wallpapers.first(where: { $0.id == targetId }) else {
+            throw NSError(domain: "AppCoordinator", code: 404, userInfo: [
+                NSLocalizedDescriptionKey: "目标本地壁纸已不存在"
+            ])
+        }
+
+        let oldHash = currentTarget.fileHash
+        let oldURL = currentTarget.fileURL
+
+        let (finalURL, switchedToManaged) = try StorageService.shared.overwriteWallpaperFile(
+            existingURL: oldURL,
+            newData: newData,
+            detectedExtension: detectedExtension,
+            fallbackTitle: match.title,
+            fallbackPlatform: match.platform
+        )
+
+        let finalStorageType: WallpaperStorageType = switchedToManaged ? .managed : currentTarget.storageType
+        let newHash: String
+        let newSize: Int64
+
+        if finalStorageType == .external,
+           let extFp = StorageService.shared.computeExternalReferenceFingerprint(for: finalURL) {
+            newHash = extFp.fingerprint
+            newSize = extFp.fileSize
+        } else {
+            let fast = try StorageService.shared.computeFastFileHash(for: finalURL)
+            newHash = fast.hash
+            newSize = fast.fileSize
+        }
+
+        // 若图库中碰巧已存在另一条拥有相同新哈希的冗余副本，自动合并其收藏/相册关系并清理冗余项，防止唯一索引冲突
+        if let duplicateOther = wallpapers.first(where: { $0.id != targetId && $0.fileHash == newHash }) {
+            if duplicateOther.isFavorite {
+                currentTarget.isFavorite = true
+            }
+            for album in albums where album.wallpaperIds.contains(duplicateOther.id) {
+                album.wallpaperIds.removeAll { $0 == duplicateOther.id }
+                if !album.wallpaperIds.contains(targetId) {
+                    album.wallpaperIds.append(targetId)
+                }
+            }
+            if duplicateOther.storageType == .managed &&
+               duplicateOther.fileURL.standardizedFileURL != finalURL.standardizedFileURL {
+                try? FileManager.default.removeItem(at: duplicateOther.fileURL)
+            }
+            modelContext.delete(duplicateOther)
+            try? modelContext.save()
+        }
+
+        // 优先更新路径与指纹并存盘，确保外部目录 FSEvents 监听回调零误删、零重复入库
+        currentTarget.filePath = finalURL.standardizedFileURL.path
+        currentTarget.fileHash = newHash
+        currentTarget.fileSizeBytes = newSize
+        currentTarget.storageType = finalStorageType
+        saveStore()
+
+        // 失效旧/新缩略图双级缓存
+        await ThumbnailCache.shared.invalidateCache(for: oldHash)
+        if newHash != oldHash {
+            await ThumbnailCache.shared.invalidateCache(for: newHash)
+        }
+
+        // 重新分析高清原图的精确像素分辨率、色彩基因与题材标签
+        let analysis = await ImageAnalyzer.shared.analyzeImage(
+            at: finalURL,
+            sourcePlatform: match.platform,
+            hintTags: match.tags
+        )
+        let dims = StorageService.shared.readImageDimensions(at: finalURL)
+            ?? (analysis.map { ($0.pixelWidth, $0.pixelHeight) })
+            ?? (match.pixelWidth ?? currentTarget.pixelWidth, match.pixelHeight ?? currentTarget.pixelHeight)
+
+        currentTarget.pixelWidth = dims.0
+        currentTarget.pixelHeight = dims.1
+        currentTarget.aspectCategory = AspectCategory.classify(width: dims.0, height: dims.1)
+        currentTarget.resolutionTier = ResolutionTier.classify(width: dims.0, height: dims.1)
+
+        if let res = analysis {
+            currentTarget.primaryHex = res.primaryHex
+            currentTarget.paletteHexList = res.paletteHexList
+            currentTarget.standardColor = res.standardColor
+            currentTarget.brightnessLevel = res.brightness
+            currentTarget.warmthLevel = res.warmth
+            currentTarget.styleCategory = res.styleCategory
+        }
+
+        // 写入原站原始命名、画师、平台与标签（完整保留原有的手动标签与文件夹分类标签）
+        currentTarget.originalTitle = match.title
+        if let author = match.authorName, !author.isEmpty {
+            currentTarget.authorName = author
+        }
+        currentTarget.sourcePlatform = match.platform
+        if let artId = match.artworkId {
+            currentTarget.artworkId = artId
+        }
+        currentTarget.sourcePageUrl = match.sourcePageUrl
+        if let hd = match.hdImageUrl {
+            currentTarget.originalImageUrl = hd
+        }
+
+        let manualAndFolder = currentTarget.tags.filter { $0.source == .manual || $0.source == .folder }
+        let webEntries = match.tags.map { WallpaperTagEntry(name: $0, source: .web) }
+        let visionEntries = analysis?.visionTags ?? currentTarget.tags.filter { $0.source == .vision }
+        currentTarget.tags = manualAndFolder + webEntries + visionEntries
+        currentTarget.isAnalyzed = true
+        currentTarget.isMetadataFetched = true
+        currentTarget.rebuildSearchableText()
+        saveStore()
+
+        // 预热高清新缩略图缓存
+        _ = await ThumbnailCache.shared.thumbnail(for: finalURL, fileHash: newHash, tier: .grid)
+        _ = await ThumbnailCache.shared.thumbnail(for: finalURL, fileHash: newHash, tier: .preview)
+
+        // 若该壁纸当前正显示在任意显示器桌面上，立即热刷新桌面渲染为新覆盖的高清原图
+        let activeScale = activeRule?.scalingMode ?? fallbackScalingMode
+        let preferDark = environment.appearance == .dark
+        for (screenId, activeWpId) in activeScreenWallpapers where activeWpId == targetId {
+            if let scInfo = environment.screens.first(where: { $0.id == screenId }),
+               let nsScreen = WallpaperApplier.shared.findNSScreen(matching: scInfo) {
+                WallpaperApplier.shared.applyWallpaper(
+                    fileURL: finalURL,
+                    primaryHex: currentTarget.primaryHex,
+                    scalingMode: activeScale,
+                    preferDarkBackdrop: preferDark,
+                    to: nsScreen
+                )
+            }
+        }
+
+        return currentTarget
     }
 
     // MARK: - 统一设置中心导航与多站点凭证解析/在线校验编排
