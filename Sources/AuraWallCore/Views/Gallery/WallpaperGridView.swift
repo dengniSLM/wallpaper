@@ -36,6 +36,7 @@ public struct WallpaperGridView: View {
                         WallpaperCardView(
                             item: item,
                             cardAspectRatio: cardAspect,
+                            cardMinWidth: effectiveMinW,
                             isSelected: selectedId == item.id,
                             isActiveOnDesktop: activeDesktopIds.contains(item.id),
                             coordinator: coordinator
@@ -152,9 +153,11 @@ public struct WallpaperGridView: View {
 struct WallpaperCardView: View, Equatable {
     let item: WallpaperItem
     let cardAspectRatio: CGFloat
+    var cardMinWidth: CGFloat = 240
     let isSelected: Bool
     let isActiveOnDesktop: Bool
     let coordinator: AppCoordinator
+    var forceHoverState: Bool = false
 
     @State private var isHovering = false
     @State private var hoverDebounceTask: Task<Void, Never>? = nil
@@ -164,6 +167,8 @@ struct WallpaperCardView: View, Equatable {
         lhs.isSelected == rhs.isSelected &&
         lhs.isActiveOnDesktop == rhs.isActiveOnDesktop &&
         lhs.cardAspectRatio == rhs.cardAspectRatio &&
+        lhs.cardMinWidth == rhs.cardMinWidth &&
+        lhs.forceHoverState == rhs.forceHoverState &&
         lhs.item.fileHash == rhs.item.fileHash &&
         lhs.item.isFavorite == rhs.item.isFavorite &&
         lhs.item.primaryHex == rhs.item.primaryHex &&
@@ -174,6 +179,10 @@ struct WallpaperCardView: View, Equatable {
         lhs.item.sourcePlatformRaw == rhs.item.sourcePlatformRaw &&
         lhs.item.aspectCategoryRaw == rhs.item.aspectCategoryRaw &&
         lhs.item.resolutionTierRaw == rhs.item.resolutionTierRaw
+    }
+
+    private var effectiveHovering: Bool {
+        isHovering || forceHoverState
     }
 
     var body: some View {
@@ -189,7 +198,7 @@ struct WallpaperCardView: View, Equatable {
                         tier: .grid,
                         contentMode: .fill
                     )
-                    .scaleEffect(isHovering ? 1.035 : 1.0)
+                    .scaleEffect(effectiveHovering ? 1.035 : 1.0)
                 }
                 .overlay {
                     cardBadgeAndHoverOverlay
@@ -204,13 +213,13 @@ struct WallpaperCardView: View, Equatable {
                         )
                 )
                 .shadow(
-                    color: .black.opacity(isHovering ? 0.15 : 0.045),
-                    radius: isHovering ? 8 : 2,
+                    color: .black.opacity(effectiveHovering ? 0.15 : 0.045),
+                    radius: effectiveHovering ? 8 : 2,
                     x: 0,
-                    y: isHovering ? 3 : 1
+                    y: effectiveHovering ? 3 : 1
                 )
 
-            // 卡片底部标题（优先展示原站原始命名）与画师/题材分类
+            // 卡片底部标题（优先展示原站原始命名）与画师/题材分类（零 GeometryReader，窄卡自动收起残缺画师名以保障标题可读性）
             HStack(spacing: 6) {
                 Text(item.displayTitle)
                     .font(.system(size: 12, weight: .medium))
@@ -219,17 +228,19 @@ struct WallpaperCardView: View, Equatable {
 
                 Spacer(minLength: 4)
 
-                if let author = item.authorName, !author.isEmpty {
+                if cardMinWidth >= 215,
+                   let author = item.authorName, !author.isEmpty {
                     Text("@\(author)")
                         .font(.system(size: 10))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
-                        .frame(maxWidth: 80, alignment: .trailing)
+                        .frame(maxWidth: 84, alignment: .trailing)
                 }
 
                 Text(item.styleCategory.rawValue)
                     .font(.system(size: 10))
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 1.5)
                     .background(Capsule().fill(Color.primary.opacity(0.05)))
@@ -271,6 +282,8 @@ struct WallpaperCardView: View, Equatable {
 
     @ViewBuilder
     private var cardBadgeAndHoverOverlay: some View {
+        let edgePadding: CGFloat = cardMinWidth < 162 ? 6 : 8
+
         VStack {
             HStack(spacing: 6) {
                 if isActiveOnDesktop {
@@ -280,23 +293,27 @@ struct WallpaperCardView: View, Equatable {
                             .frame(width: 6, height: 6)
                         Text("桌面使用中")
                             .font(.system(size: 10, weight: .bold))
+                            .lineLimit(1)
                     }
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
+                    .fixedSize(horizontal: true, vertical: false)
                     .background(Capsule().fill(.ultraThinMaterial))
                     .foregroundStyle(.primary)
                 } else if item.sourcePlatform != .local {
                     Text(item.sourcePlatform.displayName)
                         .font(.system(size: 10, weight: .semibold))
+                        .lineLimit(1)
                         .padding(.horizontal, 7)
                         .padding(.vertical, 3)
+                        .fixedSize(horizontal: true, vertical: false)
                         .background(Capsule().fill(.black.opacity(0.55)))
                         .foregroundStyle(.white)
                 }
 
-                Spacer()
+                Spacer(minLength: 4)
 
-                if item.isFavorite || isHovering {
+                if item.isFavorite || effectiveHovering {
                     Button {
                         coordinator.toggleFavorite(item)
                     } label: {
@@ -309,49 +326,13 @@ struct WallpaperCardView: View, Equatable {
                     .buttonStyle(.plain)
                 }
             }
-            .padding(8)
+            .padding(edgePadding)
 
             Spacer()
 
             // 底部悬浮操作栏 vs 常驻色卡分辨率微标
-            if isHovering {
-                HStack(spacing: 8) {
-                    Button {
-                        coordinator.applyWallpaperManually(item, scalingMode: .fill)
-                    } label: {
-                        Label("设为壁纸", systemImage: "desktopcomputer")
-                            .font(.system(size: 11, weight: .semibold))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(Capsule().fill(Color.accentColor))
-                            .foregroundStyle(.white)
-                    }
-                    .buttonStyle(.plain)
-
-                    Button {
-                        coordinator.applyWallpaperManually(item, scalingMode: .fitWithDominantColor)
-                    } label: {
-                        Text("适应留白")
-                            .font(.system(size: 11, weight: .medium))
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 5)
-                            .background(Capsule().fill(.ultraThinMaterial))
-                            .foregroundStyle(.primary)
-                    }
-                    .buttonStyle(.plain)
-                    .help("不裁剪原图，自动提取主色调填充屏幕留白区域")
-
-                    Spacer()
-                }
-                .padding(8)
-                .background(
-                    LinearGradient(
-                        colors: [.clear, .black.opacity(0.62)],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                )
-                .transition(.opacity)
+            if effectiveHovering {
+                hoverActionOverlay
             } else {
                 HStack(spacing: 5) {
                     // 提取出的调色板迷你圆点
@@ -364,27 +345,115 @@ struct WallpaperCardView: View, Equatable {
                         }
                     }
 
-                    Spacer()
+                    Spacer(minLength: 4)
 
                     if item.aspectCategory == .ultrawide || item.aspectCategory == .portrait {
                         Text(item.aspectCategory.shortLabel)
                             .font(.system(size: 9, weight: .semibold))
+                            .lineLimit(1)
                             .padding(.horizontal, 5)
                             .padding(.vertical, 2)
+                            .fixedSize(horizontal: true, vertical: false)
                             .background(RoundedRectangle(cornerRadius: 4).fill(.black.opacity(0.55)))
                             .foregroundStyle(.white.opacity(0.92))
                     }
 
                     Text(item.resolutionTier.rawValue)
                         .font(.system(size: 9, weight: .bold))
+                        .lineLimit(1)
                         .padding(.horizontal, 5)
                         .padding(.vertical, 2)
+                        .fixedSize(horizontal: true, vertical: false)
                         .background(RoundedRectangle(cornerRadius: 4).fill(.black.opacity(0.58)))
                         .foregroundStyle(.white)
                 }
-                .padding(8)
+                .padding(edgePadding)
             }
         }
+    }
+
+    // MARK: - 底部悬浮快捷操作栏（零 GeometryReader 全宽度单行自适应防换行 + 高对比深色磨砂胶囊）
+
+    @ViewBuilder
+    private var hoverActionOverlay: some View {
+        let isUltraNarrow = cardMinWidth < 162
+        let isCompactWidth = cardMinWidth < 210
+        let outerInset: CGFloat = isUltraNarrow ? 6 : 8
+        let pillSpacing: CGFloat = isUltraNarrow ? 5 : 6
+        let pillHeight: CGFloat = isUltraNarrow ? 24 : 26
+        let fontSize: CGFloat = isUltraNarrow ? 10 : 11
+        let iconSize: CGFloat = isUltraNarrow ? 9.5 : 10.5
+
+        HStack(spacing: pillSpacing) {
+            Button {
+                coordinator.applyWallpaperManually(item, scalingMode: .fill)
+            } label: {
+                HStack(spacing: isUltraNarrow ? 3 : 4) {
+                    Image(systemName: "desktopcomputer")
+                        .font(.system(size: iconSize, weight: .semibold))
+                    Text("设为壁纸")
+                        .font(.system(size: fontSize, weight: .semibold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.88)
+                }
+                .padding(.horizontal, isUltraNarrow ? 7.5 : 10)
+                .frame(maxWidth: isCompactWidth ? .infinity : nil)
+                .frame(height: pillHeight)
+                .background(
+                    Capsule()
+                        .fill(Color.accentColor)
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(Color.white.opacity(0.22), lineWidth: 0.6)
+                        )
+                )
+                .foregroundStyle(.white)
+                .shadow(color: .black.opacity(0.2), radius: 3, x: 0, y: 1)
+                .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .help("充满屏幕设为桌面壁纸")
+
+            Button {
+                coordinator.applyWallpaperManually(item, scalingMode: .fitWithDominantColor)
+            } label: {
+                Text("适应留白")
+                    .font(.system(size: fontSize, weight: .medium))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.88)
+                    .padding(.horizontal, isUltraNarrow ? 7.5 : 9.5)
+                    .frame(height: pillHeight)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .background(
+                        Capsule()
+                            .fill(Color.black.opacity(0.62))
+                            .overlay(
+                                Capsule()
+                                    .strokeBorder(Color.white.opacity(0.28), lineWidth: 0.7)
+                            )
+                    )
+                    .foregroundStyle(Color.white.opacity(0.96))
+                    .shadow(color: .black.opacity(0.16), radius: 3, x: 0, y: 1)
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .help("不裁剪原图，自动提取主色调填充屏幕留白区域")
+
+            if !isCompactWidth {
+                Spacer(minLength: 0)
+            }
+        }
+        .padding(.horizontal, outerInset)
+        .padding(.bottom, outerInset)
+        .padding(.top, 12)
+        .background(
+            LinearGradient(
+                colors: [.clear, .black.opacity(0.10), .black.opacity(0.28)],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+        )
+        .transition(.opacity)
     }
 
     // MARK: - 右键快捷上下文菜单

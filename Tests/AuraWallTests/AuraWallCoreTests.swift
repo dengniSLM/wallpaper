@@ -896,6 +896,60 @@ final class AuraWallCoreTests: XCTestCase {
 
         coord.selectedSection = .rulesEngine
         try snapshotView(MainWindowView(coordinator: coord), width: 1240, height: 820, filename: "13_rules_with_direct_override.png")
+
+        // 14. 多宽度卡片 Hover 悬浮操作栏防换行与高对比度专项快照（145pt 极限窄竖卡 / 166pt 紧凑竖卡 / 192pt 标准竖卡 / 260pt 横屏宽卡）
+        if let portraitSample = coord.wallpapers.first(where: { $0.aspectCategory == .portrait }) ?? coord.wallpapers.first,
+           let landscapeSample = coord.wallpapers.first(where: { $0.aspectCategory != .portrait }) ?? portraitSample as WallpaperItem? {
+            let hoverShowcase = HStack(alignment: .bottom, spacing: 20) {
+                WallpaperCardView(
+                    item: portraitSample,
+                    cardAspectRatio: 2.0 / 3.0,
+                    cardMinWidth: 145,
+                    isSelected: true,
+                    isActiveOnDesktop: false,
+                    coordinator: coord,
+                    forceHoverState: true
+                )
+                .frame(width: 145)
+
+                WallpaperCardView(
+                    item: portraitSample,
+                    cardAspectRatio: 2.0 / 3.0,
+                    cardMinWidth: 166,
+                    isSelected: true,
+                    isActiveOnDesktop: false,
+                    coordinator: coord,
+                    forceHoverState: true
+                )
+                .frame(width: 166)
+
+                WallpaperCardView(
+                    item: portraitSample,
+                    cardAspectRatio: 2.0 / 3.0,
+                    cardMinWidth: 192,
+                    isSelected: false,
+                    isActiveOnDesktop: true,
+                    coordinator: coord,
+                    forceHoverState: true
+                )
+                .frame(width: 192)
+
+                WallpaperCardView(
+                    item: landscapeSample,
+                    cardAspectRatio: 16.0 / 10.0,
+                    cardMinWidth: 260,
+                    isSelected: false,
+                    isActiveOnDesktop: false,
+                    coordinator: coord,
+                    forceHoverState: true
+                )
+                .frame(width: 260)
+            }
+            .padding(24)
+            .background(Color(nsColor: .windowBackgroundColor))
+
+            try snapshotView(hoverShowcase, width: 880, height: 360, filename: "14_card_hover_multi_widths.png")
+        }
     }
 
     // MARK: - 视觉分类重构、零子串碰撞、二次元主体分流与角色汉化专项测试
