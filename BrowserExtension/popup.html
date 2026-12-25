@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title>AuraWall 原图采集器</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <header class="header">
+    <div class="brand">
+      <span class="logo">✦</span>
+      <div>
+        <h1>AuraWall 采集器</h1>
+        <p id="ruleText">正在连接本地桌面端...</p>
+      </div>
+    </div>
+    <div id="statusBadge" class="badge offline">离线</div>
+  </header>
+
+  <section class="actions">
+    <button id="collectPageBtn" class="primary-btn">
+      一键提取当前页原图 (支持 Pixiv 多P / 图站)
+    </button>
+  </section>
+
+  <section class="grid-section">
+    <div class="section-head">
+      <span>当前页面嗅探到的图片</span>
+      <span id="imgCount">0 张</span>
+    </div>
+    <div id="imageGrid" class="image-grid"></div>
+  </section>
+
+  <script src="popup.js"></script>
+</body>
+</html>
