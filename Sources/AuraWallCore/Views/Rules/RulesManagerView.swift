@@ -15,6 +15,9 @@ public struct RulesManagerView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 headerBar
+                if coordinator.rotationSourceMode != .smartRules {
+                    directRotationOverrideNotice
+                }
                 liveEnvironmentDashboard
                 priorityRulesListSection
                 fallbackPoolSection
@@ -62,7 +65,7 @@ public struct RulesManagerView: View {
 
             Spacer()
 
-            Toggle("暂停引擎", isOn: $coordinator.isEnginePaused)
+            Toggle("自动轮播", isOn: $coordinator.isAutoRotationEnabled)
                 .toggleStyle(.switch)
                 .controlSize(.small)
                 .padding(.trailing, 8)
@@ -90,6 +93,37 @@ public struct RulesManagerView: View {
             }
             .buttonStyle(.borderedProminent)
         }
+    }
+
+    private var directRotationOverrideNotice: some View {
+        HStack(spacing: 12) {
+            Image(systemName: coordinator.rotationSourceMode.iconName)
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(Color.accentColor)
+                .frame(width: 34, height: 34)
+                .background(
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .fill(Color.accentColor.opacity(0.14))
+                )
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("当前正使用「\(coordinator.activeRotationSourceTitle)」直连轮播模式")
+                    .font(.system(size: 13, weight: .semibold))
+                Text("自动更换间隔：每 \(AppCoordinator.formatRotationInterval(coordinator.directRotationMinutes)) · 如需恢复按时间/深浅色/专注应用自动切换，可一键切回智能条件规则。")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer()
+
+            Button("切回智能条件规则调度") {
+                coordinator.selectRotationSourceMode(.smartRules)
+            }
+            .controlSize(.small)
+            .buttonStyle(.borderedProminent)
+        }
+        .padding(13)
+        .glassCard(cornerRadius: 12, isHighlighted: true)
     }
 
     // MARK: - 2. 实时系统多维环境感知仪表盘
@@ -215,7 +249,7 @@ public struct RulesManagerView: View {
                 .glassCard(cornerRadius: 12)
             } else {
                 ForEach(Array(coordinator.rules.enumerated()), id: \.element.id) { index, rule in
-                    let isWinning = (coordinator.activeRuleId == rule.id)
+                    let isWinning = (coordinator.rotationSourceMode == .smartRules && coordinator.activeRuleId == rule.id)
                     ruleRowCard(rule: rule, index: index, totalCount: coordinator.rules.count, isWinning: isWinning)
                 }
             }
@@ -385,7 +419,7 @@ public struct RulesManagerView: View {
     // MARK: - 4. 默认兜底壁纸池卡片
 
     private var fallbackPoolSection: some View {
-        let isFallbackWinning = (coordinator.activeRuleId == nil)
+        let isFallbackWinning = (coordinator.rotationSourceMode == .smartRules && coordinator.activeRuleId == nil)
         return VStack(alignment: .leading, spacing: 10) {
             HStack {
                 HStack(spacing: 8) {
@@ -423,6 +457,7 @@ public struct RulesManagerView: View {
                         .foregroundStyle(.secondary)
                     Picker("", selection: $coordinator.fallbackRotationMinutes) {
                         Text("不定时轮换").tag(0)
+                        Text("5 分钟").tag(5)
                         Text("15 分钟").tag(15)
                         Text("30 分钟").tag(30)
                         Text("45 分钟").tag(45)

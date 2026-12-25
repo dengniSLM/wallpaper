@@ -55,77 +55,25 @@ public struct MainWindowView: View {
                 .help("显示或隐藏左侧分类导航栏")
             }
 
-            if isGalleryMode {
-                ToolbarItemGroup(placement: .automatic) {
-                    HStack(spacing: 5) {
-                        Image(systemName: "square.grid.3x3")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                        Slider(value: $coordinator.gridCardMinWidth, in: 170...360)
-                            .frame(width: 72)
-                        Image(systemName: "square.grid.2x2")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                    }
-                    .help("调整壁纸预览卡片大小")
-
-                    Menu {
-                        ForEach(AppCoordinator.SortOrder.allCases) { order in
-                            Button {
-                                if order == .random {
-                                    coordinator.reshuffleRandomSort()
-                                } else {
-                                    coordinator.sortOrder = order
-                                }
-                            } label: {
-                                HStack {
-                                    Text(order.rawValue)
-                                    if coordinator.sortOrder == order {
-                                        Image(systemName: "checkmark")
-                                    }
-                                }
-                            }
-                        }
-                    } label: {
-                        Label(coordinator.sortOrder.rawValue, systemImage: "arrow.up.arrow.down")
-                    }
-                    .fixedSize()
-                    .help("切换图库排序方式")
+            if #available(macOS 26.0, *) {
+                ToolbarItem(placement: .primaryAction) {
+                    ToolbarRotationCapsuleView(coordinator: coordinator)
                 }
-            }
+                .sharedBackgroundVisibility(.hidden)
 
-            ToolbarItemGroup(placement: .primaryAction) {
-                Button {
-                    openImportImagesPanel()
-                } label: {
-                    Label("导入壁纸", systemImage: "plus.rectangle.on.folder")
+                ToolbarSpacer(.fixed, placement: .primaryAction)
+
+                ToolbarItemGroup(placement: .primaryAction) {
+                    toolbarTrailingUtilityButtons
                 }
-                .help("导入本地图片或文件夹到托管图库")
-
-                Button {
-                    coordinator.switchNextWallpaper(reason: "工具栏手动切换下一张")
-                } label: {
-                    Label("换下一张", systemImage: "shuffle")
-                }
-                .help("在当前生效规则下立即切换下一张壁纸")
-
-                if isGalleryMode {
-                    Button {
-                        withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
-                            coordinator.isShowingInspector.toggle()
-                        }
-                    } label: {
-                        Label("详情检视", systemImage: "sidebar.trailing")
-                    }
-                    .help("显示或隐藏右侧壁纸详情检视面板")
+            } else {
+                ToolbarItem(placement: .primaryAction) {
+                    ToolbarRotationCapsuleView(coordinator: coordinator)
                 }
 
-                Button {
-                    coordinator.selectedSection = .settings
-                } label: {
-                    Label("设置中心", systemImage: "gearshape")
+                ToolbarItemGroup(placement: .primaryAction) {
+                    toolbarTrailingUtilityButtons
                 }
-                .help("打开应用设置与站点 Cookie 鉴权中心 (⌘,)")
             }
         }
         // 设定黄金最小窗口尺寸 (220 左栏 + 684 画廊 + 296 检视器 = 1200)，配合流式换行从物理上杜绝任何边缘裁切
@@ -171,6 +119,28 @@ public struct MainWindowView: View {
         }
         .sheet(item: $coordinator.searchingOriginalWallpaper) { targetWP in
             OriginalSearchSheet(coordinator: coordinator, wallpaper: targetWP)
+        }
+    }
+
+    @ViewBuilder
+    private var toolbarTrailingUtilityButtons: some View {
+        Button {
+            openImportImagesPanel()
+        } label: {
+            Label("导入壁纸", systemImage: "plus.rectangle.on.folder")
+        }
+        .help("导入本地图片或文件夹到托管图库")
+
+        if isGalleryMode {
+            Button {
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
+                    coordinator.isShowingInspector.toggle()
+                }
+            } label: {
+                Label("详情检视", systemImage: "sidebar.trailing")
+                    .foregroundStyle(coordinator.isShowingInspector ? Color.accentColor : Color.primary)
+            }
+            .help(coordinator.isShowingInspector ? "收起右侧壁纸详情检视面板" : "展开右侧壁纸详情检视面板")
         }
     }
 
@@ -242,7 +212,11 @@ public struct MainWindowView: View {
                         tag: .rulesEngine
                     ) {
                         Circle()
-                            .fill(coordinator.isEnginePaused ? Color.orange : Color.green)
+                            .fill(
+                                coordinator.isEnginePaused
+                                ? Color.orange
+                                : (coordinator.rotationSourceMode == .smartRules ? Color.green : Color.secondary.opacity(0.35))
+                            )
                             .frame(width: 7, height: 7)
                     }
 

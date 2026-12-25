@@ -15,6 +15,76 @@ public struct WallpaperTagEntry: Codable, Hashable, Identifiable, Sendable {
     }
 }
 
+// MARK: - 全局壁纸自动轮播来源模式与动态播放列表快照
+
+/// 全局自动轮播图库来源模式（融合「直觉一键指定列表轮播」与「高阶智能条件规则调度」）
+public enum RotationSourceMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    /// 智能条件规则自动调度（按时间段、深浅色外观、显示器、应用焦点与天气匹配优先级规则，未命中回退默认兜底池）
+    case smartRules = "smartRules"
+    /// 全部可用壁纸直连轮播（忽略条件规则，直接从全库可用壁纸中按屏幕比例匹配轮播）
+    case allWallpapers = "allWallpapers"
+    /// 仅我的收藏直连轮播（仅轮播点亮红心的收藏壁纸）
+    case favoritesOnly = "favoritesOnly"
+    /// 指定画廊列表 / 筛选条件直连轮播（在任意分类、相册、监听目录或筛选结果下一键锁定该列表轮播）
+    case customPlaylist = "customPlaylist"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .smartRules: return "智能条件规则调度"
+        case .allWallpapers: return "全部可用壁纸"
+        case .favoritesOnly: return "仅我的收藏"
+        case .customPlaylist: return "指定图库列表"
+        }
+    }
+
+    public var shortName: String {
+        switch self {
+        case .smartRules: return "智能规则"
+        case .allWallpapers: return "全部壁纸"
+        case .favoritesOnly: return "我的收藏"
+        case .customPlaylist: return "指定列表"
+        }
+    }
+
+    public var iconName: String {
+        switch self {
+        case .smartRules: return "bolt.badge.clock.fill"
+        case .allWallpapers: return "photo.on.rectangle.angled"
+        case .favoritesOnly: return "heart.fill"
+        case .customPlaylist: return "play.square.stack.fill"
+        }
+    }
+}
+
+/// 动态活水画廊轮播列表快照（当用户点击「轮播此列表」时保存所选分类/目录与筛选条件，新增匹配图片自动纳入）
+public struct CustomRotationPlaylist: Codable, Equatable, Sendable {
+    public enum BaseSource: Codable, Equatable, Sendable {
+        case allWallpapers
+        case favorites
+        case recentWeb
+        case style(WallpaperStyleCategory)
+        case album(UUID)
+        case folder(UUID)
+        case folderSubgroup(UUID, String)
+    }
+
+    public var title: String
+    public var baseSource: BaseSource
+    public var filter: SmartFilterCriteria
+
+    public init(
+        title: String,
+        baseSource: BaseSource,
+        filter: SmartFilterCriteria = SmartFilterCriteria()
+    ) {
+        self.title = title
+        self.baseSource = baseSource
+        self.filter = filter
+    }
+}
+
 // MARK: - 动态智能筛选池条件
 
 /// 动态壁纸筛选条件（既可用于主界面画廊过滤，也可直接绑定到自动化规则）

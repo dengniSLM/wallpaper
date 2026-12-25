@@ -11,8 +11,8 @@ public struct FilterToolbarView: View {
 
     public var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            // 第一行：12 颗完整标准色卡圆点（固定完整展示，永不横向滚动切半颗） + 搜索框 + 数量统计
-            HStack(spacing: 10) {
+            // 第一行：12 颗完整标准色卡圆点 + 即时搜索框 + 排序下拉胶囊 + 精致卡片尺寸缩放胶囊
+            HStack(spacing: 8) {
                 HStack(spacing: 3) {
                     Image(systemName: "paintpalette.fill")
                         .font(.system(size: 11))
@@ -40,14 +40,14 @@ public struct FilterToolbarView: View {
                 )
                 .fixedSize()
 
-                Spacer(minLength: 8)
+                Spacer(minLength: 4)
 
                 // 即时关键词搜索框
                 HStack(spacing: 5) {
                     Image(systemName: "magnifyingglass")
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
-                    TextField("搜索标题、标签、画师、Pixiv...", text: $coordinator.galleryFilter.searchKeyword)
+                    TextField("搜索标题 / 标签", text: $coordinator.galleryFilter.searchKeyword)
                         .textFieldStyle(.plain)
                         .font(.system(size: 12))
                     if !coordinator.galleryFilter.searchKeyword.isEmpty {
@@ -63,7 +63,7 @@ public struct FilterToolbarView: View {
                 }
                 .padding(.horizontal, 9)
                 .padding(.vertical, 5)
-                .frame(minWidth: 150, idealWidth: 210, maxWidth: 260)
+                .frame(minWidth: 124, idealWidth: 190, maxWidth: 245)
                 .background(
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .fill(Color.primary.opacity(0.05))
@@ -73,30 +73,14 @@ public struct FilterToolbarView: View {
                         .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
                 )
 
-                // 壁纸总数与后台分析 / 原站标签同步进度徽章
-                HStack(spacing: 6) {
-                    if coordinator.analyzingCount > 0 {
-                        ProgressView()
-                            .controlSize(.mini)
-                        Text("分析中 \(coordinator.analyzingCount)")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(Color.accentColor)
-                    } else if coordinator.metadataSyncRemainingCount > 0 {
-                        ProgressView()
-                            .controlSize(.mini)
-                        Text("同步标签 \(coordinator.metadataSyncRemainingCount) · 共 \(coordinator.filteredWallpapers.count) 张")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(Color.accentColor)
-                    } else {
-                        Text("共 \(coordinator.filteredWallpapers.count) 张")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .fixedSize()
+                // 图库排序胶囊（下沉归位至画廊栏并完整展示当前排序名称）
+                sortOrderMenuCapsule
+
+                // 卡片列宽缩放控制胶囊（紧凑等高，彻底替代顶栏突兀原生粗大 Slider）
+                cardZoomStepperCapsule
             }
 
-            // 第二行：使用 FlowTagLayout 流式自适应布局，空间充裕时单行舒展，窄空间自动优雅折行，永不左右切边
+            // 第二行：FlowTagLayout 流式筛选胶囊 + 右侧总数徽章与「一键轮播此列表」快捷触发
             HStack(alignment: .center, spacing: 8) {
                 FlowTagLayout(spacing: 6) {
                     ForEach(BrightnessLevel.allCases) { level in
@@ -110,7 +94,7 @@ public struct FilterToolbarView: View {
                         }
                     }
 
-                    // 尺寸比例胶囊：点击单选切换（再次点击已选中项恢复全部），同步联动下方画廊卡片画幅比例变形！
+                    // 尺寸比例胶囊：点击单选切换（再次点击已选中项恢复全部），同步联动下方画廊卡片画幅比例变形
                     ForEach(AspectCategory.allCases) { aspect in
                         let active = coordinator.galleryFilter.aspectCategories.contains(aspect)
                         FilterPillButton(title: aspect.shortLabel, icon: aspect.iconName, isSelected: active) {
@@ -128,27 +112,36 @@ public struct FilterToolbarView: View {
                     FilterPillButton(title: "4K+", icon: "sparkles.rectangle.stack", isSelected: is4KOnly) {
                         coordinator.galleryFilter.minimumResolution = is4KOnly ? nil : .uhd4K
                     }
+
+                    if !coordinator.galleryFilter.isEmpty {
+                        Button {
+                            withAnimation(.spring(response: 0.25, dampingFraction: 0.82)) {
+                                coordinator.galleryFilter = SmartFilterCriteria()
+                            }
+                        } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: "xmark.circle.fill")
+                                Text("重置")
+                            }
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(Color.accentColor)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(Capsule().fill(Color.accentColor.opacity(0.13)))
+                        }
+                        .buttonStyle(.plain)
+                        .fixedSize()
+                    }
                 }
 
-                if !coordinator.galleryFilter.isEmpty {
-                    Button {
-                        withAnimation(.spring(response: 0.25, dampingFraction: 0.82)) {
-                            coordinator.galleryFilter = SmartFilterCriteria()
-                        }
-                    } label: {
-                        HStack(spacing: 3) {
-                            Image(systemName: "xmark.circle.fill")
-                            Text("重置")
-                        }
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(Color.accentColor)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4)
-                        .background(Capsule().fill(Color.accentColor.opacity(0.13)))
-                    }
-                    .buttonStyle(.plain)
-                    .fixedSize()
+                Spacer(minLength: 4)
+
+                // 壁纸数量进度徽章 + 一键轮播当前画廊列表按钮
+                HStack(spacing: 8) {
+                    countAndProgressBadge
+                    rotateCurrentListButton
                 }
+                .fixedSize()
             }
         }
         .padding(.horizontal, 16)
@@ -156,6 +149,182 @@ public struct FilterToolbarView: View {
         .background(.ultraThinMaterial)
         .overlay(alignment: .bottom) {
             Divider().opacity(0.6)
+        }
+    }
+
+    // MARK: - 画廊专属排序与卡片尺寸缩放胶囊
+
+    private var sortOrderMenuCapsule: some View {
+        Menu {
+            ForEach(AppCoordinator.SortOrder.allCases) { order in
+                Button {
+                    if order == .random {
+                        coordinator.reshuffleRandomSort()
+                    } else {
+                        coordinator.sortOrder = order
+                    }
+                } label: {
+                    HStack {
+                        Text(order.rawValue)
+                        if coordinator.sortOrder == order {
+                            Image(systemName: "checkmark")
+                        }
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "arrow.up.arrow.down")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                Text(coordinator.sortOrder.rawValue)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(.primary.opacity(0.86))
+            }
+        }
+        .menuStyle(.borderlessButton)
+        .padding(.horizontal, 9)
+        .padding(.vertical, 5)
+        .background(
+            Capsule()
+                .fill(Color.primary.opacity(0.05))
+        )
+        .overlay(
+            Capsule()
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+        )
+        .fixedSize()
+        .help("切换图库排序方式")
+    }
+
+    private var cardZoomStepperCapsule: some View {
+        let canShrink = coordinator.gridCardMinWidth > 172
+        let canEnlarge = coordinator.gridCardMinWidth < 358
+
+        return HStack(spacing: 2) {
+            Button {
+                withAnimation(.spring(response: 0.24, dampingFraction: 0.82)) {
+                    coordinator.gridCardMinWidth = max(170, coordinator.gridCardMinWidth - 35)
+                }
+            } label: {
+                Image(systemName: "minus")
+                    .font(.system(size: 10, weight: .bold))
+                    .frame(width: 20, height: 20)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(!canShrink)
+            .opacity(canShrink ? 0.85 : 0.32)
+            .help("缩小预览卡片（展示更多列）")
+
+            Button {
+                withAnimation(.spring(response: 0.24, dampingFraction: 0.82)) {
+                    coordinator.gridCardMinWidth = 240
+                }
+            } label: {
+                Image(systemName: coordinator.gridCardMinWidth >= 285 ? "square.grid.2x2" : "square.grid.3x3")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 20, height: 20)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("点击重置为标准卡片大小")
+
+            Button {
+                withAnimation(.spring(response: 0.24, dampingFraction: 0.82)) {
+                    coordinator.gridCardMinWidth = min(360, coordinator.gridCardMinWidth + 35)
+                }
+            } label: {
+                Image(systemName: "plus")
+                    .font(.system(size: 10, weight: .bold))
+                    .frame(width: 20, height: 20)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(!canEnlarge)
+            .opacity(canEnlarge ? 0.85 : 0.32)
+            .help("放大预览卡片（查看细节）")
+        }
+        .padding(.horizontal, 5)
+        .padding(.vertical, 3.5)
+        .background(
+            Capsule()
+                .fill(Color.primary.opacity(0.05))
+        )
+        .overlay(
+            Capsule()
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+        )
+        .fixedSize()
+    }
+
+    private var countAndProgressBadge: some View {
+        HStack(spacing: 5) {
+            if coordinator.analyzingCount > 0 {
+                ProgressView()
+                    .controlSize(.mini)
+                Text("分析中 \(coordinator.analyzingCount)")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(Color.accentColor)
+            } else if coordinator.metadataSyncRemainingCount > 0 {
+                ProgressView()
+                    .controlSize(.mini)
+                Text("同步 \(coordinator.metadataSyncRemainingCount) · 共 \(coordinator.filteredWallpapers.count) 张")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(Color.accentColor)
+            } else {
+                Text("共 \(coordinator.filteredWallpapers.count) 张")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var rotateCurrentListButton: some View {
+        if coordinator.canRotateCurrentGallery {
+            let isRotatingThis = coordinator.isCurrentGalleryActivelyRotating
+            Button {
+                withAnimation(.spring(response: 0.26, dampingFraction: 0.84)) {
+                    coordinator.toggleOrStartRotatingCurrentGallery()
+                }
+            } label: {
+                HStack(spacing: 4.5) {
+                    if isRotatingThis {
+                        Circle()
+                            .fill(Color.green)
+                            .frame(width: 6.5, height: 6.5)
+                        Text("此列表轮播中")
+                            .font(.system(size: 11.5, weight: .semibold))
+                    } else {
+                        Image(systemName: "play.fill")
+                            .font(.system(size: 9.5, weight: .bold))
+                        Text("轮播此列表")
+                            .font(.system(size: 11.5, weight: .semibold))
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(
+                    Capsule()
+                        .fill(isRotatingThis ? Color.green.opacity(0.15) : Color.accentColor.opacity(0.12))
+                )
+                .overlay(
+                    Capsule()
+                        .strokeBorder(
+                            isRotatingThis ? Color.green.opacity(0.55) : Color.accentColor.opacity(0.42),
+                            lineWidth: 1
+                        )
+                )
+                .foregroundStyle(isRotatingThis ? Color.green : Color.accentColor)
+            }
+            .buttonStyle(.plain)
+            .help(
+                isRotatingThis
+                ? "当前正在自动轮播「\(coordinator.currentGalleryDisplayTitle)」，点击可暂停轮播"
+                : "一键将「\(coordinator.currentGalleryDisplayTitle)」设为自动轮播壁纸池并立即开始轮播"
+            )
         }
     }
 }
