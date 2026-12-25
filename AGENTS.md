@@ -36,6 +36,7 @@ description: AuraWall (macOS 原生桌面壁纸管理与智能调度工具) AI A
     - `FolderMonitor.swift`：基于 `FSEvents` 的零轮询防抖文件夹实时同步监听器。
     - `PlatformMetadataFetcher.swift`：拉取 Pixiv（`?lang=zh` 官方中文标签翻译 + 原始命名）、Wallhaven、Konachan/Yande.re（含上游 Pixiv 穿透）元数据。
     - `OriginalImageSearcher.swift`：全网逆向「搜原图」双层服务（内置 IQDB → Danbooru / Yande.re / Konachan → Pixiv 四级穿透 + SauceNAO API + Trace.moe 番剧识别；外部 Yandex CBIR 驱动五大全球视觉引擎免选文件直达）。
+    - `DuplicateDetectionService.swift`：三级漏斗式重复图片检测（文件大小分桶快速内容哈希 + 多 P 防误伤同源作品匹配 + 128-bit 双向梯度感知签名与原生 `VNFeaturePrintObservation` 二次精校）及多维画质择优评分服务。
     - `ContextMonitor.swift`、`RuleEngine.swift`、`WallpaperApplier.swift`：多维系统环境实时监听（含前台应用 3.5s 防抖与系统辅助进程过滤）、纯函数优先级规则裁决与多屏比例/头像过滤、`NSWorkspace` 多屏原生渲染（含软链接防 Dock 缓存不刷新技巧）。
     - `LocalCollectorServer.swift`、`SiteURLParser.swift`：基于 `Network.framework` 的 `127.0.0.1:27182` 本地 HTTP 接收服务（含 Chromium MV3 `Access-Control-Allow-Private-Network: true` CORS 头）与防盗链后缀自动回退下载器。
   - `AppState/AppCoordinator.swift`：`@MainActor @Observable` 全局协调中枢。

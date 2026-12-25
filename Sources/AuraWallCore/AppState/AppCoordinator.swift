@@ -32,6 +32,7 @@ public final class AppCoordinator {
         case folderSubgroup(UUID, String)
         case rulesEngine
         case webCollector
+        case duplicateMerger
         case settings
     }
 
@@ -107,8 +108,53 @@ public final class AppCoordinator {
     }
     /// 当前正在执行「全网搜原图」弹窗的目标壁纸
     public var searchingOriginalWallpaper: WallpaperItem? = nil
+    /// 画廊多选手动合并弹窗承载的临时对比组
+    public var manualMergeSheetGroup: DuplicateGroup? = nil
+    /// 画廊中通过 ⌘+单击 或右键菜单选入待合并篮的壁纸 ID 集合
+    public var multiSelectedWallpaperIds: Set<UUID> = []
     /// 当前等待用户二次确认的标签或题材分类变更请求（防误删/误改）
     public var pendingMetadataMutation: PendingMetadataMutation? = nil
+
+    // MARK: - 重复图片检测、对比与无损合并状态
+    public var duplicateScanStrictness: DuplicateScanStrictness = .smartRecommended {
+        didSet {
+            savePreference(duplicateScanStrictness.rawValue, forKey: "AuraWall.DuplicateScanStrictness")
+            if !isLoadingPreferences && hasCompletedDuplicateScan {
+                startDuplicateScan(focusWallpaperId: duplicateFocusWallpaperId)
+            }
+        }
+    }
+    public var duplicateStoragePreference: DuplicateStoragePreference = .preferExternal {
+        didSet {
+            savePreference(duplicateStoragePreference.rawValue, forKey: "AuraWall.DuplicateStoragePreference")
+            if !isLoadingPreferences && !duplicateGroups.isEmpty {
+                recalculateDuplicateRecommendationsInMemory()
+            }
+        }
+    }
+    public var duplicateDisposalPolicy: DuplicateDisposalPolicy = .moveToTrash {
+        didSet { savePreference(duplicateDisposalPolicy.rawValue, forKey: "AuraWall.DuplicateDisposalPolicy") }
+    }
+    /// 用户点击「忽略此组（均保留）」存入的白名单图片对键集合
+    public private(set) var ignoredDuplicatePairKeys: Set<String> = [] {
+        didSet {
+            savePreference(Array(ignoredDuplicatePairKeys).sorted(), forKey: "AuraWall.IgnoredDuplicatePairKeys")
+        }
+    }
+    /// 外部监听目录中已被合并移除但保留原文件的规范路径/指纹忽略集合（防止 FSEvents 增量重扫复活）
+    public private(set) var mergedIgnoredExternalRecords: Set<String> = [] {
+        didSet {
+            savePreference(Array(mergedIgnoredExternalRecords).sorted(), forKey: "AuraWall.MergedIgnoredExternalRecords")
+        }
+    }
+    public private(set) var duplicateGroups: [DuplicateGroup] = []
+    public private(set) var isScanningDuplicates: Bool = false
+    public private(set) var duplicateScanProgress: (processed: Int, total: Int) = (0, 0)
+    public private(set) var hasCompletedDuplicateScan: Bool = false
+    public var duplicateFocusWallpaperId: UUID? = nil
+    public var checkedDuplicateGroupIds: Set<String> = []
+    public private(set) var customMasterByGroupId: [String: UUID] = [:]
+    private var duplicateScanTask: Task<Void, Never>? = nil
     /// 题材与标签变更控件同步序列号（用于取消变更时强制回滚 NSPopUpButton 选中项）
     public private(set) var metadataMutationRevision: UInt64 = 0
     /// 手动添加标签确认完成信号（仅在确认添加或提示已存在时通知检视器清空输入框，点击取消时保留已输入文本）
@@ -521,6 +567,24 @@ public final class AppCoordinator {
         if let savedCollapsedIds = defaults.stringArray(forKey: "AuraWall.CollapsedSidebarFolderIds") {
             collapsedSidebarFolderIds = Set(savedCollapsedIds.compactMap(UUID.init(uuidString:)))
         }
+        if let rawStrict = defaults.string(forKey: "AuraWall.DuplicateScanStrictness"),
+           let strict = DuplicateScanStrictness(rawValue: rawStrict) {
+            duplicateScanStrictness = strict
+        }
+        if let rawPref = defaults.string(forKey: "AuraWall.DuplicateStoragePreference"),
+           let pref = DuplicateStoragePreference(rawValue: rawPref) {
+            duplicateStoragePreference = pref
+        }
+        if let rawDisp = defaults.string(forKey: "AuraWall.DuplicateDisposalPolicy"),
+           let disp = DuplicateDisposalPolicy(rawValue: rawDisp) {
+            duplicateDisposalPolicy = disp
+        }
+        if let savedIgnoredPairs = defaults.stringArray(forKey: "AuraWall.IgnoredDuplicatePairKeys") {
+            ignoredDuplicatePairKeys = Set(savedIgnoredPairs)
+        }
+        if let savedIgnoredExt = defaults.stringArray(forKey: "AuraWall.MergedIgnoredExternalRecords") {
+            mergedIgnoredExternalRecords = Set(savedIgnoredExt)
+        }
 
         isEnginePaused = defaults.bool(forKey: "AuraWall.EnginePaused")
         if let rawRotMode = defaults.string(forKey: "AuraWall.RotationSourceMode"),
@@ -714,10 +778,10 @@ public final class AppCoordinator {
         return wallpapers.first(where: { $0.id == id })
     }
 
-    /// 当前左侧导航是否处于画廊网格浏览分区（排除智能规则、网页采集与设置中心）
+    /// 当前左侧导航是否处于画廊网格浏览分区（排除智能规则、网页采集、重复图片合并与设置中心）
     public var isInGallerySection: Bool {
         switch selectedSection {
-        case .rulesEngine, .webCollector, .settings:
+        case .rulesEngine, .webCollector, .duplicateMerger, .settings:
             return false
         default:
             return true
@@ -836,7 +900,7 @@ public final class AppCoordinator {
         var base: [WallpaperItem]
 
         switch section {
-        case .allWallpapers, .rulesEngine, .webCollector, .settings:
+        case .allWallpapers, .rulesEngine, .webCollector, .duplicateMerger, .settings:
             base = allItems.filter { !$0.isGlobalBlocked }
         case .favorites:
             base = allItems.filter { $0.isFavorite && !$0.isGlobalBlocked }
@@ -1361,6 +1425,7 @@ public final class AppCoordinator {
 
         let existingPathSnapshot = Set(wallpapers.map { URL(fileURLWithPath: $0.filePath).standardizedFileURL.path })
         let existingHashSnapshot = Set(wallpapers.map(\.fileHash))
+        let ignoredExternalSnapshot = mergedIgnoredExternalRecords
 
         struct DiscoveredMeta: Sendable {
             let title: String
@@ -1387,9 +1452,9 @@ public final class AppCoordinator {
 
             for fileURL in scannedURLs {
                 let stdPath = fileURL.standardizedFileURL.path
-                if existingPathSnapshot.contains(stdPath) { continue }
+                if existingPathSnapshot.contains(stdPath) || ignoredExternalSnapshot.contains(stdPath) { continue }
                 guard let (fp, size) = StorageService.shared.computeExternalReferenceFingerprint(for: fileURL) else { continue }
-                if localSeenHashes.contains(fp) { continue }
+                if localSeenHashes.contains(fp) || ignoredExternalSnapshot.contains(fp) { continue }
                 localSeenHashes.insert(fp)
 
                 var initialTags: [WallpaperTagEntry] = []
@@ -1445,7 +1510,10 @@ public final class AppCoordinator {
                 var newlyIndexed: [WallpaperItem] = []
 
                 for meta in finalDiscovered {
-                    if currentPaths.contains(meta.stdPath) || currentHashes.contains(meta.hash) { continue }
+                    if currentPaths.contains(meta.stdPath) ||
+                       currentHashes.contains(meta.hash) ||
+                       self.mergedIgnoredExternalRecords.contains(meta.stdPath) ||
+                       self.mergedIgnoredExternalRecords.contains(meta.hash) { continue }
                     let wp = WallpaperItem(
                         title: meta.title,
                         filePath: meta.stdPath,
@@ -1512,14 +1580,17 @@ public final class AppCoordinator {
         if selectedWallpaperId == deletedId {
             selectedWallpaperId = nil
         }
+        multiSelectedWallpaperIds.remove(deletedId)
         for album in albums where album.wallpaperIds.contains(deletedId) {
             album.wallpaperIds.removeAll { $0 == deletedId }
         }
         modelContext.delete(item)
         saveStore()
+        pruneDuplicateGroupsContainingDeletedIds([deletedId])
         Task {
             await ThumbnailCache.shared.invalidateCache(for: deletedHash)
             await OriginalImageSearcher.shared.invalidateCache(forKey: deletedHash)
+            await DuplicateDetectionService.shared.invalidateCachedSignature(for: deletedHash)
         }
         showToast("已删除壁纸")
     }
@@ -1851,7 +1922,7 @@ public final class AppCoordinator {
             selectedWallpaperId = anchor.id
         }
         switch selectedSection {
-        case .rulesEngine, .webCollector, .settings, .activeOnDesktop:
+        case .rulesEngine, .webCollector, .duplicateMerger, .settings, .activeOnDesktop:
             selectedSection = .allWallpapers
         default:
             break
@@ -2127,7 +2198,7 @@ public final class AppCoordinator {
     public var currentGalleryDisplayTitle: String {
         var baseName: String
         switch selectedSection {
-        case .allWallpapers, .rulesEngine, .webCollector, .settings:
+        case .allWallpapers, .rulesEngine, .webCollector, .duplicateMerger, .settings:
             baseName = "全部壁纸"
         case .favorites:
             baseName = "我的收藏"
@@ -2175,7 +2246,7 @@ public final class AppCoordinator {
             baseSource = .folder(id)
         case .folderSubgroup(let folderId, let subName):
             baseSource = .folderSubgroup(folderId, subName)
-        case .activeOnDesktop, .blocked, .rulesEngine, .webCollector, .settings:
+        case .activeOnDesktop, .blocked, .rulesEngine, .webCollector, .duplicateMerger, .settings:
             return nil
         }
         return CustomRotationPlaylist(
@@ -3764,6 +3835,533 @@ public final class AppCoordinator {
         batchAnalysisTask?.cancel()
         batchAnalysisTask = nil
         showToast("已停止后台批量重打标任务")
+    }
+
+    // MARK: - 重复图片检测、画质择优与无损合并编排
+
+    public struct DuplicateMergeOutcome: Equatable, Sendable {
+        public let mergedGroupCount: Int
+        public let removedCopyCount: Int
+        public let reclaimedBytes: Int64
+        public let inheritedTagCount: Int
+    }
+
+    /// 获取某组当前生效的保留主图 ID（优先尊重用户的手动改选，否则使用算法推荐主图）
+    public func effectiveMasterId(for group: DuplicateGroup) -> UUID {
+        if let customId = customMasterByGroupId[group.id],
+           group.members.contains(where: { $0.wallpaperId == customId }) {
+            return customId
+        }
+        return group.recommendedMasterId
+    }
+
+    /// 用户在重复组卡片上点击任意缩略图手动指定保留主图
+    public func selectCustomMaster(_ wallpaperId: UUID, forGroup groupId: String) {
+        customMasterByGroupId[groupId] = wallpaperId
+    }
+
+    public func toggleDuplicateGroupChecked(_ groupId: String) {
+        if checkedDuplicateGroupIds.contains(groupId) {
+            checkedDuplicateGroupIds.remove(groupId)
+        } else {
+            checkedDuplicateGroupIds.insert(groupId)
+        }
+    }
+
+    public func setAllDuplicateGroupsChecked(_ checked: Bool, includeNearVariants: Bool = false) {
+        if checked {
+            let eligible = duplicateGroups.filter { includeNearVariants || $0.matchKind != .nearVariantOrCrop }
+            checkedDuplicateGroupIds = Set(eligible.map(\.id))
+        } else {
+            checkedDuplicateGroupIds.removeAll()
+        }
+    }
+
+    /// 当前所有已勾选重复组预计可清理的冗余副本张数与可释放总字节数
+    public var checkedDuplicatesSummary: (groupCount: Int, victimCount: Int, reclaimableBytes: Int64) {
+        var gCount = 0
+        var vCount = 0
+        var bytes: Int64 = 0
+        for group in duplicateGroups where checkedDuplicateGroupIds.contains(group.id) {
+            let masterId = effectiveMasterId(for: group)
+            gCount += 1
+            vCount += max(0, group.members.count - 1)
+            bytes += group.estimatedReclaimableBytes(masterId: masterId, disposalPolicy: duplicateDisposalPolicy)
+        }
+        return (gCount, vCount, bytes)
+    }
+
+    /// 零磁盘 IO 在内存中刷新所有重复组的存储位置偏好推荐主图
+    private func recalculateDuplicateRecommendationsInMemory() {
+        let snapMap = Dictionary(
+            uniqueKeysWithValues: wallpapers.map { ($0.id, DuplicateCandidateSnapshot.from($0)) }
+        )
+        duplicateGroups = duplicateGroups.map {
+            $0.recalculated(using: snapMap, storagePreference: duplicateStoragePreference)
+        }
+    }
+
+    private func pruneDuplicateGroupsContainingDeletedIds(_ deletedIds: Set<UUID>) {
+        guard !duplicateGroups.isEmpty else { return }
+        var remainingGroups: [DuplicateGroup] = []
+        for g in duplicateGroups {
+            let keptMembers = g.members.filter { !deletedIds.contains($0.wallpaperId) }
+            if keptMembers.count >= 2 {
+                let newRec = keptMembers.first?.wallpaperId ?? g.recommendedMasterId
+                remainingGroups.append(DuplicateGroup(
+                    id: g.id,
+                    matchKind: g.matchKind,
+                    similarityPercent: g.similarityPercent,
+                    members: keptMembers,
+                    recommendedMasterId: newRec
+                ))
+            } else {
+                checkedDuplicateGroupIds.remove(g.id)
+                customMasterByGroupId.removeValue(forKey: g.id)
+            }
+        }
+        duplicateGroups = remainingGroups
+    }
+
+    /// 启动异步全图库（或单图定向）重复壁纸扫描
+    public func startDuplicateScan(
+        focusWallpaperId: UUID? = nil,
+        strictnessOverride: DuplicateScanStrictness? = nil
+    ) {
+        duplicateScanTask?.cancel()
+        duplicateFocusWallpaperId = focusWallpaperId
+        duplicateScanTask = Task { @MainActor [weak self] in
+            guard let self = self else { return }
+            _ = await self.performDuplicateScan(
+                focusWallpaperId: focusWallpaperId,
+                strictnessOverride: strictnessOverride
+            )
+        }
+    }
+
+    public func cancelDuplicateScan() {
+        duplicateScanTask?.cancel()
+        duplicateScanTask = nil
+        isScanningDuplicates = false
+    }
+
+    /// 可直接 await 的完整重复检测方法（同时供后台 UI 任务与单元测试确定性验证）
+    @discardableResult
+    public func performDuplicateScan(
+        focusWallpaperId: UUID? = nil,
+        strictnessOverride: DuplicateScanStrictness? = nil
+    ) async -> [DuplicateGroup] {
+        let candidates = wallpapers
+            .filter { !$0.isGlobalBlocked }
+            .map { DuplicateCandidateSnapshot.from($0) }
+
+        isScanningDuplicates = true
+        duplicateFocusWallpaperId = focusWallpaperId
+        duplicateScanProgress = (0, candidates.count)
+
+        let activeStrictness = strictnessOverride ?? duplicateScanStrictness
+        let storagePref = duplicateStoragePreference
+        let ignoredSnapshot = ignoredDuplicatePairKeys
+
+        var found = await DuplicateDetectionService.shared.scanDuplicates(
+            candidates: candidates,
+            strictness: activeStrictness,
+            storagePreference: storagePref,
+            ignoredPairKeys: ignoredSnapshot,
+            focusWallpaperId: focusWallpaperId
+        ) { [weak self] done, total in
+            Task { @MainActor [weak self] in
+                guard let self = self, self.isScanningDuplicates else { return }
+                self.duplicateScanProgress = (done, total)
+            }
+        }
+
+        // 若是用户针对某张特定图片右键点击「查找重复/相似项」，在默认档位未找到时自动放宽至「包含近似与差分」再深扫一次
+        if focusWallpaperId != nil && found.isEmpty && strictnessOverride == nil && activeStrictness != .includeVariants {
+            found = await DuplicateDetectionService.shared.scanDuplicates(
+                candidates: candidates,
+                strictness: .includeVariants,
+                storagePreference: storagePref,
+                ignoredPairKeys: ignoredSnapshot,
+                focusWallpaperId: focusWallpaperId
+            )
+        }
+
+        guard !Task.isCancelled else {
+            isScanningDuplicates = false
+            return []
+        }
+
+        duplicateGroups = found
+        hasCompletedDuplicateScan = true
+        isScanningDuplicates = false
+        duplicateScanProgress = (candidates.count, candidates.count)
+
+        // 保留既有手动改选过的主图映射，并为新组按安全策略默认勾选高置信度重复项
+        let validGroupIds = Set(found.map(\.id))
+        customMasterByGroupId = customMasterByGroupId.filter { validGroupIds.contains($0.key) }
+        checkedDuplicateGroupIds = Set(
+            found.filter(\.matchKind.defaultCheckedForBatch).map(\.id)
+        )
+        return found
+    }
+
+    /// 从画廊卡片或详情检视面板一键定位并扫描指定壁纸的重复/相似项
+    public func findDuplicatesForWallpaper(_ item: WallpaperItem) {
+        selectedSection = .duplicateMerger
+        startDuplicateScan(focusWallpaperId: item.id)
+    }
+
+    /// 退出单图定向过滤，恢复全图库重复组扫描视野
+    public func clearDuplicateFocusFilter() {
+        guard duplicateFocusWallpaperId != nil else { return }
+        duplicateFocusWallpaperId = nil
+        startDuplicateScan(focusWallpaperId: nil)
+    }
+
+    /// 将某组标记为「非重复 / 均保留（如画师表情差分套图）」，记入白名单后续扫描不再打扰
+    public func ignoreDuplicateGroup(_ group: DuplicateGroup) {
+        let memberIds = group.members.map(\.wallpaperId)
+        let lookup = Dictionary(uniqueKeysWithValues: wallpapers.map { ($0.id, $0) })
+        var updatedIgnored = ignoredDuplicatePairKeys
+
+        for a in 0..<(memberIds.count - 1) {
+            for b in (a + 1)..<memberIds.count {
+                let idA = memberIds[a]
+                let idB = memberIds[b]
+                updatedIgnored.insert(DuplicateDetectionService.makeNormalizedPairKey(idA.uuidString, idB.uuidString))
+                if let wpA = lookup[idA], let wpB = lookup[idB] {
+                    updatedIgnored.insert(DuplicateDetectionService.makeNormalizedPairKey(wpA.fileHash, wpB.fileHash))
+                }
+                if let chA = group.members[a].contentFastHash, let chB = group.members[b].contentFastHash {
+                    updatedIgnored.insert(DuplicateDetectionService.makeNormalizedPairKey(chA, chB))
+                }
+            }
+        }
+        ignoredDuplicatePairKeys = updatedIgnored
+        duplicateGroups.removeAll { $0.id == group.id }
+        checkedDuplicateGroupIds.remove(group.id)
+        customMasterByGroupId.removeValue(forKey: group.id)
+        showToast("已将该组加入保留白名单，后续扫描不再提示")
+    }
+
+    /// 清空用户忽略过的重复对比白名单并重新扫描
+    public func resetIgnoredDuplicatePairs() {
+        let count = ignoredDuplicatePairKeys.count
+        guard count > 0 else { return }
+        ignoredDuplicatePairKeys = []
+        showToast("已重置保留白名单，正在重新扫描...")
+        startDuplicateScan(focusWallpaperId: duplicateFocusWallpaperId)
+    }
+
+    /// 清空外部目录已合并保留原文件的忽略记录（允许重新同步扫入此前隐藏的外部副本）
+    public func resetMergedIgnoredExternalRecords() {
+        guard !mergedIgnoredExternalRecords.isEmpty else { return }
+        mergedIgnoredExternalRecords = []
+        showToast("已清空外部目录已合并隐藏记录，可点击同步重新索引")
+    }
+
+    /// 执行单组重复壁纸的无损合并（保留主图文件 + 全量融合收藏/多源标签/原站溯源/相册/规则 + 安全处置淘汰副本）
+    @discardableResult
+    public func mergeDuplicateGroup(
+        _ group: DuplicateGroup,
+        masterId explicitMasterId: UUID? = nil,
+        silent: Bool = false
+    ) -> DuplicateMergeOutcome? {
+        let chosenMasterId = explicitMasterId ?? effectiveMasterId(for: group)
+        let outcome = executeLosslessMergeBatch(groupsWithMasters: [(group, chosenMasterId)])
+        guard outcome.mergedGroupCount > 0 else { return nil }
+        if !silent {
+            let sizeText = ByteCountFormatter.string(fromByteCount: outcome.reclaimedBytes, countStyle: .file)
+            if outcome.reclaimedBytes > 0 {
+                showToast("已无损合并保留最优画质（清理 \(outcome.removedCopyCount) 张副本 · 释放 \(sizeText)）")
+            } else {
+                showToast("已无损合并图库记录（聚合标签与收藏，清理 \(outcome.removedCopyCount) 条冗余项）")
+            }
+        }
+        return outcome
+    }
+
+    /// 一键批量无损合并当前所有已勾选的重复组（单次事务批量落盘，零主线程卡顿）
+    @discardableResult
+    public func mergeCheckedDuplicateGroups() -> DuplicateMergeOutcome {
+        let targets: [(DuplicateGroup, UUID)] = duplicateGroups
+            .filter { checkedDuplicateGroupIds.contains($0.id) }
+            .map { ($0, effectiveMasterId(for: $0)) }
+        let outcome = executeLosslessMergeBatch(groupsWithMasters: targets)
+        if outcome.mergedGroupCount > 0 {
+            let sizeText = ByteCountFormatter.string(fromByteCount: outcome.reclaimedBytes, countStyle: .file)
+            if outcome.reclaimedBytes > 0 {
+                showToast("已批量合并 \(outcome.mergedGroupCount) 组重复壁纸（清理 \(outcome.removedCopyCount) 张副本 · 释放 \(sizeText)）")
+            } else {
+                showToast("已批量合并 \(outcome.mergedGroupCount) 组重复壁纸（清理 \(outcome.removedCopyCount) 条冗余引用）")
+            }
+        }
+        return outcome
+    }
+
+    private func executeLosslessMergeBatch(
+        groupsWithMasters: [(group: DuplicateGroup, masterId: UUID)]
+    ) -> DuplicateMergeOutcome {
+        guard !groupsWithMasters.isEmpty else {
+            return DuplicateMergeOutcome(mergedGroupCount: 0, removedCopyCount: 0, reclaimedBytes: 0, inheritedTagCount: 0)
+        }
+
+        let lookup = Dictionary(uniqueKeysWithValues: wallpapers.map { ($0.id, $0) })
+        var mergedGroups = 0
+        var totalRemovedCopies = 0
+        var totalReclaimedBytes: Int64 = 0
+        var totalInheritedTags = 0
+        var allVictimIds = Set<UUID>()
+        var invalidatedHashes: [String] = []
+        var updatedIgnoredExternal = mergedIgnoredExternalRecords
+        var affectedFolderIds = Set<UUID>()
+        var desktopRefreshMasters: [String: WallpaperItem] = [:]
+
+        for (group, masterId) in groupsWithMasters {
+            guard let master = lookup[masterId], !allVictimIds.contains(masterId) else { continue }
+            let victims = group.members
+                .map(\.wallpaperId)
+                .filter { $0 != masterId && !allVictimIds.contains($0) }
+                .compactMap { lookup[$0] }
+
+            guard !victims.isEmpty else { continue }
+            mergedGroups += 1
+
+            // 1. 收藏状态与最近使用时间无损继承
+            if victims.contains(where: \.isFavorite) {
+                master.isFavorite = true
+            }
+            let latestUsed = ([master.lastUsedAt] + victims.map(\.lastUsedAt)).compactMap { $0 }.max()
+            if let latestUsed {
+                master.lastUsedAt = latestUsed
+            }
+
+            // 2. 原站溯源元数据互补回填（画师、原始标题、平台作品 ID 与网页链接）
+            for victim in victims {
+                if (master.originalTitle == nil || master.originalTitle?.isEmpty == true),
+                   let vOrigTitle = victim.originalTitle, !vOrigTitle.isEmpty {
+                    master.originalTitle = vOrigTitle
+                }
+                if (master.authorName == nil || master.authorName?.isEmpty == true),
+                   let vAuthor = victim.authorName, !vAuthor.isEmpty {
+                    master.authorName = vAuthor
+                }
+                if (master.artworkId == nil || master.artworkId?.isEmpty == true),
+                   let vArtId = victim.artworkId, !vArtId.isEmpty {
+                    master.artworkId = vArtId
+                    if master.sourcePlatform == .local && victim.sourcePlatform != .local {
+                        master.sourcePlatform = victim.sourcePlatform
+                    }
+                    if victim.isMetadataFetched {
+                        master.isMetadataFetched = true
+                    }
+                }
+                if (master.sourcePageUrl == nil || master.sourcePageUrl?.isEmpty == true),
+                   let vPage = victim.sourcePageUrl, !vPage.isEmpty {
+                    master.sourcePageUrl = vPage
+                }
+                if (master.originalImageUrl == nil || master.originalImageUrl?.isEmpty == true),
+                   let vImg = victim.originalImageUrl, !vImg.isEmpty {
+                    master.originalImageUrl = vImg
+                }
+                if master.styleCategory == .other && victim.styleCategory != .other {
+                    master.styleCategory = victim.styleCategory
+                }
+            }
+
+            // 3. 多源标签分层合并去重（保留手动、文件夹、角色、作品 IP、原站与视觉标签的优先级次序）
+            let beforeTagCount = master.tags.count
+            let allGroupItems = [master] + victims
+            let manualTags = allGroupItems.flatMap { $0.tags.filter { $0.source == .manual } }
+            let folderTags = allGroupItems.flatMap { $0.tags.filter { $0.source == .folder } }
+            let charTags = allGroupItems.flatMap { $0.tags.filter { $0.source == .character } }
+            let copTags = allGroupItems.flatMap { $0.tags.filter { $0.source == .copyright } }
+            let webTags = allGroupItems.flatMap { $0.tags.filter { $0.source == .web } }
+            let visionTags = allGroupItems.flatMap { $0.tags.filter { $0.source == .vision } }
+            master.tags = manualTags + folderTags + charTags + copTags + webTags + visionTags
+            totalInheritedTags += max(0, master.tags.count - beforeTagCount)
+
+            let groupVictimIds = Set(victims.map(\.id))
+
+            // 4. 固定相册原地替换并保序去重
+            for album in albums where album.wallpaperIds.contains(where: { groupVictimIds.contains($0) }) {
+                var deduped: [UUID] = []
+                var seen = Set<UUID>()
+                for rawId in album.wallpaperIds {
+                    let mappedId = groupVictimIds.contains(rawId) ? master.id : rawId
+                    if !seen.contains(mappedId) {
+                        seen.insert(mappedId)
+                        deduped.append(mappedId)
+                    }
+                }
+                album.wallpaperIds = deduped
+            }
+
+            // 5. 自动化调度规则引用平滑重定向
+            for rule in rules {
+                if let targetWpId = rule.targetWallpaperId, groupVictimIds.contains(targetWpId) {
+                    rule.targetWallpaperId = master.id
+                }
+                if rule.excludedWallpaperIds.contains(where: { groupVictimIds.contains($0) }) {
+                    rule.excludedWallpaperIds.removeAll { groupVictimIds.contains($0) }
+                }
+            }
+
+            // 6. 当前桌面壁纸与当前选中项无缝切换至高画质主图
+            for (screenId, activeWpId) in activeScreenWallpapers where groupVictimIds.contains(activeWpId) {
+                activeScreenWallpapers[screenId] = master.id
+                desktopRefreshMasters[screenId] = master
+            }
+            if let curSel = selectedWallpaperId, groupVictimIds.contains(curSel) {
+                selectedWallpaperId = master.id
+            }
+
+            // 7. 物理文件处置与外部目录 FSEvents 防复活保护
+            let masterStdPath = master.fileURL.standardizedFileURL.path
+            for victim in victims {
+                allVictimIds.insert(victim.id)
+                totalRemovedCopies += 1
+                invalidatedHashes.append(victim.fileHash)
+                if let fId = victim.sourceFolderId {
+                    affectedFolderIds.insert(fId)
+                }
+
+                let victimStdPath = victim.fileURL.standardizedFileURL.path
+                if victimStdPath != masterStdPath {
+                    switch victim.storageType {
+                    case .managed:
+                        if FileManager.default.fileExists(atPath: victim.fileURL.path) {
+                            if (try? FileManager.default.trashItem(at: victim.fileURL, resultingItemURL: nil)) != nil {
+                                totalReclaimedBytes += max(0, victim.fileSizeBytes)
+                            } else if (try? FileManager.default.removeItem(at: victim.fileURL)) != nil {
+                                totalReclaimedBytes += max(0, victim.fileSizeBytes)
+                            }
+                        }
+                    case .external:
+                        if duplicateDisposalPolicy == .moveToTrash &&
+                           FileManager.default.fileExists(atPath: victim.fileURL.path) {
+                            if (try? FileManager.default.trashItem(at: victim.fileURL, resultingItemURL: nil)) != nil {
+                                totalReclaimedBytes += max(0, victim.fileSizeBytes)
+                            } else {
+                                // 只读目录无写入废纸篓权限时自动降级写入忽略表，杜绝重复扫入
+                                updatedIgnoredExternal.insert(victimStdPath)
+                                updatedIgnoredExternal.insert(victim.fileHash)
+                            }
+                        } else {
+                            updatedIgnoredExternal.insert(victimStdPath)
+                            updatedIgnoredExternal.insert(victim.fileHash)
+                        }
+                    }
+                }
+                modelContext.delete(victim)
+            }
+
+            duplicateGroups.removeAll { $0.id == group.id }
+            checkedDuplicateGroupIds.remove(group.id)
+            customMasterByGroupId.removeValue(forKey: group.id)
+        }
+
+        if updatedIgnoredExternal != mergedIgnoredExternalRecords {
+            mergedIgnoredExternalRecords = updatedIgnoredExternal
+        }
+
+        multiSelectedWallpaperIds.subtract(allVictimIds)
+        if multiSelectedWallpaperIds.count <= 1 {
+            multiSelectedWallpaperIds.removeAll()
+        }
+
+        // 单次批量提交 SwiftData 并刷新外部监听目录计数
+        saveStore()
+        if !affectedFolderIds.isEmpty {
+            for folder in watchedFolders where affectedFolderIds.contains(folder.id) {
+                folder.indexedCount = wallpapers.filter { $0.sourceFolderId == folder.id }.count
+            }
+            try? modelContext.save()
+        }
+
+        pruneDuplicateGroupsContainingDeletedIds(allVictimIds)
+
+        // 若当前桌面曾显示被淘汰的低清副本，热刷新渲染为保留的高清主图
+        if !isInMemoryOnly && !desktopRefreshMasters.isEmpty {
+            let preferDark = (environment.appearance == .dark)
+            for (screenId, masterItem) in desktopRefreshMasters {
+                if let scInfo = environment.screens.first(where: { $0.id == screenId }),
+                   let nsScreen = WallpaperApplier.shared.findNSScreen(matching: scInfo) {
+                    let scale = activeScreenScalingModes[screenId] ?? activeRule?.scalingMode ?? fallbackScalingMode
+                    _ = WallpaperApplier.shared.applyWallpaper(
+                        fileURL: masterItem.fileURL,
+                        primaryHex: masterItem.primaryHex,
+                        scalingMode: scale,
+                        preferDarkBackdrop: preferDark,
+                        to: nsScreen
+                    )
+                }
+            }
+        }
+
+        if !invalidatedHashes.isEmpty {
+            Task {
+                for h in invalidatedHashes {
+                    await ThumbnailCache.shared.invalidateCache(for: h)
+                    await OriginalImageSearcher.shared.invalidateCache(forKey: h)
+                    await DuplicateDetectionService.shared.invalidateCachedSignature(for: h)
+                }
+            }
+        }
+
+        return DuplicateMergeOutcome(
+            mergedGroupCount: mergedGroups,
+            removedCopyCount: totalRemovedCopies,
+            reclaimedBytes: totalReclaimedBytes,
+            inheritedTagCount: totalInheritedTags
+        )
+    }
+
+    // MARK: - 画廊手动多选对比合并交互
+
+    /// 在画廊中通过 ⌘+单击 或右键菜单切换壁纸的多选待合并状态
+    public func toggleMultiSelectWallpaper(_ item: WallpaperItem) {
+        if multiSelectedWallpaperIds.contains(item.id) {
+            multiSelectedWallpaperIds.remove(item.id)
+            if selectedWallpaperId == item.id {
+                selectedWallpaperId = multiSelectedWallpaperIds.first
+            }
+        } else {
+            // 贴合 Finder 直觉：若当前尚未开启多选但已单选了另一张图 A，按 ⌘ 点击图 B 时自动把 {A, B} 一并纳入多选篮
+            if multiSelectedWallpaperIds.isEmpty,
+               let prevSelectedId = selectedWallpaperId,
+               prevSelectedId != item.id,
+               filteredWallpapers.contains(where: { $0.id == prevSelectedId }) {
+                multiSelectedWallpaperIds.insert(prevSelectedId)
+            }
+            multiSelectedWallpaperIds.insert(item.id)
+            selectedWallpaperId = item.id
+        }
+    }
+
+    public func clearMultiSelection() {
+        guard !multiSelectedWallpaperIds.isEmpty else { return }
+        multiSelectedWallpaperIds.removeAll()
+    }
+
+    /// 打开手动多选壁纸的画质对比与无损合并确认面板
+    public func presentManualMergeForMultiSelection() {
+        let selectedItems = wallpapers.filter { multiSelectedWallpaperIds.contains($0.id) && !$0.isGlobalBlocked }
+        presentManualMerge(for: selectedItems)
+    }
+
+    public func presentManualMerge(for items: [WallpaperItem]) {
+        guard items.count >= 2 else {
+            showToast("请至少选择 2 张壁纸以进行对比合并（可按住 ⌘ 点击多张卡片）")
+            return
+        }
+        let snapshots = items.map { DuplicateCandidateSnapshot.from($0) }
+        guard let group = DuplicateDetectionService.buildManualMergeGroup(
+            from: snapshots,
+            storagePreference: duplicateStoragePreference
+        ) else { return }
+        manualMergeSheetGroup = group
     }
 
     // MARK: - 全局丝滑轻提示 Toast

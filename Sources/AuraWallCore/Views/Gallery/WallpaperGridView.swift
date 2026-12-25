@@ -77,6 +77,7 @@ public struct WallpaperGridView: View {
                 ScrollViewReader { scrollProxy in
                     ScrollView {
                         let selectedId = coordinator.selectedWallpaperId
+                        let multiSelectedIds = coordinator.multiSelectedWallpaperIds
                         let activeDesktopIds = coordinator.activeDesktopWallpaperIds
                         let columns = [
                             GridItem(.adaptive(minimum: effectiveMinW, maximum: effectiveMinW * 1.48), spacing: 16)
@@ -88,6 +89,7 @@ public struct WallpaperGridView: View {
                                     cardAspectRatio: cardAspect,
                                     cardMinWidth: effectiveMinW,
                                     isSelected: selectedId == item.id,
+                                    isMultiSelected: multiSelectedIds.contains(item.id),
                                     isActiveOnDesktop: activeDesktopIds.contains(item.id),
                                     coordinator: coordinator,
                                     transitionTracker: transitionTracker
@@ -103,8 +105,16 @@ public struct WallpaperGridView: View {
                                 .onTapGesture {
                                     // 单击卡片时若此前焦点停留在搜索框或检视器输入框，自动释放光标以便紧接着按空格直接预览
                                     QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
+                                    let isCommandDown = NSEvent.modifierFlags.contains(.command)
                                     withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) {
-                                        coordinator.selectedWallpaperId = item.id
+                                        if isCommandDown {
+                                            coordinator.toggleMultiSelectWallpaper(item)
+                                        } else {
+                                            if !coordinator.multiSelectedWallpaperIds.isEmpty {
+                                                coordinator.clearMultiSelection()
+                                            }
+                                            coordinator.selectedWallpaperId = item.id
+                                        }
                                         if !coordinator.isShowingInspector {
                                             coordinator.isShowingInspector = true
                                         }
@@ -116,7 +126,9 @@ public struct WallpaperGridView: View {
                                 }
                             }
                         }
-                        .padding(18)
+                        .padding(.horizontal, 18)
+                        .padding(.top, 18)
+                        .padding(.bottom, multiSelectedIds.count >= 2 ? 76 : 18)
                         .animation(AuraWallAnimation.galleryFilter, value: queryToken)
                     }
                     .onChange(of: coordinator.keyboardScrollTargetToken) { _, _ in
@@ -130,7 +142,60 @@ public struct WallpaperGridView: View {
                 .transition(.opacity)
             }
         }
+        .overlay(alignment: .bottom) {
+            if coordinator.multiSelectedWallpaperIds.count >= 2 {
+                multiSelectMergeFloatingBar
+                    .padding(.bottom, 16)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
         .animation(AuraWallAnimation.galleryFilter, value: items.isEmpty)
+        .animation(AuraWallAnimation.pillMicro, value: coordinator.multiSelectedWallpaperIds.count >= 2)
+    }
+
+    private var multiSelectMergeFloatingBar: some View {
+        let count = coordinator.multiSelectedWallpaperIds.count
+        return HStack(spacing: 12) {
+            HStack(spacing: 6) {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(Color.accentColor)
+                Text("已多选 \(count) 张壁纸")
+                    .font(.system(size: 12.5, weight: .bold))
+            }
+
+            Divider()
+                .frame(height: 16)
+
+            Button {
+                coordinator.presentManualMergeForMultiSelection()
+            } label: {
+                Label("对比并无损合并", systemImage: "arrow.triangle.merge")
+                    .font(.system(size: 12, weight: .semibold))
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+
+            Button {
+                withAnimation(AuraWallAnimation.pillMicro) {
+                    coordinator.clearMultiSelection()
+                }
+            } label: {
+                Text("取消多选")
+                    .font(.system(size: 12))
+            }
+            .controlSize(.small)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 9)
+        .background(
+            Capsule()
+                .fill(AuraWallSurfaceColors.elevatedCardBackground)
+        )
+        .overlay(
+            Capsule()
+                .strokeBorder(Color.accentColor.opacity(0.45), lineWidth: 1.3)
+        )
     }
 
     // MARK: - 精美空状态引导页
@@ -230,6 +295,7 @@ struct WallpaperCardView: View, Equatable {
     let cardAspectRatio: CGFloat
     var cardMinWidth: CGFloat
     let isSelected: Bool
+    var isMultiSelected: Bool
     let isActiveOnDesktop: Bool
     let coordinator: AppCoordinator
     var forceHoverState: Bool
@@ -245,6 +311,7 @@ struct WallpaperCardView: View, Equatable {
         cardAspectRatio: CGFloat,
         cardMinWidth: CGFloat = 240,
         isSelected: Bool,
+        isMultiSelected: Bool = false,
         isActiveOnDesktop: Bool,
         coordinator: AppCoordinator,
         forceHoverState: Bool = false,
@@ -254,6 +321,7 @@ struct WallpaperCardView: View, Equatable {
         self.cardAspectRatio = cardAspectRatio
         self.cardMinWidth = cardMinWidth
         self.isSelected = isSelected
+        self.isMultiSelected = isMultiSelected
         self.isActiveOnDesktop = isActiveOnDesktop
         self.coordinator = coordinator
         self.forceHoverState = forceHoverState
@@ -265,6 +333,7 @@ struct WallpaperCardView: View, Equatable {
     static func == (lhs: WallpaperCardView, rhs: WallpaperCardView) -> Bool {
         lhs.item.id == rhs.item.id &&
         lhs.isSelected == rhs.isSelected &&
+        lhs.isMultiSelected == rhs.isMultiSelected &&
         lhs.isActiveOnDesktop == rhs.isActiveOnDesktop &&
         lhs.cardAspectRatio == rhs.cardAspectRatio &&
         lhs.cardMinWidth == rhs.cardMinWidth &&
@@ -313,8 +382,8 @@ struct WallpaperCardView: View, Equatable {
                 .overlay(
                     RoundedRectangle(cornerRadius: 11, style: .continuous)
                         .strokeBorder(
-                            isSelected ? Color.accentColor : (isActiveOnDesktop ? Color.green.opacity(0.75) : (effectiveHovering ? Color.primary.opacity(0.22) : Color.primary.opacity(0.09))),
-                            lineWidth: isSelected ? 2.5 : (isActiveOnDesktop ? 1.8 : 1)
+                            (isSelected || isMultiSelected) ? Color.accentColor : (isActiveOnDesktop ? Color.green.opacity(0.75) : (effectiveHovering ? Color.primary.opacity(0.22) : Color.primary.opacity(0.09))),
+                            lineWidth: (isSelected || isMultiSelected) ? 2.5 : (isActiveOnDesktop ? 1.8 : 1)
                         )
                 )
 
@@ -399,7 +468,20 @@ struct WallpaperCardView: View, Equatable {
 
         VStack {
             HStack(spacing: 6) {
-                if isActiveOnDesktop {
+                if isMultiSelected {
+                    HStack(spacing: 4) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 10.5, weight: .bold))
+                        Text("待合并")
+                            .font(.system(size: 10, weight: .bold))
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .background(Capsule().fill(Color.accentColor))
+                    .foregroundStyle(.white)
+                } else if isActiveOnDesktop {
                     HStack(spacing: 4) {
                         Circle()
                             .fill(.green)
@@ -660,6 +742,35 @@ struct WallpaperCardView: View, Equatable {
             coordinator.searchingOriginalWallpaper = item
         } label: {
             Label("全网搜高清原图与原始出处...", systemImage: "sparkle.magnifyingglass")
+        }
+
+        Button {
+            coordinator.findDuplicatesForWallpaper(item)
+        } label: {
+            Label("查找此图的重复 / 相似壁纸...", systemImage: "square.on.square")
+        }
+
+        Button {
+            coordinator.toggleMultiSelectWallpaper(item)
+        } label: {
+            Label(
+                isMultiSelected ? "移出多选待合并篮" : "加入多选待合并篮 (⌘+单击)",
+                systemImage: isMultiSelected ? "minus.circle" : "checkmark.circle"
+            )
+        }
+
+        if coordinator.multiSelectedWallpaperIds.count >= 2 {
+            Button {
+                if !isMultiSelected {
+                    coordinator.toggleMultiSelectWallpaper(item)
+                }
+                coordinator.presentManualMergeForMultiSelection()
+            } label: {
+                let targetCount = isMultiSelected
+                    ? coordinator.multiSelectedWallpaperIds.count
+                    : (coordinator.multiSelectedWallpaperIds.count + 1)
+                Label("对比并无损合并所选 \(targetCount) 张壁纸...", systemImage: "arrow.triangle.merge")
+            }
         }
 
         if item.artworkId != nil {
