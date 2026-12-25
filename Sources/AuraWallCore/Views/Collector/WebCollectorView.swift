@@ -58,14 +58,19 @@ public struct WebCollectorView: View {
 
             // Chromium 插件说明卡片
             HStack(spacing: 16) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(Color.accentColor.opacity(0.14))
-                        .frame(width: 52, height: 52)
+                ZStack(alignment: .bottomTrailing) {
+                    AuraWallLogoView(size: 50)
+                        .shadow(color: .black.opacity(0.18), radius: 6, x: 0, y: 3)
+
                     Image(systemName: "puzzlepiece.extension.fill")
-                        .font(.system(size: 24))
-                        .foregroundStyle(Color.accentColor)
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(.white)
+                        .padding(4)
+                        .background(Circle().fill(Color.accentColor))
+                        .overlay(Circle().strokeBorder(Color(nsColor: .windowBackgroundColor), lineWidth: 1.5))
+                        .offset(x: 3, y: 3)
                 }
+                .frame(width: 54, height: 54)
 
                 VStack(alignment: .leading, spacing: 4) {
                     Text("配套 Chromium 浏览器原图采集插件（Chrome / Arc / Edge / Brave）")

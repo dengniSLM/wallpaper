@@ -66,8 +66,8 @@ struct AuraWallMainApp: App {
             }
         }
 
-        // 2. 顶部菜单栏常驻快捷面板
-        MenuBarExtra("AuraWall", systemImage: "sparkles.rectangle.stack.fill") {
+        // 2. 顶部菜单栏常驻快捷面板（采用专属单色镂空灵境视窗状态栏模板图标）
+        MenuBarExtra {
             MenuBarPopoverView(
                 coordinator: coordinator,
                 onOpenMainWindow: {
@@ -78,6 +78,9 @@ struct AuraWallMainApp: App {
                     bringMainWindowToFront()
                 }
             )
+        } label: {
+            Image(nsImage: AuraWallBrandGraphics.menuBarTemplateImage())
+                .accessibilityLabel("AuraWall")
         }
         .menuBarExtraStyle(.window)
     }

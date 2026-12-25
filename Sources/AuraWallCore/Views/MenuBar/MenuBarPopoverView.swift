@@ -42,10 +42,8 @@ public struct MenuBarPopoverView: View {
 
     private var topHeaderBar: some View {
         HStack {
-            HStack(spacing: 7) {
-                Image(systemName: "sparkles.rectangle.stack.fill")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(Color.accentColor)
+            HStack(spacing: 8) {
+                AuraWallLogoView(size: 22)
                 Text("AuraWall")
                     .font(.system(size: 14, weight: .bold))
             }

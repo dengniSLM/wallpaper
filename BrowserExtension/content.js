@@ -11,7 +11,7 @@
     if (hoverBtn) return hoverBtn;
     const btn = document.createElement("button");
     btn.className = "aurawall-hover-collect-btn";
-    btn.innerHTML = `<span class="aw-spark">✦</span><span class="aw-label">收进 AuraWall</span>`;
+    btn.innerHTML = `<span class="aw-spark" aria-hidden="true"><svg width="14" height="14" viewBox="0 0 24 24" fill="none"><rect x="2" y="5" width="16.5" height="13.5" rx="4" stroke="currentColor" stroke-width="2"/><path d="M4.2 14.2C7.4 10.4 11.2 15.2 16.4 11.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><path d="M18.6 2.2C18.9 5.1 19.7 5.9 22.6 6.2C19.7 6.5 18.9 7.3 18.6 10.2C18.3 7.3 17.5 6.5 14.6 6.2C17.5 5.9 18.3 5.1 18.6 2.2Z" fill="currentColor"/></svg></span><span class="aw-label">收进 AuraWall</span>`;
     btn.style.display = "none";
 
     btn.addEventListener("mouseenter", () => {

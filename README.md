@@ -1,4 +1,8 @@
-# AuraWall · 灵境壁纸
+<div align="center">
+  <img src="Resources/AppLogo.png" alt="AuraWall Logo" width="136" height="136" />
+  <h1>AuraWall · 灵境壁纸</h1>
+  <p><strong>macOS 原生桌面壁纸管理 · 全网无损原图溯源 · 多维环境感知智能调度引擎</strong></p>
+</div>
 
 **AuraWall** 是一款基于纯 macOS 现代原生技术栈（`Swift 6` + `SwiftUI` + `SwiftData` + `Vision` + `CoreImage` + `Network`）打造的高性能桌面壁纸管理、全网原图溯源与多维条件智能调度工具，并配套 **Chromium 网页无损原图采集扩展**。
 
@@ -121,7 +125,8 @@ swift test
 │   └── AuraWallTests/                 # 核心单元测试与全页面多尺寸 UI 渲染快照验证套件
 ├── BrowserExtension/                  # Chromium Manifest V3 网页无损原图采集插件
 ├── Resources/
-│   └── AppIcon.icns                   # 原生矢量渲染高清 Retina 应用图标
+│   ├── AppIcon.icns                   # Liquid Glass 灵境玻璃视窗高清 Retina 应用图标
+│   └── AppLogo.png                    # 官方高清透明背景展示品牌徽标
 ├── scripts/
 │   ├── build_app.sh                   # 一键 Release 编译、组装 Bundle 与代码签名脚本
 │   └── generate_icons.swift           # CoreGraphics 矢量绘制应用图标与扩展图标脚本
