@@ -1686,5 +1686,43 @@ final class AuraWallCoreTests: XCTestCase {
         let kwOnly = SmartFilterCriteria(searchKeyword: "Takoluka")
         XCTAssertEqual(kwOnly.summaryDescription, "「Takoluka」")
     }
+
+    // MARK: - 13. 桌面夹层渐变过渡与多桌面空间同步配置测试
+
+    @MainActor
+    func testWallpaperTransitionStyleAndSpaceSyncPreferences() {
+        // 1. 验证过渡动画档位时长递增单调性与无动画 0 时长语义
+        XCTAssertEqual(WallpaperTransitionStyle.none.durationSeconds, 0)
+        XCTAssertLessThan(WallpaperTransitionStyle.quick.durationSeconds, WallpaperTransitionStyle.smooth.durationSeconds)
+        XCTAssertLessThan(WallpaperTransitionStyle.smooth.durationSeconds, WallpaperTransitionStyle.gentle.durationSeconds)
+
+        // 2. 验证三种缩放模式的 NSWorkspace 桌面选项映射准确性
+        let backdrop = NSColor(srgbRed: 0.1, green: 0.2, blue: 0.3, alpha: 1.0)
+        let fillOpts = WallpaperApplier.buildDesktopImageOptions(scalingMode: .fill, backdropColor: backdrop)
+        XCTAssertEqual(fillOpts[.imageScaling] as? UInt, NSImageScaling.scaleProportionallyUpOrDown.rawValue)
+        XCTAssertEqual(fillOpts[.allowClipping] as? Bool, true)
+
+        let fitOpts = WallpaperApplier.buildDesktopImageOptions(scalingMode: .fitWithDominantColor, backdropColor: backdrop)
+        XCTAssertEqual(fitOpts[.imageScaling] as? UInt, NSImageScaling.scaleProportionallyUpOrDown.rawValue)
+        XCTAssertEqual(fitOpts[.allowClipping] as? Bool, false)
+
+        let centerOpts = WallpaperApplier.buildDesktopImageOptions(scalingMode: .center, backdropColor: backdrop)
+        XCTAssertEqual(centerOpts[.imageScaling] as? UInt, NSImageScaling.scaleNone.rawValue)
+        XCTAssertEqual(centerOpts[.allowClipping] as? Bool, false)
+
+        // 3. 验证 AppCoordinator 默认开启柔和渐变与跨空间同步，且变更实时联动至 WallpaperApplier
+        let coord = AppCoordinator(inMemoryOnly: true)
+        XCTAssertEqual(coord.transitionStyle, .smooth)
+        XCTAssertTrue(coord.syncWallpaperAcrossSpaces)
+
+        coord.transitionStyle = .quick
+        XCTAssertEqual(WallpaperApplier.shared.transitionStyle, .quick)
+
+        coord.syncWallpaperAcrossSpaces = false
+        XCTAssertEqual(coord.synchronizeActiveWallpapersForCurrentSpaceIfNeeded(), 0)
+
+        // 恢复单例默认状态
+        coord.transitionStyle = .smooth
+    }
 }
 
