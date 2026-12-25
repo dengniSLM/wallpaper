@@ -196,11 +196,10 @@ public extension View {
     }
 }
 
-// MARK: - 状态呼吸指示圆点
+// MARK: - 静谧微光状态指示圆点（零循环动画污染，兼容 NSToolbar 与高频列表布局）
 
 public struct PulseDotView: View {
     public let color: Color
-    @State private var pulsing = false
 
     public init(color: Color = .green) {
         self.color = color
@@ -209,18 +208,14 @@ public struct PulseDotView: View {
     public var body: some View {
         ZStack {
             Circle()
-                .fill(color.opacity(0.28))
-                .frame(width: 12, height: 12)
-                .scaleEffect(pulsing ? 1.25 : 0.85)
+                .fill(color.opacity(0.20))
+                .frame(width: 11, height: 11)
             Circle()
                 .fill(color)
-                .frame(width: 7, height: 7)
+                .frame(width: 6.5, height: 6.5)
+                .shadow(color: color.opacity(0.42), radius: 2, x: 0, y: 0)
         }
-        .onAppear {
-            withAnimation(.easeInOut(duration: 1.4).repeatForever(autoreverses: true)) {
-                pulsing = true
-            }
-        }
+        .frame(width: 12, height: 12)
     }
 }
 

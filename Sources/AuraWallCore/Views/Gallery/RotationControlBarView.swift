@@ -9,6 +9,7 @@ public struct ToolbarRotationCapsuleView: View {
     @State private var isHoveringToggle: Bool = false
     @State private var isHoveringConfig: Bool = false
     @State private var isHoveringNext: Bool = false
+    @State private var refreshSpinDegrees: Double = 0
 
     public init(coordinator: AppCoordinator) {
         self.coordinator = coordinator
@@ -25,48 +26,52 @@ public struct ToolbarRotationCapsuleView: View {
             }
 
             Divider()
-                .frame(height: 14)
-                .opacity(0.55)
+                .frame(height: 13)
+                .opacity(0.45)
 
-            // 右侧常驻高频单击「换一张」按钮（带明确文字，彻底告别孤立 shuffle 图标歧义）
+            // 右侧常驻高频单击「换一张」按钮（点击时仅双箭头图标做一次克制顺滑的 180° 阻尼旋转）
             Button {
+                refreshSpinDegrees += 180
                 coordinator.switchNextWallpaper(reason: "工具栏手动切换下一张")
             } label: {
-                HStack(spacing: 4) {
+                HStack(spacing: 4.5) {
                     Image(systemName: "arrow.triangle.2.circlepath")
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(.system(size: 11, weight: .medium))
+                        .rotationEffect(.degrees(refreshSpinDegrees))
+                        .animation(.spring(response: 0.42, dampingFraction: 0.86), value: refreshSpinDegrees)
                     Text("换一张")
                         .font(.system(size: 11.5, weight: .medium))
                 }
-                .foregroundStyle(.primary.opacity(0.88))
-                .padding(.horizontal, 8)
-                .frame(height: 22)
+                .foregroundStyle(.primary.opacity(0.86))
+                .padding(.horizontal, 9)
+                .frame(height: 24)
                 .background(
                     Capsule()
-                        .fill(isHoveringNext ? Color.primary.opacity(0.08) : Color.clear)
+                        .fill(isHoveringNext ? Color.primary.opacity(0.07) : Color.clear)
                 )
                 .contentShape(Capsule())
             }
             .buttonStyle(.plain)
             .padding(.horizontal, 3)
-            .frame(height: 28)
+            .frame(height: 30)
             .onHover { isHoveringNext = $0 }
+            .animation(.easeOut(duration: 0.14), value: isHoveringNext)
             .help("立即在当前轮播图库中切换下一张桌面壁纸")
         }
         .background(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(Color(nsColor: .controlBackgroundColor).opacity(0.88))
+            RoundedRectangle(cornerRadius: 15, style: .continuous)
+                .fill(Color(nsColor: .controlBackgroundColor).opacity(0.92))
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
+            RoundedRectangle(cornerRadius: 15, style: .continuous)
                 .strokeBorder(
-                    coordinator.isEnginePaused
-                    ? Color.primary.opacity(0.14)
-                    : (coordinator.isWallpaperLocked ? Color.orange.opacity(0.48) : Color.green.opacity(0.42)),
+                    coordinator.isWallpaperLocked
+                    ? Color.orange.opacity(0.32)
+                    : Color.primary.opacity(0.10),
                     lineWidth: 1
                 )
         )
-        .shadow(color: .black.opacity(0.05), radius: 3, x: 0, y: 1)
+        .shadow(color: .black.opacity(0.05), radius: 5, x: 0, y: 1.5)
         .fixedSize()
         .popover(isPresented: $isShowingPopover, arrowEdge: .bottom) {
             RotationControlPopoverView(
@@ -85,13 +90,13 @@ public struct ToolbarRotationCapsuleView: View {
             } label: {
                 HStack(spacing: 4) {
                     Image(systemName: "play.fill")
-                        .font(.system(size: 9.5, weight: .bold))
+                        .font(.system(size: 9, weight: .bold))
                     Text("开启轮播")
                         .font(.system(size: 11.5, weight: .semibold))
                 }
                 .foregroundStyle(.white)
                 .padding(.horizontal, 10)
-                .frame(height: 22)
+                .frame(height: 24)
                 .background(
                     Capsule()
                         .fill(Color.accentColor.opacity(isHoveringToggle ? 0.88 : 1.0))
@@ -100,7 +105,9 @@ public struct ToolbarRotationCapsuleView: View {
             .buttonStyle(.plain)
             .padding(.leading, 3)
             .padding(.trailing, 2)
+            .frame(height: 30)
             .onHover { isHoveringToggle = $0 }
+            .animation(.easeOut(duration: 0.14), value: isHoveringToggle)
             .help("一键开启桌面壁纸自动轮播并立即应用")
 
             Button {
@@ -114,21 +121,27 @@ public struct ToolbarRotationCapsuleView: View {
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(.secondary)
                     Image(systemName: "chevron.down")
-                        .font(.system(size: 8.5, weight: .bold))
+                        .font(.system(size: 8.5, weight: .semibold))
                         .foregroundStyle(.tertiary)
                 }
                 .padding(.horizontal, 7)
-                .frame(height: 28)
-                .background(isHoveringConfig ? Color.primary.opacity(0.06) : Color.clear)
-                .contentShape(Rectangle())
+                .frame(height: 24)
+                .background(
+                    Capsule()
+                        .fill(isHoveringConfig ? Color.primary.opacity(0.07) : Color.clear)
+                )
+                .contentShape(Capsule())
             }
             .buttonStyle(.plain)
+            .padding(.trailing, 2)
+            .frame(height: 30)
             .onHover { isHoveringConfig = $0 }
+            .animation(.easeOut(duration: 0.14), value: isHoveringConfig)
             .help("选择轮播图库范围与时间间隔")
         }
     }
 
-    // MARK: - 状态 B：自动轮播运行中 -> 呼吸绿点 + 当前模式与间隔 + 一键暂停按钮
+    // MARK: - 状态 B：自动轮播运行中 -> 静谧微光绿点 + 当前模式与间隔 + 轻盈暂停键
 
     private var activeRunningGroup: some View {
         HStack(spacing: 0) {
@@ -138,15 +151,15 @@ public struct ToolbarRotationCapsuleView: View {
                 HStack(spacing: 6) {
                     PulseDotView(color: .green)
                     Text(coordinator.activeRotationToolbarSummary)
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(.primary)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.primary.opacity(0.9))
                     Image(systemName: "chevron.down")
-                        .font(.system(size: 8.5, weight: .bold))
-                        .foregroundStyle(.secondary)
+                        .font(.system(size: 8.5, weight: .semibold))
+                        .foregroundStyle(.tertiary)
                 }
-                .padding(.leading, 10)
-                .padding(.trailing, 6)
-                .frame(height: 22)
+                .padding(.leading, 9)
+                .padding(.trailing, 7)
+                .frame(height: 24)
                 .background(
                     Capsule()
                         .fill(isHoveringConfig ? Color.primary.opacity(0.07) : Color.clear)
@@ -154,26 +167,30 @@ public struct ToolbarRotationCapsuleView: View {
                 .contentShape(Capsule())
             }
             .buttonStyle(.plain)
-            .padding(.leading, 2)
-            .frame(height: 28)
+            .padding(.leading, 3)
+            .frame(height: 30)
             .onHover { isHoveringConfig = $0 }
+            .animation(.easeOut(duration: 0.14), value: isHoveringConfig)
             .help("查看轮播倒计时、切换轮播图库范围或更改更换间隔")
 
             Button {
                 coordinator.pauseAutoRotation()
             } label: {
                 Image(systemName: "pause.fill")
-                    .font(.system(size: 9.5, weight: .bold))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 22, height: 22)
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(isHoveringToggle ? .primary : .secondary)
+                    .frame(width: 24, height: 24)
                     .background(
                         Circle()
-                            .fill(isHoveringToggle ? Color.primary.opacity(0.11) : Color.primary.opacity(0.05))
+                            .fill(isHoveringToggle ? Color.primary.opacity(0.09) : Color.clear)
                     )
+                    .contentShape(Circle())
             }
             .buttonStyle(.plain)
-            .padding(.trailing, 5)
+            .padding(.trailing, 3)
+            .frame(height: 30)
             .onHover { isHoveringToggle = $0 }
+            .animation(.easeOut(duration: 0.14), value: isHoveringToggle)
             .help("暂停自动轮播")
         }
     }
@@ -192,16 +209,22 @@ public struct ToolbarRotationCapsuleView: View {
                     .font(.system(size: 11.5, weight: .semibold))
                     .foregroundStyle(.orange)
                 Image(systemName: "chevron.down")
-                    .font(.system(size: 8.5, weight: .bold))
+                    .font(.system(size: 8.5, weight: .semibold))
                     .foregroundStyle(.orange.opacity(0.8))
             }
             .padding(.horizontal, 10)
-            .frame(height: 28)
-            .background(isHoveringConfig ? Color.orange.opacity(0.08) : Color.clear)
-            .contentShape(Rectangle())
+            .frame(height: 24)
+            .background(
+                Capsule()
+                    .fill(isHoveringConfig ? Color.orange.opacity(0.09) : Color.clear)
+            )
+            .contentShape(Capsule())
         }
         .buttonStyle(.plain)
+        .padding(.horizontal, 3)
+        .frame(height: 30)
         .onHover { isHoveringConfig = $0 }
+        .animation(.easeOut(duration: 0.14), value: isHoveringConfig)
         .help("当前壁纸已锁定暂停自动更换，点击解除锁定或调整设置")
     }
 }
