@@ -47,9 +47,22 @@ public final class AppCoordinator {
     public var galleryFilter = SmartFilterCriteria()
     public var sortOrder: SortOrder = .newest
     public var gridCardMinWidth: Double = 240
-    public var selectedWallpaperId: UUID?
+    public var selectedWallpaperId: UUID? {
+        didSet {
+            if let id = selectedWallpaperId,
+               let wp = wallpapers.first(where: { $0.id == id }),
+               !wp.isMetadataFetched,
+               wp.artworkId != nil {
+                syncSinglePlatformMetadata(for: wp, silent: true)
+            }
+        }
+    }
     public var isShowingInspector: Bool = true
+    /// 当前正在执行「全网搜原图」弹窗的目标壁纸
+    public var searchingOriginalWallpaper: WallpaperItem? = nil
     private var inFlightAnalysisIds = Set<UUID>()
+    private var inFlightMetadataIds = Set<UUID>()
+    private var batchMetadataSyncTask: Task<Void, Never>?
 
     // MARK: - 环境感知与规则调度实时状态
     public let contextMonitor = ContextMonitor()
@@ -117,9 +130,13 @@ public final class AppCoordinator {
     public var pixivCookie: String = "" {
         didSet { UserDefaults.standard.set(pixivCookie, forKey: "AuraWall.PixivCookie") }
     }
+    public var sauceNAOApiKey: String = "" {
+        didSet { UserDefaults.standard.set(sauceNAOApiKey, forKey: "AuraWall.SauceNAOApiKey") }
+    }
 
-    // MARK: - 后台分析进度、网页采集服务与轻提示
+    // MARK: - 后台分析进度、原站标签同步进度、网页采集服务与轻提示
     public private(set) var analyzingCount: Int = 0
+    public private(set) var metadataSyncRemainingCount: Int = 0
     public private(set) var isCollectorServerOnline: Bool = false
     public private(set) var downloadTasks: [CollectDownloadTaskItem] = []
     public private(set) var detectedClipboardURL: URL? = nil
@@ -165,10 +182,12 @@ public final class AppCoordinator {
 
         if !inMemoryOnly {
             self.bootstrapFirstLaunchExperienceIfNeeded()
+            self.upgradeExistingLibraryPlatformInferences()
             self.setupFolderMonitoring()
             self.setupEnvironmentAndRuleEngine()
             self.setupLocalCollectorServer()
             self.resumePendingImageAnalyses()
+            self.startBackgroundPlatformMetadataSync()
             self.refreshClipboardDetection()
         }
     }
@@ -190,6 +209,7 @@ public final class AppCoordinator {
         }
         isEnginePaused = defaults.bool(forKey: "AuraWall.EnginePaused")
         pixivCookie = defaults.string(forKey: "AuraWall.PixivCookie") ?? ""
+        sauceNAOApiKey = defaults.string(forKey: "AuraWall.SauceNAOApiKey") ?? ""
     }
 
     public func reloadAllDataFromStore() {
@@ -301,6 +321,60 @@ public final class AppCoordinator {
     public var selectedWallpaper: WallpaperItem? {
         guard let id = selectedWallpaperId else { return nil }
         return wallpapers.first(where: { $0.id == id })
+    }
+
+    // MARK: - 画廊卡片比例与列宽动态联动（跟随顶部尺寸比例筛选与左侧子目录画幅）
+
+    /// 当前画廊应当呈现的目标单一画幅比例模式（nil 表示多比例混合模式）
+    public var activeGalleryAspectMode: AspectCategory? {
+        if galleryFilter.aspectCategories.count == 1,
+           let single = galleryFilter.aspectCategories.first {
+            return single
+        }
+        if galleryFilter.aspectCategories.isEmpty,
+           case .folderSubgroup(_, let subName) = selectedSection {
+            let lower = subName.lowercased()
+            if lower.contains("21") || lower.contains("宽") || lower.contains("ultrawide") {
+                return .ultrawide
+            }
+            if lower.contains("竖") || lower.contains("portrait") {
+                return .portrait
+            }
+            if lower.contains("头像") || lower.contains("avatar") || lower.contains("square") {
+                return .square
+            }
+        }
+        return nil
+    }
+
+    /// 画廊卡片实时宽高比（点击 21:9 变修长带鱼屏、点击竖屏变 2:3 完整立绘、点击方图变 1:1）
+    public var galleryCardAspectRatio: CGFloat {
+        switch activeGalleryAspectMode {
+        case .standardLandscape:
+            return 16.0 / 9.0
+        case .ultrawide:
+            return 21.0 / 9.0
+        case .portrait:
+            return 2.0 / 3.0
+        case .square:
+            return 1.0
+        case nil:
+            return 16.0 / 10.0
+        }
+    }
+
+    /// 根据当前卡片宽高比智能调节网格单列基准宽度（超宽屏卡片自动加宽，竖屏/方图自动紧凑）
+    public var effectiveGridCardMinWidth: Double {
+        switch activeGalleryAspectMode {
+        case .ultrawide:
+            return min(520, gridCardMinWidth * 1.32)
+        case .portrait:
+            return max(145, gridCardMinWidth * 0.78)
+        case .square:
+            return max(150, gridCardMinWidth * 0.84)
+        case .standardLandscape, nil:
+            return gridCardMinWidth
+        }
     }
 
     /// 根据左侧边栏分区与顶部多维筛选栏实时计算可见壁纸列表
@@ -752,9 +826,14 @@ public final class AppCoordinator {
 
                 let dims = StorageService.shared.readImageDimensions(at: fileURL) ?? (1920, 1080)
                 let title = fileURL.deletingPathExtension().lastPathComponent
-                let pixivInfo = StorageService.inferPixivMetadataFromFilename(title)
-                let platform: WallpaperSourcePlatform = pixivInfo != nil ? .pixiv : .local
-                let initStyle: WallpaperStyleCategory = pixivInfo != nil ? .anime : .other
+                let inferred = StorageService.inferPlatformMetadataFromFilename(title)
+                if let inlineTags = inferred?.inlineTags {
+                    for t in inlineTags {
+                        initialTags.append(WallpaperTagEntry(name: t, source: .web))
+                    }
+                }
+                let platform: WallpaperSourcePlatform = inferred?.platform ?? .local
+                let initStyle: WallpaperStyleCategory = (platform == .pixiv || platform == .konachan) ? .anime : .other
 
                 discovered.append(DiscoveredMeta(
                     title: title,
@@ -765,8 +844,8 @@ public final class AppCoordinator {
                     height: dims.height,
                     tags: initialTags,
                     platform: platform,
-                    artworkId: pixivInfo?.artworkId,
-                    pageUrl: pixivInfo?.pageUrl,
+                    artworkId: inferred?.artworkId,
+                    pageUrl: inferred?.pageUrl,
                     initialStyle: initStyle
                 ))
             }
@@ -818,6 +897,7 @@ public final class AppCoordinator {
 
                 if !newlyIndexed.isEmpty {
                     self.enqueueAnalysis(for: newlyIndexed)
+                    self.startBackgroundPlatformMetadataSync()
                     if !silent {
                         self.showToast("已从「\(folderName)」高速索引 \(newlyIndexed.count) 张壁纸")
                     }
@@ -1355,8 +1435,10 @@ public final class AppCoordinator {
                         sourcePlatform: platform,
                         sourcePageUrl: payload.pageUrl,
                         originalImageUrl: payload.imageUrl,
+                        originalTitle: payload.title,
                         authorName: payload.author,
-                        artworkId: payload.artworkId
+                        artworkId: payload.artworkId,
+                        metadataFetched: !webTagNames.isEmpty
                     )
                     self.modelContext.insert(wp)
                     self.saveStore()
@@ -1407,6 +1489,238 @@ public final class AppCoordinator {
         } catch {
             showToast("开机自启需要在打包为 .app 应用后生效")
         }
+    }
+
+    // MARK: - 多平台（Pixiv / Wallhaven / Konachan）原始命名与原站标签自动同步 + 全网搜原图升级
+
+    /// 对已有图库中按本地文件名可识别出 Pixiv / Wallhaven / Konachan 作品 ID 的壁纸自动升级补标
+    public func upgradeExistingLibraryPlatformInferences() {
+        var changed = false
+        for wp in wallpapers {
+            let stem = wp.fileURL.deletingPathExtension().lastPathComponent
+            guard let inferred = StorageService.inferPlatformMetadataFromFilename(stem) else { continue }
+
+            if wp.sourcePlatform == .local || wp.artworkId == nil {
+                wp.sourcePlatform = inferred.platform
+                wp.artworkId = inferred.artworkId
+                wp.sourcePageUrl = inferred.pageUrl
+                changed = true
+            }
+            if wp.originalTitle == nil, let extractedTitle = inferred.extractedOriginalTitle {
+                wp.originalTitle = extractedTitle
+                changed = true
+            }
+            if !inferred.inlineTags.isEmpty {
+                var merged = wp.tags
+                for t in inferred.inlineTags {
+                    merged.append(WallpaperTagEntry(name: t, source: .web))
+                }
+                wp.tags = merged
+                changed = true
+            }
+            wp.rebuildSearchableText()
+        }
+        if changed {
+            saveStore()
+        }
+    }
+
+    /// 立即为单张壁纸向原站（Pixiv / Wallhaven / Konachan）拉取原始作品命名、画师与原站标签
+    public func syncSinglePlatformMetadata(for item: WallpaperItem, silent: Bool = false) {
+        guard let artId = item.artworkId, !artId.isEmpty else {
+            if !silent { showToast("该壁纸暂无作品 ID，可使用「全网搜原图」查找原始出处") }
+            return
+        }
+        guard !inFlightMetadataIds.contains(item.id) else { return }
+        inFlightMetadataIds.insert(item.id)
+
+        let itemId = item.id
+        let platform = item.sourcePlatform
+        let pageUrl = item.sourcePageUrl
+        let cookieSnapshot = pixivCookie
+
+        Task { @MainActor [weak self] in
+            defer { self?.inFlightMetadataIds.remove(itemId) }
+            do {
+                let meta = try await PlatformMetadataFetcher.shared.fetchMetadata(
+                    platform: platform,
+                    artworkId: artId,
+                    sourcePageUrl: pageUrl,
+                    pixivCookie: cookieSnapshot
+                )
+                guard let self = self,
+                      let target = self.wallpapers.first(where: { $0.id == itemId }) else { return }
+
+                self.applyFetchedMetadata(meta, to: target)
+                try? self.modelContext.save()
+                if !silent {
+                    self.showToast("已同步原站标题与 \(meta.tags.count) 个标签")
+                }
+            } catch {
+                if let self = self,
+                   let target = self.wallpapers.first(where: { $0.id == itemId }) {
+                    // 标记已尝试，避免对已删除的远端老作品无限重复请求（用户仍可手动点刷新）
+                    target.isMetadataFetched = true
+                    try? self.modelContext.save()
+                    if !silent {
+                        self.showToast("同步失败：\(error.localizedDescription)")
+                    }
+                }
+            }
+        }
+    }
+
+    /// 后台温和限流自动拉取全图库所有未同步原站标签与原始命名的 Pixiv / Wallhaven / Konachan 壁纸
+    public func startBackgroundPlatformMetadataSync(forceRetryAll: Bool = false) {
+        batchMetadataSyncTask?.cancel()
+
+        if forceRetryAll {
+            for wp in wallpapers where wp.artworkId != nil {
+                wp.isMetadataFetched = false
+            }
+            try? modelContext.save()
+        }
+
+        let pendingItems = wallpapers.filter { wp in
+            guard let artId = wp.artworkId, !artId.isEmpty else { return false }
+            guard !wp.isMetadataFetched else { return false }
+            return wp.sourcePlatform == .pixiv || wp.sourcePlatform == .wallhaven || wp.sourcePlatform == .konachan
+        }
+
+        guard !pendingItems.isEmpty else {
+            metadataSyncRemainingCount = 0
+            return
+        }
+
+        struct MetaJob: Sendable {
+            let id: UUID
+            let platform: WallpaperSourcePlatform
+            let artworkId: String
+            let pageUrl: String?
+        }
+
+        let jobs = pendingItems.compactMap { wp -> MetaJob? in
+            guard let artId = wp.artworkId else { return nil }
+            return MetaJob(id: wp.id, platform: wp.sourcePlatform, artworkId: artId, pageUrl: wp.sourcePageUrl)
+        }
+        metadataSyncRemainingCount = jobs.count
+        let cookieSnapshot = pixivCookie
+
+        batchMetadataSyncTask = Task { @MainActor [weak self] in
+            var unsavedCounter = 0
+            for job in jobs {
+                if Task.isCancelled { break }
+                guard let self = self else { break }
+
+                // 如果该图刚刚已被用户点击单张即时拉取完成，直接跳过
+                if let current = self.wallpapers.first(where: { $0.id == job.id }), current.isMetadataFetched {
+                    self.metadataSyncRemainingCount = max(0, self.metadataSyncRemainingCount - 1)
+                    continue
+                }
+
+                if let meta = try? await PlatformMetadataFetcher.shared.fetchMetadata(
+                    platform: job.platform,
+                    artworkId: job.artworkId,
+                    sourcePageUrl: job.pageUrl,
+                    pixivCookie: cookieSnapshot
+                ) {
+                    if let target = self.wallpapers.first(where: { $0.id == job.id }) {
+                        self.applyFetchedMetadata(meta, to: target)
+                        unsavedCounter += 1
+                    }
+                } else if let target = self.wallpapers.first(where: { $0.id == job.id }) {
+                    target.isMetadataFetched = true
+                    unsavedCounter += 1
+                }
+
+                self.metadataSyncRemainingCount = max(0, self.metadataSyncRemainingCount - 1)
+                if unsavedCounter >= 10 {
+                    try? self.modelContext.save()
+                    unsavedCounter = 0
+                }
+
+                // 礼貌间隔 380ms，防止触发 Pixiv / Wallhaven 频率风控并保持网络零压力
+                try? await Task.sleep(nanoseconds: 380_000_000)
+            }
+            try? self?.modelContext.save()
+            self?.metadataSyncRemainingCount = 0
+        }
+    }
+
+    private func applyFetchedMetadata(_ meta: FetchedPlatformMetadata, to target: WallpaperItem) {
+        if let origTitle = meta.originalTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !origTitle.isEmpty {
+            target.originalTitle = origTitle
+        }
+        if let author = meta.authorName?.trimmingCharacters(in: .whitespacesAndNewlines), !author.isEmpty {
+            target.authorName = author
+        }
+        target.sourcePageUrl = meta.sourcePageUrl
+        if let origImg = meta.originalImageUrl {
+            target.originalImageUrl = origImg
+        }
+
+        // 将拉取到的原站标签置顶插入标签列表前排（保留用户手动标签与文件夹标签）
+        let webEntries = meta.tags.map { WallpaperTagEntry(name: $0, source: .web) }
+        let manualAndFolder = target.tags.filter { $0.source == .manual || $0.source == .folder }
+        let visionOnly = target.tags.filter { $0.source == .vision }
+        target.tags = manualAndFolder + webEntries + visionOnly
+        target.isMetadataFetched = true
+        target.rebuildSearchableText()
+    }
+
+    /// 将「全网搜原图」匹配到的原始标题、画师、平台与原站标签一键写入当前本地图片
+    public func adoptSearchMatchMetadata(_ match: OriginalSearchMatch, for item: WallpaperItem) {
+        item.originalTitle = match.title
+        if let author = match.authorName, !author.isEmpty {
+            item.authorName = author
+        }
+        item.sourcePlatform = match.platform
+        if let artId = match.artworkId {
+            item.artworkId = artId
+        }
+        item.sourcePageUrl = match.sourcePageUrl
+        if let hd = match.hdImageUrl {
+            item.originalImageUrl = hd
+        }
+
+        if !match.tags.isEmpty {
+            let webEntries = match.tags.map { WallpaperTagEntry(name: $0, source: .web) }
+            let manualAndFolder = item.tags.filter { $0.source == .manual || $0.source == .folder }
+            let visionOnly = item.tags.filter { $0.source == .vision }
+            item.tags = manualAndFolder + webEntries + visionOnly
+        }
+        item.isMetadataFetched = true
+        item.rebuildSearchableText()
+        saveStore()
+        showToast("已补全原始命名「\(match.title)」与原站标签")
+    }
+
+    /// 从「全网搜原图」结果一键下载高清无损原图入库（可选升级替换当前低分辨率副本）
+    public func downloadHDOriginalFromMatch(_ match: OriginalSearchMatch, replaceItem: WallpaperItem?) {
+        guard let hdUrl = match.hdImageUrl, !hdUrl.isEmpty else {
+            if let url = URL(string: match.sourcePageUrl) {
+                NSWorkspace.shared.open(url)
+            }
+            return
+        }
+
+        let payload = WebCollectRequestPayload(
+            imageUrl: hdUrl,
+            pageUrl: match.sourcePageUrl,
+            referer: match.referer,
+            title: match.title,
+            author: match.authorName,
+            artworkId: match.artworkId,
+            platform: match.platform.rawValue,
+            tags: match.tags
+        )
+
+        if let oldItem = replaceItem {
+            // 先把原站元数据同步更新到旧条目，并启动高清原图下载入库
+            adoptSearchMatchMetadata(match, for: oldItem)
+        }
+        enqueueWebCollectPayloads([payload])
+        showToast("已加入高清无损原图下载队列：\(match.title)")
     }
 
     // MARK: - 全局丝滑轻提示 Toast

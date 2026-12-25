@@ -49,6 +49,15 @@ public struct WallpaperInspectorView: View {
 
     // MARK: - 1. 屏幕填充实时预览框（支持超宽带鱼屏与超长竖图严丝合缝裁剪/留白）
 
+    private func previewBoxHeight(for item: WallpaperItem) -> CGFloat {
+        switch item.aspectCategory {
+        case .portrait: return 224
+        case .ultrawide: return 134
+        case .square: return 190
+        case .standardLandscape: return 166
+        }
+    }
+
     private func previewSection(for item: WallpaperItem) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             GeometryReader { geo in
@@ -68,23 +77,47 @@ public struct WallpaperInspectorView: View {
                     .frame(width: geo.size.width, height: geo.size.height)
                 }
             }
-            .frame(height: 168)
+            .frame(height: previewBoxHeight(for: item))
+            .animation(.spring(response: 0.3, dampingFraction: 0.85), value: item.aspectCategory)
             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .strokeBorder(Color.primary.opacity(0.12), lineWidth: 1)
             )
 
-            TextField("壁纸名称", text: Binding(
-                get: { item.title },
+            // 优先展示原站原始作品命名（若存在原名则同时对照显示本地文件名与画师）
+            TextField("作品名称", text: Binding(
+                get: { item.originalTitle ?? item.title },
                 set: { newVal in
-                    item.title = newVal
+                    if item.originalTitle != nil {
+                        item.originalTitle = newVal
+                    } else {
+                        item.title = newVal
+                    }
                     item.rebuildSearchableText()
                     try? coordinator.modelContext.save()
                 }
             ))
             .textFieldStyle(.plain)
-            .font(.system(size: 14, weight: .semibold))
+            .font(.system(size: 14, weight: .bold))
+
+            if item.originalTitle != nil || item.authorName != nil {
+                HStack(spacing: 6) {
+                    if let author = item.authorName, !author.isEmpty {
+                        Label(author, systemImage: "paintbrush.pointed.fill")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(Color.accentColor)
+                            .lineLimit(1)
+                    }
+                    if item.originalTitle != nil && item.originalTitle != item.title {
+                        Text("· 原文件: \(item.localFileName)")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                }
+            }
         }
     }
 
@@ -234,6 +267,9 @@ public struct WallpaperInspectorView: View {
             if item.sourcePlatform != .local || item.authorName != nil {
                 Divider().opacity(0.5)
                 specRow(key: "采集来源", value: item.sourcePlatform.displayName)
+                if let origTitle = item.originalTitle, !origTitle.isEmpty {
+                    specRow(key: "原始命名", value: origTitle)
+                }
                 if let author = item.authorName, !author.isEmpty {
                     specRow(key: "画师/作者", value: author)
                 }
@@ -242,7 +278,34 @@ public struct WallpaperInspectorView: View {
                 }
             }
 
-            HStack(spacing: 8) {
+            // 全网搜原图与同步原站标签快捷栏
+            HStack(spacing: 6) {
+                Button {
+                    coordinator.searchingOriginalWallpaper = item
+                } label: {
+                    Label("全网搜原图", systemImage: "sparkle.magnifyingglass")
+                        .font(.system(size: 11, weight: .semibold))
+                        .frame(maxWidth: .infinity)
+                }
+                .controlSize(.small)
+                .buttonStyle(.borderedProminent)
+                .tint(.indigo)
+
+                if item.artworkId != nil {
+                    Button {
+                        coordinator.syncSinglePlatformMetadata(for: item, silent: false)
+                    } label: {
+                        Label("同步原站标签", systemImage: "arrow.triangle.2.circlepath")
+                            .font(.system(size: 11))
+                            .frame(maxWidth: .infinity)
+                    }
+                    .controlSize(.small)
+                    .help("从 Pixiv / Wallhaven / Konachan 拉取作品原始命名、画师名与官方中文标签")
+                }
+            }
+            .padding(.top, 4)
+
+            HStack(spacing: 6) {
                 Button {
                     NSWorkspace.shared.activateFileViewerSelecting([item.fileURL])
                 } label: {
@@ -263,7 +326,6 @@ public struct WallpaperInspectorView: View {
                     .controlSize(.small)
                 }
             }
-            .padding(.top, 4)
         }
         .padding(12)
         .glassCard(cornerRadius: 12)

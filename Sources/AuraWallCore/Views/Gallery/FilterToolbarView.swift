@@ -73,12 +73,18 @@ public struct FilterToolbarView: View {
                         .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
                 )
 
-                // 壁纸总数与后台分析进度徽章
-                HStack(spacing: 5) {
+                // 壁纸总数与后台分析 / 原站标签同步进度徽章
+                HStack(spacing: 6) {
                     if coordinator.analyzingCount > 0 {
                         ProgressView()
                             .controlSize(.mini)
                         Text("分析中 \(coordinator.analyzingCount)")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(Color.accentColor)
+                    } else if coordinator.metadataSyncRemainingCount > 0 {
+                        ProgressView()
+                            .controlSize(.mini)
+                        Text("同步标签 \(coordinator.metadataSyncRemainingCount) · 共 \(coordinator.filteredWallpapers.count) 张")
                             .font(.system(size: 11, weight: .medium))
                             .foregroundStyle(Color.accentColor)
                     } else {
@@ -104,13 +110,16 @@ public struct FilterToolbarView: View {
                         }
                     }
 
+                    // 尺寸比例胶囊：点击单选切换（再次点击已选中项恢复全部），同步联动下方画廊卡片画幅比例变形！
                     ForEach(AspectCategory.allCases) { aspect in
                         let active = coordinator.galleryFilter.aspectCategories.contains(aspect)
                         FilterPillButton(title: aspect.shortLabel, icon: aspect.iconName, isSelected: active) {
-                            if active {
-                                coordinator.galleryFilter.aspectCategories.remove(aspect)
-                            } else {
-                                coordinator.galleryFilter.aspectCategories.insert(aspect)
+                            withAnimation(.spring(response: 0.34, dampingFraction: 0.84)) {
+                                if active && coordinator.galleryFilter.aspectCategories.count == 1 {
+                                    coordinator.galleryFilter.aspectCategories.removeAll()
+                                } else {
+                                    coordinator.galleryFilter.aspectCategories = [aspect]
+                                }
                             }
                         }
                     }

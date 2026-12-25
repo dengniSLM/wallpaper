@@ -1,0 +1,281 @@
+import Foundation
+
+// MARK: - 原站完整元数据拉取结果（原始命名、画师、中文/原站标签、原图直链）
+
+public struct FetchedPlatformMetadata: Sendable {
+    public let platform: WallpaperSourcePlatform
+    public let artworkId: String
+    public let originalTitle: String?
+    public let authorName: String?
+    public let tags: [String]
+    public let sourcePageUrl: String
+    public let originalImageUrl: String?
+    public let pixelWidth: Int?
+    public let pixelHeight: Int?
+}
+
+// MARK: - 多平台（Pixiv / Wallhaven / Konachan / Yande.re）原始标题与标签自动拉取器
+
+public actor PlatformMetadataFetcher {
+    public static let shared = PlatformMetadataFetcher()
+
+    private static let userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_5) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Safari/605.1.15"
+
+    private init() {}
+
+    /// 根据平台与作品 ID 拉取原始命名、作者及原站标签
+    public func fetchMetadata(
+        platform: WallpaperSourcePlatform,
+        artworkId: String,
+        sourcePageUrl: String? = nil,
+        pixivCookie: String? = nil
+    ) async throws -> FetchedPlatformMetadata {
+        switch platform {
+        case .pixiv:
+            return try await fetchPixivMetadata(illustId: artworkId, cookie: pixivCookie)
+        case .wallhaven:
+            return try await fetchWallhavenMetadata(wallhavenId: artworkId)
+        case .konachan:
+            let host = (sourcePageUrl?.contains("yande.re") == true) ? "yande.re" : "konachan.com"
+            return try await fetchMoebooruMetadata(host: host, postId: artworkId, pixivCookie: pixivCookie)
+        default:
+            throw URLError(.unsupportedURL)
+        }
+    }
+
+    // MARK: - 1. Pixiv 专项元数据拉取（带 ?lang=zh 官方中文标签翻译 + 原始作品命名）
+
+    public func fetchPixivMetadata(illustId: String, cookie: String? = nil) async throws -> FetchedPlatformMetadata {
+        let cleanId = illustId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: "https://www.pixiv.net/ajax/illust/\(cleanId)?lang=zh") else {
+            throw URLError(.badURL)
+        }
+
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 12.0
+        req.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
+        req.setValue("https://www.pixiv.net/artworks/\(cleanId)", forHTTPHeaderField: "Referer")
+        req.setValue("zh-CN,zh;q=0.9,ja;q=0.8,en;q=0.7", forHTTPHeaderField: "Accept-Language")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let cookie = cookie, !cookie.isEmpty {
+            req.setValue(cookie, forHTTPHeaderField: "Cookie")
+        }
+
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            throw NSError(domain: "PlatformMetadataFetcher", code: http.statusCode, userInfo: [
+                NSLocalizedDescriptionKey: "Pixiv 接口返回 HTTP \(http.statusCode)（可能作品已删除或受限）"
+            ])
+        }
+
+        struct PixivResp: Decodable {
+            struct Body: Decodable {
+                struct Urls: Decodable {
+                    let original: String?
+                    let regular: String?
+                }
+                struct TagsWrap: Decodable {
+                    struct TagNode: Decodable {
+                        let tag: String
+                        let translation: [String: String]?
+                    }
+                    let tags: [TagNode]?
+                }
+                let illustTitle: String?
+                let userName: String?
+                let width: Int?
+                let height: Int?
+                let urls: Urls?
+                let tags: TagsWrap?
+            }
+            let error: Bool
+            let body: Body?
+        }
+
+        let decoded = try JSONDecoder().decode(PixivResp.self, from: data)
+        guard !decoded.error, let body = decoded.body else {
+            throw NSError(domain: "PlatformMetadataFetcher", code: 404, userInfo: [
+                NSLocalizedDescriptionKey: "未能读取该 Pixiv 作品信息"
+            ])
+        }
+
+        // 提取高质量标签：优先采用官方中文翻译（?lang=zh 时存放在 translation["en"]），过滤纯收藏数统计后缀如 "10000users入り"
+        var extractedTags: [String] = []
+        var seenLower = Set<String>()
+
+        for node in (body.tags?.tags ?? []) {
+            let rawTag = node.tag.trimmingCharacters(in: .whitespacesAndNewlines)
+            if rawTag.range(of: #"\d+users入り$"#, options: .regularExpression) != nil {
+                continue
+            }
+
+            let translated = node.translation?["en"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let chosen = (translated?.isEmpty == false) ? translated! : rawTag
+            guard !chosen.isEmpty else { continue }
+
+            let key = chosen.lowercased()
+            if !seenLower.contains(key) {
+                seenLower.insert(key)
+                extractedTags.append(chosen)
+            }
+            if extractedTags.count >= 14 { break }
+        }
+
+        return FetchedPlatformMetadata(
+            platform: .pixiv,
+            artworkId: cleanId,
+            originalTitle: body.illustTitle,
+            authorName: body.userName,
+            tags: extractedTags,
+            sourcePageUrl: "https://www.pixiv.net/artworks/\(cleanId)",
+            originalImageUrl: body.urls?.original ?? body.urls?.regular,
+            pixelWidth: body.width,
+            pixelHeight: body.height
+        )
+    }
+
+    // MARK: - 2. Wallhaven 专项元数据与标签拉取
+
+    public func fetchWallhavenMetadata(wallhavenId: String) async throws -> FetchedPlatformMetadata {
+        let cleanId = wallhavenId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard let url = URL(string: "https://wallhaven.cc/api/v1/w/\(cleanId)") else {
+            throw URLError(.badURL)
+        }
+
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 12.0
+        req.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
+
+        let (data, _) = try await URLSession.shared.data(for: req)
+
+        struct WHResp: Decodable {
+            struct DataBody: Decodable {
+                struct Uploader: Decodable { let username: String? }
+                struct TagNode: Decodable { let name: String }
+                let id: String
+                let path: String?
+                let url: String?
+                let dimension_x: Int?
+                let dimension_y: Int?
+                let uploader: Uploader?
+                let tags: [TagNode]?
+            }
+            let data: DataBody
+        }
+
+        let decoded = try JSONDecoder().decode(WHResp.self, from: data)
+        let tagList = (decoded.data.tags ?? []).map(\.name).filter { !$0.isEmpty }.prefix(12).map { String($0) }
+
+        // Wallhaven 本身无独立作品标题，以前 3 个核心主题标签优雅生成可读命名
+        let readableTitle: String?
+        if !tagList.isEmpty {
+            let top = tagList.prefix(3).map { $0.capitalized }.joined(separator: " · ")
+            readableTitle = "\(top) (#\(cleanId))"
+        } else {
+            readableTitle = nil
+        }
+
+        return FetchedPlatformMetadata(
+            platform: .wallhaven,
+            artworkId: cleanId,
+            originalTitle: readableTitle,
+            authorName: decoded.data.uploader?.username,
+            tags: tagList,
+            sourcePageUrl: decoded.data.url ?? "https://wallhaven.cc/w/\(cleanId)",
+            originalImageUrl: decoded.data.path,
+            pixelWidth: decoded.data.dimension_x,
+            pixelHeight: decoded.data.dimension_y
+        )
+    }
+
+    // MARK: - 3. Konachan / Yande.re (Moebooru) 元数据与上游 Pixiv 源头穿透拉取
+
+    public func fetchMoebooruMetadata(
+        host: String,
+        postId: String,
+        pixivCookie: String? = nil
+    ) async throws -> FetchedPlatformMetadata {
+        let cleanId = postId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: "https://\(host)/post.json?tags=id:\(cleanId)") else {
+            throw URLError(.badURL)
+        }
+
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 12.0
+        req.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
+
+        let (data, _) = try await URLSession.shared.data(for: req)
+
+        struct MoePost: Decodable {
+            let id: Int
+            let author: String?
+            let source: String?
+            let file_url: String?
+            let width: Int?
+            let height: Int?
+            let tags: String?
+        }
+
+        let posts = try JSONDecoder().decode([MoePost].self, from: data)
+        guard let post = posts.first else {
+            throw URLError(.resourceUnavailable)
+        }
+
+        // 若该图站帖子的 source 记录了上游 Pixiv 作品 ID，尝试直接向上游追回 Pixiv 原始画师命名与中文标签！
+        if let src = post.source,
+           let pxId = Self.extractPixivIdFromSourceURL(src),
+           let pxMeta = try? await fetchPixivMetadata(illustId: pxId, cookie: pixivCookie) {
+            var combinedTags = pxMeta.tags
+            let booruTags = (post.tags ?? "")
+                .split(separator: " ")
+                .prefix(8)
+                .map { String($0).replacingOccurrences(of: "_", with: " ") }
+            for bt in booruTags where !combinedTags.contains(bt) && combinedTags.count < 16 {
+                combinedTags.append(bt)
+            }
+            return FetchedPlatformMetadata(
+                platform: .konachan,
+                artworkId: cleanId,
+                originalTitle: pxMeta.originalTitle,
+                authorName: pxMeta.authorName ?? post.author,
+                tags: combinedTags,
+                sourcePageUrl: pxMeta.sourcePageUrl,
+                originalImageUrl: post.file_url ?? pxMeta.originalImageUrl,
+                pixelWidth: post.width ?? pxMeta.pixelWidth,
+                pixelHeight: post.height ?? pxMeta.pixelHeight
+            )
+        }
+
+        let tagList = (post.tags ?? "")
+            .split(separator: " ")
+            .prefix(12)
+            .map { String($0).replacingOccurrences(of: "_", with: " ") }
+
+        let readableTitle = tagList.prefix(3).map { $0.capitalized }.joined(separator: " · ")
+
+        return FetchedPlatformMetadata(
+            platform: .konachan,
+            artworkId: cleanId,
+            originalTitle: readableTitle.isEmpty ? nil : readableTitle,
+            authorName: post.author,
+            tags: tagList,
+            sourcePageUrl: (post.source?.hasPrefix("http") == true) ? post.source! : "https://\(host)/post/show/\(cleanId)",
+            originalImageUrl: post.file_url,
+            pixelWidth: post.width,
+            pixelHeight: post.height
+        )
+    }
+
+    public static func extractPixivIdFromSourceURL(_ src: String) -> String? {
+        guard src.contains("pixiv.net") || src.contains("pximg.net") else { return nil }
+        let patterns = [#"artworks/(\d+)"#, #"illust_id=(\d+)"#, #"/(\d+)_p\d+"#]
+        for pat in patterns {
+            if let regex = try? NSRegularExpression(pattern: pat),
+               let m = regex.firstMatch(in: src, range: NSRange(src.startIndex..., in: src)),
+               let r = Range(m.range(at: 1), in: src) {
+                return String(src[r])
+            }
+        }
+        return nil
+    }
+}

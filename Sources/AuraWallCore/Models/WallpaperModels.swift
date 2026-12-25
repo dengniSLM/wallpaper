@@ -35,12 +35,14 @@ public final class WallpaperItem {
     public var isGlobalBlocked: Bool
     public var isAnalyzed: Bool
 
-    // 网页采集溯源元数据
+    // 网页采集与原站原始元数据
     public var sourcePlatformRaw: String
     public var sourcePageUrl: String?
     public var originalImageUrl: String?
+    public var originalTitle: String?
     public var authorName: String?
     public var artworkId: String?
+    public var metadataFetched: Bool?
 
     // 外部监听文件夹关联 ID（如果是外部引用模式）
     public var sourceFolderId: UUID?
@@ -70,8 +72,10 @@ public final class WallpaperItem {
         sourcePlatform: WallpaperSourcePlatform = .local,
         sourcePageUrl: String? = nil,
         originalImageUrl: String? = nil,
+        originalTitle: String? = nil,
         authorName: String? = nil,
         artworkId: String? = nil,
+        metadataFetched: Bool = false,
         sourceFolderId: UUID? = nil,
         createdAt: Date = Date()
     ) {
@@ -99,8 +103,10 @@ public final class WallpaperItem {
         self.sourcePlatformRaw = sourcePlatform.rawValue
         self.sourcePageUrl = sourcePageUrl
         self.originalImageUrl = originalImageUrl
+        self.originalTitle = originalTitle
         self.authorName = authorName
         self.artworkId = artworkId
+        self.metadataFetched = metadataFetched
         self.sourceFolderId = sourceFolderId
         self.createdAt = createdAt
         self.searchableText = ""
@@ -200,11 +206,35 @@ public final class WallpaperItem {
         ByteCountFormatter.string(fromByteCount: fileSizeBytes, countStyle: .file)
     }
 
+    /// 面向 UI 展示的优先标题：若已拉取到原站原始作品名则优先展示原始命名，否则回退至本地标题
+    public var displayTitle: String {
+        if let orig = originalTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !orig.isEmpty {
+            // 若画师起的标题仅是无意义短符号（如 "- -"），附带画师名使其更具辨识度
+            let stripped = orig.replacingOccurrences(of: "-", with: "").replacingOccurrences(of: "_", with: "").trimmingCharacters(in: .whitespaces)
+            if stripped.isEmpty, let author = authorName, !author.isEmpty {
+                return "\(orig) (\(author))"
+            }
+            return orig
+        }
+        return title
+    }
+
+    /// 本地原始文件名（含扩展名）
+    public var localFileName: String {
+        fileURL.lastPathComponent
+    }
+
+    public var isMetadataFetched: Bool {
+        get { metadataFetched ?? false }
+        set { metadataFetched = newValue }
+    }
+
     public func rebuildSearchableText(tags customTags: [WallpaperTagEntry]? = nil) {
         let activeTags = customTags ?? self.tags
         let tagNames = activeTags.map(\.name).joined(separator: " ")
         let parts = [
             title,
+            originalTitle ?? "",
             styleCategoryRaw,
             standardColor.displayName,
             authorName ?? "",

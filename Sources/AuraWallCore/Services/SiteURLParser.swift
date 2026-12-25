@@ -172,61 +172,22 @@ public actor SiteURLParser {
             throw URLError(.badURL)
         }
 
-        let ajaxURL = URL(string: "https://www.pixiv.net/ajax/illust/\(illustId)")!
-        var req = URLRequest(url: ajaxURL)
-        req.setValue(Self.browserUserAgent, forHTTPHeaderField: "User-Agent")
-        req.setValue("https://www.pixiv.net/artworks/\(illustId)", forHTTPHeaderField: "Referer")
-        req.setValue("application/json", forHTTPHeaderField: "Accept")
-        if let cookie = cookie, !cookie.isEmpty {
-            req.setValue(cookie, forHTTPHeaderField: "Cookie")
-        }
-
-        let (data, _) = try await URLSession.shared.data(for: req)
-
-        struct PixivAjaxResp: Decodable {
-            struct Body: Decodable {
-                struct Urls: Decodable {
-                    let original: String?
-                    let regular: String?
-                }
-                struct TagsContainer: Decodable {
-                    struct TagNode: Decodable {
-                        let tag: String
-                    }
-                    let tags: [TagNode]?
-                }
-                let illustId: String?
-                let illustTitle: String?
-                let userName: String?
-                let pageCount: Int?
-                let urls: Urls?
-                let tags: TagsContainer?
-            }
-            let error: Bool
-            let body: Body?
-        }
-
-        let parsed = try JSONDecoder().decode(PixivAjaxResp.self, from: data)
-        guard !parsed.error, let body = parsed.body,
-              let origUrl = body.urls?.original ?? body.urls?.regular else {
+        let meta = try await PlatformMetadataFetcher.shared.fetchPixivMetadata(illustId: illustId, cookie: cookie)
+        guard let origUrl = meta.originalImageUrl else {
             throw NSError(domain: "SiteURLParser", code: 403, userInfo: [
                 NSLocalizedDescriptionKey: "无法直接读取该 Pixiv 作品原图（可能受登录限制），建议在已登录的浏览器中使用 AuraWall 插件一键采集"
             ])
         }
 
-        let tagNames = (body.tags?.tags?.map(\.tag) ?? []).prefix(10).map { String($0) }
-        let pageLink = "https://www.pixiv.net/artworks/\(illustId)"
-        let title = body.illustTitle ?? "Pixiv_\(illustId)"
-
         return [WebCollectRequestPayload(
             imageUrl: origUrl,
-            pageUrl: pageLink,
+            pageUrl: meta.sourcePageUrl,
             referer: "https://www.pixiv.net/",
-            title: title,
-            author: body.userName,
+            title: meta.originalTitle ?? "Pixiv_\(illustId)",
+            author: meta.authorName,
             artworkId: illustId,
             platform: WallpaperSourcePlatform.pixiv.rawValue,
-            tags: tagNames
+            tags: meta.tags
         )]
     }
 

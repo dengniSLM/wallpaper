@@ -238,6 +238,49 @@ final class AuraWallCoreTests: XCTestCase {
         let twURL = URL(string: "https://pbs.twimg.com/media/GAbCdEfXgAA1234.jpg?name=medium")!
         let upgradedTw = SiteURLParser.upgradeTwitterImageURL(twURL)
         XCTAssertTrue(upgradedTw.contains("name=orig"))
+
+        // 多平台本地文件名智能元数据推断（Pixiv 带原标题 / Wallhaven / Konachan 带内联标签）
+        let pxInferred = StorageService.inferPlatformMetadataFromFilename("[2527]【C91】新刊表紙-60514264")
+        XCTAssertEqual(pxInferred?.platform, .pixiv)
+        XCTAssertEqual(pxInferred?.artworkId, "60514264")
+        XCTAssertEqual(pxInferred?.extractedOriginalTitle, "【C91】新刊表紙")
+
+        let whInferred = StorageService.inferPlatformMetadataFromFilename("wallhaven-5779j8")
+        XCTAssertEqual(whInferred?.platform, .wallhaven)
+        XCTAssertEqual(whInferred?.artworkId, "5779j8")
+
+        let kcInferred = StorageService.inferPlatformMetadataFromFilename("Konachan.com - 314632 azur_lane dress")
+        XCTAssertEqual(kcInferred?.platform, .konachan)
+        XCTAssertEqual(kcInferred?.artworkId, "314632")
+        XCTAssertEqual(kcInferred?.inlineTags, ["azur lane", "dress"])
+
+        // IQDB 反向搜原图 HTML 解析验证
+        let mockIQDB = """
+        <table><tr><th>Best match</th></tr><tr><td class='image'><a href="//danbooru.donmai.us/posts/3422402"><img alt="Tags: furai scenery"></a></td></tr><tr><td>2000×1240 [Safe]</td></tr><tr><td>95% similarity</td></tr></table>
+        """
+        let hits = OriginalImageSearcher.parseIQDBHTMLMatches(mockIQDB)
+        XCTAssertEqual(hits.count, 1)
+        XCTAssertEqual(hits.first?.href, "https://danbooru.donmai.us/posts/3422402")
+        XCTAssertEqual(hits.first?.similarity, 95)
+        XCTAssertEqual(hits.first?.width, 2000)
+        XCTAssertEqual(hits.first?.height, 1240)
+    }
+
+    @MainActor
+    func testDynamicGalleryCardAspectRatioLinkage() {
+        let coord = AppCoordinator(inMemoryOnly: true)
+        XCTAssertEqual(coord.galleryCardAspectRatio, 16.0 / 10.0, accuracy: 0.001)
+
+        coord.galleryFilter.aspectCategories = [.ultrawide]
+        XCTAssertEqual(coord.galleryCardAspectRatio, 21.0 / 9.0, accuracy: 0.001)
+        XCTAssertGreaterThan(coord.effectiveGridCardMinWidth, coord.gridCardMinWidth)
+
+        coord.galleryFilter.aspectCategories = [.portrait]
+        XCTAssertEqual(coord.galleryCardAspectRatio, 2.0 / 3.0, accuracy: 0.001)
+        XCTAssertLessThan(coord.effectiveGridCardMinWidth, coord.gridCardMinWidth)
+
+        coord.galleryFilter.aspectCategories = [.square]
+        XCTAssertEqual(coord.galleryCardAspectRatio, 1.0, accuracy: 0.001)
     }
 
     // MARK: - 6. 本地 HTTP 采集服务 (LocalCollectorServer) 端到端协议测试
@@ -406,6 +449,38 @@ final class AuraWallCoreTests: XCTestCase {
 
         // 6. 顶部菜单栏快捷面板 (356 x 460)
         try snapshotView(MenuBarPopoverView(coordinator: coord, onOpenMainWindow: {}), width: 356, height: 460, filename: "06_menubar_popover.png")
+
+        // 7. 模拟已同步 Pixiv 原始命名、画师与官方中文标签 + 点击顶部「竖屏」比例后的修长立绘卡片列表
+        if let firstPortrait = coord.wallpapers.first(where: { $0.aspectCategory == .portrait }) {
+            firstPortrait.originalTitle = "夏空と潮風のメモリー"
+            firstPortrait.authorName = "超凶の狄璐卡"
+            firstPortrait.sourcePlatform = .pixiv
+            firstPortrait.artworkId = "94115694"
+            firstPortrait.sourcePageUrl = "https://www.pixiv.net/artworks/94115694"
+            firstPortrait.tags = [
+                WallpaperTagEntry(name: "竖版图片", source: .folder),
+                WallpaperTagEntry(name: "碧蓝航线", source: .web),
+                WallpaperTagEntry(name: "光辉(碧蓝航线)", source: .web),
+                WallpaperTagEntry(name: "夏日少女", source: .web),
+                WallpaperTagEntry(name: "插画艺术", source: .vision)
+            ]
+            coord.selectedWallpaperId = firstPortrait.id
+        }
+        coord.selectedSection = .allWallpapers
+        coord.galleryFilter.aspectCategories = [.portrait]
+        try snapshotView(MainWindowView(coordinator: coord), width: 1360, height: 840, filename: "07_portrait_aspect_and_pixiv_meta.png")
+
+        // 8. 点击顶部「21:9 宽屏」比例后的超宽带鱼屏修长卡片列表
+        coord.galleryFilter.aspectCategories = [.ultrawide]
+        if let firstUltra = coord.wallpapers.first(where: { $0.aspectCategory == .ultrawide }) {
+            coord.selectedWallpaperId = firstUltra.id
+        }
+        try snapshotView(MainWindowView(coordinator: coord), width: 1360, height: 840, filename: "08_ultrawide_aspect.png")
+
+        // 9. 全网搜原图与原始出处溯源面板渲染测试
+        if let sampleWP = coord.wallpapers.first {
+            try snapshotView(OriginalSearchSheet(coordinator: coord, wallpaper: sampleWP), width: 700, height: 640, filename: "09_original_search_sheet.png")
+        }
     }
 }
 

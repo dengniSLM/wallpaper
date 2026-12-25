@@ -24,13 +24,16 @@ public struct WallpaperGridView: View {
             emptyStateView
         } else {
             ScrollView {
+                let effectiveMinW = coordinator.effectiveGridCardMinWidth
+                let cardAspect = coordinator.galleryCardAspectRatio
                 let columns = [
-                    GridItem(.adaptive(minimum: coordinator.gridCardMinWidth, maximum: coordinator.gridCardMinWidth * 1.45), spacing: 16)
+                    GridItem(.adaptive(minimum: effectiveMinW, maximum: effectiveMinW * 1.48), spacing: 16)
                 ]
                 LazyVGrid(columns: columns, spacing: 18) {
                     ForEach(items, id: \.id) { item in
                         WallpaperCardView(
                             item: item,
+                            cardAspectRatio: cardAspect,
                             isSelected: coordinator.selectedWallpaperId == item.id,
                             isActiveOnDesktop: coordinator.activeDesktopWallpaperIds.contains(item.id),
                             coordinator: coordinator
@@ -145,6 +148,7 @@ public struct WallpaperGridView: View {
 
 struct WallpaperCardView: View {
     let item: WallpaperItem
+    let cardAspectRatio: CGFloat
     let isSelected: Bool
     let isActiveOnDesktop: Bool
     let coordinator: AppCoordinator
@@ -284,7 +288,8 @@ struct WallpaperCardView: View {
                     }
                 }
             }
-            .aspectRatio(16.0 / 10.0, contentMode: .fit)
+            .aspectRatio(cardAspectRatio, contentMode: .fit)
+            .animation(.spring(response: 0.34, dampingFraction: 0.84), value: cardAspectRatio)
             .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 11, style: .continuous)
@@ -295,14 +300,22 @@ struct WallpaperCardView: View {
             )
             .shadow(color: .black.opacity(isHovering ? 0.16 : 0.06), radius: isHovering ? 10 : 5, x: 0, y: 3)
 
-            // 卡片底部标题与题材分类
+            // 卡片底部标题（优先展示原站原始命名）与画师/题材分类
             HStack(spacing: 6) {
-                Text(item.title)
+                Text(item.displayTitle)
                     .font(.system(size: 12, weight: .medium))
                     .lineLimit(1)
                     .foregroundStyle(.primary)
 
                 Spacer(minLength: 4)
+
+                if let author = item.authorName, !author.isEmpty {
+                    Text("@\(author)")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .frame(maxWidth: 80, alignment: .trailing)
+                }
 
                 Text(item.styleCategory.rawValue)
                     .font(.system(size: 10))
@@ -310,6 +323,7 @@ struct WallpaperCardView: View {
                     .padding(.horizontal, 6)
                     .padding(.vertical, 1.5)
                     .background(Capsule().fill(Color.primary.opacity(0.05)))
+                    .fixedSize()
             }
             .padding(.horizontal, 2)
         }
@@ -376,6 +390,22 @@ struct WallpaperCardView: View {
             coordinator.showToast("已复制主色色号 \(item.primaryHex)")
         } label: {
             Label("复制主色调 HEX (\(item.primaryHex))", systemImage: "eyedropper")
+        }
+
+        Divider()
+
+        Button {
+            coordinator.searchingOriginalWallpaper = item
+        } label: {
+            Label("全网搜高清原图与原始出处...", systemImage: "sparkle.magnifyingglass")
+        }
+
+        if item.artworkId != nil {
+            Button {
+                coordinator.syncSinglePlatformMetadata(for: item, silent: false)
+            } label: {
+                Label("同步原站原始命名与标签", systemImage: "arrow.triangle.2.circlepath")
+            }
         }
 
         Divider()

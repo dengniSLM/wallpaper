@@ -90,14 +90,18 @@ async function resolveOriginalPayloads({
   const pixivId = extractPixivIllustId(linkHref) || extractPixivIllustId(targetUrl) || extractPixivIllustId(pageUrl);
   if (pixivId && (combined.includes("pixiv.net") || combined.includes("pximg.net"))) {
     try {
-      const metaResp = await fetch(`https://www.pixiv.net/ajax/illust/${pixivId}`, {
+      const metaResp = await fetch(`https://www.pixiv.net/ajax/illust/${pixivId}?lang=zh`, {
         credentials: "include",
-        headers: { Accept: "application/json" }
+        headers: { Accept: "application/json", "Accept-Language": "zh-CN,zh;q=0.9" }
       });
       const metaJson = await metaResp.json();
       if (!metaJson.error && metaJson.body) {
         const body = metaJson.body;
-        const tags = (body.tags?.tags || []).map((t) => t.tag).filter(Boolean).slice(0, 12);
+        const tags = (body.tags?.tags || [])
+          .filter((t) => t.tag && !/\d+users入り$/.test(t.tag))
+          .map((t) => (t.translation && t.translation.en ? t.translation.en : t.tag))
+          .filter(Boolean)
+          .slice(0, 14);
         const author = body.userName || "";
         const title = body.illustTitle || `Pixiv_${pixivId}`;
         const artPageUrl = `https://www.pixiv.net/artworks/${pixivId}`;

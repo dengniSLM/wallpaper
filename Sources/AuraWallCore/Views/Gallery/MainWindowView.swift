@@ -163,6 +163,9 @@ public struct MainWindowView: View {
         .sheet(isPresented: $showingNewAlbumSheet) {
             newAlbumDialog
         }
+        .sheet(item: $coordinator.searchingOriginalWallpaper) { targetWP in
+            OriginalSearchSheet(coordinator: coordinator, wallpaper: targetWP)
+        }
     }
 
     // MARK: - 左侧智能分组导航边栏（高对比度现代玻璃胶囊导航，聚焦与后台状态均 100% 清晰）

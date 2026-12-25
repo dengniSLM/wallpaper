@@ -8,12 +8,12 @@ public actor ThumbnailCache {
     public static let shared = ThumbnailCache()
 
     public enum Tier: String, Sendable {
-        case grid = "grid"       // 画廊瀑布流与菜单栏卡片：最大边 640px
+        case grid = "grid"       // 画廊瀑布流与菜单栏卡片：最大边 840px（兼顾 21:9 超宽与竖屏修长卡片 Retina 锐度）
         case preview = "preview" // 详情面板高清检视：最大边 1600px
 
         public var maxPixelSize: Int {
             switch self {
-            case .grid: return 640
+            case .grid: return 840
             case .preview: return 1600
             }
         }

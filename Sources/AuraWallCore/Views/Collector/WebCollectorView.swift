@@ -16,6 +16,7 @@ public struct WebCollectorView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 headerAndExtensionBanner
+                batchMetadataSyncCard
                 directURLDownloaderCard
                 downloadQueueSection
             }
@@ -91,6 +92,52 @@ public struct WebCollectorView: View {
             .padding(14)
             .glassCard(cornerRadius: 14)
         }
+    }
+
+    // MARK: - 1b. 本地已入库 Pixiv / Wallhaven / Konachan 作品原始标题与标签批量同步卡
+
+    private var batchMetadataSyncCard: some View {
+        let recognizedCount = coordinator.wallpapers.filter { $0.artworkId != nil }.count
+        return HStack(spacing: 16) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(Color.indigo.opacity(0.14))
+                    .frame(width: 48, height: 48)
+                Image(systemName: "tag.circle.fill")
+                    .font(.system(size: 23))
+                    .foregroundStyle(.indigo)
+            }
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text("原站原始命名、画师与中文标签自动补全（已识别 \(recognizedCount) 张平台作品）")
+                    .font(.system(size: 14, weight: .semibold))
+                Text("自动为本地按作品 ID 命名的 Pixiv、Wallhaven、Konachan/Yande.re 图片拉取原始作品标题、画师名与官方中文翻译标签。")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer()
+
+            if coordinator.metadataSyncRemainingCount > 0 {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.small)
+                    Text("同步中 (剩余 \(coordinator.metadataSyncRemainingCount))")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.indigo)
+                }
+            } else {
+                Button {
+                    coordinator.upgradeExistingLibraryPlatformInferences()
+                    coordinator.startBackgroundPlatformMetadataSync(forceRetryAll: false)
+                    coordinator.showToast("已启动未补全作品的原站标题与标签后台同步")
+                } label: {
+                    Label("同步未补全标签", systemImage: "arrow.triangle.2.circlepath")
+                }
+                .buttonStyle(.bordered)
+            }
+        }
+        .padding(14)
+        .glassCard(cornerRadius: 14)
     }
 
     // MARK: - 2. 网址与剪贴板直接解析下载卡片

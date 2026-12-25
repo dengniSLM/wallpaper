@@ -95,23 +95,107 @@ public final class StorageService: Sendable {
         return (hex, size)
     }
 
-    /// 从本地文件名智能推断潜在的 Pixiv 作品 ID 与溯源链接（例如 "94115694_p1.jpeg" 或 "[pixiv] ... 81540026"）
-    public static func inferPixivMetadataFromFilename(_ filenameWithoutExt: String) -> (artworkId: String, pageUrl: String)? {
-        let patterns = [
-            #"^(\d{7,10})_p\d+"#,
-            #"illust_id[=_](\d{7,10})"#,
-            #"\[pixiv\].*?(\d{7,10})"#,
-            #"[-_](\d{8,10})$"#
+    /// 多平台本地文件名智能元数据推断结果
+    public struct InferredPlatformMeta: Sendable {
+        public let platform: WallpaperSourcePlatform
+        public let artworkId: String
+        public let pageUrl: String
+        public let extractedOriginalTitle: String?
+        public let inlineTags: [String]
+    }
+
+    /// 从本地文件名智能推断 Pixiv / Wallhaven / Konachan / Yande.re 作品 ID、原始标题、内联标签与溯源网址
+    public static func inferPlatformMetadataFromFilename(_ filenameWithoutExt: String) -> InferredPlatformMeta? {
+        let trimmed = filenameWithoutExt.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // 1. Pixiv 采集器经典格式: "[画师UID]作品原标题-作品ID" (例如 "[2527]【C91】新刊表紙-60514264")
+        if let regex = try? NSRegularExpression(pattern: #"^\[\d+\](.+?)[-_](\d{6,10})(?:_p\d+)?$"#, options: .caseInsensitive),
+           let m = regex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed)),
+           let titleR = Range(m.range(at: 1), in: trimmed),
+           let idR = Range(m.range(at: 2), in: trimmed) {
+            let origTitle = String(trimmed[titleR]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let artId = String(trimmed[idR])
+            return InferredPlatformMeta(
+                platform: .pixiv,
+                artworkId: artId,
+                pageUrl: "https://www.pixiv.net/artworks/\(artId)",
+                extractedOriginalTitle: origTitle.isEmpty ? nil : origTitle,
+                inlineTags: []
+            )
+        }
+
+        // 2. Pixiv 标准 ID 格式: "70695030_p0" / "illust_id=..." / "[pixiv] ... 81540026" / "...-65608316"
+        let pixivPatterns = [
+            #"^(\d{6,10})_p\d+"#,
+            #"illust_id[=_](\d{6,10})"#,
+            #"\[pixiv\].*?(\d{6,10})"#,
+            #"[-_](\d{7,10})$"#
         ]
-        for pat in patterns {
+        for pat in pixivPatterns {
             if let regex = try? NSRegularExpression(pattern: pat, options: .caseInsensitive),
-               let m = regex.firstMatch(in: filenameWithoutExt, range: NSRange(filenameWithoutExt.startIndex..., in: filenameWithoutExt)),
-               let r = Range(m.range(at: 1), in: filenameWithoutExt) {
-                let artId = String(filenameWithoutExt[r])
-                return (artId, "https://www.pixiv.net/artworks/\(artId)")
+               let m = regex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed)),
+               let r = Range(m.range(at: 1), in: trimmed) {
+                let artId = String(trimmed[r])
+                // 过滤掉明显是时间戳的 10 位或 8 位日期（如 20200625）
+                if artId.count == 8 && (artId.hasPrefix("201") || artId.hasPrefix("202")) && !trimmed.contains("_p") && !trimmed.hasPrefix("[") {
+                    continue
+                }
+                return InferredPlatformMeta(
+                    platform: .pixiv,
+                    artworkId: artId,
+                    pageUrl: "https://www.pixiv.net/artworks/\(artId)",
+                    extractedOriginalTitle: nil,
+                    inlineTags: []
+                )
             }
         }
+
+        // 3. Wallhaven 标准命名格式: "wallhaven-5779j8"
+        if let regex = try? NSRegularExpression(pattern: #"wallhaven[-_]([a-z0-9]{6})"#, options: .caseInsensitive),
+           let m = regex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed)),
+           let r = Range(m.range(at: 1), in: trimmed) {
+            let whId = String(trimmed[r]).lowercased()
+            return InferredPlatformMeta(
+                platform: .wallhaven,
+                artworkId: whId,
+                pageUrl: "https://wallhaven.cc/w/\(whId)",
+                extractedOriginalTitle: nil,
+                inlineTags: []
+            )
+        }
+
+        // 4. Konachan / Yande.re 标准命名格式: "Konachan.com - 314632 tag1 tag2..." 或 "yande.re 665701 tag1 tag2..."
+        if let regex = try? NSRegularExpression(pattern: #"^(konachan\.com|yande\.re)\s*[-_]?\s*(\d+)(?:\s+(.*))?$"#, options: .caseInsensitive),
+           let m = regex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed)),
+           let hostR = Range(m.range(at: 1), in: trimmed),
+           let idR = Range(m.range(at: 2), in: trimmed) {
+            let host = String(trimmed[hostR]).lowercased()
+            let postId = String(trimmed[idR])
+            var inlineTags: [String] = []
+            if m.range(at: 3).location != NSNotFound, let tagsR = Range(m.range(at: 3), in: trimmed) {
+                inlineTags = String(trimmed[tagsR])
+                    .split(separator: " ")
+                    .prefix(12)
+                    .map { String($0).replacingOccurrences(of: "_", with: " ") }
+            }
+            return InferredPlatformMeta(
+                platform: .konachan,
+                artworkId: postId,
+                pageUrl: "https://\(host)/post/show/\(postId)",
+                extractedOriginalTitle: "\(host == "yande.re" ? "Yande.re" : "Konachan") #\(postId)",
+                inlineTags: inlineTags
+            )
+        }
+
         return nil
+    }
+
+    /// 兼容旧接口
+    public static func inferPixivMetadataFromFilename(_ filenameWithoutExt: String) -> (artworkId: String, pageUrl: String)? {
+        guard let meta = inferPlatformMetadataFromFilename(filenameWithoutExt), meta.platform == .pixiv else {
+            return nil
+        }
+        return (meta.artworkId, meta.pageUrl)
     }
 
     /// 极速文件指纹算法：≤ 4MB 全量计算 SHA-256；> 4MB 采样文件大小 + 首/中/尾各 1MB 数据块计算 SHA-256，兼顾零碰撞去重与亚毫秒级吞吐
