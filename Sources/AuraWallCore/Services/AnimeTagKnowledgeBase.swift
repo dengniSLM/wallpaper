@@ -80,6 +80,96 @@ public enum AnimeTagKnowledgeBase {
             .joined(separator: " ")
     }
 
+    // MARK: - 1b. 中英/日标签与角色名双向同义词相关搜索索引
+
+    private static let searchAliasTable: [String: Set<String>] = buildSearchAliasTable()
+
+    /// 获取给定标签或关键词的所有中英同义检索词（含原词本身，小写形式，O(1) 查询）
+    public static func relatedSearchAliases(for rawQuery: String) -> Set<String> {
+        let normalized = rawQuery
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        guard !normalized.isEmpty else { return [] }
+
+        var result: Set<String> = [normalized]
+        let snake = normalized.replacingOccurrences(of: " ", with: "_")
+        let spaced = normalized.replacingOccurrences(of: "_", with: " ")
+        result.insert(snake)
+        result.insert(spaced)
+
+        if let direct = searchAliasTable[normalized] {
+            result.formUnion(direct)
+        }
+        if let bySnake = searchAliasTable[snake] {
+            result.formUnion(bySnake)
+        }
+        if let bySpaced = searchAliasTable[spaced] {
+            result.formUnion(bySpaced)
+        }
+        return result
+    }
+
+    private static func buildSearchAliasTable() -> [String: Set<String>] {
+        var table: [String: Set<String>] = [:]
+        table.reserveCapacity(characterTranslations.count * 2 + curatedGeneralTags.count * 2)
+
+        func linkPair(_ englishForms: [String], _ chineseForms: [String]) {
+            let validEn = englishForms
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                .filter { !$0.isEmpty }
+            let validZh = chineseForms
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                .filter { !$0.isEmpty }
+            let combined = Set(validEn + validZh)
+            guard combined.count >= 2 else { return }
+
+            for term in combined {
+                table[term, default: []].formUnion(combined)
+            }
+        }
+
+        for (rawKey, spec) in curatedGeneralTags {
+            let lowerRaw = rawKey.lowercased()
+            let spaced = lowerRaw.replacingOccurrences(of: "_", with: " ")
+            linkPair([lowerRaw, spaced], [spec.chineseName])
+        }
+
+        for (rawKey, zhRaw) in characterTranslations {
+            let lowerRaw = rawKey.lowercased()
+            let spaced = lowerRaw.replacingOccurrences(of: "_", with: " ")
+            var enForms: [String] = [lowerRaw, spaced]
+
+            // 若带作品括号后缀（如 frieren_(sousou_no_frieren)），当主名足够长或含姓+名下划线时一并关联主名
+            if let parenRange = lowerRaw.range(of: "_(") {
+                let base = String(lowerRaw[..<parenRange.lowerBound])
+                if base.contains("_") || base.count >= 6 {
+                    enForms.append(base)
+                    enForms.append(base.replacingOccurrences(of: "_", with: " "))
+                }
+            }
+
+            let trimmedZh = zhRaw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let zhVariants = trimmedZh
+                .split(separator: "|")
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+
+            for variant in (zhVariants.isEmpty ? [trimmedZh] : zhVariants) {
+                var zhForms: [String] = [variant]
+                if let asciiParen = variant.range(of: " (") {
+                    let baseZh = String(variant[..<asciiParen.lowerBound]).trimmingCharacters(in: .whitespaces)
+                    if baseZh.count >= 2 { zhForms.append(baseZh) }
+                } else if let cjkParen = variant.range(of: "（") {
+                    let baseZh = String(variant[..<cjkParen.lowerBound]).trimmingCharacters(in: .whitespaces)
+                    if baseZh.count >= 2 { zhForms.append(baseZh) }
+                }
+                linkPair(enForms, zhForms)
+            }
+        }
+
+        return table
+    }
+
     // MARK: - 2. 桌面壁纸高审美通用标签中文词典（严格剔除低俗/解剖部位与生硬机翻词）
 
     public static let curatedGeneralTags: [String: CuratedTagSpec] = [

@@ -1432,6 +1432,118 @@ public final class AppCoordinator {
         saveStore()
     }
 
+    // MARK: - 点击标签与属性特征一键触发相关搜索联动
+
+    /// 判断指定标签当前是否处于画廊筛选激活态（不区分大小写，兼容标签胶囊与搜索框词元）
+    public func isTagActivelyFiltered(_ tagName: String) -> Bool {
+        let normalized = tagName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !normalized.isEmpty else { return false }
+        if galleryFilter.requiredTags.contains(where: {
+            $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == normalized
+        }) {
+            return true
+        }
+        let kwTokens = galleryFilter.searchKeyword
+            .lowercased()
+            .split(separator: " ")
+            .map(String.init)
+        return kwTokens.contains(normalized)
+    }
+
+    /// 从当前画廊筛选条件中移除指定标签
+    public func removeFilteredTag(_ tagName: String) {
+        let normalized = tagName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !normalized.isEmpty else { return }
+
+        galleryFilter.requiredTags.removeAll {
+            $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == normalized
+        }
+
+        let rawTokens = galleryFilter.searchKeyword.split(separator: " ").map(String.init)
+        if rawTokens.contains(where: { $0.lowercased() == normalized }) {
+            galleryFilter.searchKeyword = rawTokens
+                .filter { $0.lowercased() != normalized }
+                .joined(separator: " ")
+        }
+    }
+
+    /// 点击标签一键触发相关搜索（默认全图库相关检索，再次点击已激活标签可取消；append=true 时在当前列表原地叠加多标签交集筛选）
+    public func searchByTag(_ tagName: String, append: Bool = false, anchorItem: WallpaperItem? = nil) {
+        let trimmed = tagName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+
+        if let anchor = anchorItem, selectedWallpaperId == nil {
+            selectedWallpaperId = anchor.id
+        }
+
+        if append {
+            ensureGalleryBrowsingContext()
+            if isTagActivelyFiltered(trimmed) {
+                removeFilteredTag(trimmed)
+            } else {
+                galleryFilter.requiredTags.append(trimmed)
+                showToast("已叠加筛选 #\(trimmed)（共 \(filteredWallpapers.count) 张）")
+            }
+            return
+        }
+
+        // 单击唯一已激活的同一个标签 -> 一键取消该标签搜索
+        let onlyThisTagActive = isTagActivelyFiltered(trimmed) && galleryFilter.requiredTags.count <= 1
+        if onlyThisTagActive {
+            removeFilteredTag(trimmed)
+            return
+        }
+
+        // 切换至全图库视野（除非用户当前专门在「已屏蔽列表」内排查），确保跨文件夹与跨题材搜出全部相关壁纸
+        if selectedSection != .allWallpapers && selectedSection != .blocked {
+            selectedSection = .allWallpapers
+        }
+        galleryFilter = SmartFilterCriteria(requiredTags: [trimmed])
+        showToast("找到 \(filteredWallpapers.count) 张「\(trimmed)」相关壁纸")
+    }
+
+    private func ensureGalleryBrowsingContext(anchorItem: WallpaperItem? = nil) {
+        if let anchor = anchorItem, selectedWallpaperId == nil {
+            selectedWallpaperId = anchor.id
+        }
+        switch selectedSection {
+        case .rulesEngine, .webCollector, .settings, .activeOnDesktop:
+            selectedSection = .allWallpapers
+        default:
+            break
+        }
+    }
+
+    /// 详情检视器点击色系徽章联动筛选
+    public func toggleColorCategoryFilter(_ category: StandardColorCategory, anchorItem: WallpaperItem? = nil) {
+        ensureGalleryBrowsingContext(anchorItem: anchorItem)
+        if galleryFilter.colorCategories.contains(category) {
+            galleryFilter.colorCategories.remove(category)
+        } else {
+            galleryFilter.colorCategories.insert(category)
+        }
+    }
+
+    /// 详情检视器点击明暗度徽章联动筛选
+    public func toggleBrightnessFilter(_ level: BrightnessLevel, anchorItem: WallpaperItem? = nil) {
+        ensureGalleryBrowsingContext(anchorItem: anchorItem)
+        if galleryFilter.brightnessLevels.contains(level) {
+            galleryFilter.brightnessLevels.remove(level)
+        } else {
+            galleryFilter.brightnessLevels.insert(level)
+        }
+    }
+
+    /// 详情检视器点击冷暖调徽章联动筛选
+    public func toggleWarmthFilter(_ level: WarmthLevel, anchorItem: WallpaperItem? = nil) {
+        ensureGalleryBrowsingContext(anchorItem: anchorItem)
+        if galleryFilter.warmthLevels.contains(level) {
+            galleryFilter.warmthLevels.remove(level)
+        } else {
+            galleryFilter.warmthLevels.insert(level)
+        }
+    }
+
     public func createAlbum(name: String, iconName: String = "photo.stack.fill") {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }

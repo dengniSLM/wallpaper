@@ -145,6 +145,9 @@ public struct SmartFilterCriteria: Codable, Equatable, Sendable {
         if !brightnessLevels.isEmpty {
             parts.append(brightnessLevels.map(\.displayName).sorted().joined(separator: "/"))
         }
+        if !warmthLevels.isEmpty {
+            parts.append(warmthLevels.map(\.displayName).sorted().joined(separator: "/"))
+        }
         if !colorCategories.isEmpty {
             let names = colorCategories.map(\.displayName).sorted()
             parts.append(names.count <= 3 ? names.joined(separator: "·") : "\(names.prefix(2).joined(separator: "·"))等\(names.count)色")
@@ -160,6 +163,10 @@ public struct SmartFilterCriteria: Codable, Equatable, Sendable {
         }
         if !requiredTags.isEmpty {
             parts.append("#" + requiredTags.joined(separator: " #"))
+        }
+        let trimmedKeyword = searchKeyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedKeyword.isEmpty {
+            parts.append("「\(trimmedKeyword)」")
         }
         return parts.isEmpty ? "全部可用壁纸" : parts.joined(separator: " + ")
     }

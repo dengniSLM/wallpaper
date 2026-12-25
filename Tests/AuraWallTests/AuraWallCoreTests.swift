@@ -961,6 +961,23 @@ final class AuraWallCoreTests: XCTestCase {
 
             try snapshotView(hoverShowcase, width: 880, height: 360, filename: "14_card_hover_multi_widths.png")
         }
+
+        // 15. 点击右侧详情标签触发相关搜索 + 叠加标签与暖色调筛选的最小窗口宽度 (1200x980) 视觉快照
+        if let targetWP = coord.wallpapers.first {
+            targetWP.tags = [
+                WallpaperTagEntry(name: "Takoluka", source: .character),
+                WallpaperTagEntry(name: "巡音流歌", source: .character),
+                WallpaperTagEntry(name: "碧瞳", source: .vision),
+                WallpaperTagEntry(name: "粉发", source: .vision),
+                WallpaperTagEntry(name: "明亮清爽", source: .vision)
+            ]
+            targetWP.warmthLevel = .warm
+            coord.selectedWallpaperId = targetWP.id
+            coord.searchByTag("巡音流歌", anchorItem: targetWP)
+            coord.searchByTag("粉发", append: true, anchorItem: targetWP)
+            coord.toggleWarmthFilter(.warm, anchorItem: targetWP)
+        }
+        try snapshotView(MainWindowView(coordinator: coord), width: 1200, height: 980, filename: "15_tag_related_search_active.png")
     }
 
     // MARK: - 视觉分类重构、零子串碰撞、二次元主体分流与角色汉化专项测试
@@ -1565,6 +1582,109 @@ final class AuraWallCoreTests: XCTestCase {
         let newAfterMigrate = await OriginalImageSearcher.shared.cachedSearchEntry(cacheKey: keyB, auth: noKeyAuth)
         XCTAssertNil(oldAfterMigrate)
         XCTAssertEqual(newAfterMigrate?.matches.first?.id, lossless4KPixiv.id)
+    }
+
+    // MARK: - 12. 点击标签触发全库相关搜索、多标签叠加与跨语种同义词检索测试
+
+    @MainActor
+    func testTagRelatedSearchAndCrossLanguageAliases() {
+        let coord = AppCoordinator(inMemoryOnly: true)
+
+        let wpChineseTagged = WallpaperItem(
+            title: "樱花舞台",
+            filePath: "/tmp/luka_stage.png",
+            fileHash: "hash_luka_1",
+            pixelWidth: 1920,
+            pixelHeight: 1080,
+            standardColor: .pink,
+            brightness: .light,
+            warmth: .warm,
+            styleCategory: .anime,
+            tags: [
+                WallpaperTagEntry(name: "Takoluka", source: .character),
+                WallpaperTagEntry(name: "巡音流歌", source: .character),
+                WallpaperTagEntry(name: "粉发", source: .vision),
+                WallpaperTagEntry(name: "碧瞳", source: .vision)
+            ],
+            isFavorite: true,
+            isAnalyzed: true
+        )
+        // 尚未打中文标签、仅含英文原名/文件名的同角色相关壁纸
+        let wpEnglishRaw = WallpaperItem(
+            title: "megurine_luka_concert_4k",
+            filePath: "/tmp/megurine_luka_concert_4k.png",
+            fileHash: "hash_luka_2",
+            pixelWidth: 3840,
+            pixelHeight: 2160,
+            standardColor: .blue,
+            brightness: .dark,
+            warmth: .cool,
+            styleCategory: .anime,
+            tags: [WallpaperTagEntry(name: "pink_hair", source: .web)],
+            isFavorite: false,
+            isAnalyzed: true
+        )
+        let wpOtherPinkHair = WallpaperItem(
+            title: "后藤一里吉他练习",
+            filePath: "/tmp/bocchi.png",
+            fileHash: "hash_bocchi",
+            pixelWidth: 2560,
+            pixelHeight: 1440,
+            standardColor: .pink,
+            brightness: .neutral,
+            warmth: .warm,
+            styleCategory: .anime,
+            tags: [
+                WallpaperTagEntry(name: "后藤一里", source: .character),
+                WallpaperTagEntry(name: "粉发", source: .vision)
+            ],
+            isFavorite: false,
+            isAnalyzed: true
+        )
+
+        coord.modelContext.insert(wpChineseTagged)
+        coord.modelContext.insert(wpEnglishRaw)
+        coord.modelContext.insert(wpOtherPinkHair)
+        try? coord.modelContext.save()
+        coord.reloadAllDataFromStore()
+
+        // 1. 即使原本停留在「我的收藏」窄视图，点击标签「巡音流歌」也应切至全部壁纸并跨语种召回 megurine_luka 相关壁纸
+        coord.selectedSection = .favorites
+        coord.searchByTag("巡音流歌", anchorItem: wpChineseTagged)
+        XCTAssertEqual(coord.selectedSection, .allWallpapers)
+        XCTAssertEqual(coord.selectedWallpaperId, wpChineseTagged.id)
+        XCTAssertTrue(coord.isTagActivelyFiltered("巡音流歌"))
+        XCTAssertEqual(Set(coord.filteredWallpapers.map(\.id)), Set([wpChineseTagged.id, wpEnglishRaw.id]))
+
+        // 2. 再次单击当前唯一激活的同一个标签 -> 一键取消筛选恢复全库
+        coord.searchByTag("巡音流歌", anchorItem: wpChineseTagged)
+        XCTAssertFalse(coord.isTagActivelyFiltered("巡音流歌"))
+        XCTAssertEqual(coord.filteredWallpapers.count, 3)
+
+        // 3. 点击中文视觉标签「粉发」同样跨语种命中英文 web 标签 pink_hair（共 3 张）
+        coord.searchByTag("粉发", anchorItem: wpChineseTagged)
+        XCTAssertEqual(coord.filteredWallpapers.count, 3)
+
+        // 4. 按住 ⌘ 叠加「碧瞳」标签（append: true） -> 取交集精准缩小至同时具备粉发+碧瞳的 1 张
+        coord.searchByTag("碧瞳", append: true, anchorItem: wpChineseTagged)
+        XCTAssertTrue(coord.isTagActivelyFiltered("粉发"))
+        XCTAssertTrue(coord.isTagActivelyFiltered("碧瞳"))
+        XCTAssertEqual(coord.filteredWallpapers.map(\.id), [wpChineseTagged.id])
+
+        // 5. 单独移除其中一个筛选标签
+        coord.removeFilteredTag("碧瞳")
+        XCTAssertFalse(coord.isTagActivelyFiltered("碧瞳"))
+        XCTAssertTrue(coord.isTagActivelyFiltered("粉发"))
+        XCTAssertEqual(coord.filteredWallpapers.count, 3)
+
+        // 6. 验证详情页冷暖调徽章联动与筛选摘要可读描述
+        coord.galleryFilter = SmartFilterCriteria()
+        coord.toggleWarmthFilter(.warm, anchorItem: wpChineseTagged)
+        XCTAssertEqual(Set(coord.filteredWallpapers.map(\.id)), Set([wpChineseTagged.id, wpOtherPinkHair.id]))
+        XCTAssertTrue(coord.galleryFilter.summaryDescription.contains("暖色调"))
+
+        let kwOnly = SmartFilterCriteria(searchKeyword: "Takoluka")
+        XCTAssertEqual(kwOnly.summaryDescription, "「Takoluka」")
     }
 }
 
