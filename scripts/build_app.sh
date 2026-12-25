@@ -74,6 +74,6 @@ cat << EOF > "$OUT_APP/Contents/Info.plist"
 EOF
 
 echo "==> [4/4] 执行 Ad-hoc 本地代码签名..."
-codesign --force --deep --sign - "$OUT_APP"
+codesign --force --deep --identifier "${BUNDLE_ID}" --sign - "$OUT_APP"
 
 echo "✅ 构建完成！应用包位置: $OUT_APP"

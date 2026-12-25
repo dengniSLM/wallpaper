@@ -14,9 +14,9 @@ public struct WallpaperInspectorView: View {
 
     public var body: some View {
         Group {
-            if let item = coordinator.selectedWallpaper ?? coordinator.primaryActiveWallpaper {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 16) {
+                if let item = coordinator.selectedWallpaper ?? coordinator.primaryActiveWallpaper {
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 14) {
                         previewSection(for: item)
                         quickApplySection(for: item)
                         colorDNAInfoSection(for: item)
@@ -24,7 +24,8 @@ public struct WallpaperInspectorView: View {
                         styleAndTagsSection(for: item)
                         albumsMembershipSection(for: item)
                     }
-                    .padding(16)
+                    .padding(14)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
             } else {
                 VStack(spacing: 10) {
@@ -38,33 +39,36 @@ public struct WallpaperInspectorView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .frame(width: 315)
+        .frame(width: 296)
+        .clipped()
         .background(.ultraThinMaterial)
         .overlay(alignment: .leading) {
             Divider().opacity(0.6)
         }
     }
 
-    // MARK: - 1. 屏幕填充实时预览框
+    // MARK: - 1. 屏幕填充实时预览框（支持超宽带鱼屏与超长竖图严丝合缝裁剪/留白）
 
     private func previewSection(for item: WallpaperItem) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            ZStack {
-                // 模拟屏幕适应留白时的主色调氛围背景色
+            GeometryReader { geo in
                 let backdropNS = (NSColor(hexString: item.primaryHex) ?? .darkGray)
                     .ambientBackdropColor(preferDark: coordinator.environment.appearance == .dark)
-                Color(nsColor: backdropNS)
+                ZStack {
+                    Color(nsColor: backdropNS)
 
-                AsyncThumbnailView(
-                    fileURL: item.fileURL,
-                    fileHash: item.fileHash,
-                    primaryHex: item.primaryHex,
-                    tier: .preview,
-                    contentMode: previewScaling == .fill ? .fill : .fit
-                )
-                .padding(previewScaling == .fitWithDominantColor ? 10 : (previewScaling == .center ? 22 : 0))
+                    AsyncThumbnailView(
+                        fileURL: item.fileURL,
+                        fileHash: item.fileHash,
+                        primaryHex: item.primaryHex,
+                        tier: .preview,
+                        contentMode: previewScaling == .fill ? .fill : .fit
+                    )
+                    .padding(previewScaling == .fitWithDominantColor ? 10 : (previewScaling == .center ? 22 : 0))
+                    .frame(width: geo.size.width, height: geo.size.height)
+                }
             }
-            .frame(height: 176)
+            .frame(height: 168)
             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -84,41 +88,58 @@ public struct WallpaperInspectorView: View {
         }
     }
 
-    // MARK: - 2. 屏幕缩放选择与一键应用
+    // MARK: - 2. 屏幕缩放选择与一键应用（紧凑三等分切换，零超宽裁切）
 
     private func quickApplySection(for item: WallpaperItem) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Picker("填充模式", selection: $previewScaling) {
+        VStack(alignment: .leading, spacing: 9) {
+            // 自定义自适应三等分缩放模式分段条
+            HStack(spacing: 4) {
                 ForEach(WallpaperScalingMode.allCases) { mode in
-                    Text(mode.shortName).tag(mode)
+                    let selected = (previewScaling == mode)
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            previewScaling = mode
+                        }
+                    } label: {
+                        Text(compactScalingLabel(mode))
+                            .font(.system(size: 11, weight: selected ? .semibold : .regular))
+                            .lineLimit(1)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 5)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(selected ? Color.accentColor : Color.primary.opacity(0.05))
+                            )
+                            .foregroundStyle(selected ? .white : .primary)
+                    }
+                    .buttonStyle(.plain)
                 }
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
 
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 Button {
                     coordinator.applyWallpaperManually(item, scalingMode: previewScaling)
                 } label: {
-                    Label("应用到桌面", systemImage: "desktopcomputer")
+                    Label("设为壁纸", systemImage: "desktopcomputer")
                         .font(.system(size: 12, weight: .semibold))
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 4)
+                        .padding(.vertical, 3)
                 }
                 .buttonStyle(.borderedProminent)
 
                 if coordinator.environment.screens.count >= 2 {
                     Menu {
-                        ForEach(coordinator.environment.screens) { sc in
-                            Button("应用至 \(sc.localizedName)") {
+                        ForEach(Array(coordinator.environment.screens.enumerated()), id: \.element.id) { idx, sc in
+                            Button("屏幕 \(idx + 1): \(sc.localizedName) (\(sc.pixelWidth)×\(sc.pixelHeight))") {
                                 coordinator.applyWallpaperManually(item, toScreen: sc, scalingMode: previewScaling)
                             }
                         }
                     } label: {
-                        Image(systemName: "display.2")
-                            .padding(.vertical, 4)
+                        Label("单屏", systemImage: "display.2")
+                            .font(.system(size: 11, weight: .medium))
                     }
-                    .frame(width: 36)
+                    .fixedSize()
+                    .help("单独指定应用到某一台连接的显示器")
                 }
 
                 Button {
@@ -126,13 +147,20 @@ public struct WallpaperInspectorView: View {
                 } label: {
                     Image(systemName: item.isFavorite ? "heart.fill" : "heart")
                         .foregroundStyle(item.isFavorite ? .pink : .primary)
-                        .padding(.vertical, 4)
                 }
                 .help(item.isFavorite ? "取消收藏" : "加入收藏")
             }
         }
-        .padding(12)
+        .padding(11)
         .glassCard(cornerRadius: 12)
+    }
+
+    private func compactScalingLabel(_ mode: WallpaperScalingMode) -> String {
+        switch mode {
+        case .fill: return "充满裁剪"
+        case .fitWithDominantColor: return "适应留白"
+        case .center: return "原寸居中"
+        }
     }
 
     // MARK: - 3. 色彩基因色板卡片（点击一键复制 HEX）
@@ -149,26 +177,30 @@ public struct WallpaperInspectorView: View {
                     .foregroundStyle(.tertiary)
             }
 
-            // 调色板条
-            HStack(spacing: 6) {
-                ForEach(Array(item.paletteHexList.enumerated()), id: \.offset) { _, hex in
+            // 调色板条（严格等分宽度，不溢出右侧边框）
+            HStack(spacing: 5) {
+                ForEach(Array(item.paletteHexList.prefix(4).enumerated()), id: \.offset) { _, hex in
                     Button {
                         NSPasteboard.general.clearContents()
                         NSPasteboard.general.setString(hex, forType: .string)
                         coordinator.showToast("已复制色号 \(hex)")
                     } label: {
-                        VStack(spacing: 4) {
-                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        VStack(spacing: 3) {
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
                                 .fill(Color(hex: hex))
-                                .frame(height: 28)
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 26)
                                 .overlay(
-                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
                                         .strokeBorder(Color.primary.opacity(0.15), lineWidth: 0.8)
                                 )
                             Text(hex)
-                                .font(.system(size: 9, design: .monospaced))
+                                .font(.system(size: 8.5, design: .monospaced))
                                 .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.75)
                         }
+                        .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.plain)
                 }
@@ -362,14 +394,17 @@ public struct WallpaperInspectorView: View {
     }
 
     private func specRow(key: String, value: String) -> some View {
-        HStack {
+        HStack(spacing: 8) {
             Text(key)
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
-            Spacer()
+                .fixedSize()
+            Spacer(minLength: 4)
             Text(value)
                 .font(.system(size: 11, weight: .medium))
                 .lineLimit(1)
+                .truncationMode(.middle)
+                .multilineTextAlignment(.trailing)
         }
     }
 
@@ -397,22 +432,27 @@ public struct FlowTagLayout: Layout {
     }
 
     public func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let maxWidth = proposal.width ?? 280
+        let proposedW = proposal.width ?? 240
+        let maxWidth = proposedW.isFinite ? max(80, proposedW) : 240
         var x: CGFloat = 0
         var y: CGFloat = 0
         var rowHeight: CGFloat = 0
+        var usedWidth: CGFloat = 0
 
         for sub in subviews {
-            let size = sub.sizeThatFits(.unspecified)
-            if x + size.width > maxWidth && x > 0 {
+            let rawSize = sub.sizeThatFits(ProposedViewSize(width: maxWidth, height: nil))
+            let width = min(rawSize.width, maxWidth)
+            if x + width > maxWidth && x > 0 {
                 x = 0
                 y += rowHeight + spacing
                 rowHeight = 0
             }
-            x += size.width + spacing
-            rowHeight = max(rowHeight, size.height)
+            usedWidth = max(usedWidth, x + width)
+            x += width + spacing
+            rowHeight = max(rowHeight, rawSize.height)
         }
-        return CGSize(width: maxWidth, height: y + rowHeight)
+        let finalW = proposal.width != nil && proposedW.isFinite ? maxWidth : usedWidth
+        return CGSize(width: finalW, height: y + rowHeight)
     }
 
     public func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
@@ -421,15 +461,16 @@ public struct FlowTagLayout: Layout {
         var rowHeight: CGFloat = 0
 
         for sub in subviews {
-            let size = sub.sizeThatFits(.unspecified)
-            if x + size.width > bounds.maxX && x > bounds.minX {
+            let rawSize = sub.sizeThatFits(ProposedViewSize(width: bounds.width, height: nil))
+            let clampedSize = CGSize(width: min(rawSize.width, bounds.width), height: rawSize.height)
+            if x + clampedSize.width > bounds.maxX && x > bounds.minX {
                 x = bounds.minX
                 y += rowHeight + spacing
                 rowHeight = 0
             }
-            sub.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(size))
-            x += size.width + spacing
-            rowHeight = max(rowHeight, size.height)
+            sub.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(clampedSize))
+            x += clampedSize.width + spacing
+            rowHeight = max(rowHeight, clampedSize.height)
         }
     }
 }

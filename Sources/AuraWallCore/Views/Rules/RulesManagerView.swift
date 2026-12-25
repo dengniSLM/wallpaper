@@ -308,32 +308,34 @@ public struct RulesManagerView: View {
                     }
                 }
 
-                // 目标壁纸池与轮换摘要
-                HStack(spacing: 12) {
+                // 目标壁纸池与轮换摘要（自适应防超宽挤压）
+                HStack(spacing: 8) {
                     Label(targetSummaryText(for: rule), systemImage: "photo.stack")
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
 
-                    Text("•")
-                        .foregroundStyle(.tertiary)
+                    Text("•").foregroundStyle(.tertiary)
 
-                    Text(matchedPoolCount > 0 ? "匹配 \(matchedPoolCount) 张候选壁纸" : "⚠️ 当前匹配 0 张壁纸")
+                    Text(matchedPoolCount > 0 ? "匹配 \(matchedPoolCount) 张" : "⚠️ 匹配 0 张")
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(matchedPoolCount > 0 ? Color.secondary : Color.orange)
+                        .fixedSize()
 
-                    Text("•")
-                        .foregroundStyle(.tertiary)
+                    Text("•").foregroundStyle(.tertiary)
 
-                    Text(rule.rotationIntervalMinutes > 0 ? "每 \(rule.rotationIntervalMinutes) 分钟轮换" : "命中时切换一次")
+                    Text(rule.rotationIntervalMinutes > 0 ? "每 \(rule.rotationIntervalMinutes) 分钟" : "单次触发")
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
+                        .fixedSize()
 
-                    Text("•")
-                        .foregroundStyle(.tertiary)
+                    Text("•").foregroundStyle(.tertiary)
 
                     Text(rule.scalingMode.shortName)
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
+                        .fixedSize()
                 }
             }
 

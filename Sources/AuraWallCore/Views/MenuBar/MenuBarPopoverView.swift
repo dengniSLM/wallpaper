@@ -70,49 +70,52 @@ public struct MenuBarPopoverView: View {
     private var activeScreensPreviewCard: some View {
         Group {
             if let current = coordinator.primaryActiveWallpaper {
-                ZStack(alignment: .bottomLeading) {
-                    AsyncThumbnailView(
-                        fileURL: current.fileURL,
-                        fileHash: current.fileHash,
-                        primaryHex: current.primaryHex,
-                        tier: .grid,
-                        contentMode: .fill
-                    )
-                    .frame(height: 138)
-                    .clipped()
-
-                    LinearGradient(
-                        colors: [.clear, .black.opacity(0.75)],
-                        startPoint: .center,
-                        endPoint: .bottom
-                    )
-
-                    HStack(alignment: .bottom) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(current.title)
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundStyle(.white)
-                                .lineLimit(1)
-                            Text("\(current.formattedDimensions) · \(current.styleCategory.rawValue) · \(current.standardColor.displayName)系")
-                                .font(.system(size: 10))
-                                .foregroundStyle(.white.opacity(0.82))
-                        }
-                        Spacer()
-                        if coordinator.environment.screens.count > 1 {
-                            Text("\(coordinator.environment.screens.count) 台显示器")
-                                .font(.system(size: 10, weight: .semibold))
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 2.5)
-                                .background(Capsule().fill(.ultraThinMaterial))
-                        }
+                Color.clear
+                    .frame(height: 142)
+                    .overlay {
+                        AsyncThumbnailView(
+                            fileURL: current.fileURL,
+                            fileHash: current.fileHash,
+                            primaryHex: current.primaryHex,
+                            tier: .grid,
+                            contentMode: .fill
+                        )
                     }
-                    .padding(10)
-                }
-                .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 11, style: .continuous)
-                        .strokeBorder(Color.primary.opacity(0.1), lineWidth: 1)
-                )
+                    .overlay {
+                        LinearGradient(
+                            colors: [.clear, .black.opacity(0.76)],
+                            startPoint: .center,
+                            endPoint: .bottom
+                        )
+                    }
+                    .overlay(alignment: .bottomLeading) {
+                        HStack(alignment: .bottom) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(current.title)
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                    .lineLimit(1)
+                                Text("\(current.formattedDimensions) · \(current.styleCategory.rawValue) · \(current.standardColor.displayName)系")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(.white.opacity(0.84))
+                            }
+                            Spacer()
+                            if coordinator.environment.screens.count > 1 {
+                                Text("\(coordinator.environment.screens.count) 台显示器")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2.5)
+                                    .background(Capsule().fill(.black.opacity(0.52)))
+                            }
+                        }
+                        .padding(10)
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            .strokeBorder(Color.primary.opacity(0.1), lineWidth: 1)
+                    )
             }
         }
     }
@@ -182,7 +185,7 @@ public struct MenuBarPopoverView: View {
                             .font(.system(size: 12, weight: .semibold))
                     }
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, 7)
+                    .frame(height: 24)
                 }
                 .buttonStyle(.borderedProminent)
 
@@ -197,7 +200,7 @@ public struct MenuBarPopoverView: View {
                                 .font(.system(size: 12, weight: .medium))
                         }
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 7)
+                        .frame(height: 24)
                     }
                     .buttonStyle(.bordered)
                     .tint(.orange)
@@ -215,8 +218,9 @@ public struct MenuBarPopoverView: View {
                                 .font(.system(size: 12, weight: .medium))
                         }
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 5)
+                        .frame(height: 24)
                     }
+                    .frame(width: 118)
                 }
             }
 

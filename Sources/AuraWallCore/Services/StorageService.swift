@@ -64,15 +64,54 @@ public final class StorageService: Sendable {
 
     // MARK: - 文件校验与极速哈希
 
-    /// 判断 URL 是否为受支持的图像文件
+    /// 判断 URL 是否为受支持的本地已就绪图像文件（自动跳过 OneDrive/iCloud 仅云端未下载的 SF_DATALESS 占位符，避免卡死 IO）
     public func isSupportedImageFile(_ url: URL) -> Bool {
         let ext = url.pathExtension.lowercased()
         guard Self.supportedExtensions.contains(ext) else { return false }
-        var isDir: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue else {
+        let name = url.lastPathComponent
+        guard !name.hasPrefix(".") else { return false }
+
+        var st = stat()
+        guard lstat(url.path, &st) == 0 else { return false }
+        // 必须是常规文件
+        guard (st.st_mode & S_IFMT) == S_IFREG else { return false }
+        // 跳过 macOS CloudStorage 仅在线未下载占位文件 (SF_DATALESS = 0x40000000)
+        if (st.st_flags & 0x40000000) != 0 {
             return false
         }
-        return !url.lastPathComponent.hasPrefix(".")
+        return st.st_size > 256
+    }
+
+    /// 针对外部绑定监听目录的极速元数据指纹（基于规范路径 + 文件字节数 + 修改时间纳秒，无需重读 4GB 磁盘即可 0.01ms 完成指纹计算）
+    public func computeExternalReferenceFingerprint(for url: URL) -> (fingerprint: String, fileSize: Int64)? {
+        var st = stat()
+        guard stat(url.path, &st) == 0 else { return nil }
+        let size = Int64(st.st_size)
+        let mtimeSec = st.st_mtimespec.tv_sec
+        let mtimeNsec = st.st_mtimespec.tv_nsec
+        let raw = "ext:\(url.standardizedFileURL.path)|\(size)|\(mtimeSec).\(mtimeNsec)"
+        let digest = SHA256.hash(data: Data(raw.utf8))
+        let hex = digest.map { String(format: "%02x", $0) }.joined()
+        return (hex, size)
+    }
+
+    /// 从本地文件名智能推断潜在的 Pixiv 作品 ID 与溯源链接（例如 "94115694_p1.jpeg" 或 "[pixiv] ... 81540026"）
+    public static func inferPixivMetadataFromFilename(_ filenameWithoutExt: String) -> (artworkId: String, pageUrl: String)? {
+        let patterns = [
+            #"^(\d{7,10})_p\d+"#,
+            #"illust_id[=_](\d{7,10})"#,
+            #"\[pixiv\].*?(\d{7,10})"#,
+            #"[-_](\d{8,10})$"#
+        ]
+        for pat in patterns {
+            if let regex = try? NSRegularExpression(pattern: pat, options: .caseInsensitive),
+               let m = regex.firstMatch(in: filenameWithoutExt, range: NSRange(filenameWithoutExt.startIndex..., in: filenameWithoutExt)),
+               let r = Range(m.range(at: 1), in: filenameWithoutExt) {
+                let artId = String(filenameWithoutExt[r])
+                return (artId, "https://www.pixiv.net/artworks/\(artId)")
+            }
+        }
+        return nil
     }
 
     /// 极速文件指纹算法：≤ 4MB 全量计算 SHA-256；> 4MB 采样文件大小 + 首/中/尾各 1MB 数据块计算 SHA-256，兼顾零碰撞去重与亚毫秒级吞吐

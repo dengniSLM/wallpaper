@@ -92,9 +92,10 @@ public final class ContextMonitor {
             object: nil,
             queue: .main
         ) { [weak self] note in
-            let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
-            let name = app?.localizedName ?? ""
-            let bundleId = app?.bundleIdentifier ?? ""
+            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                  app.activationPolicy == .regular else { return }
+            let name = app.localizedName ?? ""
+            let bundleId = app.bundleIdentifier ?? ""
             Task { @MainActor in
                 self?.handleFrontmostAppActivated(name: name, bundleId: bundleId)
             }
@@ -150,10 +151,13 @@ public final class ContextMonitor {
     // MARK: - 内部状态采集与防抖
 
     private func captureInitialAppFocus() {
-        if let front = NSWorkspace.shared.frontmostApplication {
+        if let front = NSWorkspace.shared.frontmostApplication,
+           front.activationPolicy == .regular {
             let myBundle = Bundle.main.bundleIdentifier ?? "com.aurawall.macos"
-            if front.bundleIdentifier != myBundle && front.localizedName != "AuraWall" {
-                lastNonSelfAppName = front.localizedName ?? ""
+            let ignoredSystemApps: Set<String> = ["UserNotificationCenter", "ControlCenter", "NotificationCenter"]
+            let name = front.localizedName ?? ""
+            if front.bundleIdentifier != myBundle && name != "AuraWall" && !ignoredSystemApps.contains(name) {
+                lastNonSelfAppName = name
                 lastNonSelfBundleId = front.bundleIdentifier ?? ""
             }
         }
@@ -161,8 +165,9 @@ public final class ContextMonitor {
 
     private func handleFrontmostAppActivated(name: String, bundleId: String) {
         let myBundle = Bundle.main.bundleIdentifier ?? "com.aurawall.macos"
-        // 若用户只是点开 AuraWall 菜单栏或主窗口，保持上一个工作软件焦点，防止编码专注壁纸跳变
-        guard bundleId != myBundle && name != "AuraWall" else { return }
+        let ignoredSystemApps: Set<String> = ["UserNotificationCenter", "ControlCenter", "NotificationCenter"]
+        // 若用户只是点开 AuraWall 菜单栏、主窗口或系统权限弹窗，保持上一个工作软件焦点
+        guard bundleId != myBundle && name != "AuraWall" && !ignoredSystemApps.contains(name) else { return }
         guard name != lastNonSelfAppName || bundleId != lastNonSelfBundleId else { return }
 
         appFocusDebounceTask?.cancel()

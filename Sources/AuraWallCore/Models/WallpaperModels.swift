@@ -91,7 +91,8 @@ public final class WallpaperItem {
         self.brightnessRaw = brightness.rawValue
         self.warmthRaw = warmth.rawValue
         self.styleCategoryRaw = styleCategory.rawValue
-        self.tagsData = try? JSONEncoder().encode(tags)
+        let deduplicatedTags = Self.deduplicateTags(tags)
+        self.tagsData = try? JSONEncoder().encode(deduplicatedTags)
         self.isFavorite = isFavorite
         self.isGlobalBlocked = isGlobalBlocked
         self.isAnalyzed = isAnalyzed
@@ -103,7 +104,20 @@ public final class WallpaperItem {
         self.sourceFolderId = sourceFolderId
         self.createdAt = createdAt
         self.searchableText = ""
-        self.rebuildSearchableText(tags: tags)
+        self.rebuildSearchableText(tags: deduplicatedTags)
+    }
+
+    public static func deduplicateTags(_ raw: [WallpaperTagEntry]) -> [WallpaperTagEntry] {
+        var seen = Set<String>()
+        var unique: [WallpaperTagEntry] = []
+        for entry in raw where !entry.name.isEmpty {
+            let key = entry.name.lowercased()
+            if !seen.contains(key) {
+                seen.insert(key)
+                unique.append(entry)
+            }
+        }
+        return unique
     }
 
     // MARK: - 类型安全计算属性
@@ -167,16 +181,7 @@ public final class WallpaperItem {
             return decoded
         }
         set {
-            // 按标签名去重（保留手动或原站优先级更高的来源）
-            var seen = Set<String>()
-            var unique: [WallpaperTagEntry] = []
-            for entry in newValue where !entry.name.isEmpty {
-                let key = entry.name.lowercased()
-                if !seen.contains(key) {
-                    seen.insert(key)
-                    unique.append(entry)
-                }
-            }
+            let unique = Self.deduplicateTags(newValue)
             tagsData = try? JSONEncoder().encode(unique)
             rebuildSearchableText(tags: unique)
         }

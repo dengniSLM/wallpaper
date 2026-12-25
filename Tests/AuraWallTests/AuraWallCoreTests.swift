@@ -1,5 +1,7 @@
 import XCTest
 import CoreGraphics
+import SwiftUI
+import AppKit
 @testable import AuraWallCore
 
 final class AuraWallCoreTests: XCTestCase {
@@ -62,6 +64,26 @@ final class AuraWallCoreTests: XCTestCase {
         // 木质棕 -> 棕色系
         let brownMetrics = ImageAnalyzer.extractColorMetrics(from: makeSolidCGImage(r: 0.48, g: 0.30, b: 0.16))
         XCTAssertEqual(brownMetrics.standardColor, .brown)
+
+        // 回归测试：75% 翡翠绿渐变天空 + 底部 25% 接近纯黑的山峦剪影 -> 必须识别为绿色系而非黑色系
+        let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+        let forestCtx = CGContext(
+            data: nil, width: 120, height: 120,
+            bitsPerComponent: 8, bytesPerRow: 0, space: cs,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        )!
+        let gradColors = [
+            CGColor(srgbRed: 0.10, green: 0.32, blue: 0.24, alpha: 1.0),
+            CGColor(srgbRed: 0.24, green: 0.65, blue: 0.50, alpha: 1.0),
+            CGColor(srgbRed: 0.68, green: 0.88, blue: 0.82, alpha: 1.0)
+        ] as CFArray
+        let grad = CGGradient(colorsSpace: cs, colors: gradColors, locations: [0.0, 0.5, 1.0])!
+        forestCtx.drawLinearGradient(grad, start: CGPoint(x: 60, y: 30), end: CGPoint(x: 60, y: 120), options: [])
+        forestCtx.setFillColor(CGColor(srgbRed: 0.02, green: 0.05, blue: 0.04, alpha: 1.0))
+        forestCtx.fill(CGRect(x: 0, y: 0, width: 120, height: 32))
+        let forestMetrics = ImageAnalyzer.extractColorMetrics(from: forestCtx.makeImage()!)
+        XCTAssertEqual(forestMetrics.standardColor, .green)
+        XCTAssertNotEqual(forestMetrics.primaryHex, "#050D0A")
     }
 
     // MARK: - 3. 跨午夜时间段与优先级规则冲突裁决及回退测试
@@ -268,6 +290,122 @@ final class AuraWallCoreTests: XCTestCase {
 
         await fulfillment(of: [expectation], timeout: 2.0)
         XCTAssertEqual(box.title, "星夜幻想测试画作")
+    }
+
+    // MARK: - 7. 全页面 AppKit 真实窗口布局与视觉渲染快照验证
+
+    @MainActor
+    func testRenderUISnapshotsIfNeeded() async throws {
+        guard let outDirStr = ProcessInfo.processInfo.environment["AURAWALL_SNAPSHOT_DIR"],
+              !outDirStr.isEmpty else {
+            return
+        }
+        let outDir = URL(fileURLWithPath: outDirStr, isDirectory: true)
+        try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+
+        _ = NSApplication.shared
+        let coord = AppCoordinator(inMemoryOnly: true)
+
+        // 加载用户真实本地目录中的代表性壁纸进行真实渲染验证
+        let realRoot = URL(fileURLWithPath: "/Users/eve/Library/CloudStorage/OneDrive-个人/图片")
+        let folder = SourceFolderItem(displayName: "OneDrive · 图片库", folderPath: realRoot.path, indexedCount: 1926)
+        coord.modelContext.insert(folder)
+
+        for (idx, tpl) in RuleEngine.builtInRuleTemplates().prefix(3).enumerated() {
+            coord.modelContext.insert(tpl.builder(idx * 10))
+        }
+
+        let subdirs = ["图片", "21：9", "竖版图片"]
+        var sampleURLs: [(URL, String)] = []
+        for sub in subdirs {
+            let subURL = realRoot.appendingPathComponent(sub)
+            let files = (try? FileManager.default.contentsOfDirectory(at: subURL, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
+            for f in files.filter({ StorageService.shared.isSupportedImageFile($0) }).prefix(3) {
+                sampleURLs.append((f, sub))
+            }
+        }
+
+        for (fileURL, subName) in sampleURLs {
+            guard let (fp, size) = StorageService.shared.computeExternalReferenceFingerprint(for: fileURL),
+                  let res = ImageAnalyzer.performSyncAnalysis(at: fileURL) else { continue }
+            var tags = [WallpaperTagEntry(name: subName, source: .folder)]
+            tags.append(contentsOf: res.visionTags)
+            let title = fileURL.deletingPathExtension().lastPathComponent
+            let pixiv = StorageService.inferPixivMetadataFromFilename(title)
+            let item = WallpaperItem(
+                title: title,
+                filePath: fileURL.path,
+                fileHash: fp,
+                fileSizeBytes: size,
+                storageType: .external,
+                pixelWidth: res.pixelWidth,
+                pixelHeight: res.pixelHeight,
+                primaryHex: res.primaryHex,
+                paletteHexList: res.paletteHexList,
+                standardColor: res.standardColor,
+                brightness: res.brightness,
+                warmth: res.warmth,
+                styleCategory: res.styleCategory,
+                tags: tags,
+                isAnalyzed: true,
+                sourcePlatform: pixiv != nil ? .pixiv : .local,
+                sourcePageUrl: pixiv?.pageUrl,
+                artworkId: pixiv?.artworkId,
+                sourceFolderId: folder.id
+            )
+            coord.modelContext.insert(item)
+            _ = await ThumbnailCache.shared.thumbnail(for: fileURL, fileHash: fp, tier: .grid)
+            _ = await ThumbnailCache.shared.thumbnail(for: fileURL, fileHash: fp, tier: .preview)
+        }
+        try? coord.modelContext.save()
+        coord.reloadAllDataFromStore()
+        coord.selectedWallpaperId = coord.wallpapers.first?.id
+
+        func snapshotView<V: View>(_ view: V, width: CGFloat, height: CGFloat, filename: String) throws {
+            let win = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: width, height: height),
+                styleMask: [.titled, .closable, .resizable],
+                backing: .buffered,
+                defer: false
+            )
+            win.isReleasedWhenClosed = false
+            win.appearance = NSAppearance(named: .aqua)
+            let hosting = NSHostingView(rootView: view)
+            hosting.frame = NSRect(x: 0, y: 0, width: width, height: height)
+            win.contentView = hosting
+            hosting.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.35))
+            hosting.layoutSubtreeIfNeeded()
+
+            guard let rep = hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds) else { return }
+            hosting.cacheDisplay(in: hosting.bounds, to: rep)
+            if let png = rep.representation(using: .png, properties: [:]) {
+                try png.write(to: outDir.appendingPathComponent(filename))
+            }
+            win.close()
+        }
+
+        // 1. 窄窗口压力布局测试 (1040 x 720) — 验证曾经崩溃溢出的尺寸下是否 100% 无裁切
+        coord.selectedSection = .allWallpapers
+        try snapshotView(MainWindowView(coordinator: coord), width: 1040, height: 720, filename: "01_gallery_compact.png")
+
+        // 2. 标准大窗口画廊测试 (1360 x 840)
+        try snapshotView(MainWindowView(coordinator: coord), width: 1360, height: 840, filename: "02_gallery_standard.png")
+
+        // 3. 智能条件规则引擎页
+        coord.selectedSection = .rulesEngine
+        try snapshotView(MainWindowView(coordinator: coord), width: 1240, height: 800, filename: "03_rules_engine.png")
+
+        // 4. 网页原图采集页
+        coord.selectedSection = .webCollector
+        try snapshotView(MainWindowView(coordinator: coord), width: 1240, height: 760, filename: "04_web_collector.png")
+
+        // 5. 偏好与目录设置页
+        coord.selectedSection = .settings
+        try snapshotView(MainWindowView(coordinator: coord), width: 1240, height: 760, filename: "05_settings.png")
+
+        // 6. 顶部菜单栏快捷面板 (356 x 460)
+        try snapshotView(MenuBarPopoverView(coordinator: coord, onOpenMainWindow: {}), width: 356, height: 460, filename: "06_menubar_popover.png")
     }
 }
 

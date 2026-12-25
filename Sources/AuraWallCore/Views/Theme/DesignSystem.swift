@@ -27,6 +27,7 @@ public struct AsyncThumbnailView: View {
     }
 
     public var body: some View {
+        let memCached = loadedImage ?? ThumbnailCache.shared.cachedInMemory(fileHash: fileHash, tier: tier)
         ZStack {
             // 主色调柔和渐变骨架底色，杜绝加载白屏闪烁
             LinearGradient(
@@ -38,11 +39,10 @@ public struct AsyncThumbnailView: View {
                 endPoint: .bottomTrailing
             )
 
-            if let img = loadedImage {
+            if let img = memCached {
                 Image(nsImage: img)
                     .resizable()
                     .aspectRatio(contentMode: contentMode)
-                    .transition(.opacity.animation(.easeOut(duration: 0.18)))
             } else {
                 Image(systemName: "photo")
                     .font(.system(size: 18, weight: .light))
@@ -50,6 +50,9 @@ public struct AsyncThumbnailView: View {
             }
         }
         .task(id: "\(fileHash)_\(tier.rawValue)") {
+            if ThumbnailCache.shared.cachedInMemory(fileHash: fileHash, tier: tier) != nil {
+                return
+            }
             let result = await ThumbnailCache.shared.thumbnail(for: fileURL, fileHash: fileHash, tier: tier)
             if !Task.isCancelled {
                 loadedImage = result
@@ -78,7 +81,7 @@ public struct ColorDotButton: View {
             ZStack {
                 Circle()
                     .fill(category.swatchColor)
-                    .frame(width: 18, height: 18)
+                    .frame(width: 15, height: 15)
                     .overlay(
                         Circle()
                             .strokeBorder(
@@ -93,15 +96,15 @@ public struct ColorDotButton: View {
 
                 if isSelected {
                     Circle()
-                        .strokeBorder(Color.accentColor, lineWidth: 2)
-                        .frame(width: 24, height: 24)
+                        .strokeBorder(Color.accentColor, lineWidth: 1.8)
+                        .frame(width: 20, height: 20)
 
                     Image(systemName: "checkmark")
-                        .font(.system(size: 9, weight: .bold))
+                        .font(.system(size: 8, weight: .bold))
                         .foregroundStyle(category == .white || category == .yellow ? .black : .white)
                 }
             }
-            .frame(width: 26, height: 26)
+            .frame(width: 21, height: 21)
             .scaleEffect(isHovering ? 1.14 : 1.0)
             .animation(.spring(response: 0.22, dampingFraction: 0.72), value: isHovering)
             .animation(.spring(response: 0.22, dampingFraction: 0.75), value: isSelected)
@@ -159,6 +162,7 @@ public struct FilterPillButton: View {
             .foregroundStyle(isSelected ? Color.accentColor : Color.primary.opacity(0.82))
         }
         .buttonStyle(.plain)
+        .fixedSize(horizontal: true, vertical: false)
         .onHover { isHovering = $0 }
     }
 }

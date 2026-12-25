@@ -16,14 +16,32 @@ public struct MainWindowView: View {
     }
 
     public var body: some View {
-        ZStack(alignment: .bottom) {
-            NavigationSplitView {
-                sidebarContent
-                    .navigationSplitViewColumnWidth(min: 215, ideal: 235, max: 280)
-            } detail: {
-                detailContent
-            }
+        NavigationSplitView {
+            sidebarContent
+                .navigationSplitViewColumnWidth(min: 200, ideal: 220, max: 265)
+        } detail: {
+            detailContent
+                .frame(minWidth: 540, maxWidth: .infinity, maxHeight: .infinity)
+                .toolbar {
+                    ToolbarItemGroup(placement: .primaryAction) {
+                        Button {
+                            openImportImagesPanel()
+                        } label: {
+                            Label("导入壁纸", systemImage: "plus.rectangle.on.folder")
+                        }
+                        .help("导入本地图片或文件夹到托管图库")
 
+                        Button {
+                            coordinator.switchNextWallpaper(reason: "工具栏手动切换下一张")
+                        } label: {
+                            Label("换下一张", systemImage: "shuffle")
+                        }
+                        .help("在当前生效规则下立即切换下一张壁纸")
+                    }
+                }
+        }
+        .frame(minWidth: 980, minHeight: 640)
+        .overlay {
             // 全局拖拽导入毛玻璃高亮蒙层
             if isDropTargeted {
                 ZStack {
@@ -48,16 +66,15 @@ public struct MainWindowView: View {
                 .ignoresSafeArea()
                 .transition(.opacity)
             }
-
+        }
+        .overlay(alignment: .bottom) {
             // 底部全局轻提示胶囊
             if let message = coordinator.toastMessage {
                 ToastBannerView(message: message)
                     .padding(.bottom, 22)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
-                    .zIndex(100)
             }
         }
-        .frame(minWidth: 1040, minHeight: 680)
         .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
             handleDroppedFileProviders(providers)
         }
@@ -66,62 +83,60 @@ public struct MainWindowView: View {
         }
     }
 
-    // MARK: - 左侧智能分组导航边栏
+    // MARK: - 左侧智能分组导航边栏（高对比度现代玻璃胶囊导航，聚焦与后台状态均 100% 清晰）
 
     private var sidebarContent: some View {
-        List(selection: $coordinator.selectedSection) {
-            Section("图库与探索") {
-                sidebarRow(
-                    title: "全部壁纸",
-                    icon: "photo.on.rectangle.angled",
-                    color: .accentColor,
-                    badge: coordinator.wallpapers.filter { !$0.isGlobalBlocked }.count,
-                    tag: .allWallpapers
-                )
-                sidebarRow(
-                    title: "我的收藏",
-                    icon: "heart.fill",
-                    color: .pink,
-                    badge: coordinator.wallpapers.filter { $0.isFavorite && !$0.isGlobalBlocked }.count,
-                    tag: .favorites
-                )
-                sidebarRow(
-                    title: "网页原图入库",
-                    icon: "globe.asia.australia.fill",
-                    color: .cyan,
-                    badge: coordinator.wallpapers.filter { $0.sourcePlatform != .local && !$0.isGlobalBlocked }.count,
-                    tag: .recentWeb
-                )
-                sidebarRow(
-                    title: "当前桌面使用中",
-                    icon: "desktopcomputer",
-                    color: .green,
-                    badge: coordinator.activeDesktopWallpaperIds.count,
-                    tag: .activeOnDesktop
-                )
-            }
+        ScrollView(.vertical, showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 16) {
+                sidebarGroup("图库与探索") {
+                    sidebarRow(
+                        title: "全部壁纸",
+                        icon: "photo.on.rectangle.angled",
+                        color: .blue,
+                        badge: coordinator.wallpapers.filter { !$0.isGlobalBlocked }.count,
+                        tag: .allWallpapers
+                    )
+                    sidebarRow(
+                        title: "我的收藏",
+                        icon: "heart.fill",
+                        color: .pink,
+                        badge: coordinator.wallpapers.filter { $0.isFavorite && !$0.isGlobalBlocked }.count,
+                        tag: .favorites
+                    )
+                    sidebarRow(
+                        title: "网页原图入库",
+                        icon: "globe.asia.australia.fill",
+                        color: .cyan,
+                        badge: coordinator.wallpapers.filter { $0.sourcePlatform != .local && !$0.isGlobalBlocked }.count,
+                        tag: .recentWeb
+                    )
+                    sidebarRow(
+                        title: "当前桌面使用中",
+                        icon: "desktopcomputer",
+                        color: .green,
+                        badge: coordinator.activeDesktopWallpaperIds.count,
+                        tag: .activeOnDesktop
+                    )
+                }
 
-            Section("自动化与原图采集") {
-                NavigationLink(value: AppCoordinator.SidebarSection.rulesEngine) {
-                    HStack(spacing: 8) {
-                        Image(systemName: "bolt.badge.clock.fill")
-                            .foregroundStyle(.orange)
-                            .frame(width: 18)
-                        Text("智能条件规则")
-                        Spacer()
+                sidebarGroup("自动化与原图采集") {
+                    sidebarCustomRow(
+                        title: "智能条件规则",
+                        icon: "bolt.badge.clock.fill",
+                        color: .orange,
+                        tag: .rulesEngine
+                    ) {
                         Circle()
                             .fill(coordinator.isEnginePaused ? Color.orange : Color.green)
                             .frame(width: 7, height: 7)
                     }
-                }
 
-                NavigationLink(value: AppCoordinator.SidebarSection.webCollector) {
-                    HStack(spacing: 8) {
-                        Image(systemName: "arrow.down.circle.fill")
-                            .foregroundStyle(.blue)
-                            .frame(width: 18)
-                        Text("网页原图采集")
-                        Spacer()
+                    sidebarCustomRow(
+                        title: "网页原图采集",
+                        icon: "arrow.down.circle.fill",
+                        color: .blue,
+                        tag: .webCollector
+                    ) {
                         let activeJobs = coordinator.downloadTasks.filter {
                             $0.status == .resolving || $0.status == .downloading || $0.status == .analyzing
                         }.count
@@ -134,99 +149,148 @@ public struct MainWindowView: View {
                                 .foregroundStyle(.white)
                         }
                     }
+
+                    sidebarRow(
+                        title: "偏好与目录设置",
+                        icon: "gearshape.fill",
+                        color: .gray,
+                        badge: 0,
+                        tag: .settings
+                    )
                 }
 
-                NavigationLink(value: AppCoordinator.SidebarSection.settings) {
-                    HStack(spacing: 8) {
-                        Image(systemName: "gearshape.fill")
-                            .foregroundStyle(.secondary)
-                            .frame(width: 18)
-                        Text("偏好与目录设置")
+                sidebarGroup("智能题材样式") {
+                    let counts = coordinator.styleCounts
+                    ForEach(WallpaperStyleCategory.allCases) { style in
+                        let count = counts[style] ?? 0
+                        sidebarRow(
+                            title: style.rawValue,
+                            icon: style.iconName,
+                            color: .indigo,
+                            badge: count,
+                            tag: .style(style)
+                        )
                     }
                 }
-            }
 
-            Section("智能题材样式") {
-                let counts = coordinator.styleCounts
-                ForEach(WallpaperStyleCategory.allCases) { style in
-                    let count = counts[style] ?? 0
-                    sidebarRow(
-                        title: style.rawValue,
-                        icon: style.iconName,
-                        color: .indigo,
-                        badge: count,
-                        tag: .style(style)
-                    )
-                }
-            }
-
-            Section {
-                ForEach(coordinator.albums, id: \.id) { album in
-                    sidebarRow(
-                        title: album.name,
-                        icon: album.iconName,
-                        color: .purple,
-                        badge: album.wallpaperIds.count,
-                        tag: .album(album.id)
-                    )
-                    .contextMenu {
-                        Button("删除相册", role: .destructive) {
-                            coordinator.deleteAlbum(album)
+                sidebarGroup("我的固定相册") {
+                    ForEach(coordinator.albums, id: \.id) { album in
+                        sidebarRow(
+                            title: album.name,
+                            icon: album.iconName,
+                            color: .purple,
+                            badge: album.wallpaperIds.count,
+                            tag: .album(album.id)
+                        )
+                        .contextMenu {
+                            Button("删除相册", role: .destructive) {
+                                coordinator.deleteAlbum(album)
+                            }
                         }
                     }
-                }
 
-                Button {
-                    newAlbumName = ""
-                    showingNewAlbumSheet = true
-                } label: {
-                    Label("新建固定相册...", systemImage: "plus.circle")
-                        .font(.system(size: 12))
+                    Button {
+                        newAlbumName = ""
+                        showingNewAlbumSheet = true
+                    } label: {
+                        HStack(spacing: 7) {
+                            Image(systemName: "plus.circle")
+                                .font(.system(size: 12))
+                            Text("新建固定相册...")
+                                .font(.system(size: 12))
+                            Spacer()
+                        }
                         .foregroundStyle(.secondary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                    }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
-                .padding(.vertical, 2)
-            } header: {
-                Text("我的固定相册")
-            }
 
-            Section {
-                ForEach(coordinator.watchedFolders, id: \.id) { folder in
-                    sidebarRow(
-                        title: folder.displayName,
-                        icon: "folder.fill",
-                        color: .teal,
-                        badge: folder.indexedCount,
-                        tag: .folder(folder.id)
-                    )
-                    .contextMenu {
-                        Button("立即重新扫描同步") {
-                            coordinator.syncSingleWatchedFolder(folder, silent: false)
+                sidebarGroup("本地实时监听目录") {
+                    ForEach(coordinator.watchedFolders, id: \.id) { folder in
+                        sidebarRow(
+                            title: folder.displayName,
+                            icon: "folder.fill",
+                            color: .teal,
+                            badge: folder.indexedCount,
+                            tag: .folder(folder.id)
+                        )
+                        .contextMenu {
+                            Button("立即重新扫描同步") {
+                                coordinator.syncSingleWatchedFolder(folder, silent: false)
+                            }
+                            Button("在 Finder 中打开") {
+                                NSWorkspace.shared.open(URL(fileURLWithPath: folder.folderPath))
+                            }
+                            Divider()
+                            Button("解除监听绑定", role: .destructive) {
+                                coordinator.removeWatchedFolder(folder)
+                            }
                         }
-                        Button("在 Finder 中打开") {
-                            NSWorkspace.shared.open(URL(fileURLWithPath: folder.folderPath))
-                        }
-                        Divider()
-                        Button("解除监听绑定", role: .destructive) {
-                            coordinator.removeWatchedFolder(folder)
+
+                        // 自动列出该监听目录下的子文件夹分类（例如：图片、21：9、竖版图片、头像）
+                        let subs = coordinator.subfolderCounts(for: folder.id)
+                        ForEach(subs, id: \.name) { sub in
+                            let subTag = AppCoordinator.SidebarSection.folderSubgroup(folder.id, sub.name)
+                            let isSelected = (coordinator.selectedSection == subTag)
+                            Button {
+                                coordinator.selectedSection = subTag
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "arrow.turn.down.right")
+                                        .font(.system(size: 10))
+                                        .foregroundStyle(isSelected ? .white.opacity(0.85) : .secondary)
+                                        .padding(.leading, 12)
+                                    Image(systemName: "folder")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(isSelected ? .white : .teal)
+                                    Text(sub.name)
+                                        .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
+                                        .foregroundStyle(isSelected ? .white : .primary)
+                                        .lineLimit(1)
+                                    Spacer(minLength: 4)
+                                    Text("\(sub.count)")
+                                        .font(.system(size: 10, weight: .medium, design: .rounded))
+                                        .foregroundStyle(isSelected ? .white : .secondary)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 1)
+                                        .background(
+                                            Capsule()
+                                                .fill(isSelected ? Color.white.opacity(0.22) : Color.primary.opacity(0.06))
+                                        )
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 5)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .fill(isSelected ? Color.accentColor : Color.clear)
+                                )
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
                         }
                     }
-                }
 
-                Button {
-                    openBindFolderPanel()
-                } label: {
-                    Label("绑定监听文件夹...", systemImage: "folder.badge.plus")
-                        .font(.system(size: 12))
+                    Button {
+                        openBindFolderPanel()
+                    } label: {
+                        HStack(spacing: 7) {
+                            Image(systemName: "folder.badge.plus")
+                                .font(.system(size: 12))
+                            Text("绑定监听文件夹...")
+                                .font(.system(size: 12))
+                            Spacer()
+                        }
                         .foregroundStyle(.secondary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                    }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
-                .padding(.vertical, 2)
-            } header: {
-                Text("本地实时监听目录")
-            }
 
-            Section {
+                Divider().opacity(0.5)
+
                 sidebarRow(
                     title: "已屏蔽列表",
                     icon: "eye.slash.fill",
@@ -235,25 +299,10 @@ public struct MainWindowView: View {
                     tag: .blocked
                 )
             }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 12)
         }
-        .listStyle(.sidebar)
-        .toolbar {
-            ToolbarItemGroup(placement: .primaryAction) {
-                Button {
-                    openImportImagesPanel()
-                } label: {
-                    Label("导入壁纸", systemImage: "plus.rectangle.on.folder")
-                }
-                .help("导入本地图片或文件夹到托管图库")
-
-                Button {
-                    coordinator.switchNextWallpaper(reason: "工具栏手动切换下一张")
-                } label: {
-                    Label("换下一张", systemImage: "shuffle")
-                }
-                .help("在当前生效规则下立即切换下一张壁纸")
-            }
-        }
+        .background(.ultraThinMaterial)
     }
 
     // MARK: - 右侧主内容动态分发
@@ -277,12 +326,24 @@ public struct MainWindowView: View {
                         onRequestBindFolder: openBindFolderPanel
                     )
                 }
+                .frame(minWidth: 440, maxWidth: .infinity, maxHeight: .infinity)
+                .clipped()
 
                 if coordinator.isShowingInspector {
                     WallpaperInspectorView(coordinator: coordinator)
-                        .transition(.move(edge: .trailing))
                 }
             }
+        }
+    }
+
+    private func sidebarGroup<Content: View>(_ header: String, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(header)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 10)
+                .padding(.bottom, 3)
+            content()
         }
     }
 
@@ -293,24 +354,54 @@ public struct MainWindowView: View {
         badge: Int,
         tag: AppCoordinator.SidebarSection
     ) -> some View {
-        NavigationLink(value: tag) {
-            HStack(spacing: 8) {
-                Image(systemName: icon)
-                    .foregroundStyle(color)
-                    .frame(width: 18)
-                Text(title)
-                    .lineLimit(1)
-                Spacer()
-                if badge > 0 {
-                    Text("\(badge)")
-                        .font(.system(size: 10, weight: .medium, design: .rounded))
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 1)
-                        .background(Capsule().fill(Color.primary.opacity(0.06)))
-                }
+        sidebarCustomRow(title: title, icon: icon, color: color, tag: tag) {
+            if badge > 0 {
+                let isSelected = (coordinator.selectedSection == tag)
+                Text("\(badge)")
+                    .font(.system(size: 10, weight: .medium, design: .rounded))
+                    .foregroundStyle(isSelected ? .white : .secondary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1)
+                    .background(
+                        Capsule()
+                            .fill(isSelected ? Color.white.opacity(0.22) : Color.primary.opacity(0.07))
+                    )
             }
         }
+    }
+
+    private func sidebarCustomRow<Trailing: View>(
+        title: String,
+        icon: String,
+        color: Color,
+        tag: AppCoordinator.SidebarSection,
+        @ViewBuilder trailing: () -> Trailing
+    ) -> some View {
+        let isSelected = (coordinator.selectedSection == tag)
+        return Button {
+            coordinator.selectedSection = tag
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: icon)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(isSelected ? .white : color)
+                    .frame(width: 18)
+                Text(title)
+                    .font(.system(size: 13, weight: isSelected ? .semibold : .regular))
+                    .foregroundStyle(isSelected ? .white : .primary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                trailing()
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(isSelected ? Color.accentColor : Color.clear)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 
     // MARK: - 新建相册弹窗与文件选择面板

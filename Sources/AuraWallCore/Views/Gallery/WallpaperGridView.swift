@@ -77,6 +77,31 @@ public struct WallpaperGridView: View {
                     coordinator.galleryFilter = SmartFilterCriteria()
                 }
                 .buttonStyle(.borderedProminent)
+            } else if let pendingFolder = coordinator.watchedFolders.first(where: { $0.isEnabled && $0.indexedCount == 0 }) {
+                Text("等待访问本地图片库「\(pendingFolder.displayName)」")
+                    .font(.system(size: 18, weight: .semibold))
+                Text("路径：\(pendingFolder.folderPath)\n若 macOS 弹出“访问 OneDrive/文件夹权限”提示框请点击「允许」，或点击下方按钮在访达面板中一键确认授权并同步。")
+                    .font(.system(size: 13))
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 500)
+
+                HStack(spacing: 12) {
+                    Button {
+                        coordinator.authorizeAndSyncFolder(pendingFolder)
+                    } label: {
+                        Label("一键确认授权并同步图库", systemImage: "checkmark.shield.fill")
+                    }
+                    .buttonStyle(.borderedProminent)
+
+                    Button {
+                        coordinator.syncSingleWatchedFolder(pendingFolder, silent: false)
+                    } label: {
+                        Label("已点允许，立即重新扫描", systemImage: "arrow.clockwise")
+                    }
+                    .buttonStyle(.bordered)
+                }
+                .padding(.top, 4)
             } else {
                 Text("开始构建你的专属灵感壁纸图库")
                     .font(.system(size: 18, weight: .semibold))

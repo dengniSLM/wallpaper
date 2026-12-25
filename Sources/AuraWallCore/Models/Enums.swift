@@ -140,11 +140,11 @@ public enum AspectCategory: String, Codable, CaseIterable, Identifiable, Sendabl
         }
     }
 
-    /// 根据像素宽高自动判定比例分类
+    /// 根据像素宽高自动判定比例分类（≥ 2.02 涵盖 2218×1080、2560×1080、3440×1440 等全部 21:9 宽幅壁纸）
     public static func classify(width: Int, height: Int) -> AspectCategory {
         guard width > 0, height > 0 else { return .standardLandscape }
         let ratio = Double(width) / Double(height)
-        if ratio >= 2.15 {
+        if ratio >= 2.02 {
             return .ultrawide
         } else if ratio >= 1.18 {
             return .standardLandscape
@@ -333,9 +333,9 @@ public enum DisplayTopologyMode: String, Codable, CaseIterable, Identifiable, Se
     public var displayName: String {
         switch self {
         case .builtInOnly: return "仅内置屏幕"
-        case .externalConnected: return "已接外接显示器"
-        case .ultrawideConnected: return "已接超宽带鱼屏"
-        case .multiDisplay: return "多显示器联屏 (≥2屏)"
+        case .externalConnected: return "外接显示器"
+        case .ultrawideConnected: return "超宽带鱼屏"
+        case .multiDisplay: return "多屏联屏"
         }
     }
 }

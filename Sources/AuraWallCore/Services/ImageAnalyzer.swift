@@ -25,8 +25,8 @@ public struct ImageAnalysisResult: Sendable, Equatable {
 public actor ImageAnalyzer {
     public static let shared = ImageAnalyzer()
 
-    /// 限制后台同时分析的并发任务数，确保批量入库时 CPU 与内存平稳
-    private let maxConcurrentTasks = 3
+    /// 限制后台同时分析的并发任务数，充分利用 Apple Silicon 多核性能并保持主线程流畅
+    private let maxConcurrentTasks = 6
     private var activeCount = 0
     private var waiters: [CheckedContinuation<Void, Never>] = []
 
@@ -179,9 +179,13 @@ public actor ImageAnalyzer {
         var totalWarmth: Double = 0
         var achromaticCount = 0
 
-        // 12x12x12 量化 RGB 色彩桶
+        // 12x12x12 量化 RGB 色彩桶（用于提取丰富调色板）
         let grid = 12
         var buckets: [Int: ColorBucket] = [:]
+
+        // 12 标准色系宏观汇聚桶（解决渐变天空分散在多个桶中拼不过底部单一纯黑剪影桶的经典问题）
+        var categoryWeights: [StandardColorCategory: Double] = [:]
+        var categoryBestBucket: [StandardColorCategory: (weight: Double, r: Double, g: Double, b: Double)] = [:]
 
         for i in 0..<totalPixels {
             let offset = i * 4
@@ -198,23 +202,33 @@ public actor ImageAnalyzer {
             totalWarmth += warmDelta
 
             let (_, sat, val) = rgbToHSB(r: r, g: g, b: b)
-            if sat < 0.13 || val < 0.09 {
+            let isAchromaticPixel = (sat < 0.13 || val < 0.11)
+            if isAchromaticPixel {
                 achromaticCount += 1
             }
+
+            let pixelCat = classifyStandardColor(r: r, g: g, b: b)
+
+            // 宏观色系权重：有饱和度与适中明度的主题色彩获得视觉显著性加成；极端暗部死黑/过曝死白在非黑白图中降权
+            let chromaVividness: Double
+            if pixelCat == .black || pixelCat == .white || pixelCat == .gray {
+                chromaVividness = 0.28
+            } else {
+                chromaVividness = 1.0 + sat * 1.45 + (1.0 - abs(val - 0.58)) * 0.35
+            }
+            categoryWeights[pixelCat, default: 0] += chromaVividness
 
             let ri = min(grid - 1, Int(r * Double(grid)))
             let gi = min(grid - 1, Int(g * Double(grid)))
             let bi = min(grid - 1, Int(b * Double(grid)))
             let key = (ri << 8) | (gi << 4) | bi
 
-            // 对适度有饱和度的主体色彩给予温和显著性权重，避免微弱色彩被背景灰吞没
-            let saturationBoost = 1.0 + sat * 1.15
             var bucket = buckets[key, default: ColorBucket()]
             bucket.rSum += r
             bucket.gSum += g
             bucket.bSum += b
             bucket.count += 1
-            bucket.weight += saturationBoost
+            bucket.weight += chromaVividness
             buckets[key] = bucket
         }
 
@@ -239,14 +253,53 @@ public actor ImageAnalyzer {
             warmth = .neutral
         }
 
-        let isMostlyAchromatic = Double(achromaticCount) / Double(max(1, totalPixels)) >= 0.72
+        let achromaticRatio = Double(achromaticCount) / Double(max(1, totalPixels))
+        let isMostlyAchromatic = achromaticRatio >= 0.78
+
+        // 确定宏观主导标准色系
+        let standardColor: StandardColorCategory
+        if isMostlyAchromatic {
+            let bwCandidates: [StandardColorCategory] = [.black, .white, .gray]
+            standardColor = bwCandidates.max(by: { (categoryWeights[$0] ?? 0) < (categoryWeights[$1] ?? 0) }) ?? .gray
+        } else {
+            let chromaticCandidates = StandardColorCategory.allCases.filter {
+                $0 != .black && $0 != .white && $0 != .gray
+            }
+            if let bestChromatic = chromaticCandidates.max(by: { (categoryWeights[$0] ?? 0) < (categoryWeights[$1] ?? 0) }),
+               (categoryWeights[bestChromatic] ?? 0) > 0 {
+                standardColor = bestChromatic
+            } else {
+                standardColor = categoryWeights.max(by: { $0.value < $1.value })?.key ?? .gray
+            }
+        }
+
+        // 在细粒度桶中统计每个标准色系的最佳代表色块
+        for bucket in buckets.values {
+            let rgb = bucket.avgRGB
+            let cat = classifyStandardColor(r: rgb.r, g: rgb.g, b: rgb.b)
+            let score = isMostlyAchromatic ? Double(bucket.count) : bucket.weight
+            if let currentBest = categoryBestBucket[cat] {
+                if score > currentBest.weight {
+                    categoryBestBucket[cat] = (score, rgb.r, rgb.g, rgb.b)
+                }
+            } else {
+                categoryBestBucket[cat] = (score, rgb.r, rgb.g, rgb.b)
+            }
+        }
+
         let sortedBuckets = buckets.values.sorted {
             isMostlyAchromatic ? ($0.count > $1.count) : ($0.weight > $1.weight)
         }
 
-        // 合并距离过近的调色板色块，选出最多 4 个代表色
         var representativeRGBs: [(r: Double, g: Double, b: Double)] = []
+        // 确保调色板第 1 主色严格属于宏观胜出的主导色系（例如翠绿森林图第 1 主色必为翡翠绿而非山脚死黑）
+        if let winningBest = categoryBestBucket[standardColor] {
+            representativeRGBs.append((winningBest.r, winningBest.g, winningBest.b))
+        }
+
+        // 合并距离过近的调色板色块，补充其余最多 3 个辅助对比色
         for candidate in sortedBuckets {
+            if representativeRGBs.count >= 4 { break }
             let rgb = candidate.avgRGB
             let tooClose = representativeRGBs.contains { existing in
                 let dr = existing.r - rgb.r
@@ -256,7 +309,6 @@ public actor ImageAnalyzer {
             }
             if !tooClose {
                 representativeRGBs.append(rgb)
-                if representativeRGBs.count >= 4 { break }
             }
         }
 
@@ -267,14 +319,6 @@ public actor ImageAnalyzer {
         let primaryRGB = representativeRGBs.first ?? (0.18, 0.20, 0.24)
         let primaryHex = rgbToHex(r: primaryRGB.r, g: primaryRGB.g, b: primaryRGB.b)
         let paletteHex = representativeRGBs.map { rgbToHex(r: $0.r, g: $0.g, b: $0.b) }
-
-        let standardColor = classifyStandardColor(
-            r: primaryRGB.r,
-            g: primaryRGB.g,
-            b: primaryRGB.b,
-            forceAchromaticCheck: isMostlyAchromatic,
-            globalLum: avgLum
-        )
 
         // 若有效色彩桶很少，说明画面属于极简纯色或平滑渐变
         let significantBucketCount = sortedBuckets.filter { Double($0.count) / Double(totalPixels) > 0.02 }.count

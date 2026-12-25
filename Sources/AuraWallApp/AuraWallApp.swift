@@ -54,7 +54,7 @@ struct AuraWallMainApp: App {
         Window("AuraWall · 灵境壁纸管理", id: "main-window") {
             MainWindowView(coordinator: coordinator)
         }
-        .defaultSize(width: 1220, height: 780)
+        .defaultSize(width: 1360, height: 840)
         .windowToolbarStyle(.unified(showsTitle: true))
 
         // 2. 顶部菜单栏常驻快捷面板

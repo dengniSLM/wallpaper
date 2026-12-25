@@ -28,6 +28,7 @@ public final class AppCoordinator {
         case style(WallpaperStyleCategory)
         case album(UUID)
         case folder(UUID)
+        case folderSubgroup(UUID, String)
         case rulesEngine
         case webCollector
         case settings
@@ -48,6 +49,7 @@ public final class AppCoordinator {
     public var gridCardMinWidth: Double = 240
     public var selectedWallpaperId: UUID?
     public var isShowingInspector: Bool = true
+    private var inFlightAnalysisIds = Set<UUID>()
 
     // MARK: - 环境感知与规则调度实时状态
     public let contextMonitor = ContextMonitor()
@@ -129,6 +131,7 @@ public final class AppCoordinator {
     private var sequentialCursor: Int = 0
     private var randomSeedMap: [UUID: Int] = [:]
     private var toastDismissTask: Task<Void, Never>?
+    private var appActiveObserver: NSObjectProtocol?
 
     // MARK: - 初始化与引导
 
@@ -216,29 +219,58 @@ public final class AppCoordinator {
         reloadAllDataFromStore()
     }
 
-    /// 首次启动开箱即用：自动生成精选多色系 4K 艺术演示集与 3 条实用自动化规则
+    /// 首次启动与真实图库自动接入引导：移除早期程序化演示假图，自动绑定用户本地真实壁纸目录并预置规则
     private func bootstrapFirstLaunchExperienceIfNeeded() {
-        let initKey = "AuraWall.HasBootstrappedV1"
-        guard !UserDefaults.standard.bool(forKey: initKey) else { return }
-        UserDefaults.standard.set(true, forKey: initKey)
+        let realLibraryPath = "/Users/eve/Library/CloudStorage/OneDrive-个人/图片"
+        let migrationKey = "AuraWall.HasMigratedRealLibraryV2"
 
-        if wallpapers.isEmpty {
-            importBuiltInDemoWallpapers(applyFirstToDesktop: false, silent: true)
+        if !UserDefaults.standard.bool(forKey: migrationKey) {
+            UserDefaults.standard.set(true, forKey: migrationKey)
+
+            // 清理早期生成的 8 张程序化圆球演示假图，避免污染用户真实壁纸库
+            let demoItems = wallpapers.filter { $0.filePath.contains("精选艺术演示集") }
+            if !demoItems.isEmpty {
+                for demo in demoItems {
+                    modelContext.delete(demo)
+                }
+                let demoDir = StorageService.shared.managedLibraryDirectory.appendingPathComponent("精选艺术演示集")
+                try? FileManager.default.removeItem(at: demoDir)
+                saveStore()
+            }
+
+            // 若用户的本地 OneDrive 图片库存在且尚未绑定，自动绑定为实时监听目录
+            var isDir: ObjCBool = false
+            if FileManager.default.fileExists(atPath: realLibraryPath, isDirectory: &isDir), isDir.boolValue {
+                let stdPath = URL(fileURLWithPath: realLibraryPath).standardizedFileURL.path
+                if !watchedFolders.contains(where: { $0.folderPath == stdPath }) {
+                    let folder = SourceFolderItem(
+                        displayName: "OneDrive · 图片库",
+                        folderPath: stdPath,
+                        isEnabled: true,
+                        includeSubfolders: true,
+                        mapSubfolderToTag: true
+                    )
+                    modelContext.insert(folder)
+                    saveStore()
+                }
+            }
         }
 
-        if rules.isEmpty {
-            let templates = RuleEngine.builtInRuleTemplates()
-            // 默认预置：1. 专注编码沉浸空间（高优临时覆盖） 2. 夜间深色护眼 3. 日间明亮清新
-            let selectedIndices = [2, 0, 1]
-            for (rank, tplIdx) in selectedIndices.enumerated() where tplIdx < templates.count {
-                let rule = templates[tplIdx].builder(rank * 10)
-                // 默认将编码专注规则设为可选待开启，日夜规则默认开启，避免首次打开直接因 IDE 抢占日常展示
-                if tplIdx == 2 {
-                    rule.isEnabled = false
+        let ruleInitKey = "AuraWall.HasBootstrappedRulesV2"
+        if !UserDefaults.standard.bool(forKey: ruleInitKey) {
+            UserDefaults.standard.set(true, forKey: ruleInitKey)
+            if rules.isEmpty {
+                let templates = RuleEngine.builtInRuleTemplates()
+                let selectedIndices = [2, 0, 1]
+                for (rank, tplIdx) in selectedIndices.enumerated() where tplIdx < templates.count {
+                    let rule = templates[tplIdx].builder(rank * 10)
+                    if tplIdx == 2 {
+                        rule.isEnabled = false
+                    }
+                    modelContext.insert(rule)
                 }
-                modelContext.insert(rule)
+                saveStore()
             }
-            saveStore()
         }
     }
 
@@ -298,6 +330,12 @@ public final class AppCoordinator {
             }
         case .folder(let folderId):
             base = wallpapers.filter { $0.sourceFolderId == folderId && !$0.isGlobalBlocked }
+        case .folderSubgroup(let folderId, let subName):
+            base = wallpapers.filter { wp in
+                wp.sourceFolderId == folderId &&
+                !wp.isGlobalBlocked &&
+                wp.tags.contains(where: { $0.source == .folder && $0.name == subName })
+            }
         }
 
         if !galleryFilter.isEmpty {
@@ -323,6 +361,22 @@ public final class AppCoordinator {
         }
         randomSeedMap = map
         sortOrder = .random
+    }
+
+    /// 统计每个监听目录下的子文件夹分类及图片数量（供左侧边栏展开直达）
+    public func subfolderCounts(for folderId: UUID) -> [(name: String, count: Int)] {
+        var counts: [String: Int] = [:]
+        for wp in wallpapers where wp.sourceFolderId == folderId && !wp.isGlobalBlocked {
+            for tag in wp.tags where tag.source == .folder {
+                counts[tag.name, default: 0] += 1
+            }
+        }
+        return counts
+            .map { (name: $0.key, count: $0.value) }
+            .sorted { lhs, rhs in
+                if lhs.count != rhs.count { return lhs.count > rhs.count }
+                return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+            }
     }
 
     /// 统计各样式分类下的可用壁纸数量（供左侧导航边栏徽章显示）
@@ -464,41 +518,83 @@ public final class AppCoordinator {
     }
 
     private func enqueueAnalysis(for items: [WallpaperItem]) {
-        guard !items.isEmpty else { return }
-        analyzingCount += items.count
+        let candidates = items.filter { !inFlightAnalysisIds.contains($0.id) }
+        guard !candidates.isEmpty else { return }
 
-        for item in items {
-            let itemId = item.id
-            let fileURL = item.fileURL
-            let platform = item.sourcePlatform
-            let hintTags = item.tags.map(\.name)
+        struct AnalysisJob: Sendable {
+            let id: UUID
+            let fileURL: URL
+            let platform: WallpaperSourcePlatform
+            let hintTags: [String]
+        }
 
-            Task { @MainActor [weak self] in
-                let result = await ImageAnalyzer.shared.analyzeImage(
-                    at: fileURL,
-                    sourcePlatform: platform,
-                    hintTags: hintTags
-                )
-                guard let self = self else { return }
-                self.analyzingCount = max(0, self.analyzingCount - 1)
+        var jobs: [AnalysisJob] = []
+        for item in candidates {
+            inFlightAnalysisIds.insert(item.id)
+            jobs.append(AnalysisJob(
+                id: item.id,
+                fileURL: item.fileURL,
+                platform: item.sourcePlatform,
+                hintTags: item.tags.map(\.name)
+            ))
+        }
+        analyzingCount += jobs.count
 
-                if let res = result,
-                   let target = self.wallpapers.first(where: { $0.id == itemId }) {
-                    target.pixelWidth = res.pixelWidth
-                    target.pixelHeight = res.pixelHeight
-                    target.aspectCategory = res.aspectCategory
-                    target.resolutionTier = res.resolutionTier
-                    target.primaryHex = res.primaryHex
-                    target.paletteHexList = res.paletteHexList
-                    target.standardColor = res.standardColor
-                    target.brightnessLevel = res.brightness
-                    target.warmthLevel = res.warmth
-                    target.styleCategory = res.styleCategory
+        // 后台流式批量执行色彩与 Vision 分析，每满 24 张批量写库一次，彻底消除主线程高频 save 卡顿
+        Task.detached(priority: .utility) { [weak self] in
+            let batchSize = 24
+            var cursor = 0
 
-                    var mergedTags = target.tags
-                    mergedTags.append(contentsOf: res.visionTags)
-                    target.tags = mergedTags
-                    target.isAnalyzed = true
+            while cursor < jobs.count {
+                let end = min(cursor + batchSize, jobs.count)
+                let slice = Array(jobs[cursor..<end])
+                cursor = end
+
+                var batchResults: [(UUID, ImageAnalysisResult?)] = []
+                batchResults.reserveCapacity(slice.count)
+
+                await withTaskGroup(of: (UUID, ImageAnalysisResult?).self) { group in
+                    for job in slice {
+                        group.addTask {
+                            let res = await ImageAnalyzer.shared.analyzeImage(
+                                at: job.fileURL,
+                                sourcePlatform: job.platform,
+                                hintTags: job.hintTags
+                            )
+                            return (job.id, res)
+                        }
+                    }
+                    for await pair in group {
+                        batchResults.append(pair)
+                    }
+                }
+
+                let finalBatch = batchResults
+                await MainActor.run { [weak self] in
+                    guard let self = self else { return }
+                    let lookup = Dictionary(uniqueKeysWithValues: self.wallpapers.map { ($0.id, $0) })
+
+                    for (itemId, maybeRes) in finalBatch {
+                        self.inFlightAnalysisIds.remove(itemId)
+                        self.analyzingCount = max(0, self.analyzingCount - 1)
+                        guard let res = maybeRes, let target = lookup[itemId] else { continue }
+
+                        target.pixelWidth = res.pixelWidth
+                        target.pixelHeight = res.pixelHeight
+                        target.aspectCategory = res.aspectCategory
+                        target.resolutionTier = res.resolutionTier
+                        target.primaryHex = res.primaryHex
+                        target.paletteHexList = res.paletteHexList
+                        target.standardColor = res.standardColor
+                        target.brightnessLevel = res.brightness
+                        target.warmthLevel = res.warmth
+                        target.styleCategory = res.styleCategory
+
+                        var mergedTags = target.tags
+                        mergedTags.append(contentsOf: res.visionTags)
+                        target.tags = mergedTags
+                        target.isAnalyzed = true
+                    }
                     try? self.modelContext.save()
                 }
             }
@@ -516,11 +612,42 @@ public final class AppCoordinator {
         refreshWatchedFolderStream()
         // 启动时做一次静默增量对账
         syncAllWatchedFolders(silent: true)
+
+        // 当用户在系统文件权限弹窗点击“允许”回到窗口时，自动对尚未完成首次索引的目录立即重试同步
+        appActiveObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self = self else { return }
+                for folder in self.watchedFolders where folder.isEnabled && folder.indexedCount == 0 {
+                    self.syncSingleWatchedFolder(folder, silent: true)
+                }
+            }
+        }
     }
 
     private func refreshWatchedFolderStream() {
         let activePaths = watchedFolders.filter(\.isEnabled).map(\.folderPath)
         folderMonitor?.updateWatchedFolders(activePaths)
+    }
+
+    /// 通过原生 NSOpenPanel 重新确认目录授权并立即同步（适用于 CloudStorage / OneDrive 首次权限授予）
+    public func authorizeAndSyncFolder(_ folder: SourceFolderItem) {
+        let panel = NSOpenPanel()
+        panel.title = "确认授权访问壁纸目录：\(folder.displayName)"
+        panel.prompt = "授权并立即同步"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.directoryURL = URL(fileURLWithPath: folder.folderPath, isDirectory: true)
+        if panel.runModal() == .OK, let selectedURL = panel.url {
+            folder.folderPath = selectedURL.standardizedFileURL.path
+            saveStore()
+            refreshWatchedFolderStream()
+            syncSingleWatchedFolder(folder, silent: false)
+        }
     }
 
     public func addWatchedFolder(url: URL) {
@@ -573,73 +700,131 @@ public final class AppCoordinator {
     }
 
     public func syncSingleWatchedFolder(_ folder: SourceFolderItem, silent: Bool) {
-        let rootURL = URL(fileURLWithPath: folder.folderPath, isDirectory: true)
+        let folderId = folder.id
+        let folderName = folder.displayName
+        let folderPath = folder.folderPath
+        let includeSubfolders = folder.includeSubfolders
+        let mapSubfolderToTag = folder.mapSubfolderToTag
+
+        let rootURL = URL(fileURLWithPath: folderPath, isDirectory: true)
         guard FileManager.default.fileExists(atPath: rootURL.path) else { return }
 
-        let scannedURLs = StorageService.shared.scanImageFiles(in: rootURL, includeSubfolders: folder.includeSubfolders)
-        let scannedPathSet = Set(scannedURLs.map { $0.standardizedFileURL.path })
+        let existingPathSnapshot = Set(wallpapers.map { URL(fileURLWithPath: $0.filePath).standardizedFileURL.path })
+        let existingHashSnapshot = Set(wallpapers.map(\.fileHash))
 
-        // 1. 清理该监听目录下已被外部删除的原文件索引
-        var removedCount = 0
-        for wp in wallpapers where wp.sourceFolderId == folder.id {
-            let stdPath = URL(fileURLWithPath: wp.filePath).standardizedFileURL.path
-            if !scannedPathSet.contains(stdPath) && !FileManager.default.fileExists(atPath: wp.filePath) {
-                modelContext.delete(wp)
-                removedCount += 1
-            }
+        struct DiscoveredMeta: Sendable {
+            let title: String
+            let stdPath: String
+            let hash: String
+            let size: Int64
+            let width: Int
+            let height: Int
+            let tags: [WallpaperTagEntry]
+            let platform: WallpaperSourcePlatform
+            let artworkId: String?
+            let pageUrl: String?
+            let initialStyle: WallpaperStyleCategory
         }
 
-        // 2. 增量发现新图片入库（原位引用，不复制原图）
-        var existingPaths = Set(wallpapers.map { URL(fileURLWithPath: $0.filePath).standardizedFileURL.path })
-        var existingHashes = Set(wallpapers.map(\.fileHash))
-        var newlyIndexed: [WallpaperItem] = []
+        // 在后台线程执行数千张文件的快速扫描、尺寸解析与 Pixiv 溯源推断，绝不阻塞主界面 UI
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let scannedURLs = StorageService.shared.scanImageFiles(in: rootURL, includeSubfolders: includeSubfolders)
+            let scannedPathSet = Set(scannedURLs.map { $0.standardizedFileURL.path })
 
-        for fileURL in scannedURLs {
-            let stdPath = fileURL.standardizedFileURL.path
-            if existingPaths.contains(stdPath) { continue }
-            guard let (hash, size) = try? StorageService.shared.computeFastFileHash(for: fileURL) else { continue }
-            if existingHashes.contains(hash) { continue }
+            var localSeenHashes = existingHashSnapshot
+            var discovered: [DiscoveredMeta] = []
+            let rootLastComp = rootURL.lastPathComponent
 
-            var initialTags: [WallpaperTagEntry] = []
-            if folder.mapSubfolderToTag {
-                let parentName = fileURL.deletingLastPathComponent().lastPathComponent
-                if !parentName.isEmpty && parentName != rootURL.lastPathComponent {
-                    initialTags.append(WallpaperTagEntry(name: parentName, source: .folder))
+            for fileURL in scannedURLs {
+                let stdPath = fileURL.standardizedFileURL.path
+                if existingPathSnapshot.contains(stdPath) { continue }
+                guard let (fp, size) = StorageService.shared.computeExternalReferenceFingerprint(for: fileURL) else { continue }
+                if localSeenHashes.contains(fp) { continue }
+                localSeenHashes.insert(fp)
+
+                var initialTags: [WallpaperTagEntry] = []
+                if mapSubfolderToTag {
+                    let parentName = fileURL.deletingLastPathComponent().lastPathComponent
+                    if !parentName.isEmpty && parentName != rootLastComp {
+                        initialTags.append(WallpaperTagEntry(name: parentName, source: .folder))
+                    }
+                }
+
+                let dims = StorageService.shared.readImageDimensions(at: fileURL) ?? (1920, 1080)
+                let title = fileURL.deletingPathExtension().lastPathComponent
+                let pixivInfo = StorageService.inferPixivMetadataFromFilename(title)
+                let platform: WallpaperSourcePlatform = pixivInfo != nil ? .pixiv : .local
+                let initStyle: WallpaperStyleCategory = pixivInfo != nil ? .anime : .other
+
+                discovered.append(DiscoveredMeta(
+                    title: title,
+                    stdPath: stdPath,
+                    hash: fp,
+                    size: size,
+                    width: dims.width,
+                    height: dims.height,
+                    tags: initialTags,
+                    platform: platform,
+                    artworkId: pixivInfo?.artworkId,
+                    pageUrl: pixivInfo?.pageUrl,
+                    initialStyle: initStyle
+                ))
+            }
+
+            let finalDiscovered = discovered
+            await MainActor.run { [weak self] in
+                guard let self = self,
+                      let targetFolder = self.watchedFolders.first(where: { $0.id == folderId }) else { return }
+
+                // 1. 清理已被删除的外部文件记录
+                for wp in self.wallpapers where wp.sourceFolderId == folderId {
+                    let stdPath = URL(fileURLWithPath: wp.filePath).standardizedFileURL.path
+                    if !scannedPathSet.contains(stdPath) && !FileManager.default.fileExists(atPath: wp.filePath) {
+                        self.modelContext.delete(wp)
+                    }
+                }
+
+                // 2. 一次性批量入库新发现图片
+                let currentPaths = Set(self.wallpapers.map { URL(fileURLWithPath: $0.filePath).standardizedFileURL.path })
+                let currentHashes = Set(self.wallpapers.map(\.fileHash))
+                var newlyIndexed: [WallpaperItem] = []
+
+                for meta in finalDiscovered {
+                    if currentPaths.contains(meta.stdPath) || currentHashes.contains(meta.hash) { continue }
+                    let wp = WallpaperItem(
+                        title: meta.title,
+                        filePath: meta.stdPath,
+                        fileHash: meta.hash,
+                        fileSizeBytes: meta.size,
+                        storageType: .external,
+                        pixelWidth: meta.width,
+                        pixelHeight: meta.height,
+                        styleCategory: meta.initialStyle,
+                        tags: meta.tags,
+                        isAnalyzed: false,
+                        sourcePlatform: meta.platform,
+                        sourcePageUrl: meta.pageUrl,
+                        artworkId: meta.artworkId,
+                        sourceFolderId: folderId
+                    )
+                    self.modelContext.insert(wp)
+                    newlyIndexed.append(wp)
+                }
+
+                targetFolder.lastSyncedAt = Date()
+                self.saveStore()
+                targetFolder.indexedCount = self.wallpapers.filter { $0.sourceFolderId == folderId }.count
+                try? self.modelContext.save()
+
+                if !newlyIndexed.isEmpty {
+                    self.enqueueAnalysis(for: newlyIndexed)
+                    if !silent {
+                        self.showToast("已从「\(folderName)」高速索引 \(newlyIndexed.count) 张壁纸")
+                    }
+                } else if !silent {
+                    self.showToast("目录「\(folderName)」已是最新状态（共 \(targetFolder.indexedCount) 张）")
                 }
             }
-
-            let dims = StorageService.shared.readImageDimensions(at: fileURL) ?? (1920, 1080)
-            let wp = WallpaperItem(
-                title: fileURL.deletingPathExtension().lastPathComponent,
-                filePath: stdPath,
-                fileHash: hash,
-                fileSizeBytes: size,
-                storageType: .external,
-                pixelWidth: dims.width,
-                pixelHeight: dims.height,
-                tags: initialTags,
-                isAnalyzed: false,
-                sourcePlatform: .local,
-                sourceFolderId: folder.id
-            )
-            modelContext.insert(wp)
-            existingPaths.insert(stdPath)
-            existingHashes.insert(hash)
-            newlyIndexed.append(wp)
-        }
-
-        folder.lastSyncedAt = Date()
-        let folderItemCount = wallpapers.filter { $0.sourceFolderId == folder.id }.count + newlyIndexed.count - removedCount
-        folder.indexedCount = max(0, folderItemCount)
-        saveStore()
-
-        if !newlyIndexed.isEmpty {
-            enqueueAnalysis(for: newlyIndexed)
-            if !silent {
-                showToast("已从「\(folder.displayName)」同步 \(newlyIndexed.count) 张新壁纸")
-            }
-        } else if !silent {
-            showToast("目录「\(folder.displayName)」已是最新状态")
         }
     }
 
