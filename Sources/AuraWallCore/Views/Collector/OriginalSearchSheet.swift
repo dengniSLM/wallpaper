@@ -17,6 +17,7 @@ public struct OriginalSearchSheet: View {
     @State private var launchingEngine: ExternalVisualSearchEngine? = nil
     @State private var showApiKeyConfig: Bool
     @State private var comparingMatch: OriginalSearchMatch? = nil
+    @State private var pendingAdoptMatch: OriginalSearchMatch? = nil
 
     public init(
         coordinator: AppCoordinator,
@@ -70,6 +71,24 @@ public struct OriginalSearchSheet: View {
                 localQuality: localQuality,
                 match: selectedMatch
             )
+        }
+        .alert(
+            "确认采纳该来源的命名与标签？",
+            isPresented: Binding(
+                get: { pendingAdoptMatch != nil },
+                set: { if !$0 { pendingAdoptMatch = nil } }
+            ),
+            presenting: pendingAdoptMatch
+        ) { match in
+            Button("确认采纳") {
+                pendingAdoptMatch = nil
+                coordinator.adoptSearchMatchMetadata(match, for: wallpaper)
+            }
+            Button("取消", role: .cancel) {
+                pendingAdoptMatch = nil
+            }
+        } message: { match in
+            Text("将把《\(wallpaper.displayTitle)》的原始命名更新为「\(match.title)」，并合并 \(match.tags.count) 个原站标签（同时自动校准题材分类，保留手动与文件夹标签）。")
         }
         .task {
             if !hasPresetMatches && !hasImmediateMemoryCache {
@@ -651,7 +670,7 @@ public struct OriginalSearchSheet: View {
                     }
 
                     Button {
-                        coordinator.adoptSearchMatchMetadata(match, for: wallpaper)
+                        pendingAdoptMatch = match
                     } label: {
                         Label("仅采纳原始命名与标签", systemImage: "tag.fill")
                             .font(.system(size: 11, weight: .medium))
@@ -944,6 +963,7 @@ private struct OriginalMatchComparisonSheet: View {
     let localQuality: LocalImageQualitySummary
     let match: OriginalSearchMatch
     @State private var zoomOption: ZoomScaleOption = .fit
+    @State private var showAdoptConfirmation: Bool = false
 
     var body: some View {
         let assessment = match.assessQuality(against: localQuality)
@@ -1095,7 +1115,7 @@ private struct OriginalMatchComparisonSheet: View {
                 Spacer()
 
                 Button("仅采纳标题与标签") {
-                    coordinator.adoptSearchMatchMetadata(match, for: wallpaper)
+                    showAdoptConfirmation = true
                 }
                 .controlSize(.small)
 
@@ -1118,5 +1138,13 @@ private struct OriginalMatchComparisonSheet: View {
             .background(AuraWallSurfaceColors.toolbarBackground)
         }
         .frame(width: 860, height: 560)
+        .alert("确认采纳该来源的命名与标签？", isPresented: $showAdoptConfirmation) {
+            Button("确认采纳") {
+                coordinator.adoptSearchMatchMetadata(match, for: wallpaper)
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("将把《\(wallpaper.displayTitle)》的原始命名更新为「\(match.title)」，并合并 \(match.tags.count) 个原站标签（同时自动校准题材分类，保留手动与文件夹标签）。")
+        }
     }
 }

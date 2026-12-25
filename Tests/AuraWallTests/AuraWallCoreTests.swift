@@ -1892,5 +1892,110 @@ final class AuraWallCoreTests: XCTestCase {
         win.contentView = nil
         win.close()
     }
+
+    // MARK: - 图片标签增删与题材分类变更二次确认防误触闭环测试
+
+    @MainActor
+    func testTagAndStyleCategoryMutationConfirmationWorkflow() {
+        let coord = AppCoordinator(inMemoryOnly: true)
+        let charTag = WallpaperTagEntry(name: "芙莉莲", source: .character)
+        let webTag = WallpaperTagEntry(name: "Frieren", source: .web)
+        let sample = WallpaperItem(
+            title: "葬送的芙莉莲原画",
+            filePath: "/tmp/frieren_confirm_test.png",
+            fileHash: "hash_confirm_workflow",
+            pixelWidth: 3840,
+            pixelHeight: 2160,
+            standardColor: .white,
+            brightness: .light,
+            styleCategory: .anime,
+            tags: [charTag, webTag],
+            isAnalyzed: true,
+            sourcePlatform: .pixiv,
+            artworkId: "11451499"
+        )
+        coord.modelContext.insert(sample)
+        try? coord.modelContext.save()
+        coord.reloadAllDataFromStore()
+
+        // 1. 移除标签：发起请求时尚未真正删除，取消后数据 100% 完好
+        coord.requestRemoveTag(charTag, from: sample)
+        XCTAssertEqual(sample.tags.count, 2, "未点击确认移除前不得提前删掉标签")
+        XCTAssertEqual(coord.pendingMetadataMutation?.isDestructive, true)
+        XCTAssertTrue(coord.pendingMetadataMutation?.alertMessage.contains("角色识别标签") == true)
+
+        coord.cancelPendingMetadataMutation()
+        XCTAssertNil(coord.pendingMetadataMutation)
+        XCTAssertTrue(sample.tags.contains(charTag), "取消二次确认后原标签必须完整保留")
+
+        // 模拟 SwiftUI Alert 先回调 isPresented=false 清空状态、再执行确认按钮传入快照闭包的时序
+        coord.requestRemoveTag(charTag, from: sample)
+        let capturedRemove = coord.pendingMetadataMutation
+        XCTAssertNotNil(capturedRemove)
+        coord.cancelPendingMetadataMutation()
+        coord.confirmMetadataMutation(capturedRemove)
+        XCTAssertFalse(sample.tags.contains(charTag), "确认移除后标签应被删除")
+        XCTAssertEqual(sample.tags, [webTag])
+
+        // 2. 添加标签：已存在同名标签（不区分大小写）时直接提示并清空输入信号，不弹多余确认框
+        let tokenBeforeDup = coord.manualTagAddedToken
+        let dupRequested = coord.requestAddManualTag("  frieren ", to: sample)
+        XCTAssertFalse(dupRequested)
+        XCTAssertNil(coord.pendingMetadataMutation)
+        XCTAssertEqual(coord.manualTagAddedToken, tokenBeforeDup + 1)
+
+        // 添加新标签：取消时保留输入框（token 不递增），确认后写入标签并递增 token 清空输入框
+        let tokenBeforeNew = coord.manualTagAddedToken
+        let newRequested = coord.requestAddManualTag("治愈花海", to: sample)
+        XCTAssertTrue(newRequested)
+        XCTAssertFalse(sample.tags.contains(where: { $0.name == "治愈花海" }))
+        coord.cancelPendingMetadataMutation()
+        XCTAssertEqual(coord.manualTagAddedToken, tokenBeforeNew, "点击取消时不应清空用户已输入的标签文字")
+        XCTAssertFalse(sample.tags.contains(where: { $0.name == "治愈花海" }))
+
+        coord.requestAddManualTag("治愈花海", to: sample)
+        coord.confirmMetadataMutation()
+        XCTAssertEqual(sample.tags.first, WallpaperTagEntry(name: "治愈花海", source: .manual))
+        XCTAssertEqual(coord.manualTagAddedToken, tokenBeforeNew + 1)
+
+        // 3. 题材分类变更：取消时保持原题材且递增 revision 重置下拉框，确认后才落盘切换
+        coord.selectedSection = .style(.anime)
+        let revBeforeStyle = coord.metadataMutationRevision
+        coord.requestStyleCategoryChange(to: .nature, for: sample)
+        XCTAssertEqual(sample.styleCategory, .anime, "未确认变更前题材分类不得被改写")
+        XCTAssertGreaterThan(coord.metadataMutationRevision, revBeforeStyle)
+        XCTAssertTrue(coord.pendingMetadataMutation?.alertMessage.contains("移出当前正在浏览") == true)
+
+        let revAfterRequest = coord.metadataMutationRevision
+        coord.cancelPendingMetadataMutation()
+        XCTAssertEqual(sample.styleCategory, .anime)
+        XCTAssertGreaterThan(coord.metadataMutationRevision, revAfterRequest)
+        XCTAssertEqual(coord.styleCounts[.anime], 1)
+
+        coord.requestStyleCategoryChange(to: .nature, for: sample)
+        coord.confirmMetadataMutation()
+        XCTAssertEqual(sample.styleCategory, .nature)
+        XCTAssertEqual(coord.styleCounts[.nature], 1)
+        XCTAssertNil(coord.styleCounts[.anime])
+
+        // 4. 同步原站标签与全图库重打标均先进入待确认态
+        coord.requestSyncSinglePlatformMetadata(for: sample)
+        if case .syncPlatformMetadata(let wpId, _, let platform) = coord.pendingMetadataMutation {
+            XCTAssertEqual(wpId, sample.id)
+            XCTAssertEqual(platform, .pixiv)
+        } else {
+            XCTFail("应生成同步原站标签的待确认请求")
+        }
+        coord.cancelPendingMetadataMutation()
+
+        coord.requestReanalyzeEntireLibrary()
+        if case .reanalyzeEntireLibrary(let count, _) = coord.pendingMetadataMutation {
+            XCTAssertEqual(count, 1)
+        } else {
+            XCTFail("应生成全图库重打标的待确认请求")
+        }
+        coord.cancelPendingMetadataMutation()
+        XCTAssertNil(coord.pendingMetadataMutation)
+    }
 }
 

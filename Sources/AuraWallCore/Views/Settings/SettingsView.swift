@@ -598,7 +598,7 @@ public struct SettingsView: View {
             } else {
                 HStack(spacing: 10) {
                     Button {
-                        coordinator.reanalyzeEntireLibrary()
+                        coordinator.requestReanalyzeEntireLibrary()
                     } label: {
                         Label("使用「\(coordinator.activeRunningAIModelName)」重打标全库 (\(totalCount) 张)", systemImage: "sparkles")
                     }

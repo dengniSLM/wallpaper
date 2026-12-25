@@ -260,6 +260,18 @@ public enum TagSourceType: String, Codable, Sendable {
     case web = "web"             // 原网页（如 Pixiv / Wallhaven）采集带入
     case folder = "folder"       // 外部监听文件夹名称自动映射
     case manual = "manual"       // 用户手动添加
+
+    /// 面向 UI 提示的标签来源中文名称
+    public var displayName: String {
+        switch self {
+        case .character: return "角色识别标签"
+        case .copyright: return "作品 IP 标签"
+        case .vision: return "AI 视觉标签"
+        case .web: return "原站采集标签"
+        case .folder: return "文件夹映射标签"
+        case .manual: return "手动自定义标签"
+        }
+    }
 }
 
 /// 本地端侧 AI 视觉与角色识别模型档位

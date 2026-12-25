@@ -83,6 +83,12 @@ public final class AppCoordinator {
     public var isShowingInspector: Bool = true
     /// 当前正在执行「全网搜原图」弹窗的目标壁纸
     public var searchingOriginalWallpaper: WallpaperItem? = nil
+    /// 当前等待用户二次确认的标签或题材分类变更请求（防误删/误改）
+    public var pendingMetadataMutation: PendingMetadataMutation? = nil
+    /// 题材与标签变更控件同步序列号（用于取消变更时强制回滚 NSPopUpButton 选中项）
+    public private(set) var metadataMutationRevision: UInt64 = 0
+    /// 手动添加标签确认完成信号（仅在确认添加或提示已存在时通知检视器清空输入框，点击取消时保留已输入文本）
+    public private(set) var manualTagAddedToken: UInt64 = 0
     private var inFlightAnalysisIds = Set<UUID>()
     private var inFlightMetadataIds = Set<UUID>()
     private var batchMetadataSyncTask: Task<Void, Never>?
@@ -1463,6 +1469,244 @@ public final class AppCoordinator {
     public func removeTag(_ entry: WallpaperTagEntry, from item: WallpaperItem) {
         item.tags = item.tags.filter { $0.id != entry.id }
         saveStore()
+    }
+
+    public func updateStyleCategory(_ newCategory: WallpaperStyleCategory, for item: WallpaperItem) {
+        guard item.styleCategory != newCategory else { return }
+        item.styleCategory = newCategory
+        saveStore()
+        metadataMutationRevision &+= 1
+    }
+
+    // MARK: - 图片标签增删与题材分类变更二次确认工作流（防误触/误删保护）
+
+    /// 图片标签或题材变更的待确认请求描述
+    public enum PendingMetadataMutation: Identifiable, Equatable, Sendable {
+        case removeTag(wallpaperId: UUID, wallpaperTitle: String, entry: WallpaperTagEntry)
+        case addManualTag(wallpaperId: UUID, wallpaperTitle: String, tagName: String)
+        case changeStyleCategory(
+            wallpaperId: UUID,
+            wallpaperTitle: String,
+            oldCategory: WallpaperStyleCategory,
+            newCategory: WallpaperStyleCategory,
+            willLeaveCurrentStyleView: Bool
+        )
+        case reanalyzeSingleWallpaper(
+            wallpaperId: UUID,
+            wallpaperTitle: String,
+            currentCategory: WallpaperStyleCategory,
+            modelName: String
+        )
+        case syncPlatformMetadata(
+            wallpaperId: UUID,
+            wallpaperTitle: String,
+            platform: WallpaperSourcePlatform
+        )
+        case reanalyzeEntireLibrary(totalCount: Int, modelName: String)
+
+        public var id: String {
+            switch self {
+            case .removeTag(let wpId, _, let entry):
+                return "removeTag-\(wpId.uuidString)-\(entry.id)"
+            case .addManualTag(let wpId, _, let tagName):
+                return "addTag-\(wpId.uuidString)-\(tagName)"
+            case .changeStyleCategory(let wpId, _, let oldCat, let newCat, _):
+                return "changeStyle-\(wpId.uuidString)-\(oldCat.rawValue)-\(newCat.rawValue)"
+            case .reanalyzeSingleWallpaper(let wpId, _, _, _):
+                return "reanalyzeSingle-\(wpId.uuidString)"
+            case .syncPlatformMetadata(let wpId, _, let platform):
+                return "syncMeta-\(wpId.uuidString)-\(platform.rawValue)"
+            case .reanalyzeEntireLibrary(let count, _):
+                return "reanalyzeAll-\(count)"
+            }
+        }
+
+        public var alertTitle: String {
+            switch self {
+            case .removeTag(_, _, let entry):
+                return "确认移除标签「\(entry.name)」？"
+            case .addManualTag(_, _, let tagName):
+                return "确认添加标签「\(tagName)」？"
+            case .changeStyleCategory(_, _, _, let newCat, _):
+                return "确认将题材变更为「\(newCat.rawValue)」？"
+            case .reanalyzeSingleWallpaper:
+                return "确认重新智能识别题材与标签？"
+            case .syncPlatformMetadata(_, _, let platform):
+                return "确认同步 \(platform.displayName) 原站标签？"
+            case .reanalyzeEntireLibrary(let totalCount, _):
+                return "确认重新打标全部 \(totalCount) 张壁纸？"
+            }
+        }
+
+        public var alertMessage: String {
+            switch self {
+            case .removeTag(_, let title, let entry):
+                return "将从壁纸《\(title)》中移除\(entry.source.displayName)「\(entry.name)」。移除后无法自动恢复，是否继续？"
+            case .addManualTag(_, let title, let tagName):
+                return "将为壁纸《\(title)》添加手动自定义标签「\(tagName)」。"
+            case .changeStyleCategory(_, let title, let oldCat, let newCat, let willLeave):
+                let leaveHint = willLeave ? "\n变更后该壁纸将移出当前正在浏览的「\(oldCat.rawValue)」分类列表。" : ""
+                return "将壁纸《\(title)》的题材分类由「\(oldCat.rawValue)」变更为「\(newCat.rawValue)」。\(leaveHint)"
+            case .reanalyzeSingleWallpaper(_, let title, let currentCat, let modelName):
+                return "将使用「\(modelName)」重新分析《\(title)》，这可能会更新当前题材分类（\(currentCat.rawValue)）并刷新 AI 识别标签。手动添加、文件夹与原站标签将予以保留。"
+            case .syncPlatformMetadata(_, let title, let platform):
+                return "将从 \(platform.displayName) 重新拉取《\(title)》的官方标签与原始命名，并可能根据原站标签自动校准题材分类（手动与文件夹标签将予以保留）。"
+            case .reanalyzeEntireLibrary(let totalCount, let modelName):
+                return "将使用「\(modelName)」在后台重新校准全图库 \(totalCount) 张壁纸的题材分类与 AI 识别标签。手动、文件夹与原站标签将 100% 保留，但此前手动修改过的单图题材可能会被重新归类。"
+            }
+        }
+
+        public var confirmButtonTitle: String {
+            switch self {
+            case .removeTag:
+                return "确认移除"
+            case .addManualTag:
+                return "确认添加"
+            case .changeStyleCategory:
+                return "确认变更"
+            case .reanalyzeSingleWallpaper:
+                return "重新识别"
+            case .syncPlatformMetadata:
+                return "确认同步"
+            case .reanalyzeEntireLibrary:
+                return "开始重打标"
+            }
+        }
+
+        public var isDestructive: Bool {
+            if case .removeTag = self {
+                return true
+            }
+            return false
+        }
+    }
+
+    /// 请求移除单条图片标签（弹出二次确认对话框，防止点击标签搜索时误触删除）
+    public func requestRemoveTag(_ entry: WallpaperTagEntry, from item: WallpaperItem) {
+        pendingMetadataMutation = .removeTag(
+            wallpaperId: item.id,
+            wallpaperTitle: item.displayTitle,
+            entry: entry
+        )
+    }
+
+    /// 请求添加手动自定义标签（若已存在同名标签则直接轻提示，否则弹出二次确认）
+    @discardableResult
+    public func requestAddManualTag(_ tagName: String, to item: WallpaperItem) -> Bool {
+        let trimmed = tagName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if item.tags.contains(where: { $0.name.lowercased() == trimmed.lowercased() }) {
+            manualTagAddedToken &+= 1
+            showToast("该壁纸已包含标签「\(trimmed)」")
+            return false
+        }
+        pendingMetadataMutation = .addManualTag(
+            wallpaperId: item.id,
+            wallpaperTitle: item.displayTitle,
+            tagName: trimmed
+        )
+        return true
+    }
+
+    /// 请求手动变更壁纸题材分类（未确认前不改写底层数据，并同步重置下拉框选中态）
+    public func requestStyleCategoryChange(to newCategory: WallpaperStyleCategory, for item: WallpaperItem) {
+        guard newCategory != item.styleCategory else { return }
+        let willLeave = (selectedSection == .style(item.styleCategory))
+        metadataMutationRevision &+= 1
+        pendingMetadataMutation = .changeStyleCategory(
+            wallpaperId: item.id,
+            wallpaperTitle: item.displayTitle,
+            oldCategory: item.styleCategory,
+            newCategory: newCategory,
+            willLeaveCurrentStyleView: willLeave
+        )
+    }
+
+    /// 请求对单张壁纸重新运行本地 AI 题材分类与标签识别（弹出二次确认）
+    public func requestReanalyzeWallpaper(_ item: WallpaperItem) {
+        guard !inFlightAnalysisIds.contains(item.id) else {
+            showToast("该壁纸正在后台识别中...")
+            return
+        }
+        guard StorageService.shared.isSupportedImageFile(item.fileURL) else {
+            showToast("文件未下载至本地或不存在，已跳过云端占位项")
+            return
+        }
+        pendingMetadataMutation = .reanalyzeSingleWallpaper(
+            wallpaperId: item.id,
+            wallpaperTitle: item.displayTitle,
+            currentCategory: item.styleCategory,
+            modelName: activeRunningAIModelName
+        )
+    }
+
+    /// 请求从原站重新同步官方标签与题材校准（弹出二次确认）
+    public func requestSyncSinglePlatformMetadata(for item: WallpaperItem) {
+        guard item.artworkId != nil else { return }
+        guard !inFlightMetadataIds.contains(item.id) else {
+            showToast("正在同步该壁纸原站信息...")
+            return
+        }
+        pendingMetadataMutation = .syncPlatformMetadata(
+            wallpaperId: item.id,
+            wallpaperTitle: item.displayTitle,
+            platform: item.sourcePlatform
+        )
+    }
+
+    /// 请求对全图库执行批量智能重打标与题材校准（弹出二次确认）
+    public func requestReanalyzeEntireLibrary() {
+        let validCount = wallpapers.filter { !$0.isGlobalBlocked }.count
+        guard validCount > 0 else {
+            showToast("当前图库中没有可分析的壁纸")
+            return
+        }
+        pendingMetadataMutation = .reanalyzeEntireLibrary(
+            totalCount: validCount,
+            modelName: activeRunningAIModelName
+        )
+    }
+
+    /// 用户确认执行标签或题材变更（支持传入 Alert 闭包捕获的快照，免疫 SwiftUI 弹窗关闭时序差异）
+    public func confirmMetadataMutation(_ explicitMutation: PendingMetadataMutation? = nil) {
+        guard let mutation = explicitMutation ?? pendingMetadataMutation else { return }
+        pendingMetadataMutation = nil
+        metadataMutationRevision &+= 1
+
+        switch mutation {
+        case .removeTag(let wpId, _, let entry):
+            guard let target = wallpapers.first(where: { $0.id == wpId }) else { return }
+            removeTag(entry, from: target)
+            showToast("已移除标签「\(entry.name)」")
+
+        case .addManualTag(let wpId, _, let tagName):
+            guard let target = wallpapers.first(where: { $0.id == wpId }) else { return }
+            addManualTag(tagName, to: target)
+            manualTagAddedToken &+= 1
+            showToast("已添加标签「\(tagName)」")
+
+        case .changeStyleCategory(let wpId, _, _, let newCat, _):
+            guard let target = wallpapers.first(where: { $0.id == wpId }) else { return }
+            updateStyleCategory(newCat, for: target)
+            showToast("已将题材变更为「\(newCat.rawValue)」")
+
+        case .reanalyzeSingleWallpaper(let wpId, _, _, _):
+            guard let target = wallpapers.first(where: { $0.id == wpId }) else { return }
+            reanalyzeWallpaper(target)
+
+        case .syncPlatformMetadata(let wpId, _, _):
+            guard let target = wallpapers.first(where: { $0.id == wpId }) else { return }
+            syncSinglePlatformMetadata(for: target, silent: false)
+
+        case .reanalyzeEntireLibrary:
+            reanalyzeEntireLibrary()
+        }
+    }
+
+    /// 用户取消待确认的标签或题材变更（保持原有数据与控件状态零篡改）
+    public func cancelPendingMetadataMutation() {
+        pendingMetadataMutation = nil
+        metadataMutationRevision &+= 1
     }
 
     // MARK: - 点击标签与属性特征一键触发相关搜索联动
