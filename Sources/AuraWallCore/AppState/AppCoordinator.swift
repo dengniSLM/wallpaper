@@ -94,11 +94,74 @@ public final class AppCoordinator {
     public var isEnginePaused: Bool = false {
         didSet {
             savePreference(isEnginePaused, forKey: "AuraWall.EnginePaused")
-            if !isEnginePaused {
-                evaluateAndApplyRules(reason: "恢复自动规则引擎", forceSwitch: false)
-            } else {
-                stopRotationTimer()
+            if !isLoadingPreferences {
+                if !isEnginePaused {
+                    if rotationSourceMode == .smartRules {
+                        evaluateAndApplyRules(reason: "恢复自动轮播引擎", forceSwitch: false)
+                    } else {
+                        if activeScreenWallpapers.isEmpty {
+                            dispatchCurrentRotationPool()
+                        }
+                        scheduleRotationTimer()
+                    }
+                } else {
+                    stopRotationTimer()
+                }
             }
+        }
+    }
+
+    /// 正向直觉的自动轮播开关绑定属性（true = 已启用自动轮播，false = 已暂停）
+    public var isAutoRotationEnabled: Bool {
+        get { !isEnginePaused }
+        set {
+            if newValue {
+                enableAutoRotationImmediately(applyNextNow: activeScreenWallpapers.isEmpty)
+            } else {
+                pauseAutoRotation()
+            }
+        }
+    }
+
+    /// 全局自动轮播图库来源模式（支持一键切换智能规则调度 vs 直连全部/收藏/指定画廊列表）
+    public var rotationSourceMode: RotationSourceMode = .smartRules {
+        didSet {
+            savePreference(rotationSourceMode.rawValue, forKey: "AuraWall.RotationSourceMode")
+            syncServerStatusSnapshot()
+            if !isLoadingPreferences && !isEnginePaused {
+                scheduleRotationTimer()
+            }
+        }
+    }
+
+    /// 用户点击「轮播此列表」时锁定的动态画廊列表快照
+    public var customRotationPlaylist: CustomRotationPlaylist? = nil {
+        didSet {
+            if !isInMemoryOnly && !isLoadingPreferences {
+                if let pl = customRotationPlaylist, let data = try? JSONEncoder().encode(pl) {
+                    UserDefaults.standard.set(data, forKey: "AuraWall.CustomRotationPlaylistJSON")
+                } else {
+                    UserDefaults.standard.removeObject(forKey: "AuraWall.CustomRotationPlaylistJSON")
+                }
+            }
+            syncServerStatusSnapshot()
+        }
+    }
+
+    /// 直连轮播模式（全部壁纸 / 我的收藏 / 指定画廊列表）下的自动更换间隔分钟数
+    public var directRotationMinutes: Int = 30 {
+        didSet {
+            savePreference(directRotationMinutes, forKey: "AuraWall.DirectRotationMinutes")
+            if !isLoadingPreferences && rotationSourceMode != .smartRules {
+                scheduleRotationTimer()
+            }
+        }
+    }
+
+    /// 直连轮播模式下是否采用随机不重复抽图（false 则按最新入库顺序轮播）
+    public var directRotationShuffle: Bool = true {
+        didSet {
+            savePreference(directRotationShuffle, forKey: "AuraWall.DirectRotationShuffle")
         }
     }
 
@@ -355,6 +418,21 @@ public final class AppCoordinator {
         }
 
         isEnginePaused = defaults.bool(forKey: "AuraWall.EnginePaused")
+        if let rawRotMode = defaults.string(forKey: "AuraWall.RotationSourceMode"),
+           let rotMode = RotationSourceMode(rawValue: rawRotMode) {
+            rotationSourceMode = rotMode
+        }
+        if let plData = defaults.data(forKey: "AuraWall.CustomRotationPlaylistJSON"),
+           let savedPl = try? JSONDecoder().decode(CustomRotationPlaylist.self, from: plData) {
+            customRotationPlaylist = savedPl
+        }
+        if let directMins = defaults.object(forKey: "AuraWall.DirectRotationMinutes") as? Int,
+           directMins > 0 {
+            directRotationMinutes = directMins
+        }
+        if defaults.object(forKey: "AuraWall.DirectRotationShuffle") != nil {
+            directRotationShuffle = defaults.bool(forKey: "AuraWall.DirectRotationShuffle")
+        }
         pixivCookie = defaults.string(forKey: "AuraWall.PixivCookie") ?? ""
         if let rawPolicy = defaults.string(forKey: "AuraWall.PixivMultiPagePolicy"),
            let policy = PixivMultiPagePolicy(rawValue: rawPolicy) {
@@ -407,7 +485,7 @@ public final class AppCoordinator {
     private func syncServerStatusSnapshot() {
         collectorServer?.updateStatusSnapshot(
             wallpaperCount: wallpapers.filter { !$0.isGlobalBlocked }.count,
-            activeRuleName: activeRule?.name ?? "默认兜底池"
+            activeRuleName: activeRotationSourceTitle
         )
     }
 
@@ -1253,6 +1331,11 @@ public final class AppCoordinator {
         activeTriggerReason = reason
         syncServerStatusSnapshot()
 
+        // 当用户主动选择直连列表轮播模式时，后台环境传感器仅刷新规则评估快照，不抢占用户的直连列表轮播
+        if rotationSourceMode != .smartRules && !forceSwitch {
+            return
+        }
+
         if isEnginePaused || isWallpaperLocked {
             if !forceSwitch {
                 return
@@ -1261,18 +1344,314 @@ public final class AppCoordinator {
 
         let ruleChanged = (previousRuleId != winner?.id)
         if forceSwitch || ruleChanged || activeScreenWallpapers.isEmpty {
-            dispatchWallpapers(for: winner)
+            if rotationSourceMode == .smartRules {
+                dispatchWallpapers(for: winner)
+            } else {
+                dispatchCurrentRotationPool()
+            }
             scheduleRotationTimer()
         }
     }
 
-    /// 一键在当前生效规则下换下一张壁纸
+    /// 一键在当前生效轮播源（直连列表或智能规则）下立即换下一张壁纸
     public func switchNextWallpaper(reason: String = "手动切换下一张") {
         let winner = RuleEngine.evaluateWinningRule(rules: rules, snapshot: environment)
         activeRuleId = winner?.id
         activeTriggerReason = reason
-        dispatchWallpapers(for: winner)
+        if rotationSourceMode == .smartRules {
+            dispatchWallpapers(for: winner)
+        } else {
+            dispatchCurrentRotationPool()
+        }
         scheduleRotationTimer()
+    }
+
+    // MARK: - 一键启用轮播、画廊指定列表轮播与快捷间隔调节
+
+    /// 当前实际生效的轮播时间间隔（分钟）
+    public var effectiveRotationMinutes: Int {
+        switch rotationSourceMode {
+        case .smartRules:
+            return activeRule?.rotationIntervalMinutes ?? fallbackRotationMinutes
+        case .allWallpapers, .favoritesOnly, .customPlaylist:
+            return directRotationMinutes
+        }
+    }
+
+    /// 格式化轮播间隔短文案（例如 "30分钟" / "1小时"）
+    public static func formatRotationInterval(_ minutes: Int, compact: Bool = false) -> String {
+        guard minutes > 0 else { return compact ? "单次" : "不定时" }
+        if minutes % 60 == 0 {
+            let hours = minutes / 60
+            return "\(hours)小时"
+        }
+        return compact ? "\(minutes)分" : "\(minutes)分钟"
+    }
+
+    /// 当前生效轮播源的完整可读名称
+    public var activeRotationSourceTitle: String {
+        switch rotationSourceMode {
+        case .smartRules:
+            return activeRule.map { "智能规则 · \($0.name)" } ?? "智能默认池"
+        case .allWallpapers:
+            return "全部可用壁纸"
+        case .favoritesOnly:
+            return "我的收藏"
+        case .customPlaylist:
+            return customRotationPlaylist?.title ?? "指定图库列表"
+        }
+    }
+
+    /// 供顶部工具栏轮播胶囊展示的精炼标题（保持胶囊紧凑优雅不撑宽）
+    public var activeRotationToolbarSummary: String {
+        let intervalText = Self.formatRotationInterval(effectiveRotationMinutes, compact: true)
+        switch rotationSourceMode {
+        case .smartRules:
+            return "智能轮播 · \(intervalText)"
+        case .allWallpapers:
+            return "轮播中 · \(intervalText)"
+        case .favoritesOnly:
+            return "收藏轮播 · \(intervalText)"
+        case .customPlaylist:
+            let raw = customRotationPlaylist?.title ?? "指定列表"
+            let clipped = raw.count > 7 ? String(raw.prefix(6)) + "…" : raw
+            return "\(clipped) · \(intervalText)"
+        }
+    }
+
+    /// 当前生效轮播池在主显示器下的可用候选壁纸总数
+    public var activeRotationCandidateCount: Int {
+        let primaryScreen = environment.screens.first
+        switch rotationSourceMode {
+        case .smartRules:
+            return RuleEngine.candidateWallpapers(
+                for: activeRule,
+                screen: primaryScreen,
+                allWallpapers: wallpapers,
+                albums: albums,
+                fallbackFollowAppearance: fallbackFollowAppearance,
+                currentAppearance: environment.appearance,
+                checkFileExistence: false
+            ).count
+        case .allWallpapers, .favoritesOnly, .customPlaylist:
+            return RuleEngine.candidateWallpapersForDirectRotation(
+                mode: rotationSourceMode,
+                customPlaylist: customRotationPlaylist,
+                screen: primaryScreen,
+                allWallpapers: wallpapers,
+                albums: albums,
+                scalingMode: fallbackScalingMode,
+                followAppearance: fallbackFollowAppearance,
+                currentAppearance: environment.appearance,
+                checkFileExistence: false
+            ).count
+        }
+    }
+
+    /// 当前左侧导航分区与筛选条件所对应的可读列表名称
+    public var currentGalleryDisplayTitle: String {
+        var baseName: String
+        switch selectedSection {
+        case .allWallpapers, .rulesEngine, .webCollector, .settings:
+            baseName = "全部壁纸"
+        case .favorites:
+            baseName = "我的收藏"
+        case .recentWeb:
+            baseName = "网页原图"
+        case .activeOnDesktop:
+            baseName = "桌面使用中"
+        case .blocked:
+            baseName = "已屏蔽列表"
+        case .style(let cat):
+            baseName = cat.rawValue
+        case .album(let id):
+            baseName = albums.first(where: { $0.id == id })?.name ?? "固定相册"
+        case .folder(let id):
+            baseName = watchedFolders.first(where: { $0.id == id })?.displayName ?? "监听目录"
+        case .folderSubgroup(_, let subName):
+            baseName = subName
+        }
+
+        if !galleryFilter.isEmpty {
+            let filterText = galleryFilter.summaryDescription
+            if baseName == "全部壁纸" {
+                return filterText
+            }
+            return "\(baseName) · \(filterText)"
+        }
+        return baseName
+    }
+
+    /// 根据当前画廊视图生成 CustomRotationPlaylist 快照（不支持的特殊视图返回 nil）
+    public func buildPlaylistFromCurrentGallery() -> CustomRotationPlaylist? {
+        let baseSource: CustomRotationPlaylist.BaseSource
+        switch selectedSection {
+        case .allWallpapers:
+            baseSource = .allWallpapers
+        case .favorites:
+            baseSource = .favorites
+        case .recentWeb:
+            baseSource = .recentWeb
+        case .style(let cat):
+            baseSource = .style(cat)
+        case .album(let id):
+            baseSource = .album(id)
+        case .folder(let id):
+            baseSource = .folder(id)
+        case .folderSubgroup(let folderId, let subName):
+            baseSource = .folderSubgroup(folderId, subName)
+        case .activeOnDesktop, .blocked, .rulesEngine, .webCollector, .settings:
+            return nil
+        }
+        return CustomRotationPlaylist(
+            title: currentGalleryDisplayTitle,
+            baseSource: baseSource,
+            filter: galleryFilter
+        )
+    }
+
+    /// 当前画廊列表是否允许一键设为轮播池
+    public var canRotateCurrentGallery: Bool {
+        guard buildPlaylistFromCurrentGallery() != nil else { return false }
+        return !filteredWallpapers.isEmpty
+    }
+
+    /// 判断当前正在浏览的画廊列表（含筛选条件）是否正好处于活跃直连轮播状态
+    public var isCurrentGalleryActivelyRotating: Bool {
+        guard !isEnginePaused, !isWallpaperLocked else { return false }
+        guard let currentPl = buildPlaylistFromCurrentGallery() else { return false }
+
+        switch rotationSourceMode {
+        case .smartRules:
+            return false
+        case .allWallpapers:
+            return currentPl.baseSource == .allWallpapers && currentPl.filter.isEmpty
+        case .favoritesOnly:
+            return currentPl.baseSource == .favorites && currentPl.filter.isEmpty
+        case .customPlaylist:
+            guard let activePl = customRotationPlaylist else { return false }
+            return activePl.baseSource == currentPl.baseSource && activePl.filter == currentPl.filter
+        }
+    }
+
+    /// 一键开启壁纸自动轮播（自动解除暂停与壁纸锁定、确保有效定时间隔并按需立即应用首张壁纸）
+    public func enableAutoRotationImmediately(applyNextNow: Bool = true) {
+        if isWallpaperLocked {
+            isIndefinitelyLocked = false
+            lockUntilDate = nil
+        }
+        if rotationSourceMode != .smartRules && directRotationMinutes <= 0 {
+            directRotationMinutes = 30
+        } else if rotationSourceMode == .smartRules && fallbackRotationMinutes <= 0 {
+            fallbackRotationMinutes = 30
+        }
+
+        if isEnginePaused {
+            isEnginePaused = false
+        }
+
+        if applyNextNow || activeScreenWallpapers.isEmpty {
+            switchNextWallpaper(reason: "一键开启自动轮播")
+        } else {
+            scheduleRotationTimer()
+        }
+
+        let intervalDesc = Self.formatRotationInterval(effectiveRotationMinutes)
+        showToast("已开启自动轮播 · \(activeRotationSourceTitle)（每 \(intervalDesc)）")
+    }
+
+    /// 一键暂停壁纸自动轮播
+    public func pauseAutoRotation() {
+        guard !isEnginePaused else { return }
+        isEnginePaused = true
+        showToast("已暂停壁纸自动轮播")
+    }
+
+    /// 在画廊筛选栏一键将「当前所选分类 / 子文件夹 / 筛选结果」设为自动轮播池并立即启动
+    public func toggleOrStartRotatingCurrentGallery() {
+        if isCurrentGalleryActivelyRotating {
+            pauseAutoRotation()
+            return
+        }
+        guard let playlist = buildPlaylistFromCurrentGallery() else { return }
+        let count = filteredWallpapers.count
+        guard count > 0 else {
+            showToast("当前列表没有可用壁纸，无法开启轮播")
+            return
+        }
+
+        if isWallpaperLocked {
+            isIndefinitelyLocked = false
+            lockUntilDate = nil
+        }
+        if directRotationMinutes <= 0 {
+            directRotationMinutes = 30
+        }
+
+        if playlist.baseSource == .allWallpapers && playlist.filter.isEmpty {
+            rotationSourceMode = .allWallpapers
+        } else if playlist.baseSource == .favorites && playlist.filter.isEmpty {
+            rotationSourceMode = .favoritesOnly
+        } else {
+            customRotationPlaylist = playlist
+            rotationSourceMode = .customPlaylist
+        }
+
+        isEnginePaused = false
+        switchNextWallpaper(reason: "一键轮播「\(playlist.title)」")
+        let intervalDesc = Self.formatRotationInterval(directRotationMinutes)
+        showToast("已开启「\(playlist.title)」自动轮播（共 \(count) 张 · 每 \(intervalDesc)）")
+    }
+
+    /// 在顶部轮播控制面板中快捷切换轮播图库来源模式
+    public func selectRotationSourceMode(_ mode: RotationSourceMode) {
+        if mode == .favoritesOnly {
+            let favCount = wallpapers.filter { $0.isFavorite && !$0.isGlobalBlocked }.count
+            if favCount == 0 {
+                showToast("图库中暂无收藏壁纸，请先为喜欢的壁纸点亮 ❤️")
+                return
+            }
+        }
+        if mode == .customPlaylist && customRotationPlaylist == nil {
+            if let currentPl = buildPlaylistFromCurrentGallery() {
+                customRotationPlaylist = currentPl
+            } else {
+                customRotationPlaylist = CustomRotationPlaylist(
+                    title: "全部壁纸",
+                    baseSource: .allWallpapers
+                )
+            }
+        }
+
+        rotationSourceMode = mode
+        if isWallpaperLocked {
+            isIndefinitelyLocked = false
+            lockUntilDate = nil
+        }
+        if isEnginePaused {
+            isEnginePaused = false
+        }
+        switchNextWallpaper(reason: "切换轮播来源至「\(activeRotationSourceTitle)」")
+        showToast("已切换至「\(activeRotationSourceTitle)」轮播")
+    }
+
+    /// 在顶部轮播控制面板中一键点选轮播时间间隔（分钟）
+    public func updateActiveRotationInterval(minutes: Int) {
+        guard minutes > 0 else { return }
+        switch rotationSourceMode {
+        case .smartRules:
+            fallbackRotationMinutes = minutes
+            if let rule = activeRule, rule.targetType != .singleWallpaper {
+                rule.rotationIntervalMinutes = minutes
+                try? modelContext.save()
+            }
+        case .allWallpapers, .favoritesOnly, .customPlaylist:
+            directRotationMinutes = minutes
+        }
+        if !isEnginePaused {
+            scheduleRotationTimer()
+        }
+        showToast("轮播间隔已设为每 \(Self.formatRotationInterval(minutes))")
     }
 
     /// 手动在画廊或详情页将指定壁纸应用到桌面
@@ -1408,13 +1787,64 @@ public final class AppCoordinator {
         }
     }
 
+    /// 直连轮播模式下向所有连接的显示器独立匹配并分发壁纸
+    private func dispatchCurrentRotationPool() {
+        let screens = environment.screens
+        guard !screens.isEmpty else { return }
+
+        let scalingMode = fallbackScalingMode
+        let shuffle = directRotationShuffle
+        let preferDark = (environment.appearance == .dark)
+
+        var usedInThisRound = Set<UUID>()
+        for sc in screens {
+            guard let nsScreen = WallpaperApplier.shared.findNSScreen(matching: sc) else { continue }
+
+            var candidates = RuleEngine.candidateWallpapersForDirectRotation(
+                mode: rotationSourceMode,
+                customPlaylist: customRotationPlaylist,
+                screen: sc,
+                allWallpapers: wallpapers,
+                albums: albums,
+                scalingMode: scalingMode,
+                followAppearance: fallbackFollowAppearance,
+                currentAppearance: environment.appearance
+            )
+            let nonDuplicate = candidates.filter { !usedInThisRound.contains($0.id) }
+            if !nonDuplicate.isEmpty {
+                candidates = nonDuplicate
+            }
+
+            let currentId = activeScreenWallpapers[sc.id]
+            guard let chosen = RuleEngine.pickNextWallpaper(
+                from: candidates,
+                currentWallpaperId: currentId,
+                shuffle: shuffle,
+                sequentialCursor: &sequentialCursor
+            ) else { continue }
+
+            if WallpaperApplier.shared.applyWallpaper(
+                fileURL: chosen.fileURL,
+                primaryHex: chosen.primaryHex,
+                scalingMode: scalingMode,
+                preferDarkBackdrop: preferDark,
+                to: nsScreen
+            ) {
+                activeScreenWallpapers[sc.id] = chosen.id
+                usedInThisRound.insert(chosen.id)
+                chosen.lastUsedAt = Date()
+            }
+        }
+        try? modelContext.save()
+    }
+
     // MARK: - 定时轮换计时器与锁定/屏蔽控制
 
     private func scheduleRotationTimer() {
         stopRotationTimer()
         guard !isEnginePaused else { return }
 
-        var baseMinutes = activeRule?.rotationIntervalMinutes ?? fallbackRotationMinutes
+        var baseMinutes = effectiveRotationMinutes
         guard baseMinutes > 0 else {
             nextRotationDate = nil
             return
@@ -1466,10 +1896,10 @@ public final class AppCoordinator {
         scheduleRotationTimer()
     }
 
-    /// 菜单栏快捷负反馈：在当前生效规则中屏蔽当前壁纸并立即换下一张
+    /// 菜单栏快捷负反馈：在当前生效规则或全局池中屏蔽当前壁纸并立即换下一张
     public func blockCurrentWallpaperInActiveRule() {
         guard let current = primaryActiveWallpaper else { return }
-        if let rule = activeRule {
+        if rotationSourceMode == .smartRules, let rule = activeRule {
             if !rule.excludedWallpaperIds.contains(current.id) {
                 rule.excludedWallpaperIds.append(current.id)
             }

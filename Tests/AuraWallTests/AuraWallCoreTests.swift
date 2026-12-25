@@ -845,6 +845,57 @@ final class AuraWallCoreTests: XCTestCase {
                 filename: "09_original_search_sheet.png"
             )
         }
+
+        // 10. 顶部工具栏「壁纸自动轮播控制舱」三态视觉快照（开启轮播待启态 / 轮播运行态 / 锁定壁纸态）
+        coord.galleryFilter = SmartFilterCriteria()
+        coord.selectedSection = .allWallpapers
+        coord.isEnginePaused = true
+        try snapshotView(
+            HStack(spacing: 16) {
+                ToolbarRotationCapsuleView(coordinator: coord)
+            }
+            .padding(20)
+            .background(Color(nsColor: .windowBackgroundColor)),
+            width: 340,
+            height: 76,
+            filename: "10a_toolbar_capsule_paused.png"
+        )
+
+        coord.isEnginePaused = false
+        coord.rotationSourceMode = .smartRules
+        try snapshotView(
+            HStack(spacing: 16) {
+                ToolbarRotationCapsuleView(coordinator: coord)
+            }
+            .padding(20)
+            .background(Color(nsColor: .windowBackgroundColor)),
+            width: 340,
+            height: 76,
+            filename: "10b_toolbar_capsule_running.png"
+        )
+
+        // 11. 弹出式「壁纸自动轮播快捷控制台」Popover 面板完整快照
+        try snapshotView(
+            RotationControlPopoverView(coordinator: coord)
+                .background(Color(nsColor: .windowBackgroundColor)),
+            width: 344,
+            height: 455,
+            filename: "11_rotation_control_popover.png"
+        )
+
+        // 12. 在画廊一键点击「轮播此列表」后的高亮激活态与规则页直连轮播提示横幅快照
+        coord.selectedSection = .style(.anime)
+        if !coord.filteredWallpapers.isEmpty {
+            coord.toggleOrStartRotatingCurrentGallery()
+        } else {
+            coord.selectedSection = .allWallpapers
+            coord.galleryFilter.aspectCategories = [.standardLandscape]
+            coord.toggleOrStartRotatingCurrentGallery()
+        }
+        try snapshotView(MainWindowView(coordinator: coord), width: 1360, height: 840, filename: "12_gallery_direct_playlist_rotating.png")
+
+        coord.selectedSection = .rulesEngine
+        try snapshotView(MainWindowView(coordinator: coord), width: 1240, height: 820, filename: "13_rules_with_direct_override.png")
     }
 
     // MARK: - 视觉分类重构、零子串碰撞、二次元主体分流与角色汉化专项测试
@@ -1043,6 +1094,149 @@ final class AuraWallCoreTests: XCTestCase {
         XCTAssertEqual(planar?.count, 3 * 448 * 448)
         // 2:1 横图居中贴在 448x448 画布后，顶部第 (0, 0) 像素必须为纯白留白 (R=255)
         XCTAssertEqual(planar?.first, 255.0)
+    }
+
+    @MainActor
+    func testOneClickGalleryRotationAndDirectModes() {
+        let coord = AppCoordinator(inMemoryOnly: true)
+        let folder = SourceFolderItem(displayName: "壁纸合集", folderPath: "/tmp/mock_wallpapers")
+        coord.modelContext.insert(folder)
+
+        let wp1 = WallpaperItem(
+            title: "星空动漫少女",
+            filePath: "/tmp/wp1.png",
+            fileHash: "hash_rot_1",
+            fileSizeBytes: 2_048_000,
+            storageType: .managed,
+            pixelWidth: 3840,
+            pixelHeight: 2160,
+            standardColor: .blue,
+            brightness: .dark,
+            styleCategory: .anime,
+            tags: [WallpaperTagEntry(name: "21：9", source: .folder)],
+            isFavorite: true,
+            isAnalyzed: true,
+            sourceFolderId: folder.id
+        )
+        let wp2 = WallpaperItem(
+            title: "清晨森林阳光",
+            filePath: "/tmp/wp2.png",
+            fileHash: "hash_rot_2",
+            fileSizeBytes: 1_800_000,
+            storageType: .managed,
+            pixelWidth: 2560,
+            pixelHeight: 1440,
+            standardColor: .green,
+            brightness: .light,
+            styleCategory: .nature,
+            tags: [],
+            isFavorite: false,
+            isAnalyzed: true,
+            sourceFolderId: folder.id
+        )
+        let wpPortrait = WallpaperItem(
+            title: "竖幅少女立绘",
+            filePath: "/tmp/wp_portrait.png",
+            fileHash: "hash_rot_3",
+            fileSizeBytes: 1_500_000,
+            storageType: .managed,
+            pixelWidth: 1600,
+            pixelHeight: 2800,
+            standardColor: .pink,
+            brightness: .light,
+            styleCategory: .anime,
+            tags: [WallpaperTagEntry(name: "竖版图片", source: .folder)],
+            isFavorite: false,
+            isAnalyzed: true,
+            sourceFolderId: folder.id
+        )
+        let smallAvatar = WallpaperItem(
+            title: "小尺寸头像",
+            filePath: "/tmp/avatar.png",
+            fileHash: "hash_rot_avatar",
+            fileSizeBytes: 120_000,
+            storageType: .managed,
+            pixelWidth: 512,
+            pixelHeight: 512,
+            standardColor: .white,
+            brightness: .light,
+            styleCategory: .anime,
+            tags: [WallpaperTagEntry(name: "头像", source: .folder)],
+            isFavorite: true,
+            isAnalyzed: true,
+            sourceFolderId: folder.id
+        )
+        coord.modelContext.insert(wp1)
+        coord.modelContext.insert(wp2)
+        coord.modelContext.insert(wpPortrait)
+        coord.modelContext.insert(smallAvatar)
+        try? coord.modelContext.save()
+        coord.reloadAllDataFromStore()
+
+        // 1. 验证一键暂停与一键开启自动轮播（自动解除锁定）
+        coord.lockCurrentWallpaper(forMinutes: 60)
+        XCTAssertTrue(coord.isWallpaperLocked)
+        coord.pauseAutoRotation()
+        XCTAssertFalse(coord.isAutoRotationEnabled)
+
+        coord.enableAutoRotationImmediately(applyNextNow: false)
+        XCTAssertTrue(coord.isAutoRotationEnabled)
+        XCTAssertFalse(coord.isWallpaperLocked)
+
+        // 2. 在「我的收藏」视图点击一键轮播此列表 -> 自动映射为 .favoritesOnly 且过滤掉 512x512 小头像
+        coord.selectedSection = .favorites
+        coord.galleryFilter = SmartFilterCriteria()
+        XCTAssertTrue(coord.canRotateCurrentGallery)
+        coord.toggleOrStartRotatingCurrentGallery()
+        XCTAssertEqual(coord.rotationSourceMode, .favoritesOnly)
+        XCTAssertTrue(coord.isCurrentGalleryActivelyRotating)
+
+        let landscapeScreen = ConnectedScreenInfo(
+            id: "main",
+            localizedName: "Built-in Display",
+            pixelWidth: 2560,
+            pixelHeight: 1600,
+            isBuiltIn: true
+        )
+        let favCandidates = RuleEngine.candidateWallpapersForDirectRotation(
+            mode: .favoritesOnly,
+            customPlaylist: nil,
+            screen: landscapeScreen,
+            allWallpapers: coord.wallpapers,
+            albums: [],
+            checkFileExistence: false
+        )
+        XCTAssertEqual(favCandidates.map { $0.id }, [wp1.id], "收藏轮播池应精准包含收藏大图并自动剔除小尺寸头像")
+
+        // 3. 浏览「竖版图片」子文件夹并一键轮播此列表 -> 显式竖版意图下不被横屏显示器误筛掉
+        coord.selectedSection = .folderSubgroup(folder.id, "竖版图片")
+        XCTAssertFalse(coord.isCurrentGalleryActivelyRotating)
+        coord.toggleOrStartRotatingCurrentGallery()
+        XCTAssertEqual(coord.rotationSourceMode, .customPlaylist)
+        XCTAssertEqual(coord.customRotationPlaylist?.title, "竖版图片")
+        XCTAssertTrue(coord.isCurrentGalleryActivelyRotating)
+
+        let portraitCandidates = RuleEngine.candidateWallpapersForDirectRotation(
+            mode: .customPlaylist,
+            customPlaylist: coord.customRotationPlaylist,
+            screen: landscapeScreen,
+            allWallpapers: coord.wallpapers,
+            albums: [],
+            checkFileExistence: false
+        )
+        XCTAssertEqual(portraitCandidates.map { $0.id }, [wpPortrait.id])
+
+        // 切换到其他分类浏览时，「竖版图片」继续在后台轮播，当前视图不再高亮「此列表轮播中」
+        coord.selectedSection = .style(.nature)
+        XCTAssertFalse(coord.isCurrentGalleryActivelyRotating)
+        coord.selectedSection = .folderSubgroup(folder.id, "竖版图片")
+        XCTAssertTrue(coord.isCurrentGalleryActivelyRotating)
+
+        // 4. 验证快捷调整轮播时间间隔
+        coord.updateActiveRotationInterval(minutes: 15)
+        XCTAssertEqual(coord.effectiveRotationMinutes, 15)
+        XCTAssertEqual(AppCoordinator.formatRotationInterval(15, compact: true), "15分")
+        XCTAssertEqual(AppCoordinator.formatRotationInterval(60, compact: true), "1小时")
     }
 }
 

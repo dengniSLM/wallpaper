@@ -197,7 +197,7 @@ public struct SettingsView: View {
                 .font(.system(size: 11.5))
                 .foregroundStyle(.secondary)
 
-            Toggle("暂停自动化条件规则调度引擎（开启后仅响应手动换壁纸）", isOn: $coordinator.isEnginePaused)
+            Toggle("启用桌面壁纸自动轮播与条件调度（关闭后仅响应手动换壁纸）", isOn: $coordinator.isAutoRotationEnabled)
                 .font(.system(size: 13))
 
             Toggle("默认兜底池自动优先抽取与当前 macOS 浅色 / 深色外观相匹配的壁纸", isOn: $coordinator.fallbackFollowAppearance)
@@ -211,6 +211,7 @@ public struct SettingsView: View {
                         .font(.system(size: 12.5))
                     Picker("", selection: $coordinator.fallbackRotationMinutes) {
                         Text("不定时轮换").tag(0)
+                        Text("5 分钟").tag(5)
                         Text("15 分钟").tag(15)
                         Text("30 分钟").tag(30)
                         Text("45 分钟").tag(45)

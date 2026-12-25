@@ -53,21 +53,36 @@ public struct MenuBarPopoverView: View {
             Spacer()
 
             Button {
-                coordinator.isEnginePaused.toggle()
+                if coordinator.isEnginePaused {
+                    coordinator.enableAutoRotationImmediately(applyNextNow: true)
+                } else {
+                    coordinator.pauseAutoRotation()
+                }
             } label: {
                 HStack(spacing: 5) {
-                    Circle()
-                        .fill(coordinator.isEnginePaused ? Color.orange : Color.green)
-                        .frame(width: 6, height: 6)
-                    Text(coordinator.isEnginePaused ? "引擎已暂停" : "自动调度中")
-                        .font(.system(size: 10, weight: .semibold))
+                    if coordinator.isEnginePaused {
+                        Image(systemName: "play.fill")
+                            .font(.system(size: 8.5, weight: .bold))
+                        Text("开启轮播")
+                            .font(.system(size: 10.5, weight: .semibold))
+                    } else {
+                        Circle()
+                            .fill(Color.green)
+                            .frame(width: 6, height: 6)
+                        Text("自动轮播中")
+                            .font(.system(size: 10, weight: .semibold))
+                    }
                 }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3.5)
-                .background(Capsule().fill(Color.primary.opacity(0.06)))
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .background(
+                    Capsule()
+                        .fill(coordinator.isEnginePaused ? Color.accentColor : Color.primary.opacity(0.06))
+                )
+                .foregroundStyle(coordinator.isEnginePaused ? Color.white : Color.primary)
             }
             .buttonStyle(.plain)
-            .help("点击暂停或恢复自动壁纸规则引擎")
+            .help(coordinator.isEnginePaused ? "点击一键开启壁纸自动轮播" : "点击暂停自动壁纸轮播")
         }
     }
 
@@ -126,11 +141,11 @@ public struct MenuBarPopoverView: View {
         }
     }
 
-    // MARK: - 3. 当前命中规则与下次轮换倒计时透明展示
+    // MARK: - 3. 当前轮播源、下次轮换倒计时与快捷间隔切换
 
     private var ruleHitAndCountdownBanner: some View {
         HStack(spacing: 8) {
-            Image(systemName: coordinator.isWallpaperLocked ? "lock.fill" : "bolt.fill")
+            Image(systemName: coordinator.isWallpaperLocked ? "lock.fill" : coordinator.rotationSourceMode.iconName)
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(coordinator.isWallpaperLocked ? .orange : Color.accentColor)
 
@@ -139,9 +154,13 @@ public struct MenuBarPopoverView: View {
                     Text(lockText)
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(.orange)
-                } else {
-                    let ruleLabel = coordinator.activeRule.map { "当前由【\($0.name)】触发" } ?? "当前由【默认兜底池】驱动"
+                } else if coordinator.rotationSourceMode == .smartRules {
+                    let ruleLabel = coordinator.activeRule.map { "智能规则【\($0.name)】生效中" } ?? "智能调度【默认兜底池】"
                     Text(ruleLabel)
+                        .font(.system(size: 11, weight: .semibold))
+                        .lineLimit(1)
+                } else {
+                    Text("直连轮播【\(coordinator.activeRotationSourceTitle)】")
                         .font(.system(size: 11, weight: .semibold))
                         .lineLimit(1)
                 }
@@ -149,9 +168,60 @@ public struct MenuBarPopoverView: View {
                 Text(countdownSubtitle)
                     .font(.system(size: 10))
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
 
-            Spacer()
+            Spacer(minLength: 4)
+
+            Menu {
+                Section("轮播图库来源") {
+                    ForEach([RotationSourceMode.allWallpapers, .favoritesOnly, .smartRules]) { mode in
+                        Button {
+                            coordinator.selectRotationSourceMode(mode)
+                        } label: {
+                            HStack {
+                                Text(mode.displayName)
+                                if coordinator.rotationSourceMode == mode {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                    }
+                    if let pl = coordinator.customRotationPlaylist {
+                        Button {
+                            coordinator.selectRotationSourceMode(.customPlaylist)
+                        } label: {
+                            HStack {
+                                Text("指定列表：\(pl.title)")
+                                if coordinator.rotationSourceMode == .customPlaylist {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                    }
+                }
+                Divider()
+                Section("自动更换间隔") {
+                    ForEach([5, 15, 30, 45, 60, 120], id: \.self) { mins in
+                        Button {
+                            coordinator.updateActiveRotationInterval(minutes: mins)
+                        } label: {
+                            HStack {
+                                Text("每 \(AppCoordinator.formatRotationInterval(mins))")
+                                if coordinator.effectiveRotationMinutes == mins {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                    }
+                }
+            } label: {
+                Text(AppCoordinator.formatRotationInterval(max(5, coordinator.effectiveRotationMinutes), compact: true))
+                    .font(.system(size: 10.5, weight: .semibold))
+            }
+            .controlSize(.small)
+            .fixedSize()
+            .help("快捷切换轮播图库来源与自动更换间隔")
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
@@ -163,17 +233,17 @@ public struct MenuBarPopoverView: View {
 
     private var countdownSubtitle: String {
         if coordinator.isEnginePaused {
-            return "自动轮换已暂停，可随时手动换下一张"
+            return "自动轮播已暂停，点击右上角可一键开启"
         }
         if coordinator.isWallpaperLocked {
-            return "解锁后将自动恢复按条件规则轮换"
+            return "解锁后将自动恢复定时轮播"
         }
         if let nextDate = coordinator.nextRotationDate {
             let remainingSeconds = max(0, Int(nextDate.timeIntervalSinceNow))
             let mins = max(1, Int(ceil(Double(remainingSeconds) / 60.0)))
-            return "距下次自动轮换约 \(mins) 分钟 · 外观：\(coordinator.environment.appearance.displayName)"
+            return "距下次更换约 \(mins) 分钟 · 候选 \(coordinator.activeRotationCandidateCount) 张"
         }
-        return "当前规则固定展示，随环境变化时自动切换"
+        return "随环境变化时自动切换 · 外观：\(coordinator.environment.appearance.displayName)"
     }
 
     // MARK: - 4. 四大日常高频快捷微交互

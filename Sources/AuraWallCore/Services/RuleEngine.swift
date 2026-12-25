@@ -238,6 +238,135 @@ public enum RuleEngine {
         return basePool
     }
 
+    /// 构建直连一键轮播模式（全部壁纸 / 仅收藏 / 指定画廊列表或筛选池）针对特定显示器的候选壁纸列表
+    public static func candidateWallpapersForDirectRotation(
+        mode: RotationSourceMode,
+        customPlaylist: CustomRotationPlaylist?,
+        screen: ConnectedScreenInfo?,
+        allWallpapers: [WallpaperItem],
+        albums: [AlbumItem],
+        scalingMode: WallpaperScalingMode = .fill,
+        followAppearance: Bool = false,
+        currentAppearance: SystemAppearanceMode = .dark,
+        checkFileExistence: Bool = true
+    ) -> [WallpaperItem] {
+        // 1. 过滤全局黑名单、小尺寸社交头像与丢失原文件
+        let available = allWallpapers.filter { item in
+            guard !item.isGlobalBlocked else { return false }
+            let maxEdge = max(item.pixelWidth, item.pixelHeight)
+            if maxEdge < 960 && item.aspectCategory == .square {
+                return false
+            }
+            if item.tags.contains(where: { $0.source == .folder && $0.name == "头像" }) {
+                return false
+            }
+            if checkFileExistence {
+                return FileManager.default.fileExists(atPath: item.filePath)
+            }
+            return true
+        }
+
+        guard !available.isEmpty else { return [] }
+
+        // 2. 按直连轮播模式提取目标壁纸池
+        var basePool: [WallpaperItem]
+        var hasExplicitAspectIntent = false
+
+        switch mode {
+        case .smartRules:
+            basePool = available
+
+        case .allWallpapers:
+            if followAppearance {
+                let preferred = available.filter { item in
+                    switch currentAppearance {
+                    case .dark: return item.brightnessLevel == .dark || item.brightnessLevel == .neutral
+                    case .light: return item.brightnessLevel == .light || item.brightnessLevel == .neutral
+                    }
+                }
+                basePool = preferred.isEmpty ? available : preferred
+            } else {
+                basePool = available
+            }
+
+        case .favoritesOnly:
+            basePool = available.filter(\.isFavorite)
+
+        case .customPlaylist:
+            guard let playlist = customPlaylist else {
+                basePool = available
+                break
+            }
+            switch playlist.baseSource {
+            case .allWallpapers:
+                basePool = available
+            case .favorites:
+                basePool = available.filter(\.isFavorite)
+            case .recentWeb:
+                basePool = available.filter { $0.sourcePlatform != .local }
+            case .style(let styleCat):
+                basePool = available.filter { $0.styleCategory == styleCat }
+            case .album(let albumId):
+                if let album = albums.first(where: { $0.id == albumId }) {
+                    let idSet = Set(album.wallpaperIds)
+                    basePool = available.filter { idSet.contains($0.id) }
+                } else {
+                    basePool = []
+                }
+            case .folder(let folderId):
+                basePool = available.filter { $0.sourceFolderId == folderId }
+            case .folderSubgroup(let folderId, let subName):
+                let lower = subName.lowercased()
+                if lower.contains("竖") || lower.contains("portrait") || lower.contains("21") || lower.contains("宽") {
+                    hasExplicitAspectIntent = true
+                }
+                basePool = available.filter { wp in
+                    wp.sourceFolderId == folderId &&
+                    wp.tags.contains(where: { $0.source == .folder && $0.name == subName })
+                }
+            }
+
+            if !playlist.filter.isEmpty {
+                if !playlist.filter.aspectCategories.isEmpty {
+                    hasExplicitAspectIntent = true
+                }
+                basePool = basePool.filter { $0.matches(criteria: playlist.filter) }
+            }
+        }
+
+        guard !basePool.isEmpty, let screen = screen else {
+            return basePool
+        }
+
+        // 3. 若用户未显式锁定特定画幅比例（如专门点选竖版子目录或比例胶囊），自动按屏幕横竖比例优选，空则优雅保留原池
+        if !hasExplicitAspectIntent {
+            let screenCat = screen.aspectCategory
+            let aspectFiltered = basePool.filter { item in
+                switch screenCat {
+                case .portrait:
+                    return item.aspectCategory == .portrait || item.aspectCategory == .square
+                case .ultrawide:
+                    if scalingMode == .fitWithDominantColor {
+                        return item.aspectCategory != .portrait
+                    }
+                    return item.aspectCategory == .ultrawide || item.aspectCategory == .standardLandscape
+                case .standardLandscape:
+                    if scalingMode == .fitWithDominantColor {
+                        return true
+                    }
+                    return item.aspectCategory == .standardLandscape || item.aspectCategory == .ultrawide
+                case .square:
+                    return true
+                }
+            }
+            if !aspectFiltered.isEmpty {
+                basePool = aspectFiltered
+            }
+        }
+
+        return basePool
+    }
+
     /// 从候选池中抽取下一张壁纸（支持随机不重复或按时间顺序轮换）
     public static func pickNextWallpaper(
         from candidates: [WallpaperItem],
