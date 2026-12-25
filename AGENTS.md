@@ -13,7 +13,8 @@ description: AuraWall (macOS 原生桌面壁纸管理与智能调度工具) AI A
 1. **全中文输出规范**：所有分析过程、方案说明、代码注释、用户回复以及 **Git Commit Message** 必须统一使用中文；代码中的类型名、变量名、函数名等标识符保持标准英文命名。
 2. **局部增量编辑**：修改任何已存在的文件时，**必须使用局部编辑工具（如 `edit_file`）**，严禁全量覆盖重写已有文件，以免丢失既有逻辑、注释与格式；仅在创建全新文件时使用新建写入。
 3. **文档命名规范**：除 `README.md`、`AGENTS.md` 等行业强制标准约定文件名外，在 `docs/` 等目录下新建方案、报告或指南文档时统一使用**中文文件名**。
-4. **按里程碑规范提交**：完成独立功能或修复并通过编译与单元测试后，及时使用清晰的中文 Commit Message（如 `feat: ...` / `fix(ui): ...` / `perf: ...`）进行版本管理，保持工作区干净（`/.build` 与 `/build` 已由 `.gitignore` 忽略，请勿强行提交构建产物）。
+4. **按里程碑规范提交**：完成独立功能或修复并通过编译与单元测试后，及时使用清晰的中文 Commit Message（如 `feat: ...` / `fix(ui): ...` / `perf: ...`）进行版本管理，保持工作区干净（`/.build`、`/.worktrees` 与 `/build` 已由 `.gitignore` 忽略，请勿强行提交构建产物）。
+5. **Worktree + Issue + PR 闭环研发流程（强制执行）**：后续所有代码变更严禁直接提交到 `main` 主工作区，必须严格走完 **「建 Issue → 建 Worktree 隔离开发 → 全量验证 → 提 PR → 自行解决冲突并合并 PR → 关闭 Issue → 清理 Worktree」** 完整闭环（详见第 5 节 SOP）。
 
 ---
 
@@ -81,3 +82,41 @@ sleep 2 && curl -s http://127.0.0.1:27182/api/v1/status
 - **SwiftData 零 N+1 与批量提交**：`@Model` 字段底层坚持使用基础标量类型 + 计算属性包装枚举，壁纸标签内聚存储于 `WallpaperItem.tagsData`（写入时须调用 `WallpaperItem.deduplicateTags` 去重）；任何涉及百张以上的批量分析或同步任务，必须放到后台异步执行并按 **每 10~24 条分批 `modelContext.save()`**，严禁逐条在主线程高频落盘。
 - **CloudStorage 云盘安全读取**：扫描本地目录（尤其是 `~/Library/CloudStorage/OneDrive-...` 或 iCloud Drive）时，必须保留 `lstat` 对 `SF_DATALESS (0x40000000)` 标志位的检查，绝不强行读取仅在线未下载占位文件以免触发大规模云盘同步阻塞进程。
 - **第三方站点礼貌限流**：后台批量请求 Pixiv / Wallhaven / Moebooru 接口补全标签时，必须维持 `≥ 350ms` 的单任务礼貌间隔并标记 `isMetadataFetched`，防止触发远端 `429 Too Many Requests` 风控。
+
+---
+
+## 5. 变更交付标准工作流（Worktree + Issue + PR 全闭环 SOP）
+
+所有后续新需求、优化及缺陷修复，均须按以下 5 步自动化闭环执行：
+
+1. **创建 Issue 立项**
+   - 使用 `gh issue create --title "<中文标题>" --body "<背景、方案与验收标准>"` 创建 Issue，获取编号 `<id>`。
+2. **创建隔离 Git Worktree 开发**
+   - 先在主工作区同步最新 `main`，再在 `.worktrees/` 下创建独立分支与工作树（切勿污染主工作区）：
+     ```bash
+     git fetch origin && git pull --ff-only || true
+     git worktree add ".worktrees/issue-<id>-<slug>" -b "<type>/issue-<id>-<slug>" main
+     ```
+   - 进入 `.worktrees/issue-<id>-<slug>` 完成编码，遵循局部编辑规范。
+3. **验证与发起 Pull Request**
+   - 在该 Worktree 内执行第 3 节全套验证（`swift test` 零错误零警告；涉及 UI 改动必跑 `AURAWALL_SNAPSHOT_DIR` 读图核验；涉及插件必跑 `node --check`）。
+   - 推送分支并创建关联 Issue 的中文 PR（正文携带 `Closes #<id>`）：
+     ```bash
+     git push -u origin "<type>/issue-<id>-<slug>"
+     gh pr create --base main --head "<type>/issue-<id>-<slug>" --title "<中文标题>" --body "Closes #<id>\n\n## 变更摘要\n..."
+     ```
+4. **自行解决冲突、合并 PR 与关闭 Issue**
+   - 若 PR 存在合并冲突，自行在 Worktree 内执行 `git fetch origin main && git rebase origin/main` 解决冲突，重新运行 `swift test` 验证无误后 `git push --force-with-lease`。
+   - 验证通过后直接合并 PR 并确认关联 Issue 已关闭：
+     ```bash
+     gh pr merge <pr-number> --squash --delete-branch
+     gh issue close <id> 2>/dev/null || true
+     ```
+5. **同步主干并彻底清理 Worktree**
+   - 回到主工作区更新 `main`（如有需要重新打包 `./scripts/build_app.sh` 热更新本地应用），并移除临时 Worktree 与残留分支引用：
+     ```bash
+     git checkout main && git pull --ff-only
+     git worktree remove ".worktrees/issue-<id>-<slug>" --force
+     git worktree prune
+     ```
+
