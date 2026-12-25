@@ -3,6 +3,7 @@ import SwiftUI
 import SwiftData
 import AppKit
 import ServiceManagement
+import UniformTypeIdentifiers
 
 // MARK: - 全局核心状态协调器（串联图库、离线分析、目录监听、规则引擎与网页采集）
 
@@ -81,6 +82,29 @@ public final class AppCoordinator {
         }
     }
     public var isShowingInspector: Bool = true
+    /// 左侧边栏「智能题材」分组展开状态（支持一键折叠降噪）
+    public var isSidebarStylesExpanded: Bool = true {
+        didSet { savePreference(isSidebarStylesExpanded, forKey: "AuraWall.SidebarStylesExpanded") }
+    }
+    /// 左侧边栏已手动收起子目录树的监听文件夹 ID 集合
+    public var collapsedSidebarFolderIds: Set<UUID> = [] {
+        didSet {
+            let rawIds = collapsedSidebarFolderIds.map(\.uuidString).sorted()
+            savePreference(rawIds, forKey: "AuraWall.CollapsedSidebarFolderIds")
+        }
+    }
+
+    public func isFolderSubtreeExpanded(_ folderId: UUID) -> Bool {
+        !collapsedSidebarFolderIds.contains(folderId)
+    }
+
+    public func toggleFolderSubtreeExpanded(_ folderId: UUID) {
+        if collapsedSidebarFolderIds.contains(folderId) {
+            collapsedSidebarFolderIds.remove(folderId)
+        } else {
+            collapsedSidebarFolderIds.insert(folderId)
+        }
+    }
     /// 当前正在执行「全网搜原图」弹窗的目标壁纸
     public var searchingOriginalWallpaper: WallpaperItem? = nil
     /// 当前等待用户二次确认的标签或题材分类变更请求（防误删/误改）
@@ -487,6 +511,12 @@ public final class AppCoordinator {
         }
         if defaults.object(forKey: "AuraWall.AutoReanalyzeAfterModelReady") != nil {
             autoReanalyzeAfterModelReady = defaults.bool(forKey: "AuraWall.AutoReanalyzeAfterModelReady")
+        }
+        if defaults.object(forKey: "AuraWall.SidebarStylesExpanded") != nil {
+            isSidebarStylesExpanded = defaults.bool(forKey: "AuraWall.SidebarStylesExpanded")
+        }
+        if let savedCollapsedIds = defaults.stringArray(forKey: "AuraWall.CollapsedSidebarFolderIds") {
+            collapsedSidebarFolderIds = Set(savedCollapsedIds.compactMap(UUID.init(uuidString:)))
         }
 
         isEnginePaused = defaults.bool(forKey: "AuraWall.EnginePaused")
@@ -2065,7 +2095,7 @@ public final class AppCoordinator {
         case .favorites:
             baseName = "我的收藏"
         case .recentWeb:
-            baseName = "网页原图"
+            baseName = "采集入库图"
         case .activeOnDesktop:
             baseName = "桌面使用中"
         case .blocked:
@@ -3260,6 +3290,31 @@ public final class AppCoordinator {
     public func openSettings(tab: SettingsTab = .general) {
         selectedSettingsTab = tab
         selectedSection = .settings
+    }
+
+    /// 弹出系统面板选择图片或文件夹复制导入至托管图库
+    public func presentImportImagesPanel() {
+        let panel = NSOpenPanel()
+        panel.title = "选择要导入托管图库的图片或壁纸文件夹"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = true
+        panel.allowedContentTypes = [.image, .folder]
+        if panel.runModal() == .OK, !panel.urls.isEmpty {
+            importURLsToManagedLibrary(panel.urls)
+        }
+    }
+
+    /// 弹出系统面板绑定本地实时监听壁纸文件夹（原位引用不复制文件）
+    public func presentBindFolderPanel() {
+        let panel = NSOpenPanel()
+        panel.title = "选择需要实时监听绑定的本地壁纸目录（不复制原图）"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        if panel.runModal() == .OK, let url = panel.url {
+            addWatchedFolder(url: url)
+        }
     }
 
     public func rawCredential(for site: CredentialSite) -> String {

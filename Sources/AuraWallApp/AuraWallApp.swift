@@ -57,6 +57,20 @@ struct AuraWallMainApp: App {
         .defaultSize(width: 1360, height: 840)
         .windowToolbarStyle(.unified(showsTitle: true))
         .commands {
+            CommandGroup(after: .newItem) {
+                Button("绑定本地监听文件夹...") {
+                    bringMainWindowToFront()
+                    coordinator.presentBindFolderPanel()
+                }
+                .keyboardShortcut("o", modifiers: [.command, .shift])
+
+                Button("导入图片到托管图库...") {
+                    bringMainWindowToFront()
+                    coordinator.presentImportImagesPanel()
+                }
+                .keyboardShortcut("i", modifiers: .command)
+            }
+
             CommandGroup(replacing: .appSettings) {
                 Button("设置...") {
                     coordinator.openSettings()
