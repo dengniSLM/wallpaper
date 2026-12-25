@@ -34,15 +34,18 @@ public struct MainWindowView: View {
                 if isShowingSidebar {
                     sidebarContent
                         .frame(width: 220)
-                        .background(Color(nsColor: .underPageBackgroundColor).opacity(0.45))
+                        .background(AuraWallSurfaceColors.sidebarBackground)
 
                     Divider().opacity(0.65)
                 }
 
                 detailContent
                     .frame(minWidth: 610, maxWidth: .infinity, maxHeight: .infinity)
+                    .background(AuraWallSurfaceColors.canvasBackground)
             }
         }
+        .background(AuraWallSurfaceColors.canvasBackground)
+        .background(HighRefreshWindowConfigurator().frame(width: 0, height: 0))
         .toolbar {
             ToolbarItem(placement: .navigation) {
                 Button {
@@ -79,11 +82,11 @@ public struct MainWindowView: View {
         // 设定黄金最小窗口尺寸 (220 左栏 + 684 画廊 + 296 检视器 = 1200)，配合流式换行从物理上杜绝任何边缘裁切
         .frame(minWidth: 1200, minHeight: 700)
         .overlay {
-            // 全局拖拽导入毛玻璃高亮蒙层
+            // 全局拖拽导入高亮蒙层（零跨窗口 CABackdropLayer 阻塞）
             if isDropTargeted {
                 ZStack {
                     RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .fill(.ultraThinMaterial)
+                        .fill(AuraWallSurfaceColors.canvasBackground.opacity(0.94))
                     RoundedRectangle(cornerRadius: 16, style: .continuous)
                         .strokeBorder(style: StrokeStyle(lineWidth: 2.5, dash: [10, 6]))
                         .foregroundStyle(Color.accentColor)
@@ -91,7 +94,6 @@ public struct MainWindowView: View {
 
                     VStack(spacing: 12) {
                         AuraWallLogoView(size: 56)
-                            .shadow(color: Color.accentColor.opacity(0.28), radius: 12, x: 0, y: 6)
                         Text("松开鼠标将壁纸或文件夹导入 AuraWall 图库")
                             .font(.system(size: 16, weight: .bold))
                         Text("将自动执行指纹去重、12 色系提取与离线 Vision 题材识别")
@@ -151,7 +153,6 @@ public struct MainWindowView: View {
             VStack(alignment: .leading, spacing: 16) {
                 HStack(spacing: 10) {
                     AuraWallLogoView(size: 30)
-                        .shadow(color: .black.opacity(0.18), radius: 4, x: 0, y: 2)
 
                     VStack(alignment: .leading, spacing: 1.5) {
                         Text("AuraWall")

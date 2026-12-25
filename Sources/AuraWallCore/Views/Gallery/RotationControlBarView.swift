@@ -60,18 +60,17 @@ public struct ToolbarRotationCapsuleView: View {
         }
         .background(
             RoundedRectangle(cornerRadius: 15, style: .continuous)
-                .fill(Color(nsColor: .controlBackgroundColor).opacity(0.92))
+                .fill(AuraWallSurfaceColors.elevatedCardBackground)
         )
         .overlay(
             RoundedRectangle(cornerRadius: 15, style: .continuous)
                 .strokeBorder(
                     coordinator.isWallpaperLocked
                     ? Color.orange.opacity(0.32)
-                    : Color.primary.opacity(0.10),
+                    : Color.primary.opacity(0.11),
                     lineWidth: 1
                 )
         )
-        .shadow(color: .black.opacity(0.05), radius: 5, x: 0, y: 1.5)
         .fixedSize()
         .popover(isPresented: $isShowingPopover, arrowEdge: .bottom) {
             RotationControlPopoverView(

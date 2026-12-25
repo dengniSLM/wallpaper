@@ -60,7 +60,6 @@ public struct WebCollectorView: View {
             HStack(spacing: 16) {
                 ZStack(alignment: .bottomTrailing) {
                     AuraWallLogoView(size: 50)
-                        .shadow(color: .black.opacity(0.18), radius: 6, x: 0, y: 3)
 
                     Image(systemName: "puzzlepiece.extension.fill")
                         .font(.system(size: 10, weight: .bold))

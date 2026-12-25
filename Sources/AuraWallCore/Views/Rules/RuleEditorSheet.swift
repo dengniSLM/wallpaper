@@ -67,7 +67,7 @@ public struct RuleEditorSheet: View {
                 .disabled(name.trimmingCharacters(in: .whitespaces).isEmpty)
             }
             .padding(16)
-            .background(.ultraThinMaterial)
+            .background(AuraWallSurfaceColors.toolbarBackground)
 
             Divider()
 

@@ -208,15 +208,9 @@ struct WallpaperCardView: View, Equatable {
                 .overlay(
                     RoundedRectangle(cornerRadius: 11, style: .continuous)
                         .strokeBorder(
-                            isSelected ? Color.accentColor : (isActiveOnDesktop ? Color.green.opacity(0.75) : Color.primary.opacity(0.08)),
+                            isSelected ? Color.accentColor : (isActiveOnDesktop ? Color.green.opacity(0.75) : (effectiveHovering ? Color.primary.opacity(0.22) : Color.primary.opacity(0.09))),
                             lineWidth: isSelected ? 2.5 : (isActiveOnDesktop ? 1.8 : 1)
                         )
-                )
-                .shadow(
-                    color: .black.opacity(effectiveHovering ? 0.15 : 0.045),
-                    radius: effectiveHovering ? 8 : 2,
-                    x: 0,
-                    y: effectiveHovering ? 3 : 1
                 )
 
             // 卡片底部标题（优先展示原站原始命名）与画师/题材分类（零 GeometryReader，窄卡自动收起残缺画师名以保障标题可读性）
@@ -298,8 +292,12 @@ struct WallpaperCardView: View, Equatable {
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
                     .fixedSize(horizontal: true, vertical: false)
-                    .background(Capsule().fill(.ultraThinMaterial))
-                    .foregroundStyle(.primary)
+                    .background(
+                        Capsule()
+                            .fill(Color.black.opacity(0.62))
+                            .overlay(Capsule().strokeBorder(Color.white.opacity(0.24), lineWidth: 0.6))
+                    )
+                    .foregroundStyle(.white)
                 } else if item.sourcePlatform != .local {
                     Text(item.sourcePlatform.displayName)
                         .font(.system(size: 10, weight: .semibold))
@@ -408,7 +406,6 @@ struct WallpaperCardView: View, Equatable {
                         )
                 )
                 .foregroundStyle(.white)
-                .shadow(color: .black.opacity(0.2), radius: 3, x: 0, y: 1)
                 .contentShape(Capsule())
             }
             .buttonStyle(.plain)
@@ -433,7 +430,6 @@ struct WallpaperCardView: View, Equatable {
                             )
                     )
                     .foregroundStyle(Color.white.opacity(0.96))
-                    .shadow(color: .black.opacity(0.16), radius: 3, x: 0, y: 1)
                     .contentShape(Capsule())
             }
             .buttonStyle(.plain)

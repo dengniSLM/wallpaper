@@ -204,7 +204,7 @@ public struct FilterToolbarView: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 9)
-        .background(.ultraThinMaterial)
+        .background(AuraWallSurfaceColors.toolbarBackground)
         .overlay(alignment: .bottom) {
             Divider().opacity(0.6)
         }

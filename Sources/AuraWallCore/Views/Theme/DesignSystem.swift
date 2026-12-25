@@ -74,6 +74,85 @@ public struct AsyncThumbnailView: View {
     }
 }
 
+// MARK: - 零跨窗口回读（Zero CABackdropLayer）高刷合成不透明分层表面色体系
+
+public enum AuraWallSurfaceColors {
+    /// 主画廊与内容主画布底色（100% 不透明，杜绝 WindowServer 跨窗口桌面帧缓冲回读）
+    public static let nsCanvasBackground = NSColor(name: nil) { appearance in
+        let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        return isDark
+            ? NSColor(srgbRed: 0.114, green: 0.118, blue: 0.133, alpha: 1.0)
+            : NSColor(srgbRed: 0.961, green: 0.965, blue: 0.976, alpha: 1.0)
+    }
+
+    /// 左侧分类导航边栏底色（100% 不透明）
+    public static let nsSidebarBackground = NSColor(name: nil) { appearance in
+        let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        return isDark
+            ? NSColor(srgbRed: 0.094, green: 0.098, blue: 0.112, alpha: 1.0)
+            : NSColor(srgbRed: 0.929, green: 0.935, blue: 0.953, alpha: 1.0)
+    }
+
+    /// 右侧详情检视栏底色（100% 不透明）
+    public static let nsInspectorBackground = NSColor(name: nil) { appearance in
+        let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        return isDark
+            ? NSColor(srgbRed: 0.102, green: 0.106, blue: 0.122, alpha: 1.0)
+            : NSColor(srgbRed: 0.941, green: 0.947, blue: 0.963, alpha: 1.0)
+    }
+
+    /// 顶部筛选栏与弹窗头尾工具栏底色（100% 不透明）
+    public static let nsToolbarBackground = NSColor(name: nil) { appearance in
+        let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        return isDark
+            ? NSColor(srgbRed: 0.129, green: 0.133, blue: 0.151, alpha: 1.0)
+            : NSColor(srgbRed: 0.976, green: 0.980, blue: 0.988, alpha: 1.0)
+    }
+
+    /// 浮层信息卡片表面色（100% 不透明，替代触发 .behindWindow 高斯模糊回读的 .regularMaterial）
+    public static let nsElevatedCardBackground = NSColor(name: nil) { appearance in
+        let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        return isDark
+            ? NSColor(srgbRed: 0.157, green: 0.163, blue: 0.186, alpha: 1.0)
+            : NSColor(srgbRed: 1.000, green: 1.000, blue: 1.000, alpha: 1.0)
+    }
+
+    public static var canvasBackground: Color { Color(nsColor: nsCanvasBackground) }
+    public static var sidebarBackground: Color { Color(nsColor: nsSidebarBackground) }
+    public static var inspectorBackground: Color { Color(nsColor: nsInspectorBackground) }
+    public static var toolbarBackground: Color { Color(nsColor: nsToolbarBackground) }
+    public static var elevatedCardBackground: Color { Color(nsColor: nsElevatedCardBackground) }
+}
+
+/// 宿主窗口 120Hz/144Hz 高刷拖拽合成调优器（同步原生窗口不透明底色并锁定平移零重绘策略）
+public struct HighRefreshWindowConfigurator: NSViewRepresentable {
+    public init() {}
+
+    public func makeNSView(context: Context) -> NSView {
+        let view = WindowTuningProbeView()
+        return view
+    }
+
+    public func updateNSView(_ nsView: NSView, context: Context) {
+        (nsView as? WindowTuningProbeView)?.applyWindowOptimizations()
+    }
+
+    private final class WindowTuningProbeView: NSView {
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            applyWindowOptimizations()
+        }
+
+        func applyWindowOptimizations() {
+            guard let window = self.window else { return }
+            if window.backgroundColor != AuraWallSurfaceColors.nsCanvasBackground {
+                window.backgroundColor = AuraWallSurfaceColors.nsCanvasBackground
+            }
+            window.contentView?.layerContentsRedrawPolicy = .onSetNeedsDisplay
+        }
+    }
+}
+
 // MARK: - 12 标准色系圆点选择器组件
 
 public struct ColorDotButton: View {
@@ -101,10 +180,6 @@ public struct ColorDotButton: View {
                                 category == .white ? Color.primary.opacity(0.25) : Color.white.opacity(0.18),
                                 lineWidth: 1
                             )
-                    )
-                    .shadow(
-                        color: isSelected ? category.swatchColor.opacity(0.65) : .clear,
-                        radius: 4, x: 0, y: 1
                     )
 
                 if isSelected {
@@ -180,7 +255,7 @@ public struct FilterPillButton: View {
     }
 }
 
-// MARK: - 毛玻璃微立体卡片修饰器
+// MARK: - 现代高刷零回读分层卡片修饰器（消除 .behindWindow CABackdropLayer 与子树离屏阴影）
 
 public struct GlassCardModifier: ViewModifier {
     public var cornerRadius: CGFloat = 14
@@ -190,16 +265,15 @@ public struct GlassCardModifier: ViewModifier {
         content
             .background(
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .fill(.regularMaterial)
+                    .fill(AuraWallSurfaceColors.elevatedCardBackground)
             )
             .overlay(
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                     .strokeBorder(
-                        isHighlighted ? Color.accentColor.opacity(0.7) : Color.primary.opacity(0.09),
+                        isHighlighted ? Color.accentColor.opacity(0.72) : Color.primary.opacity(0.085),
                         lineWidth: isHighlighted ? 1.5 : 1
                     )
             )
-            .shadow(color: .black.opacity(0.06), radius: 8, x: 0, y: 3)
     }
 }
 
@@ -221,12 +295,11 @@ public struct PulseDotView: View {
     public var body: some View {
         ZStack {
             Circle()
-                .fill(color.opacity(0.20))
+                .fill(color.opacity(0.22))
                 .frame(width: 11, height: 11)
             Circle()
                 .fill(color)
                 .frame(width: 6.5, height: 6.5)
-                .shadow(color: color.opacity(0.42), radius: 2, x: 0, y: 0)
         }
         .frame(width: 12, height: 12)
     }
@@ -254,8 +327,8 @@ public struct ToastBannerView: View {
         .padding(.vertical, 10)
         .background(
             Capsule()
-                .fill(.ultraThickMaterial)
-                .shadow(color: .black.opacity(0.18), radius: 14, x: 0, y: 6)
+                .fill(AuraWallSurfaceColors.elevatedCardBackground)
+                .shadow(color: .black.opacity(0.16), radius: 10, x: 0, y: 4)
         )
         .overlay(
             Capsule()
