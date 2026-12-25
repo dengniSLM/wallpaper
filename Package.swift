@@ -18,7 +18,17 @@ let package = Package(
     ],
     targets: [
         .target(
+            name: "CONNXRuntimeBridge",
+            path: "Sources/CONNXRuntimeBridge",
+            publicHeadersPath: "include",
+            cSettings: [
+                .headerSearchPath("."),
+                .headerSearchPath("vendor")
+            ]
+        ),
+        .target(
             name: "AuraWallCore",
+            dependencies: ["CONNXRuntimeBridge"],
             path: "Sources/AuraWallCore"
         ),
         .executableTarget(

@@ -25,53 +25,112 @@ public enum AnimeTagKnowledgeBase {
         public var hasExplicitPhotoReal: Bool = false
         public var hasExplicitAnimeMedium: Bool = false
         public var detectedCharacters: [String] = []
+        public var detectedCopyrights: [String] = []
     }
 
-    // MARK: - 1. 角色标签翻译与优雅回退格式化
+    // MARK: - 1. 角色标签与游戏/番剧作品 IP 标签翻译（覆盖 11,000+ 角色及舰娘换装形态 + 1,830+ 作品）
 
-    /// 将 Danbooru / WD-Tagger 原始角色标签（如 "hatsune_miku" 或 "artoria_pendragon_(fate)"）翻译为标准中文角色名
+    /// 将 Danbooru / Camie-v2 / WD-Tagger 原始角色标签（含《碧蓝航线》双括号皮肤形态如 "illustrious_(never-ending_tea_party)_(azur_lane)"）翻译为标准中文角色名
     public static func translateCharacterTag(_ rawTag: String) -> String {
         let normalized = rawTag
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
             .replacingOccurrences(of: " ", with: "_")
 
-        if let exact = characterTranslations[normalized] {
-            return exact
+        let lex = AnimeTagCompressedLexicon.characters
+
+        if let exact = lex[normalized] ?? characterTranslations[normalized] {
+            return stripSingleKanjiHarmonyParen(exact)
         }
 
-        // 尝试剥离作品括号后缀匹配主角色名，如 "frieren_(sousou_no_frieren)" -> "frieren"
-        if let parenRange = normalized.range(of: "_(") {
-            let base = String(normalized[..<parenRange.lowerBound])
-            if let baseHit = characterTranslations[base] {
-                return baseHit
+        // 处理《碧蓝航线》/FGO 等多括号皮肤形态标签：例如 "illustrious_(never-ending_tea_party)_(azur_lane)" -> 优先尝试 "illustrious_(azur_lane)"，再尝试主名 "illustrious"
+        if let firstParen = normalized.range(of: "_(") {
+            let base = String(normalized[..<firstParen.lowerBound])
+            if let lastParen = normalized.range(of: "_(", options: .backwards),
+               lastParen.lowerBound != firstParen.lowerBound {
+                let seriesSuffix = String(normalized[lastParen.lowerBound...])
+                let baseWithSeries = base + seriesSuffix
+                if let hit = lex[baseWithSeries] ?? characterTranslations[baseWithSeries] {
+                    return stripSingleKanjiHarmonyParen(hit)
+                }
             }
-            // 尝试姓与名对调匹配
+            if let baseHit = lex[base] ?? characterTranslations[base] {
+                return stripSingleKanjiHarmonyParen(baseHit)
+            }
             let parts = base.split(separator: "_")
             if parts.count == 2 {
                 let swapped = "\(parts[1])_\(parts[0])"
-                if let swapHit = characterTranslations[swapped] {
-                    return swapHit
+                if let swapHit = lex[swapped] ?? characterTranslations[swapped] {
+                    return stripSingleKanjiHarmonyParen(swapHit)
                 }
             }
         } else {
             let parts = normalized.split(separator: "_")
             if parts.count == 2 {
                 let swapped = "\(parts[1])_\(parts[0])"
-                if let swapHit = characterTranslations[swapped] {
-                    return swapHit
+                if let swapHit = lex[swapped] ?? characterTranslations[swapped] {
+                    return stripSingleKanjiHarmonyParen(swapHit)
                 }
             }
         }
 
-        // 未命中中文词典时，剥离冗长作品后缀并格式化为整洁的首字母大写角色名
+        // 未命中中文词典时，剥离冗长作品/换装括号后缀并格式化为整洁的首字母大写角色名
         let cleanBase: String
         if let parenRange = normalized.range(of: "_(") {
             cleanBase = String(normalized[..<parenRange.lowerBound])
         } else {
             cleanBase = normalized
         }
-        return cleanBase
+        return formatReadableTitle(from: cleanBase)
+    }
+
+    /// 剥离舰娘译名末尾附带的单字动植物和谐括号，例如 "绫波(柚)" -> "绫波"、"阿武隈(貃)" -> "阿武隈"
+    private static func stripSingleKanjiHarmonyParen(_ raw: String) -> String {
+        guard raw.hasSuffix(")"), raw.count >= 4 else { return raw }
+        let chars = Array(raw)
+        let n = chars.count
+        if chars[n - 3] == "(", chars[n - 1] == ")" {
+            let inner = chars[n - 2]
+            if inner.unicodeScalars.count == 1,
+               let scalar = inner.unicodeScalars.first,
+               (0x4E00...0x9FFF).contains(scalar.value) {
+                return String(chars[0..<(n - 3)])
+            }
+        }
+        return raw
+    }
+
+    /// 将 Camie-v2 / Danbooru 作品 IP 标签（如 "azur_lane"、"blue_archive"、"sousou_no_frieren"）翻译为标准中文游戏/番剧名
+    public static func translateCopyrightTag(_ rawTag: String) -> String? {
+        let normalized = rawTag
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .replacingOccurrences(of: " ", with: "_")
+
+        // 过滤泛用元标记（非具体游戏/番剧 IP 出处）
+        let genericMetaCopyrights: Set<String> = [
+            "original", "indie_virtual_youtuber", "virtual_youtuber", "twitch_streamer",
+            "youtube", "bilibili", "pixiv", "pixiv_fantasia", "twitter"
+        ]
+        if genericMetaCopyrights.contains(normalized) {
+            return nil
+        }
+
+        let copLex = AnimeTagCompressedLexicon.copyrights
+        if let exact = copLex[normalized] {
+            return exact
+        }
+        if let firstParen = normalized.range(of: "_(") {
+            let base = String(normalized[..<firstParen.lowerBound])
+            if let baseHit = copLex[base] {
+                return baseHit
+            }
+        }
+        return formatReadableTitle(from: normalized)
+    }
+
+    private static func formatReadableTitle(from snake: String) -> String {
+        snake
             .split(separator: "_")
             .map { word in
                 guard let first = word.first else { return "" }
@@ -424,8 +483,18 @@ public enum AnimeTagKnowledgeBase {
             let lower = trimmed.lowercased()
             let snake = lower.replacingOccurrences(of: " ", with: "_")
 
-            // 检查是否直接命中已知二次元角色名
-            if let zhChar = characterTranslations[snake] {
+            // 检查是否直接命中已知二次元游戏/番剧作品 IP 名
+            if let zhCop = AnimeTagCompressedLexicon.copyrights[snake], snake != "original" {
+                if !sig.detectedCopyrights.contains(zhCop) {
+                    sig.detectedCopyrights.append(zhCop)
+                }
+                sig.hasExplicitAnimeMedium = true
+            }
+
+            // 检查是否直接命中已知二次元角色名（排除与通用词/作品词同名的短词）
+            if curatedGeneralTags[snake] == nil,
+               AnimeTagCompressedLexicon.copyrights[snake] == nil,
+               let zhChar = AnimeTagCompressedLexicon.characters[snake] ?? characterTranslations[snake] {
                 if !sig.detectedCharacters.contains(zhChar) {
                     sig.detectedCharacters.append(zhChar)
                 }

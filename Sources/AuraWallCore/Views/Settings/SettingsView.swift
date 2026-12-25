@@ -109,7 +109,7 @@ public struct SettingsView: View {
                                 .font(.system(size: 12, weight: .semibold))
                             Text(tab.rawValue)
                                 .font(.system(size: 12.5, weight: isSelected ? .semibold : .medium))
-                            if tab == .aiEngine && coordinator.wdTaggerStatus.isReady && coordinator.preferCoreMLModel {
+                            if tab == .aiEngine && coordinator.hasActiveExtensionAIModel {
                                 Text("Pro")
                                     .font(.system(size: 9.5, weight: .bold, design: .rounded))
                                     .padding(.horizontal, 5)
@@ -270,152 +270,167 @@ public struct SettingsView: View {
         .glassCard(cornerRadius: 14)
     }
 
-    // MARK: - Tab 2: 本地 AI 视觉与二次元角色识别模型 (WD-SwinV2-Tagger-v3 CoreML)
+    // MARK: - Tab 2: 本地多档位 AI 视觉引擎（Camie-Tagger-v2 旗舰全能王 + WD-SwinV2 轻量均衡档）
 
     private var aiModelEngineCard: some View {
-        let status = coordinator.wdTaggerStatus
-        let isActivePro = status.isReady && coordinator.preferCoreMLModel
+        let camieStatus = coordinator.camieTaggerStatus
+        let wdStatus = coordinator.wdTaggerStatus
+        let isCamieSelected = (coordinator.preferredAIModelTier == .camieV2)
+        let isWDSelected = (coordinator.preferredAIModelTier == .wdSwinV2)
 
-        return VStack(alignment: .leading, spacing: 14) {
+        return VStack(alignment: .leading, spacing: 15) {
+            // 1. 顶部当前生效引擎与档位调度栏
             HStack(alignment: .center, spacing: 12) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 11, style: .continuous)
-                        .fill((isActivePro ? Color.pink : Color.accentColor).opacity(0.14))
-                        .frame(width: 44, height: 44)
-                    Image(systemName: isActivePro ? "sparkles" : "cpu.fill")
-                        .font(.system(size: 20, weight: .semibold))
-                        .foregroundStyle(isActivePro ? .pink : Color.accentColor)
-                }
+                Label("本地离线 AI 视觉、游戏/番剧 IP 与角色识别引擎", systemImage: "sparkles")
+                    .font(.system(size: 14.5, weight: .bold))
 
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 8) {
-                        Text("WD-SwinV2-Tagger-v3 端侧角色与场景引擎")
-                            .font(.system(size: 14.5, weight: .bold))
-                        aiModelStatusBadge(status)
-                    }
-                    Text("专为二次元与混合图库定制的原生 CoreML 视觉小模型：支持离线识别 2,751 个动漫/游戏角色，精准分流二次元无人风景、城市建筑、星空、萌宠动物与角色主体。")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.secondary)
-                }
+                Text("当前生效：\(coordinator.activeRunningAIModelName)")
+                    .font(.system(size: 11, weight: .semibold))
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 3)
+                    .background(Capsule().fill(Color.pink.opacity(0.13)))
+                    .foregroundStyle(.pink)
 
                 Spacer()
-            }
 
-            // 资源占用与能力特性胶囊说明（FlowTagLayout 防裁切）
-            FlowTagLayout(spacing: 6) {
-                aiSpecPill(icon: "memorychip", text: "空闲常驻内存：0 MB（15s 自动卸载）", tint: .green)
-                aiSpecPill(icon: "bolt.fill", text: "Batch=8 Apple Silicon GPU 融合加速", tint: .indigo)
-                aiSpecPill(icon: "person.fill", text: "2,751 热门角色直出中文名", tint: .pink)
-                aiSpecPill(icon: "checkmark.shield.fill", text: "100% 本地离线 · SHA-256 校验", tint: .teal)
-            }
-
-            Divider().opacity(0.45)
-
-            // 模型安装/下载进度/卸载操作区
-            switch status {
-            case .notInstalled:
-                HStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("当前正在使用：macOS 原生多信号 Vision 保底引擎（0 MB 磁盘占用）")
-                            .font(.system(size: 12, weight: .semibold))
-                        Text("点击右侧按钮按需下载增强模型（约 273 MB，内置 HuggingFace 与国内镜像自动容灾，可随时一键清理）。")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
+                HStack(spacing: 6) {
+                    Text("优先档位：")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                    Picker("", selection: $coordinator.preferredAIModelTier) {
+                        ForEach(LocalAIModelTier.allCases) { tier in
+                            Text(tier.displayName).tag(tier)
+                        }
                     }
-                    Spacer()
-                    Button {
-                        coordinator.startWDTaggerModelDownload()
-                    } label: {
-                        Label("下载并启用角色识别模型 (~273 MB)", systemImage: "arrow.down.circle.fill")
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.pink)
+                    .labelsHidden()
+                    .frame(width: 215)
                     .controlSize(.small)
                 }
+            }
 
-            case .downloading(let progress, let downloadedMB, let totalMB, let stageText):
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        Text(stageText)
-                            .font(.system(size: 12, weight: .semibold))
+            // 2. 旗舰全能档卡片：Camie-Tagger-v2（主推，含《碧蓝航线》等海量手游/番剧作品与角色）
+            VStack(alignment: .leading, spacing: 11) {
+                HStack(alignment: .center, spacing: 11) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(Color.pink.opacity(0.15))
+                            .frame(width: 40, height: 40)
+                        Image(systemName: "sparkles.tv.fill")
+                            .font(.system(size: 18, weight: .semibold))
                             .foregroundStyle(.pink)
-                        Spacer()
-                        Text(String(format: "%.1f / %.1f MB (%.0f%%)", downloadedMB, totalMB, progress * 100))
-                            .font(.system(size: 11, weight: .medium, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                        Button("取消下载") {
-                            coordinator.cancelWDTaggerModelDownload()
-                        }
-                        .controlSize(.mini)
                     }
-                    ProgressView(value: progress, total: 1.0)
-                        .tint(.pink)
-                }
-                .padding(10)
-                .background(RoundedRectangle(cornerRadius: 9).fill(Color.pink.opacity(0.06)))
 
-            case .ready(let diskBytes, let isLoaded):
-                VStack(alignment: .leading, spacing: 11) {
-                    HStack {
-                        Toggle("优先使用 WD-SwinV2 CoreML 深度角色与题材分析引擎", isOn: $coordinator.preferCoreMLModel)
-                            .font(.system(size: 12.5, weight: .medium))
-                        Spacer()
-                        Text("磁盘占用：\(ByteCountFormatter.string(fromByteCount: diskBytes, countStyle: .file)) · \(isLoaded ? "推理热加载中" : "已卸载 (0 MB 内存)")")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-
-                        Button(role: .destructive) {
-                            coordinator.uninstallWDTaggerModel()
-                        } label: {
-                            Label("清理模型释放空间", systemImage: "trash")
-                        }
-                        .controlSize(.small)
-                    }
-                }
-
-            case .failed(let message):
-                HStack(spacing: 10) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.red)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("模型下载或本机编译失败")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(.red)
-                        Text(message)
+                        HStack(spacing: 7) {
+                            Text("Camie-Tagger-v2 旗舰全能引擎")
+                                .font(.system(size: 13.5, weight: .bold))
+                            Text("旗舰推荐")
+                                .font(.system(size: 10, weight: .bold))
+                                .padding(.horizontal, 6.5)
+                                .padding(.vertical, 2)
+                                .background(Capsule().fill(Color.pink))
+                                .foregroundStyle(.white)
+                            aiModelStatusBadge(camieStatus, isPreferred: isCamieSelected)
+                        }
+                        Text("70,527 维次世代词表：覆盖 26,968 个角色与 5,364 部游戏/番剧作品 IP（仅《碧蓝航线》即含 682 个舰娘与换装形态，同时完整覆盖明日方舟、蔚蓝档案、原神、星穹铁道、NIKKE、FGO 等）。")
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Button {
-                        coordinator.startWDTaggerModelDownload()
-                    } label: {
-                        Label("重新下载安装", systemImage: "arrow.clockwise")
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
                 }
-                .padding(10)
-                .background(RoundedRectangle(cornerRadius: 9).fill(Color.red.opacity(0.08)))
+
+                FlowTagLayout(spacing: 6) {
+                    aiSpecPill(icon: "person.fill", text: "26,968 角色（较 WD-v3 提升 9.8 倍）", tint: .pink)
+                    aiSpecPill(icon: "sparkles.tv.fill", text: "5,364 部游戏/番剧作品 IP 独立识别", tint: .teal)
+                    aiSpecPill(icon: "memorychip", text: "空闲常驻内存：0 MB（15s 自动卸载）", tint: .green)
+                    aiSpecPill(icon: "checkmark.shield.fill", text: "SHA-256 校验 · 双源镜像自动容灾", tint: .indigo)
+                }
+
+                modelActionRow(
+                    status: camieStatus,
+                    isPreferred: isCamieSelected,
+                    downloadTitle: "下载并启用 Camie-v2 旗舰引擎 (~797 MB)",
+                    tintColor: .pink,
+                    onDownload: { coordinator.startCamieModelDownload() },
+                    onCancel: { coordinator.cancelCamieModelDownload() },
+                    onActivate: { coordinator.preferredAIModelTier = .camieV2 },
+                    onUninstall: { coordinator.uninstallCamieModel() }
+                )
             }
+            .padding(13)
+            .background(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .fill(isCamieSelected ? Color.pink.opacity(0.05) : Color.primary.opacity(0.035))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .strokeBorder(isCamieSelected ? Color.pink.opacity(0.32) : Color.primary.opacity(0.08), lineWidth: 1)
+            )
+
+            // 3. 轻量均衡档卡片：WD-SwinV2-Tagger-v3（可选小体积备选）
+            VStack(alignment: .leading, spacing: 9) {
+                HStack(alignment: .center, spacing: 11) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(Color.indigo.opacity(0.14))
+                            .frame(width: 36, height: 36)
+                        Image(systemName: "cpu.fill")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(.indigo)
+                    }
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 7) {
+                            Text("WD-SwinV2-Tagger-v3 轻量均衡引擎")
+                                .font(.system(size: 13, weight: .semibold))
+                            aiModelStatusBadge(wdStatus, isPreferred: isWDSelected)
+                        }
+                        Text("273 MB 原生 CoreML 模型（Batch=8 GPU 加速），支持 2,751 个经典热门角色与 8,106 维场景特征，适合磁盘空间紧凑时选用。")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                }
+
+                modelActionRow(
+                    status: wdStatus,
+                    isPreferred: isWDSelected,
+                    downloadTitle: "下载轻量版 WD-SwinV2 (~273 MB)",
+                    tintColor: .indigo,
+                    onDownload: { coordinator.startWDTaggerModelDownload() },
+                    onCancel: { coordinator.cancelWDTaggerModelDownload() },
+                    onActivate: { coordinator.preferredAIModelTier = .wdSwinV2 },
+                    onUninstall: { coordinator.uninstallWDTaggerModel() }
+                )
+            }
+            .padding(12)
+            .background(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .fill(isWDSelected ? Color.indigo.opacity(0.05) : Color.primary.opacity(0.03))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .strokeBorder(isWDSelected ? Color.indigo.opacity(0.30) : Color.primary.opacity(0.07), lineWidth: 1)
+            )
 
             Divider().opacity(0.45)
 
-            // 角色置信度阈值与自动重跑设置
-            VStack(alignment: .leading, spacing: 10) {
+            // 4. 角色/作品置信度阈值与首次安装自动刷新设置
+            VStack(alignment: .leading, spacing: 9) {
                 HStack(spacing: 12) {
-                    Text("角色识别置信度阈值：")
+                    Text("角色与作品识别阈值：")
                         .font(.system(size: 12, weight: .medium))
                     Slider(value: $coordinator.characterConfidenceThreshold, in: 0.35...0.75, step: 0.01)
-                        .frame(width: 200)
+                        .frame(width: 190)
                     Text(String(format: "%.0f%%", coordinator.characterConfidenceThreshold * 100))
                         .font(.system(size: 12, weight: .bold, design: .monospaced))
                         .foregroundStyle(.pink)
                         .frame(width: 40, alignment: .leading)
 
                     Text(
-                        coordinator.characterConfidenceThreshold < 0.45 ? "广度优先（能认出更多同人画风，偶有近似角色）" :
-                        coordinator.characterConfidenceThreshold > 0.62 ? "严格防误报（仅高把握角色才打标）" :
-                        "推荐平衡值（兼顾同人画风召回率与零误报）"
+                        coordinator.characterConfidenceThreshold < 0.44 ? "广度优先（能认出更多冷门换装与同人画风）" :
+                        coordinator.characterConfidenceThreshold > 0.61 ? "严格防误报（仅高把握角色与作品才打标）" :
+                        "官方 Macro 推荐平衡值（50% 左右兼顾高召回与精准度）"
                     )
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
@@ -423,19 +438,100 @@ public struct SettingsView: View {
                     Spacer()
                 }
 
-                Toggle("首次下载安装好角色模型后，自动在后台为全图库升级一次角色与题材分类标签", isOn: $coordinator.autoReanalyzeAfterModelReady)
+                Toggle("模型下载安装完成后，自动在后台为全图库升级一次角色、游戏/番剧 IP 与题材分类标签", isOn: $coordinator.autoReanalyzeAfterModelReady)
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
             }
         }
         .padding(16)
-        .glassCard(cornerRadius: 14, isHighlighted: isActivePro)
+        .glassCard(cornerRadius: 14, isHighlighted: coordinator.hasActiveExtensionAIModel)
+    }
+
+    @ViewBuilder
+    private func modelActionRow(
+        status: WDTaggerModelStatus,
+        isPreferred: Bool,
+        downloadTitle: String,
+        tintColor: Color,
+        onDownload: @escaping () -> Void,
+        onCancel: @escaping () -> Void,
+        onActivate: @escaping () -> Void,
+        onUninstall: @escaping () -> Void
+    ) -> some View {
+        switch status {
+        case .notInstalled:
+            HStack {
+                Text("状态：尚未下载至本地（按需安装，不占用基础应用包体积）")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button(action: onDownload) {
+                    Label(downloadTitle, systemImage: "arrow.down.circle.fill")
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(tintColor)
+                .controlSize(.small)
+            }
+
+        case .downloading(let progress, let downloadedMB, let totalMB, let stageText):
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text(stageText)
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(tintColor)
+                    Spacer()
+                    Text(String(format: "%.1f / %.1f MB (%.0f%%)", downloadedMB, totalMB, progress * 100))
+                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                    Button("取消下载", action: onCancel)
+                        .controlSize(.mini)
+                }
+                ProgressView(value: progress, total: 1.0)
+                    .tint(tintColor)
+            }
+
+        case .ready(let diskBytes, let isLoaded):
+            HStack(spacing: 10) {
+                Text("磁盘占用：\(ByteCountFormatter.string(fromByteCount: diskBytes, countStyle: .file)) · \(isLoaded ? "硬件推理热加载中" : "空闲已卸载 (0 MB 内存)")")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                if !isPreferred {
+                    Button("设为当前首选引擎", action: onActivate)
+                        .buttonStyle(.borderedProminent)
+                        .tint(tintColor)
+                        .controlSize(.small)
+                }
+                Button(role: .destructive, action: onUninstall) {
+                    Label("清理释放空间", systemImage: "trash")
+                }
+                .controlSize(.small)
+            }
+
+        case .failed(let message):
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.red)
+                Text("安装未完成：\(message)")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.red)
+                    .lineLimit(1)
+                Spacer()
+                Button(action: onDownload) {
+                    Label("重试下载", systemImage: "arrow.clockwise")
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(tintColor)
+                .controlSize(.small)
+            }
+        }
     }
 
     private var libraryBatchReanalyzeCard: some View {
         let activeWallpapers = coordinator.wallpapers.filter { !$0.isGlobalBlocked }
         let totalCount = activeWallpapers.count
         let charTaggedCount = coordinator.characterTaggedWallpaperCount
+        let copTaggedCount = coordinator.copyrightTaggedWallpaperCount
         let isRunning = coordinator.analyzingCount > 0
         let batchTotal = max(coordinator.batchReanalyzeTotalCount, coordinator.analyzingCount)
         let finishedInBatch = max(0, batchTotal - coordinator.analyzingCount)
@@ -446,7 +542,7 @@ public struct SettingsView: View {
                 Label("全图库智能重打标与「按画面主体分流」校准", systemImage: "wand.and.stars")
                     .font(.system(size: 14, weight: .semibold))
                 Spacer()
-                Text("可用壁纸 \(totalCount) 张 · 已识别角色图 \(charTaggedCount) 张")
+                Text("可用壁纸 \(totalCount) 张 · 角色图 \(charTaggedCount) 张 · 游戏/番剧 IP \(copTaggedCount) 张")
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, 9)
@@ -454,7 +550,7 @@ public struct SettingsView: View {
                     .background(Capsule().fill(Color.primary.opacity(0.06)))
             }
 
-            Text("按「画面主体内容」重新校准分类与视觉标签：二次元无人风景/建筑/星空/萌宠自动归入对应题材分类，「动漫插画」聚焦于二次元角色主体图。重打标将 100% 保留你的手动标签、文件夹标签与 Pixiv/Wallhaven 原站标签。")
+            Text("按「画面主体内容」重新校准分类与标签：二次元无人风景/建筑/星空/萌宠自动归入对应题材分类，「动漫插画」聚焦于角色主体图并同步提取角色名与游戏/番剧作品名。重打标将 100% 保留手动标签、文件夹标签与原站标签。")
                 .font(.system(size: 11.5))
                 .foregroundStyle(.secondary)
 
@@ -483,7 +579,7 @@ public struct SettingsView: View {
                     HStack {
                         ProgressView().controlSize(.small)
                         Text(batchTotal > 0
-                             ? "正在后台批量智能识别中：已完成 \(finishedInBatch) / \(batchTotal) 张（剩余 \(coordinator.analyzingCount) 张）..."
+                             ? "正在使用 \(coordinator.activeRunningAIModelName) 批量识别：已完成 \(finishedInBatch) / \(batchTotal) 张（剩余 \(coordinator.analyzingCount) 张）..."
                              : "正在后台智能识别（剩余 \(coordinator.analyzingCount) 张）...")
                             .font(.system(size: 12, weight: .semibold))
                             .foregroundStyle(Color.accentColor)
@@ -504,19 +600,14 @@ public struct SettingsView: View {
                     Button {
                         coordinator.reanalyzeEntireLibrary()
                     } label: {
-                        Label(
-                            coordinator.wdTaggerStatus.isReady && coordinator.preferCoreMLModel
-                                ? "使用 WD-SwinV2 引擎重打标全库 (\(totalCount) 张)"
-                                : "使用重构版原生引擎重打标全库 (\(totalCount) 张)",
-                            systemImage: "sparkles"
-                        )
+                        Label("使用「\(coordinator.activeRunningAIModelName)」重打标全库 (\(totalCount) 张)", systemImage: "sparkles")
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
                     .disabled(totalCount == 0)
 
-                    if !coordinator.wdTaggerStatus.isReady && !coordinator.wdTaggerStatus.isDownloading {
-                        Text("提示：先下载上方 WD-SwinV2 角色模型再重打标，可同步识别 2,751 个二次元角色名。")
+                    if !coordinator.camieTaggerStatus.isReady && !coordinator.camieTaggerStatus.isDownloading {
+                        Text("提示：先下载上方 Camie-Tagger-v2 旗舰引擎，可一步识别《碧蓝航线》等 5,364 部作品 IP 与 2.7 万角色。")
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                     }
@@ -529,22 +620,22 @@ public struct SettingsView: View {
     }
 
     @ViewBuilder
-    private func aiModelStatusBadge(_ status: WDTaggerModelStatus) -> some View {
+    private func aiModelStatusBadge(_ status: WDTaggerModelStatus, isPreferred: Bool) -> some View {
         let (text, color, icon): (String, Color, String) = {
             switch status {
             case .notInstalled:
-                return ("未安装扩展模型 · 原生引擎保底", .secondary, "circle.dashed")
+                return ("未下载", .secondary, "circle.dashed")
             case .downloading:
-                return ("正在安装编译...", .pink, "arrow.down.circle")
+                return ("正在下载安装...", .pink, "arrow.down.circle")
             case .ready(_, let isLoaded):
-                if !coordinator.preferCoreMLModel {
-                    return ("已安装 (当前已暂停启用)", .orange, "pause.circle.fill")
+                if !isPreferred {
+                    return ("已安装 · 待命备选", .teal, "checkmark.circle")
                 }
                 return isLoaded
-                    ? ("角色模型推理中 (GPU 加速)", .indigo, "bolt.circle.fill")
-                    : ("角色模型就绪 · 空闲 0 MB 内存", .green, "checkmark.circle.fill")
+                    ? ("当前激活 · 推理中", .indigo, "bolt.circle.fill")
+                    : ("当前激活 · 空闲 0 MB", .green, "checkmark.circle.fill")
             case .failed:
-                return ("安装异常", .red, "exclamationmark.circle.fill")
+                return ("下载异常", .red, "exclamationmark.circle.fill")
             }
         }()
 

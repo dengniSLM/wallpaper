@@ -736,7 +736,7 @@ final class AuraWallCoreTests: XCTestCase {
         try snapshotView(MainWindowView(coordinator: coord), width: 1240, height: 800, filename: "05_settings.png")
 
         coord.openSettings(tab: .aiEngine)
-        try snapshotView(MainWindowView(coordinator: coord), width: 1200, height: 780, filename: "05a_settings_ai_engine.png")
+        try snapshotView(MainWindowView(coordinator: coord), width: 1200, height: 860, filename: "05a_settings_ai_engine.png")
 
         // 5b. 应用设置中心 — Tab 2: 站点凭证与鉴权（展示自动解析徽章、在线可用绿色反馈与缺少字段静态提醒）
         coord.setRawCredential(
@@ -776,7 +776,7 @@ final class AuraWallCoreTests: XCTestCase {
             firstPortrait.tags = [
                 WallpaperTagEntry(name: "竖版图片", source: .folder),
                 WallpaperTagEntry(name: "光辉", source: .character),
-                WallpaperTagEntry(name: "碧蓝航线", source: .web),
+                WallpaperTagEntry(name: "碧蓝航线", source: .copyright),
                 WallpaperTagEntry(name: "白发", source: .vision),
                 WallpaperTagEntry(name: "阳光海滩", source: .vision)
             ]
@@ -1723,6 +1723,84 @@ final class AuraWallCoreTests: XCTestCase {
 
         // 恢复单例默认状态
         coord.transitionStyle = .smooth
+    }
+
+    // MARK: - 14. Camie-Tagger-v2 舰娘换装角色归一化、游戏/番剧作品 IP 识别与 ImageNet 512 预处理测试
+
+    func testCamieV2AzurLaneSkinCharacterAndCopyrightRecognition() {
+        // 1. 验证《碧蓝航线》双括号皮肤形态标签自动归一化为标准舰娘中文名（去除动物植物单字和谐括号）
+        XCTAssertEqual(
+            AnimeTagKnowledgeBase.translateCharacterTag("illustrious_(never-ending_tea_party)_(azur_lane)"),
+            "光辉"
+        )
+        XCTAssertEqual(
+            AnimeTagKnowledgeBase.translateCharacterTag("formidable_(the_lady_of_the_beach)_(azur_lane)"),
+            "可畏"
+        )
+        XCTAssertEqual(
+            AnimeTagKnowledgeBase.translateCharacterTag("taihou_(forbidden_feast)_(azur_lane)"),
+            "大凤"
+        )
+        XCTAssertEqual(
+            AnimeTagKnowledgeBase.translateCharacterTag("ayanami_(azur_lane)"),
+            "绫波"
+        )
+        XCTAssertEqual(
+            AnimeTagKnowledgeBase.translateCharacterTag("rapi_(nikke)"),
+            "拉毗"
+        )
+
+        // 2. 验证游戏与番剧作品 IP (copyright) 中文翻译与元标记过滤
+        XCTAssertEqual(AnimeTagKnowledgeBase.translateCopyrightTag("azur_lane"), "碧蓝航线")
+        XCTAssertEqual(AnimeTagKnowledgeBase.translateCopyrightTag("goddess_of_victory:_nikke"), "胜利女神：NIKKE")
+        XCTAssertEqual(AnimeTagKnowledgeBase.translateCopyrightTag("blue_archive"), "蔚蓝档案")
+        XCTAssertEqual(AnimeTagKnowledgeBase.translateCopyrightTag("arknights"), "明日方舟")
+        XCTAssertEqual(AnimeTagKnowledgeBase.translateCopyrightTag("bocchi_the_rock!"), "孤独摇滚！")
+        XCTAssertNil(AnimeTagKnowledgeBase.translateCopyrightTag("original"), "泛用 original 不应生成冗余作品 IP 胶囊")
+
+        // 3. 验证 Camie-v2 联合输出「角色 (.character)」+「作品 IP (.copyright)」+「美学特征 (.vision)」的优先级排序
+        let camiePred = WDTaggerPrediction(
+            generalScores: ["1girl": 0.99, "solo": 0.96, "white_hair": 0.92, "maid": 0.88, "ocean": 0.62],
+            characterHits: [WDTaggerCharacterHit(rawTag: "formidable_(azur_lane)", chineseName: "可畏", confidence: 0.95)],
+            copyrightHits: [WDTaggerCharacterHit(rawTag: "azur_lane", chineseName: "碧蓝航线", confidence: 0.97)],
+            ratingScores: ["general": 0.98]
+        )
+        let outcome = ImageAnalyzer.arbitrateStyleAndTags(
+            wdPrediction: camiePred,
+            nativeSignals: ImageAnalyzer.NativeVisionSignals(),
+            colorEntropyLow: false,
+            brightness: .light,
+            sourcePlatform: .local,
+            hintTags: []
+        )
+        XCTAssertEqual(outcome.style, .anime)
+        XCTAssertEqual(outcome.tags[0], WallpaperTagEntry(name: "可畏", source: .character))
+        XCTAssertEqual(outcome.tags[1], WallpaperTagEntry(name: "碧蓝航线", source: .copyright))
+        XCTAssertTrue(outcome.tags.contains(where: { $0.name == "白发" && $0.source == .vision }))
+        XCTAssertTrue(outcome.tags.contains(where: { $0.name == "女仆装" && $0.source == .vision }))
+
+        // 4. 验证 Camie-v2 官方 512x512 ImageNet 均值底色 RGB(124,116,104) 留白与归一化精度
+        let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+        let ctx = CGContext(
+            data: nil,
+            width: 200,
+            height: 100,
+            bitsPerComponent: 8,
+            bytesPerRow: 200 * 4,
+            space: cs,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        )!
+        ctx.setFillColor(red: 1.0, green: 0.0, blue: 0.0, alpha: 1.0)
+        ctx.fill(CGRect(x: 0, y: 0, width: 200, height: 100))
+        let cg = ctx.makeImage()!
+
+        let nchw = CamieTaggerService.renderImageNetNormalized512(from: cg)
+        XCTAssertNotNil(nchw)
+        XCTAssertEqual(nchw?.count, 3 * 512 * 512)
+        // 顶部留白区 R=124 -> (124/255 - 0.485) / 0.229 ≈ 0.00556 (接近 ImageNet 零均值)
+        if let padR = nchw?.first {
+            XCTAssertEqual(padR, (124.0 / 255.0 - 0.485) / 0.229, accuracy: 0.02)
+        }
     }
 }
 
