@@ -347,10 +347,40 @@ public final class AppCoordinator {
     private var pendingAutoReanalyzeOnWDInstall: Bool = false
 
     // MARK: - 多站点原始凭证、多 P 采集策略与验证状态管理
-    private let isInMemoryOnly: Bool
-    private var isLoadingPreferences: Bool = false
+    internal let isInMemoryOnly: Bool
+    internal var isLoadingPreferences: Bool = false
 
-    private func savePreference(_ value: Any?, forKey key: String) {
+    // MARK: - 图片元数据中心（默认本地记忆库 + 可选外部自部署 PostgreSQL 数据中心同步）
+    public let metadataCenter: MetadataCenterService
+
+    public var externalMetadataCenterEnabled: Bool = false {
+        didSet {
+            savePreference(externalMetadataCenterEnabled, forKey: "AuraWall.ExternalMetadataCenterEnabled")
+            handleExternalMetadataConfigChanged()
+        }
+    }
+    public var externalMetadataServerURL: String = "" {
+        didSet {
+            savePreference(externalMetadataServerURL, forKey: "AuraWall.ExternalMetadataServerURL")
+            handleExternalMetadataConfigChanged()
+        }
+    }
+    public var externalMetadataAPIToken: String = "" {
+        didSet {
+            savePreference(externalMetadataAPIToken, forKey: "AuraWall.ExternalMetadataAPIToken")
+            handleExternalMetadataConfigChanged()
+        }
+    }
+    public internal(set) var metadataCenterSyncState: MetadataCenterSyncState = .localOnly
+    public internal(set) var metadataCenterFeedbackMessage: String? = nil
+    public internal(set) var metadataCenterMemorizedCount: Int = 0
+    public internal(set) var metadataCenterPendingOutboxCount: Int = 0
+    public internal(set) var metadataCenterRemoteTotalCount: Int64 = 0
+    public internal(set) var metadataCenterLastSyncDate: Date? = nil
+    internal var metadataRemotePushDebounceTask: Task<Void, Never>? = nil
+    internal var metadataPeriodicSyncTimer: Timer? = nil
+
+    internal func savePreference(_ value: Any?, forKey key: String) {
         guard !isInMemoryOnly, !isLoadingPreferences else { return }
         UserDefaults.standard.set(value, forKey: key)
     }
@@ -466,8 +496,15 @@ public final class AppCoordinator {
 
     // MARK: - 初始化与引导
 
-    public init(inMemoryOnly: Bool = false) {
+    public init(inMemoryOnly: Bool = false, customMetadataCenter: MetadataCenterService? = nil) {
         self.isInMemoryOnly = inMemoryOnly
+        if let customMetadataCenter {
+            self.metadataCenter = customMetadataCenter
+        } else if inMemoryOnly {
+            self.metadataCenter = MetadataCenterService.makeInMemoryForTesting()
+        } else {
+            self.metadataCenter = MetadataCenterService.shared
+        }
         let schema = Schema([
             WallpaperItem.self,
             AlbumItem.self,
@@ -500,6 +537,7 @@ public final class AppCoordinator {
         if !inMemoryOnly {
             self.bootstrapFirstLaunchExperienceIfNeeded()
             self.upgradeExistingLibraryPlatformInferences()
+            self.bootstrapMetadataCenterIntegration()
             self.setupAIModelsStatusSubscription()
             self.setupFolderMonitoring()
             self.setupEnvironmentAndRuleEngine()
@@ -509,6 +547,7 @@ public final class AppCoordinator {
             self.startBackgroundPlatformMetadataSync()
             self.refreshClipboardDetection()
         } else {
+            self.refreshMetadataCenterObservableStats()
             self.camieTaggerStatus = CamieTaggerService.isModelInstalledOnDisk
                 ? .ready(diskSizeBytes: 835_000_000, isLoadedInMemory: false)
                 : .notInstalled
@@ -620,6 +659,9 @@ public final class AppCoordinator {
         danbooruCredential = defaults.string(forKey: "AuraWall.DanbooruCredential") ?? ""
         moebooruCredential = defaults.string(forKey: "AuraWall.MoebooruCredential") ?? ""
         customBrowserUserAgent = defaults.string(forKey: "AuraWall.CustomUserAgent") ?? ""
+        externalMetadataCenterEnabled = defaults.bool(forKey: "AuraWall.ExternalMetadataCenterEnabled")
+        externalMetadataServerURL = defaults.string(forKey: "AuraWall.ExternalMetadataServerURL") ?? ""
+        externalMetadataAPIToken = defaults.string(forKey: "AuraWall.ExternalMetadataAPIToken") ?? ""
 
         if let valData = defaults.data(forKey: "AuraWall.CredentialValidationsJSON"),
            let savedMap = try? JSONDecoder().decode([String: CredentialValidationResult].self, from: valData) {
@@ -659,7 +701,7 @@ public final class AppCoordinator {
         syncServerStatusSnapshot()
     }
 
-    private func bumpLibraryContentRevision() {
+    internal func bumpLibraryContentRevision() {
         libraryContentRevision &+= 1
         cachedFilteredKey = nil
         cachedStatsSnapshot = nil
@@ -696,7 +738,7 @@ public final class AppCoordinator {
         )
     }
 
-    private func saveStore() {
+    internal func saveStore() {
         try? modelContext.save()
         reloadAllDataFromStore()
     }
@@ -1094,6 +1136,7 @@ public final class AppCoordinator {
 
         if newlyAdded > 0 {
             saveStore()
+            memorizeWallpapersMetadata(wallpapers)
             if !silent {
                 showToast("已生成并导入 \(newlyAdded) 张精选 4K 演示壁纸")
             }
@@ -1127,6 +1170,7 @@ public final class AppCoordinator {
 
             var existingHashes = Set(wallpapers.map(\.fileHash))
             var newlyInserted: [WallpaperItem] = []
+            var reusedMetadataCount = 0
 
             for srcURL in imageURLs {
                 guard let (hash, size) = try? StorageService.shared.computeFastFileHash(for: srcURL) else { continue }
@@ -1144,17 +1188,38 @@ public final class AppCoordinator {
 
                 let dims = StorageService.shared.readImageDimensions(at: finalURL) ?? (1920, 1080)
                 let title = srcURL.deletingPathExtension().lastPathComponent
+                let inferred = StorageService.inferPlatformMetadataFromFilename(title)
+                var initialTags: [WallpaperTagEntry] = []
+                if let inlineTags = inferred?.inlineTags {
+                    initialTags.append(contentsOf: inlineTags.map { WallpaperTagEntry(name: $0, source: .web) })
+                }
+
                 let item = WallpaperItem(
                     title: title,
                     filePath: finalURL.path,
                     fileHash: hash,
+                    contentHash: hash,
                     fileSizeBytes: size,
                     storageType: .managed,
                     pixelWidth: dims.width,
                     pixelHeight: dims.height,
+                    styleCategory: (inferred?.platform == .pixiv || inferred?.platform == .konachan) ? .anime : .other,
+                    tags: initialTags,
                     isAnalyzed: false,
-                    sourcePlatform: .local
+                    sourcePlatform: inferred?.platform ?? .local,
+                    sourcePageUrl: inferred?.pageUrl,
+                    originalTitle: inferred?.extractedOriginalTitle,
+                    artworkId: inferred?.artworkId
                 )
+
+                // 按纯内容指纹查询元数据中心：即使更改了目录或文件名，命中即秒级恢复全套附属信息
+                if let remembered = metadataCenter.record(forContentHash: hash) {
+                    remembered.apply(to: item, additiveMergeWithLocal: false)
+                    reusedMetadataCount += 1
+                } else if WallpaperMetadataRecord.hasValuableMetadata(item) {
+                    memorizeWallpaperMetadata(item)
+                }
+
                 modelContext.insert(item)
                 existingHashes.insert(hash)
                 newlyInserted.append(item)
@@ -1162,9 +1227,22 @@ public final class AppCoordinator {
 
             if !newlyInserted.isEmpty {
                 saveStore()
-                showToast("已导入 \(newlyInserted.count) 张壁纸，后台智能识别中...")
-                enqueueAnalysis(for: newlyInserted)
+                let pendingAnalysis = newlyInserted.filter { !$0.isAnalyzed }
+                if !pendingAnalysis.isEmpty {
+                    enqueueAnalysis(for: pendingAnalysis)
+                }
+                if newlyInserted.contains(where: { $0.artworkId != nil && !$0.isMetadataFetched }) {
+                    startBackgroundPlatformMetadataSync()
+                }
                 startBackgroundThumbnailPrewarm()
+
+                if reusedMetadataCount == newlyInserted.count {
+                    showToast("已导入 \(newlyInserted.count) 张壁纸（全部直接关联已有附属信息，免重复识别）")
+                } else if reusedMetadataCount > 0 {
+                    showToast("已导入 \(newlyInserted.count) 张壁纸（已直接关联 \(reusedMetadataCount) 张，其余后台识别中...）")
+                } else {
+                    showToast("已导入 \(newlyInserted.count) 张壁纸，后台智能识别中...")
+                }
             } else {
                 showToast("所选图片已存在于图库中（已自动跳过重复项）")
             }
@@ -1262,18 +1340,23 @@ public final class AppCoordinator {
                     guard let self = self else { return }
                     let lookup = Dictionary(self.wallpapers.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
 
+                    var analyzedItems: [WallpaperItem] = []
                     for (itemId, maybeRes) in finalBatch {
                         self.inFlightAnalysisIds.remove(itemId)
                         self.analyzingCount = max(0, self.analyzingCount - 1)
                         guard let res = maybeRes, let target = lookup[itemId] else { continue }
 
                         Self.applyAnalysisResult(res, to: target)
+                        analyzedItems.append(target)
                     }
                     if self.analyzingCount == 0 {
                         self.batchReanalyzeTotalCount = 0
                     }
                     self.bumpLibraryContentRevision()
                     try? self.modelContext.save()
+                    if !analyzedItems.isEmpty {
+                        self.memorizeWallpapersMetadata(analyzedItems)
+                    }
                 }
             }
         }
@@ -1383,7 +1466,9 @@ public final class AppCoordinator {
         var removedIds = Set<UUID>()
         var removedHashes: [String] = []
         if removeIndexedWallpapers {
-            for wp in wallpapers where wp.sourceFolderId == folderId {
+            let folderItems = wallpapers.filter { $0.sourceFolderId == folderId }
+            preserveMetadataBeforeRemoval(folderItems)
+            for wp in folderItems {
                 removedIds.insert(wp.id)
                 removedHashes.append(wp.fileHash)
                 modelContext.delete(wp)
@@ -1463,6 +1548,7 @@ public final class AppCoordinator {
             let title: String
             let stdPath: String
             let hash: String
+            let contentHash: String?
             let size: Int64
             let width: Int
             let height: Int
@@ -1470,10 +1556,11 @@ public final class AppCoordinator {
             let platform: WallpaperSourcePlatform
             let artworkId: String?
             let pageUrl: String?
+            let extractedOriginalTitle: String?
             let initialStyle: WallpaperStyleCategory
         }
 
-        // 在后台线程执行数千张文件的快速扫描、尺寸解析与 Pixiv 溯源推断，绝不阻塞主界面 UI
+        // 在后台线程执行数千张文件的快速扫描、尺寸解析、内容指纹提取与 Pixiv 溯源推断，绝不阻塞主界面 UI
         Task.detached(priority: .userInitiated) { [weak self] in
             let scannedURLs = StorageService.shared.scanImageFiles(in: rootURL, includeSubfolders: includeSubfolders)
             let scannedPathSet = Set(scannedURLs.map { $0.standardizedFileURL.path })
@@ -1488,6 +1575,8 @@ public final class AppCoordinator {
                 guard let (fp, size) = StorageService.shared.computeExternalReferenceFingerprint(for: fileURL) else { continue }
                 if localSeenHashes.contains(fp) || ignoredExternalSnapshot.contains(fp) { continue }
                 localSeenHashes.insert(fp)
+
+                let contentHash = (try? StorageService.shared.computeFastFileHash(for: fileURL))?.hash.lowercased()
 
                 var initialTags: [WallpaperTagEntry] = []
                 if mapSubfolderToTag {
@@ -1512,6 +1601,7 @@ public final class AppCoordinator {
                     title: title,
                     stdPath: stdPath,
                     hash: fp,
+                    contentHash: contentHash,
                     size: size,
                     width: dims.width,
                     height: dims.height,
@@ -1519,6 +1609,7 @@ public final class AppCoordinator {
                     platform: platform,
                     artworkId: inferred?.artworkId,
                     pageUrl: inferred?.pageUrl,
+                    extractedOriginalTitle: inferred?.extractedOriginalTitle,
                     initialStyle: initStyle
                 ))
             }
@@ -1528,33 +1619,69 @@ public final class AppCoordinator {
                 guard let self = self,
                       let targetFolder = self.watchedFolders.first(where: { $0.id == folderId }) else { return }
 
-                // 1. 清理已被删除的外部文件记录，并同步剥离所有悬垂 UI/相册/规则引用
-                var deletedIds = Set<UUID>()
+                // 1. 收集本目录下已不在原路径的失联项（供重命名/子目录移动原位无感认领，避免误删重算）
+                var missingItems: [WallpaperItem] = []
+                var missingPoolsByContentHash: [String: [WallpaperItem]] = [:]
                 for wp in self.wallpapers where wp.sourceFolderId == folderId {
                     let stdPath = URL(fileURLWithPath: wp.filePath).standardizedFileURL.path
                     if !scannedPathSet.contains(stdPath) && !FileManager.default.fileExists(atPath: wp.filePath) {
-                        deletedIds.insert(wp.id)
-                        self.modelContext.delete(wp)
+                        missingItems.append(wp)
+                        if let ch = wp.resolvedContentHash {
+                            missingPoolsByContentHash[ch, default: []].append(wp)
+                        }
                     }
                 }
-                if !deletedIds.isEmpty {
-                    self.cleanupReferencesForDeletedWallpapers(deletedIds)
-                }
 
-                // 2. 一次性批量入库新发现图片
-                let currentPaths = Set(self.wallpapers.map { URL(fileURLWithPath: $0.filePath).standardizedFileURL.path })
-                let currentHashes = Set(self.wallpapers.map(\.fileHash))
+                // 2. 一次性批量认领改名文件或入库新发现图片（自动查询元数据中心直接关联已有附属信息）
+                var currentPaths = Set(self.wallpapers.map { URL(fileURLWithPath: $0.filePath).standardizedFileURL.path })
+                var currentHashes = Set(self.wallpapers.map(\.fileHash))
+                var reclaimedIds = Set<UUID>()
                 var newlyIndexed: [WallpaperItem] = []
+                var reusedMetadataCount = 0
+                var relocatedCount = 0
 
                 for meta in finalDiscovered {
                     if currentPaths.contains(meta.stdPath) ||
                        currentHashes.contains(meta.hash) ||
                        self.mergedIgnoredExternalRecords.contains(meta.stdPath) ||
                        self.mergedIgnoredExternalRecords.contains(meta.hash) { continue }
+                    if let ch = meta.contentHash, self.mergedIgnoredExternalRecords.contains(ch) { continue }
+
+                    // 2a. 本目录内重命名或移动子目录：按 contentHash 直接原位认领原记录（相册/规则引用与附属信息 100% 保留，仅动态刷新 .folder 标签）
+                    if let ch = meta.contentHash,
+                       var candidates = missingPoolsByContentHash[ch],
+                       !candidates.isEmpty {
+                        let claimed = candidates.removeFirst()
+                        missingPoolsByContentHash[ch] = candidates
+                        reclaimedIds.insert(claimed.id)
+
+                        let oldHash = claimed.fileHash
+                        currentHashes.remove(oldHash)
+                        claimed.title = meta.title
+                        claimed.filePath = meta.stdPath
+                        claimed.fileHash = meta.hash
+                        claimed.contentHash = ch
+                        claimed.fileSizeBytes = meta.size
+
+                        // 保留非文件夹标签，按新所在子目录动态刷新 .folder 标签
+                        let newFolderTags = meta.tags.filter { $0.source == .folder }
+                        let portableTags = claimed.tags.filter { $0.source != .folder }
+                        let manualOnly = portableTags.filter { $0.source == .manual }
+                        let restPortable = portableTags.filter { $0.source != .manual }
+                        claimed.tags = manualOnly + newFolderTags + restPortable
+
+                        currentPaths.insert(meta.stdPath)
+                        currentHashes.insert(meta.hash)
+                        relocatedCount += 1
+                        continue
+                    }
+
+                    // 2b. 新目录导入或跨设备导入：创建条目并按 contentHash 从元数据中心秒级恢复附属信息
                     let wp = WallpaperItem(
                         title: meta.title,
                         filePath: meta.stdPath,
                         fileHash: meta.hash,
+                        contentHash: meta.contentHash,
                         fileSizeBytes: meta.size,
                         storageType: .external,
                         pixelWidth: meta.width,
@@ -1564,11 +1691,34 @@ public final class AppCoordinator {
                         isAnalyzed: false,
                         sourcePlatform: meta.platform,
                         sourcePageUrl: meta.pageUrl,
+                        originalTitle: meta.extractedOriginalTitle,
                         artworkId: meta.artworkId,
                         sourceFolderId: folderId
                     )
+
+                    if let ch = meta.contentHash,
+                       let remembered = self.metadataCenter.record(forContentHash: ch) {
+                        remembered.apply(to: wp, additiveMergeWithLocal: false)
+                        reusedMetadataCount += 1
+                    } else if WallpaperMetadataRecord.hasValuableMetadata(wp) {
+                        self.memorizeWallpaperMetadata(wp)
+                    }
+
                     self.modelContext.insert(wp)
+                    currentPaths.insert(meta.stdPath)
+                    currentHashes.insert(meta.hash)
                     newlyIndexed.append(wp)
+                }
+
+                // 3. 清理真正已被删除（未被重命名认领）的外部文件记录，并在删除前将其附属信息保全至记忆库
+                let trulyDeletedItems = missingItems.filter { !reclaimedIds.contains($0.id) }
+                if !trulyDeletedItems.isEmpty {
+                    self.preserveMetadataBeforeRemoval(trulyDeletedItems)
+                    let deletedIds = Set(trulyDeletedItems.map(\.id))
+                    for victim in trulyDeletedItems {
+                        self.modelContext.delete(victim)
+                    }
+                    self.cleanupReferencesForDeletedWallpapers(deletedIds)
                 }
 
                 targetFolder.lastSyncedAt = Date()
@@ -1577,11 +1727,25 @@ public final class AppCoordinator {
                 try? self.modelContext.save()
 
                 if !newlyIndexed.isEmpty {
-                    self.enqueueAnalysis(for: newlyIndexed)
+                    let pendingAnalysis = newlyIndexed.filter { !$0.isAnalyzed }
+                    if !pendingAnalysis.isEmpty {
+                        self.enqueueAnalysis(for: pendingAnalysis)
+                    }
                     self.startBackgroundThumbnailPrewarm()
-                    self.startBackgroundPlatformMetadataSync()
+                    if newlyIndexed.contains(where: { $0.artworkId != nil && !$0.isMetadataFetched }) {
+                        self.startBackgroundPlatformMetadataSync()
+                    }
                     if !silent {
-                        self.showToast("已从「\(folderName)」高速索引 \(newlyIndexed.count) 张壁纸")
+                        if reusedMetadataCount > 0 {
+                            self.showToast("已从「\(folderName)」索引 \(newlyIndexed.count) 张壁纸（直接关联已有元数据 \(reusedMetadataCount) 张）")
+                        } else {
+                            self.showToast("已从「\(folderName)」高速索引 \(newlyIndexed.count) 张壁纸")
+                        }
+                    }
+                } else if relocatedCount > 0 {
+                    self.startBackgroundThumbnailPrewarm()
+                    if !silent {
+                        self.showToast("已自动认领「\(folderName)」内 \(relocatedCount) 张重命名或移动的壁纸")
                     }
                 } else if !silent {
                     self.showToast("目录「\(folderName)」已是最新状态（共 \(targetFolder.indexedCount) 张）")
@@ -1595,12 +1759,14 @@ public final class AppCoordinator {
     public func toggleFavorite(_ item: WallpaperItem) {
         item.isFavorite.toggle()
         saveStore()
+        memorizeWallpaperMetadata(item)
         showToast(item.isFavorite ? "已加入收藏 ❤️" : "已取消收藏")
     }
 
     public func toggleGlobalBlock(_ item: WallpaperItem) {
         item.isGlobalBlocked.toggle()
         saveStore()
+        memorizeWallpaperMetadata(item)
         if item.isGlobalBlocked && activeDesktopWallpaperIds.contains(item.id) {
             switchNextWallpaper(reason: "当前壁纸被移入屏蔽列表")
         } else {
@@ -1609,6 +1775,7 @@ public final class AppCoordinator {
     }
 
     public func deleteWallpaper(_ item: WallpaperItem, alsoTrashManagedFile: Bool = true) {
+        preserveMetadataBeforeRemoval([item])
         if alsoTrashManagedFile && item.storageType == .managed {
             try? FileManager.default.trashItem(at: item.fileURL, resultingItemURL: nil)
         }
@@ -1725,17 +1892,20 @@ public final class AppCoordinator {
         list.insert(WallpaperTagEntry(name: trimmed, source: .manual), at: 0)
         item.tags = list
         saveStore()
+        memorizeWallpaperMetadata(item)
     }
 
     public func removeTag(_ entry: WallpaperTagEntry, from item: WallpaperItem) {
         item.tags = item.tags.filter { $0.id != entry.id }
         saveStore()
+        memorizeWallpaperMetadata(item)
     }
 
     public func updateStyleCategory(_ newCategory: WallpaperStyleCategory, for item: WallpaperItem) {
         guard item.styleCategory != newCategory else { return }
         item.styleCategory = newCategory
         saveStore()
+        memorizeWallpaperMetadata(item)
         metadataMutationRevision &+= 1
     }
 
@@ -3024,8 +3194,12 @@ public final class AppCoordinator {
                         artworkId: payload.artworkId,
                         metadataFetched: !webTagNames.isEmpty
                     )
+                    if let remembered = self.metadataCenter.record(forContentHash: hash) {
+                        remembered.apply(to: wp, additiveMergeWithLocal: true)
+                    }
                     self.modelContext.insert(wp)
                     self.saveStore()
+                    self.memorizeWallpaperMetadata(wp)
 
                     self.updateDownloadTask(id: taskId, status: .completed, resultingWallpaperId: wp.id)
                     self.showToast("已采集原图入库：\(displayTitle)")
@@ -3150,6 +3324,7 @@ public final class AppCoordinator {
                 self.applyFetchedMetadata(meta, to: target)
                 self.bumpLibraryContentRevision()
                 try? self.modelContext.save()
+                self.memorizeWallpaperMetadata(target)
                 if !silent {
                     self.showToast("已同步原站标题与 \(meta.tags.count) 个标签")
                 }
@@ -3223,6 +3398,7 @@ public final class AppCoordinator {
                 ) {
                     if let target = self.wallpapers.first(where: { $0.id == job.id }) {
                         self.applyFetchedMetadata(meta, to: target)
+                        self.memorizeWallpaperMetadata(target)
                         unsavedCounter += 1
                     }
                 } else if let target = self.wallpapers.first(where: { $0.id == job.id }) {
@@ -3336,6 +3512,7 @@ public final class AppCoordinator {
         item.isMetadataFetched = true
         item.rebuildSearchableText()
         saveStore()
+        memorizeWallpaperMetadata(item)
         showToast("已补全原始命名「\(match.title)」与原站标签")
     }
 
@@ -3629,14 +3806,16 @@ public final class AppCoordinator {
 
         let finalStorageType: WallpaperStorageType = switchedToManaged ? .managed : currentTarget.storageType
         let newHash: String
+        let newContentHash: String
         let newSize: Int64
+        let fast = try StorageService.shared.computeFastFileHash(for: finalURL)
+        newContentHash = fast.hash.lowercased()
 
         if finalStorageType == .external,
            let extFp = StorageService.shared.computeExternalReferenceFingerprint(for: finalURL) {
             newHash = extFp.fingerprint
             newSize = extFp.fileSize
         } else {
-            let fast = try StorageService.shared.computeFastFileHash(for: finalURL)
             newHash = fast.hash
             newSize = fast.fileSize
         }
@@ -3661,6 +3840,7 @@ public final class AppCoordinator {
         // 优先更新路径与指纹并存盘，确保外部目录 FSEvents 监听回调零误删、零重复入库
         currentTarget.filePath = finalURL.standardizedFileURL.path
         currentTarget.fileHash = newHash
+        currentTarget.contentHash = newContentHash
         currentTarget.fileSizeBytes = newSize
         currentTarget.storageType = finalStorageType
         saveStore()
@@ -3723,6 +3903,7 @@ public final class AppCoordinator {
         currentTarget.isMetadataFetched = true
         currentTarget.rebuildSearchableText()
         saveStore()
+        memorizeWallpaperMetadata(currentTarget)
 
         // 预热高清新缩略图缓存
         _ = await ThumbnailCache.shared.thumbnail(for: finalURL, fileHash: newHash, tier: .grid)
@@ -4457,6 +4638,7 @@ public final class AppCoordinator {
         var updatedIgnoredExternal = mergedIgnoredExternalRecords
         var affectedFolderIds = Set<UUID>()
         var desktopRefreshMasters: [String: WallpaperItem] = [:]
+        var updatedMastersForMemory: [WallpaperItem] = []
 
         for (group, masterId) in groupsWithMasters {
             guard let master = lookup[masterId], !allVictimIds.contains(masterId) else { continue }
@@ -4467,6 +4649,7 @@ public final class AppCoordinator {
 
             guard !victims.isEmpty else { continue }
             mergedGroups += 1
+            updatedMastersForMemory.append(master)
 
             // 1. 收藏状态与最近使用时间无损继承
             if victims.contains(where: \.isFavorite) {
@@ -4621,6 +4804,9 @@ public final class AppCoordinator {
 
         // 单次批量提交 SwiftData 并刷新外部监听目录计数
         saveStore()
+        if !updatedMastersForMemory.isEmpty {
+            memorizeWallpapersMetadata(updatedMastersForMemory)
+        }
         QuickLookPreviewCoordinator.shared.syncWithCoordinatorState()
         if !affectedFolderIds.isEmpty {
             for folder in watchedFolders where affectedFolderIds.contains(folder.id) {

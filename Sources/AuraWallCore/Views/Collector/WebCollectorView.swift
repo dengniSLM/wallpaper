@@ -77,7 +77,7 @@ public struct WebCollectorView: View {
                     Text("直接复用你在浏览器中已登录的 Pixiv / Wallhaven 会话，网页图片悬停或右键即可一键将 img-original 真原图（含多 P 作品、画师与原站标签）直传 AuraWall 入库。")
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
-                    Text("安装方式：打开浏览器扩展管理页 (chrome://extensions) -> 开启右上角「开发者模式」 -> 点击右侧定位后，直接将 BrowserExtension 文件夹拖入扩展页（或在选择框按 ⌘+Shift+G 粘贴路径）。")
+                    Text("安装方式：打开浏览器扩展管理页 (chrome://extensions) -> 开启右上角「开发者模式」 -> 点击右侧定位后，直接将该插件文件夹拖入扩展页（或在选择框按 ⌘+Shift+G 粘贴路径）。")
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(Color.accentColor)
                         .padding(.top, 2)

@@ -15,6 +15,7 @@ public struct SettingsView: View {
     @State private var launchAtLogin: Bool = false
     /// 控制各站点凭证卡片是否展开明文多行编辑框（默认在已填写后采用脱敏折叠防窥屏）
     @State private var revealedSites: Set<CredentialSite> = []
+    @State private var isRevealingMetadataToken: Bool = false
 
     public init(coordinator: AppCoordinator, onRequestBindFolder: @escaping () -> Void) {
         self.coordinator = coordinator
@@ -43,6 +44,7 @@ public struct SettingsView: View {
                         globalUserAgentCard
                     case .storage:
                         storageAndFoldersSection
+                        metadataCenterAndSyncSection
                         duplicateMergeQuickCard
                         builtInDemoPackSection
                     case .services:
@@ -58,6 +60,7 @@ public struct SettingsView: View {
             weatherCityInput = coordinator.contextMonitor.weatherCityQuery
             collectorPortInput = String(coordinator.collectorServerPort)
             launchAtLogin = coordinator.launchAtLoginEnabled
+            coordinator.refreshMetadataCenterObservableStats()
             refreshCacheSize()
         }
     }
@@ -1137,6 +1140,213 @@ public struct SettingsView: View {
                         .padding(11)
                         .background(RoundedRectangle(cornerRadius: 10).fill(Color.primary.opacity(0.04)))
                     }
+                }
+            }
+        }
+        .padding(16)
+        .glassCard(cornerRadius: 14)
+    }
+
+    private var metadataCenterAndSyncSection: some View {
+        let syncState = coordinator.metadataCenterSyncState
+        let (badgeColor, badgeIcon): (Color, String) = {
+            switch syncState {
+            case .localOnly:
+                return (.teal, "internaldrive.fill")
+            case .idle:
+                return (.green, "checkmark.circle.fill")
+            case .testing, .syncing:
+                return (.accentColor, "arrow.triangle.2.circlepath")
+            case .authFailed:
+                return (.red, "key.slash.fill")
+            case .offline:
+                return (.orange, "wifi.exclamationmark")
+            }
+        }()
+
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .center) {
+                Label("图片元数据中心与跨设备复用", systemImage: "cylinder.split.1x2.fill")
+                    .font(.system(size: 14, weight: .semibold))
+
+                Spacer()
+
+                HStack(spacing: 5) {
+                    if syncState.isBusy {
+                        ProgressView()
+                            .controlSize(.mini)
+                    } else {
+                        Image(systemName: badgeIcon)
+                            .font(.system(size: 10, weight: .bold))
+                    }
+                    Text(syncState.badgeTitle)
+                        .font(.system(size: 10.5, weight: .semibold))
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 3)
+                .background(Capsule().fill(badgeColor.opacity(0.14)))
+                .foregroundStyle(badgeColor)
+            }
+
+            Text("基于文件纯内容指纹自动记忆标签、题材、色彩、原站信息与收藏状态。更换图库目录、批量修改文件名或跨电脑重新导入图片时，无需重新识别即可直接关联（不改动原图字节，也不在壁纸文件夹生成伴生文件）。")
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
+
+            // 1. 本地记忆库统计与离线单文件导出/导入
+            HStack(alignment: .center, spacing: 12) {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 8) {
+                        Text("本地记忆库已沉淀：\(coordinator.metadataCenterMemorizedCount) 张图片指纹")
+                            .font(.system(size: 12.5, weight: .semibold))
+                        if coordinator.externalMetadataCenterEnabled && coordinator.metadataCenterPendingOutboxCount > 0 {
+                            Text("待推送 \(coordinator.metadataCenterPendingOutboxCount) 条")
+                                .font(.system(size: 10.5, weight: .medium))
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(Capsule().fill(Color.orange.opacity(0.15)))
+                                .foregroundStyle(.orange)
+                        }
+                    }
+                    Text("可随时导出纯数据备份文件（不含原图），在新电脑先导入数据或先导入图片均可自动关联；文件夹标签按新目录结构动态生成。")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer(minLength: 8)
+
+                Button {
+                    coordinator.presentImportMetadataPanel()
+                } label: {
+                    Label("导入元数据...", systemImage: "square.and.arrow.down")
+                }
+                .controlSize(.small)
+
+                Button {
+                    coordinator.presentExportMetadataPanel()
+                } label: {
+                    Label("导出元数据...", systemImage: "square.and.arrow.up")
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+            }
+            .padding(12)
+            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.primary.opacity(0.04)))
+
+            Divider().opacity(0.5)
+
+            // 2. 可选外部自部署 PostgreSQL 数据中心同步
+            VStack(alignment: .leading, spacing: 11) {
+                HStack {
+                    Toggle("启用外部自部署数据中心双向增量同步（可选 · PostgreSQL 同步服务）", isOn: $coordinator.externalMetadataCenterEnabled)
+                        .font(.system(size: 12.5, weight: .medium))
+                        .controlSize(.small)
+
+                    Spacer()
+
+                    if let lastSync = coordinator.metadataCenterLastSyncDate {
+                        Text("上次同步：\(Self.formatCheckTime(lastSync)) · 远端 \(coordinator.metadataCenterRemoteTotalCount) 条")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    } else if coordinator.metadataCenterRemoteTotalCount > 0 {
+                        Text("远端已存 \(coordinator.metadataCenterRemoteTotalCount) 条")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                if coordinator.externalMetadataCenterEnabled {
+                    VStack(alignment: .leading, spacing: 9) {
+                        HStack(spacing: 8) {
+                            Text("服务端地址：")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 74, alignment: .trailing)
+
+                            TextField("例如 https://wall-sync.example.com 或 http://192.168.1.10:27185", text: $coordinator.externalMetadataServerURL)
+                                .textFieldStyle(.roundedBorder)
+                                .controlSize(.small)
+                                .font(.system(size: 11.5, design: .monospaced))
+                        }
+
+                        HStack(spacing: 8) {
+                            Text("API Token：")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 74, alignment: .trailing)
+
+                            Group {
+                                if isRevealingMetadataToken {
+                                    TextField("填写服务端环境变量配置的 API_TOKEN", text: $coordinator.externalMetadataAPIToken)
+                                } else {
+                                    SecureField("填写服务端环境变量配置的 API_TOKEN", text: $coordinator.externalMetadataAPIToken)
+                                }
+                            }
+                            .textFieldStyle(.roundedBorder)
+                            .controlSize(.small)
+                            .font(.system(size: 11.5, design: .monospaced))
+
+                            Button {
+                                isRevealingMetadataToken.toggle()
+                            } label: {
+                                Image(systemName: isRevealingMetadataToken ? "eye.slash" : "eye")
+                                    .font(.system(size: 11.5))
+                            }
+                            .controlSize(.small)
+                            .help(isRevealingMetadataToken ? "隐藏 API Token" : "显示 API Token")
+                        }
+
+                        HStack(spacing: 9) {
+                            Spacer().frame(width: 74)
+
+                            Button {
+                                Task { await coordinator.testExternalMetadataCenterConnection() }
+                            } label: {
+                                Label("测试连接", systemImage: "network")
+                            }
+                            .controlSize(.small)
+                            .disabled(syncState.isBusy)
+
+                            Button {
+                                Task { await coordinator.syncWithExternalMetadataCenter(forceFullPush: false) }
+                            } label: {
+                                Label("立即双向同步", systemImage: "arrow.triangle.2.circlepath")
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                            .disabled(syncState.isBusy)
+
+                            Button {
+                                Task { await coordinator.syncWithExternalMetadataCenter(forceFullPush: true) }
+                            } label: {
+                                Label("全量推送本机记忆", systemImage: "icloud.and.arrow.up")
+                            }
+                            .controlSize(.small)
+                            .disabled(syncState.isBusy)
+
+                            Spacer()
+                        }
+
+                        if let msg = coordinator.metadataCenterFeedbackMessage, !msg.isEmpty {
+                            let (fbIcon, fbColor, fbTitle): (String, Color, String) = {
+                                switch syncState {
+                                case .authFailed:
+                                    return ("exclamationmark.circle.fill", .red, "数据中心鉴权失败")
+                                case .offline:
+                                    return ("wifi.exclamationmark", .orange, "数据中心暂不可达")
+                                default:
+                                    return ("checkmark.circle.fill", .green, "数据中心状态")
+                                }
+                            }()
+                            validationFeedbackBanner(
+                                icon: fbIcon,
+                                color: fbColor,
+                                title: fbTitle,
+                                detail: msg,
+                                checkedAt: coordinator.metadataCenterLastSyncDate
+                            )
+                        }
+                    }
+                    .padding(.top, 4)
                 }
             }
         }

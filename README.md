@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="Resources/AppLogo.png" alt="AuraWall Logo" width="136" height="136" />
+  <img src="assets/AppLogo.png" alt="AuraWall Logo" width="136" height="136" />
   <h1>AuraWall · 灵境壁纸</h1>
   <p><strong>macOS 原生桌面壁纸管理 · 全网无损原图溯源 · 多维环境感知智能调度引擎</strong></p>
 </div>
@@ -36,6 +36,11 @@
 ### 6. 顶部菜单栏常驻微交互 + Chromium 原图采集插件
 - **菜单栏快捷面板**：平时静默驻留系统右上角状态栏（关闭主窗口自动隐藏 Dock 图标不退后台），直观显示当前命中规则与轮换倒计时，支持一键**换下一张、临时/持续锁定当前壁纸、收藏、在当前规则内屏蔽此图**以及**剪贴板壁纸链接自动嗅探下载**。
 - **Chromium 浏览器采集插件**：兼容 Chrome / Arc / Edge / Brave（Manifest V3），在网页大图左上角悬停浮现 **`✦ 收进 AuraWall`** 按钮，直接复用浏览器登录态穿透提取 Pixiv `img-original` 原图（含多 P 作品）、画师与标签直传本地 `127.0.0.1:27182` 服务入库。
+
+### 7. 图片元数据中心、换目录/改名无感复用与可选自建 PostgreSQL 同步服务
+- **纯内容指纹解耦锚点**：基于极速分块内容哈希自动记忆每张图片的 AI 标签、手动标签、题材分类、12 色系、原站作品信息以及收藏/屏蔽状态（不改动原图字节，壁纸目录零伴生垃圾文件）。
+- **换目录、改文件名或跨电脑直接关联**：本地默认内置持久化元数据记忆库，本机重命名文件、更换图库目录（`.folder` 文件夹标签自动按新目录刷新）或跨电脑导入 `.aurawallmeta.json` 纯数据备份包时，命中内容指纹即毫秒级直接复原，无需重复 AI 识别与原站爬取。
+- **可选自部署数据中心（Docker Compose）**：多台电脑协同场景下，可使用仓库内置的 `deploy/docker-compose.yml` 一键部署轻量 Go + PostgreSQL 元数据同步服务端（也支持通过 `DATABASE_URL` 直连现有 PostgreSQL），客户端填入服务端地址与 `API_TOKEN` 即可自动双向增量同步。
 
 ---
 
@@ -101,7 +106,18 @@ swift test
 ### 3. 安装配套 Chromium 浏览器原图采集插件
 1. 在 Chrome / Arc / Edge / Brave 地址栏打开 `chrome://extensions/`。
 2. 开启右上角 **「开发者模式」**。
-3. 点击左上角 **「加载已解压的扩展程序」**，选择本项目根目录下的 `BrowserExtension` 文件夹（或点击 AuraWall 应用内「网页原图采集」页的「在 Finder 定位插件目录」）。
+3. 点击左上角 **「加载已解压的扩展程序」**，选择本项目根目录下的 `extension` 文件夹（或点击 AuraWall 应用内「网页原图采集」页的「在 Finder 定位插件目录」）。
+
+### 4. 部署跨设备图片元数据中心服务端（可选）
+> 若仅在单台电脑使用或通过手动导出 `.aurawallmeta.json` 迁移，无需部署服务端，软件默认使用本地元数据记忆库。
+
+```bash
+# 生成随机访问令牌并一键启动 PostgreSQL + AuraWall Metadata Server（默认监听 27185 端口）
+export POSTGRES_PASSWORD="请替换为高强度数据库密码"
+export API_TOKEN="$(openssl rand -hex 24)"
+docker compose -f deploy/docker-compose.yml up -d --build
+```
+启动后，在客户端 `设置 -> 图库与存储目录 -> 图片元数据中心与跨设备复用` 中开启同步，填入服务端地址与 `API_TOKEN` 即可自动双向增量同步（若你服务器上已有现成 PostgreSQL 实例，也可直接设置 `DATABASE_URL` 直连）。
 
 ---
 
@@ -115,28 +131,29 @@ swift test
 ├── Sources/
 │   ├── AuraWallApp/
 │   │   └── AuraWallApp.swift          # @main 应用入口、窗口与菜单栏生命周期代理
-│   └── AuraWallCore/                  # 核心业务与 UI 模块
-│       ├── AppState/
-│       │   └── AppCoordinator.swift   # @MainActor @Observable 全局状态协调中枢
-│       ├── Models/                    # 枚举定义、规则条件模型与 SwiftData 持久化实体
-│       ├── Services/                  # 存储、缩略图缓存、离线提色/Vision、FSEvents、环境感知、规则引擎、原站元数据同步、全网搜原图、本地 HTTP 服务
-│       └── Views/                     # 主窗口、自适应筛选栏、动态比例画廊、检视面板、规则中心、搜原图面板、采集中心、设置与菜单栏面板
+│   ├── AuraWallCore/                  # 核心业务与 UI 模块
+│   │   ├── AppState/                  # AppCoordinator 全局状态协调中枢与元数据中心联动扩展
+│   │   ├── Models/                    # 枚举定义、规则条件、SwiftData 实体与跨机元数据协议模型
+│   │   ├── Services/                  # 按业务领域分包的核心服务层
+│   │   │   ├── AI/                    # 12 色系聚类、Camie-v2 / WD-SwinV2 / Vision 识别与二次元词库
+│   │   │   ├── Collector/             # 本地 HTTP 接收服务、多站点凭证校验、原站标签同步与逆向搜原图
+│   │   │   ├── Library/               # 混合存储、双级缩略图缓存、FSEvents 监听、三级重复检测与速览
+│   │   │   ├── Scheduling/            # 多维环境感知、优先级规则裁决与多屏氛围渲染器
+│   │   │   └── Sync/                  # 本地元数据记忆库、离线导入导出与外部数据中心增量同步客户端
+│   │   └── Views/                     # Gallery / Rules / Collector / Duplicates / Settings / MenuBar / Theme
+│   └── CONNXRuntimeBridge/            # ONNX Runtime C 桥接层
 ├── Tests/
-│   └── AuraWallTests/                 # 核心单元测试与全页面多尺寸 UI 渲染快照验证套件
-├── BrowserExtension/                  # Chromium Manifest V3 网页无损原图采集插件
-├── Resources/
-│   ├── AppIcon.icns                   # Liquid Glass 灵境玻璃视窗高清 Retina 应用图标
-│   └── AppLogo.png                    # 官方高清透明背景展示品牌徽标
-├── scripts/
-│   ├── build_app.sh                   # 一键 Release 编译、组装 Bundle 与代码签名脚本
-│   └── generate_icons.swift           # CoreGraphics 矢量绘制应用图标与扩展图标脚本
-└── docs/
-    ├── 桌面壁纸管理工具方案草稿.md     # 初期需求与技术方案设计文档
-    └── 使用与验收指南.md               # 功能操作说明与验收清单
+│   └── AuraWallTests/                 # 核心单元测试、元数据同步测试与多尺寸 UI 渲染快照验证套件
+├── server/                            # 可选自部署图片元数据同步服务端 (Go + PostgreSQL)
+├── deploy/                            # Docker Compose 一键编排与 .env.example 配置模板
+├── extension/                         # Chromium Manifest V3 网页无损原图采集插件
+├── assets/                            # 高清 Retina 应用图标 (AppIcon.icns) 与展示徽标 (AppLogo.png)
+├── scripts/                           # 一键 Release 打包签名脚本与矢量图标生成脚本
+└── docs/                              # 需求方案设计与功能验收文档
 ```
 
 ---
 
 ## 跨平台演进路线
 
-当前版本专注将 **macOS 原生体验、超低后台内存与端侧硬件加速性能** 做到极致；配套的 `BrowserExtension/` 插件与本地 `127.0.0.1:27182` REST 通信协议已采用平台无关设计，后续扩展 Windows 客户端时可直接 100% 复用整套网页采集扩展生态。
+当前版本专注将 **macOS 原生体验、超低后台内存与端侧硬件加速性能** 做到极致；配套的 `extension/` 插件、本地 `127.0.0.1:27182` 采集服务以及 `server/` 自部署元数据同步协议均已采用平台无关设计，后续扩展其他桌面客户端时可直接无缝接入共享图片元数据与采集生态。

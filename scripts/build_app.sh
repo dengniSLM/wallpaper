@@ -9,7 +9,7 @@ BUNDLE_ID="com.aurawall.macos"
 OUT_APP="$ROOT_DIR/build/${APP_NAME}.app"
 
 echo "==> [1/4] 生成高清应用图标与浏览器插件图标..."
-if [ ! -f "$ROOT_DIR/Resources/AppIcon.icns" ] || [ "$ROOT_DIR/scripts/generate_icons.swift" -nt "$ROOT_DIR/Resources/AppIcon.icns" ]; then
+if [ ! -f "$ROOT_DIR/assets/AppIcon.icns" ] || [ "$ROOT_DIR/scripts/generate_icons.swift" -nt "$ROOT_DIR/assets/AppIcon.icns" ]; then
     swift "$ROOT_DIR/scripts/generate_icons.swift"
 fi
 
@@ -30,12 +30,12 @@ mkdir -p "$OUT_APP/Contents/Resources"
 cp "$BIN_PATH" "$OUT_APP/Contents/MacOS/${APP_NAME}"
 chmod +x "$OUT_APP/Contents/MacOS/${APP_NAME}"
 
-if [ -f "$ROOT_DIR/Resources/AppIcon.icns" ]; then
-    cp "$ROOT_DIR/Resources/AppIcon.icns" "$OUT_APP/Contents/Resources/AppIcon.icns"
+if [ -f "$ROOT_DIR/assets/AppIcon.icns" ]; then
+    cp "$ROOT_DIR/assets/AppIcon.icns" "$OUT_APP/Contents/Resources/AppIcon.icns"
 fi
 
-if [ -d "$ROOT_DIR/BrowserExtension" ]; then
-    cp -R "$ROOT_DIR/BrowserExtension" "$OUT_APP/Contents/Resources/BrowserExtension"
+if [ -d "$ROOT_DIR/extension" ]; then
+    cp -R "$ROOT_DIR/extension" "$OUT_APP/Contents/Resources/BrowserExtension"
 fi
 
 cat << EOF > "$OUT_APP/Contents/Info.plist"
