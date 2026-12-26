@@ -325,6 +325,19 @@ public struct RuleEditorSheet: View {
                         }
                     }
 
+                    // 采集来源
+                    HStack(alignment: .top, spacing: 6) {
+                        Text("来源:").font(.system(size: 11)).foregroundStyle(.secondary).frame(width: 48, alignment: .leading).padding(.top, 4)
+                        FlowTagLayout(spacing: 6) {
+                            ForEach(WallpaperSourcePlatform.allCases) { plat in
+                                let on = smartFilter.sourcePlatforms.contains(plat)
+                                FilterPillButton(title: plat.filterPillTitle, icon: plat.iconName, isSelected: on) {
+                                    if on { smartFilter.sourcePlatforms.remove(plat) } else { smartFilter.sourcePlatforms.insert(plat) }
+                                }
+                            }
+                        }
+                    }
+
                     let previewMatches = coordinator.wallpapers.filter { !$0.isGlobalBlocked && $0.matches(criteria: smartFilter) }.count
                     Text("实时预览：当前图库共有 \(previewMatches) 张壁纸符合此动态筛选池")
                         .font(.system(size: 11, weight: .semibold))

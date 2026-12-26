@@ -235,6 +235,29 @@ public struct MainWindowView: View {
                             badge: coordinator.recentWebWallpaperCount,
                             tag: .recentWeb
                         )
+                        .contextMenu {
+                            Button {
+                                withAnimation(AuraWallAnimation.galleryFilter) {
+                                    coordinator.showUnlinkedLocalWallpapers()
+                                }
+                            } label: {
+                                Label("查看未关联出处壁纸 (\(coordinator.localUnlinkedWallpaperCount))", systemImage: "folder")
+                            }
+
+                            Button {
+                                selectSidebarSection(.recentWeb)
+                            } label: {
+                                Label("查看采集入库图 (\(coordinator.recentWebWallpaperCount))", systemImage: "globe.asia.australia.fill")
+                            }
+
+                            Divider()
+
+                            Button {
+                                selectSidebarSection(.webCollector)
+                            } label: {
+                                Label("打开网页原图采集中心", systemImage: "arrow.down.circle")
+                            }
+                        }
                     }
 
                     // 2. 本地实时监听目录（提权上移 + 非空时标题内联添加 + 子目录树独立折叠）
@@ -361,6 +384,13 @@ public struct MainWindowView: View {
             }
         )
         .contextMenu {
+            Button("筛选此目录未关联出处壁纸") {
+                withAnimation(AuraWallAnimation.galleryFilter) {
+                    coordinator.selectedSection = .folder(folder.id)
+                    coordinator.applySourcePlatformFilter([.local])
+                }
+            }
+            Divider()
             Button("立即重新扫描同步") {
                 coordinator.syncSingleWatchedFolder(folder, silent: false)
             }
@@ -402,6 +432,14 @@ public struct MainWindowView: View {
                             action: { selectSidebarSection(subTag) }
                         ) {
                             sidebarCountPill(sub.count, isSelected: coordinator.selectedSection == subTag)
+                        }
+                        .contextMenu {
+                            Button("筛选此子目录未关联出处壁纸") {
+                                withAnimation(AuraWallAnimation.galleryFilter) {
+                                    coordinator.selectedSection = subTag
+                                    coordinator.applySourcePlatformFilter([.local])
+                                }
+                            }
                         }
                     }
                 }

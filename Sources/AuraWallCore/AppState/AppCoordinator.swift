@@ -66,7 +66,14 @@ public final class AppCoordinator {
         }
     }
 
-    public var selectedSection: SidebarSection = .allWallpapers
+    public var selectedSection: SidebarSection = .allWallpapers {
+        didSet {
+            // 当用户主动点击左侧边栏「采集入库图」时，若顶部残留与之互斥的「仅本地未关联出处」过滤，自动清除以避免空白结果
+            if selectedSection == .recentWeb && galleryFilter.sourcePlatforms == [.local] {
+                galleryFilter.sourcePlatforms.removeAll()
+            }
+        }
+    }
     public var selectedSettingsTab: SettingsTab = .general
     public var galleryFilter = SmartFilterCriteria()
     public var sortOrder: SortOrder = .newest
@@ -471,12 +478,31 @@ public final class AppCoordinator {
         let albumEntryCount: Int
     }
 
+    /// 当前画廊上下文下的采集/溯源来源分布统计快照（供顶部「来源」筛选菜单实时展示张数）
+    public struct SourceFilterContextCounts: Equatable {
+        public let totalCount: Int
+        public let localUnlinkedCount: Int
+        public let linkedWebTotalCount: Int
+        public let byPlatform: [WallpaperSourcePlatform: Int]
+    }
+
+    private struct SourceContextCacheKey: Equatable {
+        let contentRevision: UInt64
+        let modelMutationSeq: UInt64
+        let totalCount: Int
+        let section: SidebarSection
+        let filterWithoutSource: SmartFilterCriteria
+        let activeDesktopIds: Set<UUID>
+        let albumEntryCount: Int
+    }
+
     private struct LibraryStatsSnapshot {
         let key: (UInt64, UInt64, Int)
         let availableCount: Int
         let favoritesCount: Int
         let recentWebCount: Int
         let blockedCount: Int
+        let sourceCounts: [WallpaperSourcePlatform: Int]
         let styleCounts: [WallpaperStyleCategory: Int]
         let subfolderCountsByFolder: [UUID: [(name: String, count: Int)]]
     }
@@ -484,6 +510,8 @@ public final class AppCoordinator {
     @ObservationIgnored private var cachedFilteredKey: FilteredGalleryCacheKey?
     @ObservationIgnored private var cachedFilteredResult: [WallpaperItem] = []
     @ObservationIgnored private var cachedStatsSnapshot: LibraryStatsSnapshot?
+    @ObservationIgnored private var cachedSourceContextKey: SourceContextCacheKey?
+    @ObservationIgnored private var cachedSourceContextCounts: SourceFilterContextCounts?
     @ObservationIgnored private var backgroundThumbnailPrewarmTask: Task<Void, Never>?
 
     private var folderMonitor: FolderMonitor?
@@ -946,37 +974,7 @@ public final class AppCoordinator {
             return cachedFilteredResult
         }
 
-        var base: [WallpaperItem]
-
-        switch section {
-        case .allWallpapers, .rulesEngine, .webCollector, .duplicateMerger, .settings:
-            base = allItems.filter { !$0.isGlobalBlocked }
-        case .favorites:
-            base = allItems.filter { $0.isFavorite && !$0.isGlobalBlocked }
-        case .recentWeb:
-            base = allItems.filter { $0.sourcePlatform != .local && !$0.isGlobalBlocked }
-        case .activeOnDesktop:
-            base = allItems.filter { relevantActiveIds.contains($0.id) }
-        case .blocked:
-            base = allItems.filter { $0.isGlobalBlocked }
-        case .style(let styleCat):
-            base = allItems.filter { $0.styleCategory == styleCat && !$0.isGlobalBlocked }
-        case .album(let albumId):
-            if let album = albums.first(where: { $0.id == albumId }) {
-                let set = Set(album.wallpaperIds)
-                base = allItems.filter { set.contains($0.id) && !$0.isGlobalBlocked }
-            } else {
-                base = []
-            }
-        case .folder(let folderId):
-            base = allItems.filter { $0.sourceFolderId == folderId && !$0.isGlobalBlocked }
-        case .folderSubgroup(let folderId, let subName):
-            base = allItems.filter { wp in
-                wp.sourceFolderId == folderId &&
-                !wp.isGlobalBlocked &&
-                wp.tags.contains(where: { $0.source == .folder && $0.name == subName })
-            }
-        }
+        var base = baseWallpapers(for: section, from: allItems, activeDesktopIds: relevantActiveIds)
 
         if !filter.isEmpty {
             base = base.filter { $0.matches(criteria: filter) }
@@ -1032,6 +1030,7 @@ public final class AppCoordinator {
         var favs = 0
         var web = 0
         var blocked = 0
+        var sources: [WallpaperSourcePlatform: Int] = [:]
         var styles: [WallpaperStyleCategory: Int] = [:]
         var folderSubRaw: [UUID: [String: Int]] = [:]
 
@@ -1043,6 +1042,7 @@ public final class AppCoordinator {
             available += 1
             if wp.isFavorite { favs += 1 }
             if wp.sourcePlatform != .local { web += 1 }
+            sources[wp.sourcePlatform, default: 0] += 1
             styles[wp.styleCategory, default: 0] += 1
 
             if let fId = wp.sourceFolderId {
@@ -1068,6 +1068,7 @@ public final class AppCoordinator {
             favoritesCount: favs,
             recentWebCount: web,
             blockedCount: blocked,
+            sourceCounts: sources,
             styleCounts: styles,
             subfolderCountsByFolder: sortedSubfolders
         )
@@ -1078,7 +1079,141 @@ public final class AppCoordinator {
     public var availableWallpaperCount: Int { currentStatsSnapshot.availableCount }
     public var favoriteWallpaperCount: Int { currentStatsSnapshot.favoritesCount }
     public var recentWebWallpaperCount: Int { currentStatsSnapshot.recentWebCount }
+    public var localUnlinkedWallpaperCount: Int { currentStatsSnapshot.sourceCounts[.local] ?? 0 }
     public var blockedWallpaperCount: Int { currentStatsSnapshot.blockedCount }
+    public var platformWallpaperCounts: [WallpaperSourcePlatform: Int] { currentStatsSnapshot.sourceCounts }
+
+    private func baseWallpapers(
+        for section: SidebarSection,
+        from allItems: [WallpaperItem],
+        activeDesktopIds: Set<UUID>
+    ) -> [WallpaperItem] {
+        switch section {
+        case .allWallpapers, .rulesEngine, .webCollector, .duplicateMerger, .settings:
+            return allItems.filter { !$0.isGlobalBlocked }
+        case .favorites:
+            return allItems.filter { $0.isFavorite && !$0.isGlobalBlocked }
+        case .recentWeb:
+            return allItems.filter { $0.sourcePlatform != .local && !$0.isGlobalBlocked }
+        case .activeOnDesktop:
+            return allItems.filter { activeDesktopIds.contains($0.id) }
+        case .blocked:
+            return allItems.filter { $0.isGlobalBlocked }
+        case .style(let styleCat):
+            return allItems.filter { $0.styleCategory == styleCat && !$0.isGlobalBlocked }
+        case .album(let albumId):
+            if let album = albums.first(where: { $0.id == albumId }) {
+                let set = Set(album.wallpaperIds)
+                return allItems.filter { set.contains($0.id) && !$0.isGlobalBlocked }
+            }
+            return []
+        case .folder(let folderId):
+            return allItems.filter { $0.sourceFolderId == folderId && !$0.isGlobalBlocked }
+        case .folderSubgroup(let folderId, let subName):
+            return allItems.filter { wp in
+                wp.sourceFolderId == folderId &&
+                !wp.isGlobalBlocked &&
+                wp.tags.contains(where: { $0.source == .folder && $0.name == subName })
+            }
+        }
+    }
+
+    /// 统计当前分区与其余筛选条件下的各采集来源壁纸数（忽略 sourcePlatforms 自身过滤，供顶部「来源」菜单展示）
+    public var currentContextSourceCounts: SourceFilterContextCounts {
+        let section = selectedSection
+        var filterWithoutSource = galleryFilter
+        filterWithoutSource.sourcePlatforms.removeAll()
+
+        // 快速通路：全部壁纸分区且无其他筛选约束时，直接 O(1) 复用全库聚合快照
+        if section == .allWallpapers && filterWithoutSource.isEmpty {
+            let snap = currentStatsSnapshot
+            return SourceFilterContextCounts(
+                totalCount: snap.availableCount,
+                localUnlinkedCount: snap.sourceCounts[.local] ?? 0,
+                linkedWebTotalCount: snap.recentWebCount,
+                byPlatform: snap.sourceCounts
+            )
+        }
+
+        let allItems = wallpapers
+        let relevantActiveIds: Set<UUID> = (section == .activeOnDesktop) ? activeDesktopWallpaperIds : []
+        let albumCount: Int = {
+            if case .album(let albumId) = section {
+                return albums.first(where: { $0.id == albumId })?.wallpaperIds.count ?? 0
+            }
+            return 0
+        }()
+        let cacheKey = SourceContextCacheKey(
+            contentRevision: libraryContentRevision,
+            modelMutationSeq: WallpaperItem.globalMutationSequence,
+            totalCount: allItems.count,
+            section: section,
+            filterWithoutSource: filterWithoutSource,
+            activeDesktopIds: relevantActiveIds,
+            albumEntryCount: albumCount
+        )
+        if let existingKey = cachedSourceContextKey,
+           existingKey == cacheKey,
+           let cached = cachedSourceContextCounts {
+            return cached
+        }
+
+        var candidates = baseWallpapers(for: section, from: allItems, activeDesktopIds: relevantActiveIds)
+        if !filterWithoutSource.isEmpty {
+            candidates = candidates.filter { $0.matches(criteria: filterWithoutSource) }
+        }
+
+        var byPlatform: [WallpaperSourcePlatform: Int] = [:]
+        var webTotal = 0
+        for wp in candidates {
+            byPlatform[wp.sourcePlatform, default: 0] += 1
+            if wp.sourcePlatform != .local {
+                webTotal += 1
+            }
+        }
+
+        // 若当前停留在「采集入库图」，菜单中的「本地（未关联出处）」点击后会自动切回全部壁纸并保留其余条件，因此按切回后的真实匹配数提示
+        let localCount: Int
+        if section == .recentWeb {
+            if filterWithoutSource.isEmpty {
+                localCount = localUnlinkedWallpaperCount
+            } else {
+                localCount = allItems.filter {
+                    !$0.isGlobalBlocked &&
+                    $0.sourcePlatform == .local &&
+                    $0.matches(criteria: filterWithoutSource)
+                }.count
+            }
+        } else {
+            localCount = byPlatform[.local] ?? 0
+        }
+
+        let result = SourceFilterContextCounts(
+            totalCount: candidates.count,
+            localUnlinkedCount: localCount,
+            linkedWebTotalCount: webTotal,
+            byPlatform: byPlatform
+        )
+        cachedSourceContextKey = cacheKey
+        cachedSourceContextCounts = result
+        return result
+    }
+
+    /// 设置或切换画廊的采集来源筛选（若在「采集入库图」分区下点选「本地（未关联出处）」，自动平滑切回「全部壁纸」分区）
+    public func applySourcePlatformFilter(_ platforms: Set<WallpaperSourcePlatform>) {
+        if platforms == [.local] && selectedSection == .recentWeb {
+            selectedSection = .allWallpapers
+        }
+        galleryFilter.sourcePlatforms = platforms
+    }
+
+    /// 一键跳转到全部壁纸并筛选所有尚未关联原站出处的本地壁纸
+    public func showUnlinkedLocalWallpapers() {
+        selectedSection = .allWallpapers
+        var filter = SmartFilterCriteria()
+        filter.sourcePlatforms = [.local]
+        galleryFilter = filter
+    }
 
     /// 统计每个监听目录下的子文件夹分类及图片数量（供左侧边栏展开直达）
     public func subfolderCounts(for folderId: UUID) -> [(name: String, count: Int)] {

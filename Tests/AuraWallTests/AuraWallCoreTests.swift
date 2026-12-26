@@ -723,6 +723,11 @@ final class AuraWallCoreTests: XCTestCase {
         // 2. 标准大窗口画廊测试 (1360 x 840)
         try snapshotView(MainWindowView(coordinator: coord), width: 1360, height: 840, filename: "02_gallery_standard.png")
 
+        // 2b. 激活「未关联出处」来源筛选胶囊最小窗口渲染测试 (1200 x 700)
+        coord.applySourcePlatformFilter([.local])
+        try snapshotView(MainWindowView(coordinator: coord), width: 1200, height: 700, filename: "02b_gallery_unlinked_source_filter.png")
+        coord.applySourcePlatformFilter([])
+
         // 3. 智能条件规则引擎页
         coord.selectedSection = .rulesEngine
         try snapshotView(MainWindowView(coordinator: coord), width: 1240, height: 800, filename: "03_rules_engine.png")
@@ -3384,6 +3389,136 @@ final class AuraWallCoreTests: XCTestCase {
             OriginalSearchCacheEntry(cacheKey: transientCacheKey, matches: [], hasTransientFailure: true)
         )
         await OriginalImageSearcher.shared.invalidateCache(forKey: transientCacheKey)
+    }
+
+    // MARK: - 采集与溯源来源筛选、上下文计数及分区互斥联动验证
+
+    @MainActor
+    func testSourcePlatformFilteringAndContextCounts() {
+        // 1. 来源筛选摘要文案准确性
+        var criteria = SmartFilterCriteria()
+        XCTAssertNil(criteria.sourceFilterSummaryLabel)
+
+        criteria.sourcePlatforms = [.local]
+        XCTAssertEqual(criteria.sourceFilterSummaryLabel, "未关联出处")
+        XCTAssertEqual(criteria.summaryDescription, "未关联出处")
+
+        criteria.sourcePlatforms = WallpaperSourcePlatform.allWebPlatforms
+        XCTAssertEqual(criteria.sourceFilterSummaryLabel, "已关联出处")
+        XCTAssertEqual(criteria.summaryDescription, "已关联出处")
+
+        criteria.sourcePlatforms = [.pixiv]
+        XCTAssertEqual(criteria.sourceFilterSummaryLabel, "Pixiv")
+
+        criteria.sourcePlatforms = [.pixiv, .wallhaven]
+        XCTAssertEqual(criteria.sourceFilterSummaryLabel, "Pixiv/Wallhaven")
+
+        criteria.sourcePlatforms = [.pixiv, .wallhaven, .konachan]
+        XCTAssertEqual(criteria.sourceFilterSummaryLabel, "Pixiv·Wallhaven等3源")
+
+        // 2. 全库与子目录上下文下的来源实时统计
+        let coord = AppCoordinator(inMemoryOnly: true)
+        let folder = SourceFolderItem(displayName: "二次元精选", folderPath: "/tmp/aurawall_test_folder", indexedCount: 3)
+        coord.modelContext.insert(folder)
+
+        let localFav = WallpaperItem(
+            title: "本地未溯源1",
+            filePath: "/tmp/local_1.png",
+            fileHash: "hash_local_1",
+            pixelWidth: 3840,
+            pixelHeight: 2160,
+            isFavorite: true,
+            sourcePlatform: .local,
+            sourceFolderId: folder.id
+        )
+        let localNormal = WallpaperItem(
+            title: "本地未溯源2",
+            filePath: "/tmp/local_2.png",
+            fileHash: "hash_local_2",
+            pixelWidth: 1920,
+            pixelHeight: 1080,
+            isFavorite: false,
+            sourcePlatform: .local
+        )
+        let pixivFav = WallpaperItem(
+            title: "Pixiv作品",
+            filePath: "/tmp/pixiv_1.png",
+            fileHash: "hash_pixiv_1",
+            pixelWidth: 3840,
+            pixelHeight: 2160,
+            isFavorite: true,
+            sourcePlatform: .pixiv,
+            artworkId: "100001",
+            sourceFolderId: folder.id
+        )
+        let wallhavenItem = WallpaperItem(
+            title: "Wallhaven作品",
+            filePath: "/tmp/wh_1.png",
+            fileHash: "hash_wh_1",
+            pixelWidth: 3840,
+            pixelHeight: 2160,
+            isFavorite: false,
+            sourcePlatform: .wallhaven,
+            artworkId: "wh001",
+            sourceFolderId: folder.id
+        )
+        let blockedLocal = WallpaperItem(
+            title: "已屏蔽本地图",
+            filePath: "/tmp/blocked_local.png",
+            fileHash: "hash_blocked_local",
+            isGlobalBlocked: true,
+            sourcePlatform: .local
+        )
+
+        for item in [localFav, localNormal, pixivFav, wallhavenItem, blockedLocal] {
+            coord.modelContext.insert(item)
+        }
+        try? coord.modelContext.save()
+        coord.reloadAllDataFromStore()
+
+        XCTAssertEqual(coord.availableWallpaperCount, 4)
+        XCTAssertEqual(coord.localUnlinkedWallpaperCount, 2, "已屏蔽的本地壁纸不应计入未关联出处计数")
+        XCTAssertEqual(coord.recentWebWallpaperCount, 2)
+
+        // 全部壁纸上下文
+        let allCounts = coord.currentContextSourceCounts
+        XCTAssertEqual(allCounts.totalCount, 4)
+        XCTAssertEqual(allCounts.localUnlinkedCount, 2)
+        XCTAssertEqual(allCounts.linkedWebTotalCount, 2)
+        XCTAssertEqual(allCounts.byPlatform[.pixiv], 1)
+        XCTAssertEqual(allCounts.byPlatform[.wallhaven], 1)
+
+        // 指定本地监听文件夹上下文 + 叠加收藏/分辨率过滤
+        coord.selectedSection = .folder(folder.id)
+        let folderCounts = coord.currentContextSourceCounts
+        XCTAssertEqual(folderCounts.totalCount, 3)
+        XCTAssertEqual(folderCounts.localUnlinkedCount, 1)
+        XCTAssertEqual(folderCounts.linkedWebTotalCount, 2)
+
+        coord.applySourcePlatformFilter([.local])
+        XCTAssertEqual(coord.filteredWallpapers.map(\.id), [localFav.id], "可在特定本地目录内仅筛出未关联出处壁纸")
+        // 即使已激活 sourcePlatforms=[.local]，菜单内的上下文统计仍应展示该目录下全部可选来源数
+        XCTAssertEqual(coord.currentContextSourceCounts.linkedWebTotalCount, 2)
+
+        // 3. 与侧边栏「采集入库图 (.recentWeb)」的智能防冲突联动
+        coord.selectedSection = .recentWeb
+        XCTAssertTrue(coord.galleryFilter.sourcePlatforms.isEmpty, "主动切换到「采集入库图」时应自动解除互斥的仅本地筛选")
+        XCTAssertEqual(coord.filteredWallpapers.count, 2)
+        XCTAssertEqual(coord.currentContextSourceCounts.localUnlinkedCount, 2, "在采集入库图分区打开来源菜单仍可看到全库未关联出处数量")
+
+        // 在「采集入库图」分区下点选「本地（未关联出处）」，应自动切回「全部壁纸」并筛出 2 张未关联出处壁纸
+        coord.applySourcePlatformFilter([.local])
+        XCTAssertEqual(coord.selectedSection, .allWallpapers)
+        XCTAssertEqual(coord.filteredWallpapers.count, 2)
+        XCTAssertTrue(coord.filteredWallpapers.allSatisfy { $0.sourcePlatform == .local })
+
+        // 一键直达方法验证
+        coord.selectedSection = .favorites
+        coord.galleryFilter.minimumResolution = .uhd4K
+        coord.showUnlinkedLocalWallpapers()
+        XCTAssertEqual(coord.selectedSection, .allWallpapers)
+        XCTAssertEqual(coord.galleryFilter, SmartFilterCriteria(sourcePlatforms: [.local]))
+        XCTAssertEqual(coord.filteredWallpapers.count, 2)
     }
 }
 
