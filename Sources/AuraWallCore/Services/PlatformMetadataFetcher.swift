@@ -7,6 +7,7 @@ public struct FetchedPlatformMetadata: Sendable {
     public let artworkId: String
     public let originalTitle: String?
     public let authorName: String?
+    public let authorId: String?
     public let tags: [String]
     public let sourcePageUrl: String
     public let originalImageUrl: String?
@@ -19,6 +20,7 @@ public struct FetchedPlatformMetadata: Sendable {
         artworkId: String,
         originalTitle: String?,
         authorName: String?,
+        authorId: String? = nil,
         tags: [String],
         sourcePageUrl: String,
         originalImageUrl: String?,
@@ -30,12 +32,29 @@ public struct FetchedPlatformMetadata: Sendable {
         self.artworkId = artworkId
         self.originalTitle = originalTitle
         self.authorName = authorName
+        self.authorId = authorId
         self.tags = tags
         self.sourcePageUrl = sourcePageUrl
         self.originalImageUrl = originalImageUrl
         self.previewImageUrl = previewImageUrl
         self.pixelWidth = pixelWidth
         self.pixelHeight = pixelHeight
+    }
+}
+
+/// 画师 / 作者在原站的主页或作品集跳转目标
+public struct AuthorWorksDestination: Equatable, Sendable {
+    /// 目标站点友好名称（如 "Pixiv"、"Wallhaven"、"Danbooru"、"Yande.re"）
+    public let siteDisplayName: String
+    /// 作者在原站的主页或作品集直达 URL
+    public let url: URL
+    /// 是否为精确主页直达（false 表示当前缺少数字 UID 等唯一标识，暂以该站官方作者搜索页兜底）
+    public let isExactProfile: Bool
+
+    public init(siteDisplayName: String, url: URL, isExactProfile: Bool) {
+        self.siteDisplayName = siteDisplayName
+        self.url = url
+        self.isExactProfile = isExactProfile
     }
 }
 
@@ -96,6 +115,20 @@ public actor PlatformMetadataFetcher {
             ])
         }
 
+        struct FlexibleUserId: Decodable {
+            let value: String
+            init(from decoder: Decoder) throws {
+                let container = try decoder.singleValueContainer()
+                if let str = try? container.decode(String.self) {
+                    self.value = str
+                } else if let num = try? container.decode(Int64.self) {
+                    self.value = String(num)
+                } else {
+                    self.value = ""
+                }
+            }
+        }
+
         struct PixivResp: Decodable {
             struct Body: Decodable {
                 struct Urls: Decodable {
@@ -112,6 +145,7 @@ public actor PlatformMetadataFetcher {
                     let tags: [TagNode]?
                 }
                 let illustTitle: String?
+                let userId: FlexibleUserId?
                 let userName: String?
                 let width: Int?
                 let height: Int?
@@ -151,11 +185,13 @@ public actor PlatformMetadataFetcher {
             if extractedTags.count >= 14 { break }
         }
 
+        let resolvedUserId = body.userId?.value.trimmingCharacters(in: .whitespacesAndNewlines)
         return FetchedPlatformMetadata(
             platform: .pixiv,
             artworkId: cleanId,
             originalTitle: body.illustTitle,
             authorName: body.userName,
+            authorId: (resolvedUserId?.isEmpty == false) ? resolvedUserId : nil,
             tags: extractedTags,
             sourcePageUrl: "https://www.pixiv.net/artworks/\(cleanId)",
             originalImageUrl: body.urls?.original ?? body.urls?.regular,
@@ -271,11 +307,13 @@ public actor PlatformMetadataFetcher {
             readableTitle = nil
         }
 
+        let uploaderName = decoded.data.uploader?.username?.trimmingCharacters(in: .whitespacesAndNewlines)
         return FetchedPlatformMetadata(
             platform: .wallhaven,
             artworkId: cleanId,
             originalTitle: readableTitle,
-            authorName: decoded.data.uploader?.username,
+            authorName: uploaderName,
+            authorId: (uploaderName?.isEmpty == false) ? uploaderName : nil,
             tags: tagList,
             sourcePageUrl: decoded.data.url ?? "https://wallhaven.cc/w/\(cleanId)",
             originalImageUrl: decoded.data.path,
@@ -326,6 +364,16 @@ public actor PlatformMetadataFetcher {
             }
         }
 
+        var extractedUploader: String? = nil
+        if let userRegex = try? NSRegularExpression(pattern: #"class=["'][^"']*username[^"']*["'][^>]*>([^<]+)<"#, options: .caseInsensitive),
+           let um = userRegex.firstMatch(in: html, range: NSRange(html.startIndex..., in: html)),
+           let ur = Range(um.range(at: 1), in: html) {
+            let candidate = String(html[ur]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !candidate.isEmpty {
+                extractedUploader = candidate
+            }
+        }
+
         let title: String? = extractedTags.isEmpty
             ? "Wallhaven_\(wallhavenId)"
             : "\(extractedTags.prefix(3).map(\.capitalized).joined(separator: " · ")) (#\(wallhavenId))"
@@ -334,7 +382,8 @@ public actor PlatformMetadataFetcher {
             platform: .wallhaven,
             artworkId: wallhavenId,
             originalTitle: title,
-            authorName: nil,
+            authorName: extractedUploader,
+            authorId: extractedUploader,
             tags: extractedTags,
             sourcePageUrl: pageURLString,
             originalImageUrl: fullImg,
@@ -398,6 +447,7 @@ public actor PlatformMetadataFetcher {
                 artworkId: cleanId,
                 originalTitle: pxMeta.originalTitle,
                 authorName: pxMeta.authorName ?? post.author,
+                authorId: pxMeta.authorId,
                 tags: combinedTags,
                 sourcePageUrl: pxMeta.sourcePageUrl,
                 originalImageUrl: post.file_url ?? pxMeta.originalImageUrl,
@@ -419,6 +469,7 @@ public actor PlatformMetadataFetcher {
             artworkId: cleanId,
             originalTitle: readableTitle.isEmpty ? nil : readableTitle,
             authorName: post.author,
+            authorId: post.author,
             tags: tagList,
             sourcePageUrl: (post.source?.hasPrefix("http") == true) ? post.source! : "https://\(host)/post/show/\(cleanId)",
             originalImageUrl: post.file_url,
@@ -439,5 +490,258 @@ public actor PlatformMetadataFetcher {
             }
         }
         return nil
+    }
+
+    // MARK: - 4. 多平台画师主页 / 其他作品页智能路由解析器
+
+    /// 根据平台、作者名称、作者唯一标识与来源网页，构造前往原站查看该作者其他作品的目标 URL
+    public static func resolveAuthorWorksDestination(
+        platform: WallpaperSourcePlatform,
+        authorName: String?,
+        authorId: String? = nil,
+        artworkId: String? = nil,
+        sourcePageUrl: String? = nil
+    ) -> AuthorWorksDestination? {
+        let cleanAuthor = authorName?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
+        let cleanAuthorId = authorId?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
+        let cleanPageUrl = sourcePageUrl?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
+        let host = cleanPageUrl.flatMap { URL(string: $0)?.host?.lowercased() } ?? ""
+
+        let pathAllowed = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/?#"))
+        let queryAllowed = CharacterSet.urlQueryAllowed.subtracting(CharacterSet(charactersIn: "&+=?#"))
+
+        func encodePath(_ text: String) -> String {
+            text.addingPercentEncoding(withAllowedCharacters: pathAllowed) ?? text
+        }
+        func encodeQuery(_ text: String) -> String {
+            text.addingPercentEncoding(withAllowedCharacters: queryAllowed) ?? text
+        }
+
+        // 1. Pixiv（含上游穿透后 sourcePageUrl 已指向 pixiv.net 的图站条目）
+        if platform == .pixiv || host.contains("pixiv.net") || host.contains("pximg.net") {
+            if let uid = cleanAuthorId, uid.allSatisfy(\.isNumber),
+               let url = URL(string: "https://www.pixiv.net/users/\(uid)") {
+                return AuthorWorksDestination(siteDisplayName: "Pixiv", url: url, isExactProfile: true)
+            }
+            if let name = cleanAuthor,
+               let url = URL(string: "https://www.pixiv.net/search_user.php?s_mode=s_usr&nick=\(encodeQuery(name))") {
+                return AuthorWorksDestination(siteDisplayName: "Pixiv", url: url, isExactProfile: false)
+            }
+            return nil
+        }
+
+        // 2. Wallhaven 上传者全部作品页
+        if platform == .wallhaven || host.contains("wallhaven.cc") {
+            if let username = cleanAuthorId ?? cleanAuthor,
+               let url = URL(string: "https://wallhaven.cc/user/\(encodePath(username))/uploads") {
+                return AuthorWorksDestination(siteDisplayName: "Wallhaven", url: url, isExactProfile: true)
+            }
+            return nil
+        }
+
+        // 3. Danbooru 画师标签作品聚合页
+        if host.contains("donmai.us") {
+            let resolvedArtistTag: String? = {
+                if let rawId = cleanAuthorId, !rawId.allSatisfy(\.isNumber) {
+                    return rawId.split(separator: " ").first.map(String.init) ?? rawId
+                }
+                if let name = cleanAuthor {
+                    let first = name.components(separatedBy: ",").first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? name
+                    return first.lowercased().replacingOccurrences(of: " ", with: "_")
+                }
+                return nil
+            }()
+            if let tag = resolvedArtistTag, !tag.isEmpty,
+               let url = URL(string: "https://danbooru.donmai.us/posts?tags=\(encodeQuery(tag))") {
+                return AuthorWorksDestination(siteDisplayName: "Danbooru", url: url, isExactProfile: true)
+            }
+            return nil
+        }
+
+        // 4. Konachan / Yande.re (Moebooru)
+        if platform == .konachan || host.contains("konachan.") || host.contains("yande.re") {
+            if let uid = cleanAuthorId, uid.allSatisfy(\.isNumber), cleanAuthor != uid,
+               let pxUrl = URL(string: "https://www.pixiv.net/users/\(uid)") {
+                return AuthorWorksDestination(siteDisplayName: "Pixiv", url: pxUrl, isExactProfile: true)
+            }
+            let (moeHost, siteName): (String, String) = {
+                if host.contains("yande.re") { return ("yande.re", "Yande.re") }
+                if host.contains("konachan.net") { return ("konachan.net", "Konachan") }
+                return ("konachan.com", "Konachan")
+            }()
+            if let uploader = (cleanAuthorId ?? cleanAuthor)?.replacingOccurrences(of: " ", with: "_"),
+               !uploader.isEmpty,
+               let url = URL(string: "https://\(moeHost)/post?tags=\(encodeQuery("user:\(uploader)"))") {
+                return AuthorWorksDestination(siteDisplayName: siteName, url: url, isExactProfile: true)
+            }
+            return nil
+        }
+
+        // 5. Unsplash 摄影师作品主页
+        if platform == .unsplash || host.contains("unsplash.com") {
+            if let rawHandle = cleanAuthorId?.trimmingCharacters(in: CharacterSet(charactersIn: "@")),
+               !rawHandle.isEmpty, !rawHandle.contains(" "),
+               let url = URL(string: "https://unsplash.com/@\(encodePath(rawHandle))") {
+                return AuthorWorksDestination(siteDisplayName: "Unsplash", url: url, isExactProfile: true)
+            }
+            if let name = cleanAuthor {
+                let stripped = name.trimmingCharacters(in: CharacterSet(charactersIn: "@"))
+                if !stripped.isEmpty, !stripped.contains(" "), stripped.unicodeScalars.allSatisfy(\.isASCII),
+                   let url = URL(string: "https://unsplash.com/@\(encodePath(stripped))") {
+                    return AuthorWorksDestination(siteDisplayName: "Unsplash", url: url, isExactProfile: true)
+                }
+                if let url = URL(string: "https://unsplash.com/s/users/\(encodePath(name))") {
+                    return AuthorWorksDestination(siteDisplayName: "Unsplash", url: url, isExactProfile: false)
+                }
+            }
+            return nil
+        }
+
+        // 6. X / Twitter 推主媒体作品页
+        if host == "x.com" || host.hasSuffix(".x.com") || host == "twitter.com" || host.hasSuffix(".twitter.com") || host.contains("twimg.com") {
+            let reservedHandles: Set<String> = [
+                "i", "intent", "home", "explore", "search", "hashtag",
+                "notifications", "messages", "settings", "compose", "media"
+            ]
+            var extractedHandle: String? = nil
+            if let pageUrl = cleanPageUrl, let parsed = URL(string: pageUrl) {
+                let comps = parsed.pathComponents.filter { $0 != "/" && !$0.isEmpty }
+                if let first = comps.first, !reservedHandles.contains(first.lowercased()) {
+                    extractedHandle = first
+                }
+            }
+            if extractedHandle == nil, let raw = cleanAuthorId ?? cleanAuthor {
+                let candidate = raw.trimmingCharacters(in: CharacterSet(charactersIn: "@"))
+                if !candidate.isEmpty, !candidate.contains(" "),
+                   candidate.unicodeScalars.allSatisfy({ CharacterSet.alphanumerics.contains($0) || $0 == "_" }),
+                   !reservedHandles.contains(candidate.lowercased()) {
+                    extractedHandle = candidate
+                }
+            }
+            if let handle = extractedHandle,
+               let url = URL(string: "https://x.com/\(encodePath(handle))/media") {
+                return AuthorWorksDestination(siteDisplayName: "X", url: url, isExactProfile: true)
+            }
+            if let name = cleanAuthor,
+               let url = URL(string: "https://x.com/search?q=\(encodeQuery(name))&f=user") {
+                return AuthorWorksDestination(siteDisplayName: "X", url: url, isExactProfile: false)
+            }
+            return nil
+        }
+
+        // 7. Gelbooru / Zerochan / e-shuushuu / Nico Seiga / ArtStation / DeviantArt
+        if host.contains("gelbooru.com") {
+            let tag: String? = {
+                if let rawId = cleanAuthorId, !rawId.allSatisfy(\.isNumber) { return rawId }
+                return cleanAuthor?.components(separatedBy: ",").first?
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .lowercased()
+                    .replacingOccurrences(of: " ", with: "_")
+            }()
+            if let tag, !tag.isEmpty,
+               let url = URL(string: "https://gelbooru.com/index.php?page=post&s=list&tags=\(encodeQuery(tag))") {
+                return AuthorWorksDestination(siteDisplayName: "Gelbooru", url: url, isExactProfile: true)
+            }
+            return nil
+        }
+
+        if host.contains("zerochan.net") {
+            if let name = cleanAuthor ?? cleanAuthorId,
+               let url = URL(string: "https://www.zerochan.net/search?q=\(encodeQuery(name))") {
+                return AuthorWorksDestination(siteDisplayName: "Zerochan", url: url, isExactProfile: false)
+            }
+            return nil
+        }
+
+        if host.contains("e-shuushuu.net") {
+            if let name = cleanAuthor ?? cleanAuthorId,
+               let url = URL(string: "https://e-shuushuu.net/search/process/?artist=\(encodeQuery(name))") {
+                return AuthorWorksDestination(siteDisplayName: "e-shuushuu", url: url, isExactProfile: true)
+            }
+            return nil
+        }
+
+        if host.contains("nicovideo.jp") {
+            if let uid = cleanAuthorId, uid.allSatisfy(\.isNumber),
+               let url = URL(string: "https://seiga.nicovideo.jp/user/illust/\(uid)") {
+                return AuthorWorksDestination(siteDisplayName: "Nico Seiga", url: url, isExactProfile: true)
+            }
+        }
+
+        if host.contains("artstation.com"), let name = cleanAuthor ?? cleanAuthorId,
+           let url = URL(string: "https://www.artstation.com/search?sort_by=relevance&query=\(encodeQuery(name))") {
+            return AuthorWorksDestination(siteDisplayName: "ArtStation", url: url, isExactProfile: false)
+        }
+
+        if host.contains("deviantart.com"), let name = cleanAuthor ?? cleanAuthorId,
+           let url = URL(string: "https://www.deviantart.com/search?q=\(encodeQuery(name))") {
+            return AuthorWorksDestination(siteDisplayName: "DeviantArt", url: url, isExactProfile: false)
+        }
+
+        return nil
+    }
+
+    /// 推断目标来源站点的友好展示名称（即使尚未拉取到作者名也可用于在按钮/菜单中展示）
+    public static func inferredAuthorSiteName(
+        platform: WallpaperSourcePlatform,
+        sourcePageUrl: String?
+    ) -> String {
+        let host = sourcePageUrl.flatMap { URL(string: $0)?.host?.lowercased() } ?? ""
+        if platform == .pixiv || host.contains("pixiv.net") || host.contains("pximg.net") { return "Pixiv" }
+        if platform == .wallhaven || host.contains("wallhaven.cc") { return "Wallhaven" }
+        if host.contains("donmai.us") { return "Danbooru" }
+        if host.contains("yande.re") { return "Yande.re" }
+        if platform == .konachan || host.contains("konachan.") { return "Konachan" }
+        if platform == .unsplash || host.contains("unsplash.com") { return "Unsplash" }
+        if host == "x.com" || host.hasSuffix(".x.com") || host == "twitter.com" || host.hasSuffix(".twitter.com") { return "X" }
+        if host.contains("gelbooru.com") { return "Gelbooru" }
+        if host.contains("zerochan.net") { return "Zerochan" }
+        if host.contains("e-shuushuu.net") { return "e-shuushuu" }
+        if host.contains("nicovideo.jp") { return "Nico Seiga" }
+        if host.contains("artstation.com") { return "ArtStation" }
+        if host.contains("deviantart.com") { return "DeviantArt" }
+        return platform.displayName
+    }
+
+    /// 判断给定条目是否可直接跳转或通过原站作品 ID 即时反查作者主页
+    public static func canResolveOrFetchAuthorWorks(
+        platform: WallpaperSourcePlatform,
+        authorName: String?,
+        authorId: String? = nil,
+        artworkId: String? = nil,
+        sourcePageUrl: String? = nil
+    ) -> Bool {
+        if resolveAuthorWorksDestination(
+            platform: platform,
+            authorName: authorName,
+            authorId: authorId,
+            artworkId: artworkId,
+            sourcePageUrl: sourcePageUrl
+        ) != nil {
+            return true
+        }
+        let cleanArtId = artworkId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let host = sourcePageUrl.flatMap { URL(string: $0)?.host?.lowercased() } ?? ""
+        if !cleanArtId.isEmpty && (
+            platform == .pixiv ||
+            platform == .wallhaven ||
+            platform == .konachan ||
+            host.contains("pixiv.net") ||
+            host.contains("wallhaven.cc") ||
+            host.contains("konachan.") ||
+            host.contains("yande.re")
+        ) {
+            return true
+        }
+        if let src = sourcePageUrl, extractPixivIdFromSourceURL(src) != nil {
+            return true
+        }
+        return false
+    }
+}
+
+private extension String {
+    var nonEmpty: String? {
+        isEmpty ? nil : self
     }
 }

@@ -199,6 +199,7 @@ public actor SiteURLParser {
                     referer: "https://www.pixiv.net/",
                     title: "\(baseTitle) (p\(idx))",
                     author: meta.authorName,
+                    authorId: meta.authorId,
                     artworkId: illustId,
                     platform: WallpaperSourcePlatform.pixiv.rawValue,
                     tags: meta.tags
@@ -218,6 +219,7 @@ public actor SiteURLParser {
             referer: "https://www.pixiv.net/",
             title: baseTitle,
             author: meta.authorName,
+            authorId: meta.authorId,
             artworkId: illustId,
             platform: WallpaperSourcePlatform.pixiv.rawValue,
             tags: meta.tags
@@ -267,6 +269,7 @@ public actor SiteURLParser {
             referer: "https://wallhaven.cc/",
             title: meta.originalTitle ?? "Wallhaven_\(whId)",
             author: meta.authorName,
+            authorId: meta.authorId,
             artworkId: whId,
             platform: WallpaperSourcePlatform.wallhaven.rawValue,
             tags: meta.tags
@@ -334,6 +337,7 @@ public actor SiteURLParser {
             referer: "\(scheme)://\(host)/",
             title: "Konachan_\(postId)",
             author: post.author,
+            authorId: post.author,
             artworkId: postId,
             platform: WallpaperSourcePlatform.konachan.rawValue,
             tags: tagList
@@ -375,6 +379,7 @@ public actor SiteURLParser {
             ])
         }
 
+        let rawFirstArtistTag = post.tag_string_artist?.split(separator: " ").first.map(String.init)
         let artist = post.tag_string_artist?.replacingOccurrences(of: "_", with: " ")
         var tags: [String] = []
         for rawGroup in [post.tag_string_copyright, post.tag_string_character, post.tag_string_general] {
@@ -407,6 +412,7 @@ public actor SiteURLParser {
             referer: "https://danbooru.donmai.us/",
             title: title,
             author: artist,
+            authorId: rawFirstArtistTag,
             artworkId: postId,
             platform: WallpaperSourcePlatform.web.rawValue,
             tags: tags

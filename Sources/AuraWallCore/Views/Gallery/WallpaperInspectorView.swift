@@ -126,7 +126,33 @@ public struct WallpaperInspectorView: View {
                                 .lineLimit(1)
                         }
                         .buttonStyle(.plain)
-                        .help(authorActive ? "正在筛选画师「\(author)」，再次点击取消" : "点击搜索画师「\(author)」的相关作品")
+                        .help(authorActive ? "正在筛选画师「\(author)」，再次点击取消" : "点击在本地图库筛选画师「\(author)」的相关作品（按住 ⌘ 可叠加）")
+                        .contextMenu {
+                            Button {
+                                withAnimation(AuraWallAnimation.galleryFilter) {
+                                    coordinator.searchByTag(author, append: false, anchorItem: item)
+                                }
+                            } label: {
+                                Label(
+                                    authorActive ? "取消筛选画师「\(author)」" : "在图库中筛选画师「\(author)」",
+                                    systemImage: authorActive ? "xmark.circle" : "magnifyingglass"
+                                )
+                            }
+                            if coordinator.canOpenAuthorWorks(for: item) {
+                                Button {
+                                    coordinator.openAuthorWorksInBrowser(for: item)
+                                } label: {
+                                    Label(coordinator.authorWorksMenuTitle(for: item), systemImage: "arrow.up.right.square")
+                                }
+                            }
+                            Button {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(author, forType: .string)
+                                coordinator.showToast("已复制画师名「\(author)」")
+                            } label: {
+                                Label("复制画师名称", systemImage: "doc.on.doc")
+                            }
+                        }
                     }
                     if item.originalTitle != nil && item.originalTitle != item.title {
                         Text("· 原文件: \(item.localFileName)")
@@ -324,31 +350,39 @@ public struct WallpaperInspectorView: View {
                 if let origTitle = item.originalTitle, !origTitle.isEmpty {
                     specRow(key: "原始命名", value: origTitle)
                 }
-                if let author = item.authorName, !author.isEmpty {
-                    HStack(spacing: 8) {
+                let canJumpAuthor = coordinator.canOpenAuthorWorks(for: item)
+                if (item.authorName?.isEmpty == false) || canJumpAuthor {
+                    HStack(spacing: 6) {
                         Text("画师/作者")
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                             .fixedSize()
                         Spacer(minLength: 4)
-                        Button {
-                            let isCmd = NSEvent.modifierFlags.contains(.command)
-                            withAnimation(AuraWallAnimation.galleryFilter) {
-                                coordinator.searchByTag(author, append: isCmd, anchorItem: item)
-                            }
-                        } label: {
-                            HStack(spacing: 3) {
-                                Text(author)
-                                    .font(.system(size: 11, weight: .medium))
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                                Image(systemName: "magnifyingglass")
-                                    .font(.system(size: 8.5, weight: .semibold))
-                            }
-                            .foregroundStyle(Color.accentColor)
+                        if let author = item.authorName, !author.isEmpty {
+                            Text(author)
+                                .font(.system(size: 11, weight: .medium))
+                                .lineLimit(1)
+                                .truncationMode(.middle)
                         }
-                        .buttonStyle(.plain)
-                        .help("点击搜索画师「\(author)」的相关作品")
+                        if canJumpAuthor {
+                            Button {
+                                coordinator.openAuthorWorksInBrowser(for: item)
+                            } label: {
+                                HStack(spacing: 2.5) {
+                                    Text("原站主页")
+                                        .font(.system(size: 10, weight: .semibold))
+                                    Image(systemName: "arrow.up.right")
+                                        .font(.system(size: 8.5, weight: .bold))
+                                }
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2.5)
+                                .background(Capsule().fill(Color.accentColor.opacity(0.14)))
+                                .foregroundStyle(Color.accentColor)
+                            }
+                            .buttonStyle(.plain)
+                            .fixedSize()
+                            .help(coordinator.authorWorksMenuTitle(for: item))
+                        }
                     }
                 }
                 if let artId = item.artworkId, !artId.isEmpty {

@@ -257,6 +257,7 @@ async function resolveOriginalPayloads({
         }
 
         const author = body.userName || "";
+        const authorId = body.userId != null ? String(body.userId) : "";
         const title = body.illustTitle || `Pixiv_${pixivId}`;
         const artPageUrl = `https://www.pixiv.net/artworks/${pixivId}`;
 
@@ -274,6 +275,7 @@ async function resolveOriginalPayloads({
                 referer: "https://www.pixiv.net/",
                 title: `${title}_p${idx}`,
                 author,
+                authorId,
                 artworkId: pixivId,
                 platform: "pixiv",
                 tags
@@ -288,6 +290,7 @@ async function resolveOriginalPayloads({
                   referer: "https://www.pixiv.net/",
                   title: `${title}_p${hoveredPageIndex}`,
                   author,
+                  authorId,
                   artworkId: pixivId,
                   platform: "pixiv",
                   tags
@@ -310,6 +313,7 @@ async function resolveOriginalPayloads({
               referer: "https://www.pixiv.net/",
               title,
               author,
+              authorId,
               artworkId: pixivId,
               platform: "pixiv",
               tags
@@ -363,6 +367,7 @@ async function resolveOriginalPayloads({
               referer: "https://wallhaven.cc/",
               title: `Wallhaven_${whId}`,
               author: d.uploader?.username || "",
+              authorId: d.uploader?.username || "",
               artworkId: whId,
               platform: "wallhaven",
               tags
@@ -386,6 +391,7 @@ async function resolveOriginalPayloads({
               referer: "https://wallhaven.cc/",
               title: `Wallhaven_${whId}`,
               author: parsed.author,
+              authorId: parsed.author || "",
               artworkId: whId,
               platform: "wallhaven",
               tags: parsed.tags
@@ -426,6 +432,7 @@ async function resolveOriginalPayloads({
         const post = await resp.json();
         const fileUrl = post?.file_url || post?.large_file_url;
         if (fileUrl) {
+          const rawFirstArtistTag = (post.tag_string_artist || "").split(" ").filter(Boolean)[0] || "";
           const artist = (post.tag_string_artist || "").split(" ").filter(Boolean).join(", ").replace(/_/g, " ");
           const tags = [];
           for (const group of [post.tag_string_copyright, post.tag_string_character, post.tag_string_general]) {
@@ -446,6 +453,7 @@ async function resolveOriginalPayloads({
               referer: "https://danbooru.donmai.us/",
               title,
               author: artist,
+              authorId: rawFirstArtistTag,
               artworkId: danbooruId,
               platform: "web",
               tags
@@ -500,6 +508,7 @@ async function resolveOriginalPayloads({
             referer: `https://${host}/`,
             title: `${sitePrefix}_${postId}`,
             author: post.author || "",
+            authorId: post.author || "",
             artworkId: postId,
             platform: "konachan",
             tags: (post.tags || "").split(" ").filter(Boolean).slice(0, 12)

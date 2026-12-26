@@ -344,6 +344,7 @@ struct WallpaperCardView: View, Equatable {
         lhs.item.paletteHexList == rhs.item.paletteHexList &&
         lhs.item.displayTitle == rhs.item.displayTitle &&
         lhs.item.authorName == rhs.item.authorName &&
+        lhs.item.authorId == rhs.item.authorId &&
         lhs.item.styleCategoryRaw == rhs.item.styleCategoryRaw &&
         lhs.item.sourcePlatformRaw == rhs.item.sourcePlatformRaw &&
         lhs.item.aspectCategoryRaw == rhs.item.aspectCategoryRaw &&
@@ -710,6 +711,20 @@ struct WallpaperCardView: View, Equatable {
             }
         }
 
+        if let author = item.authorName, !author.isEmpty {
+            let authorActive = coordinator.isTagActivelyFiltered(author)
+            Button {
+                withAnimation(AuraWallAnimation.galleryFilter) {
+                    coordinator.searchByTag(author, anchorItem: item)
+                }
+            } label: {
+                Label(
+                    authorActive ? "取消筛选画师「\(author)」" : "在图库中筛选画师「\(author)」",
+                    systemImage: authorActive ? "xmark.circle" : "paintbrush.pointed"
+                )
+            }
+        }
+
         if !item.tags.isEmpty {
             Menu("按标签搜索相关壁纸") {
                 ForEach(item.tags.prefix(12)) { entry in
@@ -794,6 +809,17 @@ struct WallpaperCardView: View, Equatable {
                 NSWorkspace.shared.open(url)
             } label: {
                 Label("在浏览器打开来源网页", systemImage: "safari")
+            }
+        }
+
+        if coordinator.canOpenAuthorWorks(for: item) {
+            Button {
+                coordinator.openAuthorWorksInBrowser(for: item)
+            } label: {
+                Label(
+                    coordinator.authorWorksMenuTitle(for: item),
+                    systemImage: "arrow.up.right.square"
+                )
             }
         }
 

@@ -438,6 +438,7 @@ public struct WebCollectRequestPayload: Codable, Sendable {
     public var referer: String?
     public var title: String?
     public var author: String?
+    public var authorId: String?
     public var artworkId: String?
     public var platform: String?
     public var tags: [String]?
@@ -449,6 +450,7 @@ public struct WebCollectRequestPayload: Codable, Sendable {
         referer: String? = nil,
         title: String? = nil,
         author: String? = nil,
+        authorId: String? = nil,
         artworkId: String? = nil,
         platform: String? = nil,
         tags: [String]? = nil,
@@ -459,6 +461,7 @@ public struct WebCollectRequestPayload: Codable, Sendable {
         self.referer = referer
         self.title = title
         self.author = author
+        self.authorId = authorId
         self.artworkId = artworkId
         self.platform = platform
         self.tags = tags
