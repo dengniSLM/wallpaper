@@ -88,8 +88,8 @@ public struct FilterToolbarView: View {
             }
 
             // 第二行：FlowTagLayout 流式筛选胶囊 + 右侧总数徽章与「一键轮播此列表」快捷触发
-            HStack(alignment: .center, spacing: 8) {
-                FlowTagLayout(spacing: 6) {
+            HStack(alignment: .center, spacing: 6) {
+                FlowTagLayout(spacing: 5) {
                     ForEach(BrightnessLevel.allCases) { level in
                         let active = coordinator.galleryFilter.brightnessLevels.contains(level)
                         FilterPillButton(title: level.displayName, icon: level.iconName, isSelected: active) {
@@ -123,6 +123,9 @@ public struct FilterToolbarView: View {
                             coordinator.galleryFilter.minimumResolution = is4KOnly ? nil : .uhd4K
                         }
                     }
+
+                    // 采集与溯源来源下拉筛选胶囊（默认低调仅显「来源」，可一键查找未关联出处的本地壁纸或按具体站点细分）
+                    sourcePlatformMenuCapsule
 
                     // 已激活的冷暖调筛选胶囊（由详情检视器点击冷暖徽章联动触发）
                     ForEach(Array(coordinator.galleryFilter.warmthLevels).sorted(by: { $0.rawValue < $1.rawValue })) { warmth in
@@ -207,7 +210,7 @@ public struct FilterToolbarView: View {
                 Spacer(minLength: 4)
 
                 // 壁纸数量进度徽章 + 一键轮播当前画廊列表按钮
-                HStack(spacing: 8) {
+                HStack(spacing: 6) {
                     countAndProgressBadge
                     rotateCurrentListButton
                 }
@@ -223,7 +226,145 @@ public struct FilterToolbarView: View {
         }
     }
 
-    // MARK: - 画廊专属排序与卡片尺寸缩放胶囊
+    // MARK: - 画廊专属来源、排序与卡片尺寸缩放胶囊
+
+    private var sourcePlatformMenuCapsule: some View {
+        let activePlatforms = coordinator.galleryFilter.sourcePlatforms
+        let isActive = !activePlatforms.isEmpty
+        let pillLabel = coordinator.galleryFilter.sourceFilterSummaryLabel ?? "来源"
+        let pillIcon: String = {
+            if activePlatforms == [.local] {
+                return WallpaperSourcePlatform.local.iconName
+            }
+            if activePlatforms.count == 1, let single = activePlatforms.first {
+                return single.iconName
+            }
+            return "globe"
+        }()
+
+        return HStack(spacing: 4) {
+            Menu {
+                let counts = coordinator.currentContextSourceCounts
+
+                Button {
+                    withAnimation(AuraWallAnimation.galleryFilter) {
+                        coordinator.applySourcePlatformFilter([])
+                    }
+                } label: {
+                    HStack {
+                        Text("全部来源 (\(counts.totalCount))")
+                        if activePlatforms.isEmpty {
+                            Image(systemName: "checkmark")
+                        }
+                    }
+                }
+
+                Divider()
+
+                Button {
+                    withAnimation(AuraWallAnimation.galleryFilter) {
+                        coordinator.applySourcePlatformFilter([.local])
+                    }
+                } label: {
+                    HStack {
+                        Text("本地（未关联出处） (\(counts.localUnlinkedCount))")
+                        if activePlatforms == [.local] {
+                            Image(systemName: "checkmark")
+                        }
+                    }
+                }
+
+                Button {
+                    withAnimation(AuraWallAnimation.galleryFilter) {
+                        coordinator.applySourcePlatformFilter(WallpaperSourcePlatform.allWebPlatforms)
+                    }
+                } label: {
+                    HStack {
+                        Text("已关联采集出处 (\(counts.linkedWebTotalCount))")
+                        if activePlatforms == WallpaperSourcePlatform.allWebPlatforms {
+                            Image(systemName: "checkmark")
+                        }
+                    }
+                }
+
+                let visibleWebPlatforms = WallpaperSourcePlatform.allCases.filter { plat in
+                    plat != .local && (
+                        (counts.byPlatform[plat] ?? 0) > 0 ||
+                        (coordinator.platformWallpaperCounts[plat] ?? 0) > 0 ||
+                        (activePlatforms.count == 1 && activePlatforms.contains(plat))
+                    )
+                }
+
+                if !visibleWebPlatforms.isEmpty {
+                    Divider()
+
+                    ForEach(visibleWebPlatforms) { plat in
+                        let platCount = counts.byPlatform[plat] ?? 0
+                        let isSingleSelected = (activePlatforms == [plat])
+                        Button {
+                            withAnimation(AuraWallAnimation.galleryFilter) {
+                                coordinator.applySourcePlatformFilter([plat])
+                            }
+                        } label: {
+                            HStack {
+                                Text("\(plat.filterMenuTitle) (\(platCount))")
+                                if isSingleSelected {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                    }
+                }
+            } label: {
+                HStack(spacing: 3.5) {
+                    Image(systemName: pillIcon)
+                        .font(.system(size: 11, weight: .medium))
+                    Text(pillLabel)
+                        .font(.system(size: 12, weight: isActive ? .semibold : .regular))
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 8.5, weight: .bold))
+                        .opacity(0.75)
+                }
+                .foregroundStyle(isActive ? Color.accentColor : Color.primary.opacity(0.82))
+            }
+            .menuIndicator(.hidden)
+            .buttonStyle(.plain)
+            .fixedSize()
+
+            if isActive {
+                Button {
+                    withAnimation(AuraWallAnimation.galleryFilter) {
+                        coordinator.applySourcePlatformFilter([])
+                    }
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 8.5, weight: .bold))
+                        .foregroundStyle(Color.accentColor.opacity(0.85))
+                        .padding(.leading, 2)
+                        .padding(.vertical, 2)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("清除「\(pillLabel)」来源筛选")
+            }
+        }
+        .padding(.horizontal, 8.5)
+        .padding(.vertical, 5)
+        .background(
+            Capsule()
+                .fill(isActive ? Color.accentColor.opacity(0.18) : Color.primary.opacity(0.04))
+        )
+        .overlay(
+            Capsule()
+                .strokeBorder(
+                    isActive ? Color.accentColor.opacity(0.65) : Color.primary.opacity(0.08),
+                    lineWidth: 1
+                )
+        )
+        .fixedSize()
+        .animation(AuraWallAnimation.pillMicro, value: isActive)
+        .help(isActive ? "正在按「\(pillLabel)」筛选，点击切换来源或点 × 清除" : "按采集与溯源来源筛选（可查找未关联出处的本地壁纸或指定站点作品）")
+    }
 
     private var sortOrderMenuCapsule: some View {
         Menu {
@@ -382,7 +523,7 @@ public struct FilterToolbarView: View {
                             .font(.system(size: 11.5, weight: .semibold))
                     }
                 }
-                .padding(.horizontal, 10)
+                .padding(.horizontal, 9)
                 .padding(.vertical, 5)
                 .background(
                     Capsule()

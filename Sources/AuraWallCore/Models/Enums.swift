@@ -240,6 +240,11 @@ public enum WallpaperSourcePlatform: String, Codable, CaseIterable, Identifiable
 
     public var id: String { rawValue }
 
+    /// 所有已关联外部原站/网页出处的来源集合（排除纯本地未溯源项）
+    public static let allWebPlatforms: Set<WallpaperSourcePlatform> = Set(
+        Self.allCases.filter { $0 != .local }
+    )
+
     public var displayName: String {
         switch self {
         case .local: return "本地导入"
@@ -248,6 +253,36 @@ public enum WallpaperSourcePlatform: String, Codable, CaseIterable, Identifiable
         case .unsplash: return "Unsplash"
         case .konachan: return "Konachan"
         case .web: return "网页采集"
+        }
+    }
+
+    /// 面向画廊「来源」筛选下拉菜单的温和清晰文案
+    public var filterMenuTitle: String {
+        switch self {
+        case .local: return "本地（未关联出处）"
+        case .pixiv, .wallhaven, .unsplash, .konachan, .web:
+            return displayName
+        }
+    }
+
+    /// 面向已激活筛选胶囊与规则摘要的精炼短文案
+    public var filterPillTitle: String {
+        switch self {
+        case .local: return "未关联出处"
+        case .pixiv, .wallhaven, .unsplash, .konachan, .web:
+            return displayName
+        }
+    }
+
+    /// 来源筛选菜单与胶囊配套 SF Symbol 图标
+    public var iconName: String {
+        switch self {
+        case .local: return "folder"
+        case .pixiv: return "paintbrush.pointed.fill"
+        case .wallhaven: return "sparkles.rectangle.stack"
+        case .unsplash: return "camera.fill"
+        case .konachan: return "sparkles.tv.fill"
+        case .web: return "globe"
         }
     }
 }

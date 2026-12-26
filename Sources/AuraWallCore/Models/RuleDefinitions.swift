@@ -138,10 +138,31 @@ public struct SmartFilterCriteria: Codable, Equatable, Sendable {
         searchKeyword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
+    /// 生成来源筛选条件的精炼人类可读标签（未启用来源过滤时返回 nil）
+    public var sourceFilterSummaryLabel: String? {
+        guard !sourcePlatforms.isEmpty else { return nil }
+        if sourcePlatforms == [.local] {
+            return "未关联出处"
+        }
+        if sourcePlatforms == WallpaperSourcePlatform.allWebPlatforms {
+            return "已关联出处"
+        }
+        let orderedTitles = WallpaperSourcePlatform.allCases
+            .filter { sourcePlatforms.contains($0) }
+            .map(\.filterPillTitle)
+        if orderedTitles.count <= 2 {
+            return orderedTitles.joined(separator: "/")
+        }
+        return "\(orderedTitles.prefix(2).joined(separator: "·"))等\(orderedTitles.count)源"
+    }
+
     /// 生成人类可读的简短筛选摘要
     public var summaryDescription: String {
         var parts: [String] = []
         if onlyFavorites { parts.append("仅收藏") }
+        if let sourceLabel = sourceFilterSummaryLabel {
+            parts.append(sourceLabel)
+        }
         if !brightnessLevels.isEmpty {
             parts.append(brightnessLevels.map(\.displayName).sorted().joined(separator: "/"))
         }
