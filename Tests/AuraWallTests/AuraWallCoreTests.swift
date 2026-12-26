@@ -849,11 +849,17 @@ final class AuraWallCoreTests: XCTestCase {
                 )
             ]
             let sortedMock = OriginalImageSearcher.sortMatchesByQuality(mockMatches)
+            let mockReports: [OriginalSearchChannelReport] = [
+                OriginalSearchChannelReport(id: "local_exact", channelName: "本地线索/MD5", status: .hit, hitCount: 1, message: "精确直击 1 个源"),
+                OriginalSearchChannelReport(id: "saucenao", channelName: "SauceNAO", status: .skippedNoKey, message: "未配置免费密钥"),
+                OriginalSearchChannelReport(id: "iqdb", channelName: "IQDB 多库", status: .hit, hitCount: 2, message: "命中 2 个源")
+            ]
             let snapshotCacheEntry = OriginalSearchCacheEntry(
                 cacheKey: sampleWP.fileHash,
                 matches: sortedMock,
                 searchedAt: Date().addingTimeInterval(-180),
-                authFingerprint: coord.currentSiteAuthBundle.searchCacheAuthFingerprint
+                authFingerprint: coord.currentSiteAuthBundle.searchCacheAuthFingerprint,
+                channelReports: mockReports
             )
             await OriginalImageSearcher.shared.storeSearchCacheEntry(snapshotCacheEntry)
             defer {
@@ -868,6 +874,42 @@ final class AuraWallCoreTests: XCTestCase {
                 width: 780,
                 height: 700,
                 filename: "09_original_search_sheet.png"
+            )
+
+            // 9b. 局部裁剪壁纸（55%~69% 疑似裁剪候选 + 限流诊断胶囊 + 六大外部引擎 3x2 网格）视觉快照
+            let cropCandidate = OriginalSearchMatch(
+                engineBadge: "疑似裁剪 · Yande.re 无损原图库",
+                similarityPercent: 64,
+                title: "蒼穹の彼方（原版完整竖幅插画）",
+                authorName: "藤原あき",
+                authorId: "27517",
+                platform: .konachan,
+                artworkId: "665701",
+                sourcePageUrl: "https://yande.re/post/show/665701",
+                hdImageUrl: "https://files.yande.re/image/full_665701.png",
+                previewImageUrl: previewURL1,
+                pixelWidth: 2894,
+                pixelHeight: 4093,
+                fileSizeBytes: 11_400_000,
+                remoteEncoding: .lossless(formatName: "PNG"),
+                tags: ["竖幅原画", "星空", "未裁切"],
+                isLowConfidenceCandidate: true
+            )
+            let cropReports: [OriginalSearchChannelReport] = [
+                OriginalSearchChannelReport(id: "local_exact", channelName: "本地线索/MD5", status: .empty, message: "无精确指纹匹配"),
+                OriginalSearchChannelReport(id: "saucenao", channelName: "SauceNAO", status: .rateLimited, message: "今日免费额度已用完"),
+                OriginalSearchChannelReport(id: "iqdb", channelName: "IQDB 多库", status: .hit, hitCount: 1, message: "疑似裁剪 1 条")
+            ]
+            try snapshotView(
+                OriginalSearchSheet(
+                    coordinator: coord,
+                    wallpaper: sampleWP,
+                    presetMatches: [cropCandidate],
+                    presetChannelReports: cropReports
+                ),
+                width: 780,
+                height: 720,
+                filename: "09b_original_search_crop_fallback.png"
             )
         }
 
@@ -3138,6 +3180,210 @@ final class AuraWallCoreTests: XCTestCase {
         XCTAssertEqual(wpMaster.authorName, "知名画师A")
         XCTAssertEqual(wpMaster.authorId, "3344556", "无损合并时高清主图必须一并继承被合并副本的画师原站 UID")
         XCTAssertEqual(coord.authorWorksDestination(for: wpMaster)?.url.absoluteString, "https://www.pixiv.net/users/3344556")
+    }
+
+    // MARK: - 19. 溯源 2.0 深度增强验证（本地线索/kMDItemWhereFroms/MD5、SauceNAO 异构容错、抗裁剪分级与防锁死缓存）
+
+    func testProvenanceV2ResilienceAndLocalClues() async throws {
+        // 1. 多站点文件名推断扩容与相机时间戳防误判
+        let danInferred = StorageService.inferPlatformMetadataFromFilename(
+            "__frieren_and_fern_drawn_by_kanehito_yamada__a1b2c3d4e5f60123456789abcdef0123"
+        )
+        XCTAssertEqual(danInferred?.extractedMD5, "a1b2c3d4e5f60123456789abcdef0123")
+        XCTAssertEqual(danInferred?.extractedAuthorName, "kanehito yamada")
+        XCTAssertEqual(danInferred?.artworkId, "md5:a1b2c3d4e5f60123456789abcdef0123")
+        XCTAssertTrue(danInferred?.inlineTags.contains("frieren") == true)
+
+        let rawMD5Inferred = StorageService.inferPlatformMetadataFromFilename("sample_0123456789abcdef0123456789abcdef")
+        XCTAssertEqual(rawMD5Inferred?.extractedMD5, "0123456789abcdef0123456789abcdef")
+
+        let pxMobile = StorageService.inferPlatformMetadataFromFilename("illust_108456789_20240518_123000")
+        XCTAssertEqual(pxMobile?.platform, .pixiv)
+        XCTAssertEqual(pxMobile?.artworkId, "108456789")
+
+        let unsplashInf = StorageService.inferPlatformMetadataFromFilename("marek-piwnicki-G_4p9x2aBcD-unsplash")
+        XCTAssertEqual(unsplashInf?.platform, .unsplash)
+        XCTAssertEqual(unsplashInf?.pageUrl, "https://unsplash.com/photos/G_4p9x2aBcD")
+        XCTAssertEqual(unsplashInf?.extractedAuthorName, "Marek Piwnicki")
+
+        let pexelsInf = StorageService.inferPlatformMetadataFromFilename("pexels-eberhard-grossgasteiger-1366919")
+        XCTAssertEqual(pexelsInf?.pageUrl, "https://www.pexels.com/photo/1366919/")
+        XCTAssertEqual(pexelsInf?.artworkId, "", "无同步 API 的摄影站不应填充伪作品 ID")
+
+        let zerochanInf = StorageService.inferPlatformMetadataFromFilename("Sousou.no.Frieren.full.4012345")
+        XCTAssertEqual(zerochanInf?.artworkId, "4012345")
+        XCTAssertEqual(zerochanInf?.pageUrl, "https://www.zerochan.net/4012345")
+
+        // 手机相机与微信导出的时间戳命名绝不可误判为 Pixiv 作品 ID
+        XCTAssertNil(StorageService.inferPlatformMetadataFromFilename("IMG_20240512_183022"))
+        XCTAssertNil(StorageService.inferPlatformMetadataFromFilename("mmexport1715001234"))
+
+        // 2. macOS 浏览器下载扩展属性 (com.apple.metadata:kMDItemWhereFroms) 提取与精确 MD5 计算
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("aurawall_prov_v2_\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let tempImgURL = tempDir.appendingPathComponent("unnamed_download.png")
+        let imgBytes = Data("AuraWallExactMD5TestPayload".utf8)
+        try imgBytes.write(to: tempImgURL)
+
+        let whereFroms = [
+            "https://i.pximg.net/img-master/img/2024/06/01/00/00/00/119234567_p0_master1200.jpg",
+            "https://www.pixiv.net/artworks/119234567"
+        ]
+        let plistData = try PropertyListSerialization.data(fromPropertyList: whereFroms, format: .binary, options: 0)
+        _ = plistData.withUnsafeBytes { ptr in
+            setxattr(tempImgURL.path, "com.apple.metadata:kMDItemWhereFroms", ptr.baseAddress, plistData.count, 0, 0)
+        }
+
+        let extractedURLs = StorageService.extractEmbeddedProvenanceURLs(at: tempImgURL)
+        XCTAssertEqual(extractedURLs.count, 2)
+        let fileInferred = StorageService.inferPlatformMetadata(forFileURL: tempImgURL)
+        XCTAssertEqual(fileInferred?.platform, .pixiv)
+        XCTAssertEqual(fileInferred?.artworkId, "119234567")
+
+        let exactMD5 = StorageService.computeExactFileMD5(at: tempImgURL)
+        XCTAssertEqual(exactMD5?.count, 32)
+
+        // 3. SauceNAO 异构弱类型 JSON 弹性容错解码（验证 creator 数组、字符串 ID 与单条畸形不连累整包）
+        let heterogeneousSauceJSON = """
+        {
+          "header": { "status": 0, "short_remaining": 3, "long_remaining": 88 },
+          "results": [
+            {
+              "header": { "similarity": "96.4", "index_name": "Index #5: Pixiv Images", "thumbnail": "https://img1.saucenao.com/1.jpg" },
+              "data": { "title": "星海旅人", "pixiv_id": 11223344, "member_name": "画师甲", "member_id": "998877" }
+            },
+            {
+              "header": { "similarity": "91.2", "index_name": "Index #9: Danbooru", "thumbnail": "https://img1.saucenao.com/2.jpg" },
+              "data": {
+                "danbooru_id": "7654321",
+                "konachan_id": 314632,
+                "creator": ["wlop", "collab_artist"],
+                "material": "ghostblade",
+                "ext_urls": ["https://danbooru.donmai.us/post/show/7654321"]
+              }
+            },
+            {
+              "header": { "similarity": "89.0", "index_name": "Index #41: Twitter" },
+              "data": {
+                "tweet_id": "1800112233445566778",
+                "twitter_user_handle": "artist_x",
+                "ext_urls": ["https://twitter.com/artist_x/status/1800112233445566778"]
+              }
+            },
+            "malformed_unexpected_string_element"
+          ]
+        }
+        """.data(using: .utf8)!
+
+        let parsedSauce = OriginalImageSearcher.parseSauceNAOResponseData(heterogeneousSauceJSON)
+        XCTAssertNotNil(parsedSauce, "混合数组型 creator 与字符串 ID 时绝不可整包解码失败")
+        XCTAssertEqual(parsedSauce?.items.count, 3)
+        XCTAssertEqual(parsedSauce?.items[0].pixivId, "11223344")
+        XCTAssertEqual(parsedSauce?.items[0].memberId, "998877")
+        XCTAssertEqual(parsedSauce?.items[1].creators, ["wlop", "collab_artist"])
+        XCTAssertEqual(parsedSauce?.items[1].danbooruId, "7654321")
+        XCTAssertEqual(parsedSauce?.items[1].konachanId, "314632")
+        XCTAssertEqual(parsedSauce?.items[2].tweetId, "1800112233445566778")
+
+        let rateLimitedSauceJSON = """
+        {
+          "header": { "status": -2, "long_remaining": 0, "message": "Daily Search Limit Exceeded." }
+        }
+        """.data(using: .utf8)!
+        let parsedRateLimit = OriginalImageSearcher.parseSauceNAOResponseData(rateLimitedSauceJSON)
+        XCTAssertEqual(parsedRateLimit?.status, -2)
+        XCTAssertEqual(parsedRateLimit?.longRemaining, 0)
+
+        // 4. IQDB 多属性 <a> 标签解析、分级抗裁剪召回与防误覆盖评估
+        let cropIQDBHTML = """
+        <table><tr><th class="match">Possible match</th></tr><tr><td class='image'><a target="_blank" rel="noopener" href="//yande.re/post/show/665701"><img class="thumb" src='/thu/crop_1.jpg' alt="Tags: starry_sky landscape"></a></td></tr><tr><td>3000×4200 [Safe]</td></tr><tr><td>63% similarity</td></tr></table>
+        """
+        XCTAssertTrue(OriginalImageSearcher.parseIQDBHTMLMatches(cropIQDBHTML).isEmpty, "默认 70% 阈值保持向后兼容")
+        let cropHits = OriginalImageSearcher.parseIQDBHTMLMatches(cropIQDBHTML, minimumSimilarity: 55)
+        XCTAssertEqual(cropHits.count, 1)
+        XCTAssertEqual(cropHits.first?.similarity, 63)
+        XCTAssertEqual(cropHits.first?.href, "https://yande.re/post/show/665701")
+
+        let lowConfMatch = OriginalSearchMatch(
+            engineBadge: "Yande.re 无损原图库",
+            similarityPercent: 63,
+            title: "竖幅原画",
+            platform: .konachan,
+            sourcePageUrl: "https://yande.re/post/show/665701",
+            hdImageUrl: "https://files.yande.re/image/665701.png",
+            pixelWidth: 3000,
+            pixelHeight: 4200,
+            remoteEncoding: .lossless(formatName: "PNG")
+        ).markingLowConfidence(true)
+
+        let local1080 = LocalImageQualitySummary(
+            pixelWidth: 1920,
+            pixelHeight: 1080,
+            fileSizeBytes: 500_000,
+            encoding: .lossyLegacy(formatName: "JPG")
+        )
+        XCTAssertEqual(
+            lowConfMatch.assessQuality(against: local1080).recommendation,
+            .neutralOptional,
+            "低相似度疑似裁剪候选绝不能自动标记为推荐覆盖"
+        )
+
+        let highConfMatch = OriginalSearchMatch(
+            engineBadge: "✦ Pixiv 原始出处",
+            similarityPercent: 95,
+            title: "高确信原图",
+            platform: .pixiv,
+            sourcePageUrl: "https://www.pixiv.net/artworks/1",
+            hdImageUrl: "https://i.pximg.net/img-original/1_p0.png"
+        )
+        XCTAssertEqual(OriginalImageSearcher.selectConfidenceTieredMatches([lowConfMatch, highConfMatch]), [highConfMatch])
+        XCTAssertEqual(OriginalImageSearcher.selectConfidenceTieredMatches([lowConfMatch]), [lowConfMatch])
+
+        // 5. Ascii2d HTML 解析、超宽带鱼屏自适应特征图、公网 URL 协议补全与防锁死缓存
+        let ascii2dHTML = """
+        <div class="row item-box">
+          <div class="image-box"><img src="/thumbnail/a/b/c/test.jpg"></div>
+          <div class="detail-box"><h6><a rel="noopener" href="https://www.pixiv.net/artworks/109876543">夜空の詩</a><a href="https://www.pixiv.net/users/12345">画师乙</a></h6></div>
+        </div>
+        """
+        let asciiHits = OriginalImageSearcher.parseAscii2dHTMLMatches(ascii2dHTML)
+        XCTAssertEqual(asciiHits.count, 1)
+        XCTAssertEqual(asciiHits.first?.title, "夜空の詩")
+        XCTAssertEqual(asciiHits.first?.authorName, "画师乙")
+        XCTAssertEqual(asciiHits.first?.thumbnailURL, "https://ascii2d.net/thumbnail/a/b/c/test.jpg")
+
+        let ultrawideMaxPx = OriginalImageSearcher.computeAdaptiveSearchMaxPixel(width: 5120, height: 1440)
+        XCTAssertGreaterThanOrEqual(ultrawideMaxPx, 1350, "32:9 超宽带鱼屏应自动放宽长边以保证短边清晰度 ≥ 380px")
+
+        XCTAssertEqual(
+            OriginalImageSearcher.normalizePublicImageURL("//avatars.mds.yandex.net/get-images-cbir/123/orig"),
+            "https://avatars.mds.yandex.net/get-images-cbir/123/orig"
+        )
+
+        // 旧版 schemaVersion=1 的 0 命中负缓存必须自动失效重搜
+        let legacyEmptyCache = OriginalSearchCacheEntry(
+            cacheKey: "legacy_empty_key",
+            matches: [],
+            searchedAt: Date(),
+            schemaVersion: 1
+        )
+        XCTAssertFalse(legacyEmptyCache.isValid(forAuthFingerprint: ""))
+
+        // 发生限流/网络超时的 0 命中结果不可落盘持久锁死，且 90 秒后即失效
+        let transientCacheKey = "unit_test_transient_empty_\(UUID().uuidString)"
+        let transientEmpty = OriginalSearchCacheEntry(
+            cacheKey: transientCacheKey,
+            matches: [],
+            searchedAt: Date().addingTimeInterval(-120),
+            hasTransientFailure: true
+        )
+        XCTAssertFalse(transientEmpty.isValid(forAuthFingerprint: ""))
+        await OriginalImageSearcher.shared.storeSearchCacheEntry(
+            OriginalSearchCacheEntry(cacheKey: transientCacheKey, matches: [], hasTransientFailure: true)
+        )
+        await OriginalImageSearcher.shared.invalidateCache(forKey: transientCacheKey)
     }
 }
 
