@@ -1201,7 +1201,7 @@ public struct SettingsView: View {
                 Spacer()
                 HStack(spacing: 6) {
                     PulseDotView(color: coordinator.isCollectorServerOnline ? .green : .red)
-                    Text(coordinator.isCollectorServerOnline ? "运行中 (127.0.0.1:\(coordinator.collectorServerPort))" : "未启动")
+                    Text(coordinator.isCollectorServerOnline ? "运行中 (127.0.0.1:\(String(coordinator.collectorServerPort)))" : "未启动")
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(coordinator.isCollectorServerOnline ? .green : .red)
                 }
@@ -1245,7 +1245,7 @@ public struct SettingsView: View {
                 Spacer()
 
                 Button {
-                    revealBrowserExtensionFolder()
+                    coordinator.revealBrowserExtensionInFinder()
                 } label: {
                     Label("在 Finder 定位浏览器插件目录", systemImage: "puzzlepiece.extension.fill")
                 }
@@ -1422,20 +1422,6 @@ public struct SettingsView: View {
             StorageService.shared.setCustomManagedLibraryDirectory(url)
             managedPathDisplay = StorageService.shared.managedLibraryDirectory.path
             coordinator.showToast("已更新托管图库目录")
-        }
-    }
-
-    private func revealBrowserExtensionFolder() {
-        let candidates: [URL] = [
-            Bundle.main.resourceURL?.appendingPathComponent("BrowserExtension"),
-            URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent("BrowserExtension"),
-            Bundle.main.bundleURL.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("BrowserExtension")
-        ].compactMap { $0 }
-
-        if let found = candidates.first(where: { FileManager.default.fileExists(atPath: $0.path) }) {
-            NSWorkspace.shared.activateFileViewerSelecting([found])
-        } else {
-            coordinator.showToast("插件目录位于工程根目录 BrowserExtension/")
         }
     }
 

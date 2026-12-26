@@ -112,6 +112,92 @@ public final class StorageService: Sendable {
         return dir
     }
 
+    /// 独立运行 .app 时导出的包外浏览器扩展固定目录 ~/Library/Application Support/AuraWall/BrowserExtension
+    public var exportedBrowserExtensionDirectory: URL {
+        appSupportDirectory.appendingPathComponent("BrowserExtension", isDirectory: true)
+    }
+
+    /// 判断给定路径是否位于 macOS .app 封闭应用包内部（Finder 与 NSOpenPanel 无法直接展开选择包内子目录）
+    public static func isInsideApplicationBundle(_ url: URL) -> Bool {
+        url.standardizedFileURL.pathComponents.contains { $0.lowercased().hasSuffix(".app") }
+    }
+
+    /// 解析或导出可供 Finder 直接展开定位及 Chromium「加载已解压的扩展程序」读取的包外插件目录
+    public func prepareAccessibleBrowserExtensionDirectory(
+        bundleURL: URL = Bundle.main.bundleURL,
+        resourceURL: URL? = Bundle.main.resourceURL,
+        currentDirectoryPath: String = FileManager.default.currentDirectoryPath,
+        exportDestination: URL? = nil
+    ) -> URL? {
+        let fm = FileManager.default
+
+        // 1. 开发态优先定位工程根目录下的真实普通文件夹 BrowserExtension/（确保不在 .app 包内部）
+        var externalCandidates: [URL] = [
+            URL(fileURLWithPath: currentDirectoryPath, isDirectory: true)
+                .appendingPathComponent("BrowserExtension", isDirectory: true)
+        ]
+        var cursor = bundleURL.standardizedFileURL
+        for _ in 0..<5 {
+            cursor.deleteLastPathComponent()
+            if cursor.path.isEmpty || cursor.path == "/" { break }
+            externalCandidates.append(cursor.appendingPathComponent("BrowserExtension", isDirectory: true))
+        }
+
+        for candidate in externalCandidates where !Self.isInsideApplicationBundle(candidate) {
+            let manifestPath = candidate.appendingPathComponent("manifest.json").path
+            if fm.fileExists(atPath: manifestPath) {
+                return candidate.standardizedFileURL
+            }
+        }
+
+        // 2. 独立运行 .app 应用包时，将包内 Resources/BrowserExtension 增量同步至包外普通目录（保留 Chrome 生成的 _metadata）
+        let bundledCandidates: [URL] = [
+            resourceURL?.appendingPathComponent("BrowserExtension", isDirectory: true),
+            bundleURL.appendingPathComponent("Contents/Resources/BrowserExtension", isDirectory: true)
+        ].compactMap { $0 }
+
+        let destination = (exportDestination ?? exportedBrowserExtensionDirectory).standardizedFileURL
+        if let bundledSource = bundledCandidates.first(where: {
+            fm.fileExists(atPath: $0.appendingPathComponent("manifest.json").path)
+        }) {
+            do {
+                try fm.createDirectory(at: destination, withIntermediateDirectories: true)
+                let sourceEntries = try fm.contentsOfDirectory(at: bundledSource, includingPropertiesForKeys: nil)
+                var syncedNames = Set<String>()
+
+                for srcItem in sourceEntries {
+                    let name = srcItem.lastPathComponent
+                    if name == ".DS_Store" || name == "_metadata" { continue }
+                    syncedNames.insert(name)
+                    let dstItem = destination.appendingPathComponent(name)
+                    if fm.fileExists(atPath: dstItem.path) {
+                        try fm.removeItem(at: dstItem)
+                    }
+                    try fm.copyItem(at: srcItem, to: dstItem)
+                }
+
+                // 清理包外目录中已废弃的旧文件，但保留浏览器扩展运行时生成的 _metadata 目录以防破坏已安装状态
+                if let existingDstEntries = try? fm.contentsOfDirectory(at: destination, includingPropertiesForKeys: nil) {
+                    for dstItem in existingDstEntries {
+                        let name = dstItem.lastPathComponent
+                        if name == "_metadata" || name == ".DS_Store" { continue }
+                        if !syncedNames.contains(name) {
+                            try? fm.removeItem(at: dstItem)
+                        }
+                    }
+                }
+                return destination
+            } catch {
+                // 若同步异常但目标位置已有先前导出的有效扩展，仍可回退使用
+            }
+        }
+
+        if fm.fileExists(atPath: destination.appendingPathComponent("manifest.json").path) {
+            return destination
+        }
+        return nil
+    }
+
     // MARK: - 文件校验与极速哈希
 
     /// 判断 URL 是否为受支持的本地已就绪图像文件（自动跳过 OneDrive/iCloud 仅云端未下载的 SF_DATALESS 占位符，避免卡死 IO）

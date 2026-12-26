@@ -3054,6 +3054,18 @@ public final class AppCoordinator {
         }
     }
 
+    /// 准备包外可用的浏览器插件目录，在 Finder 中高亮选中并将路径复制到剪贴板
+    public func revealBrowserExtensionInFinder() {
+        if let extDir = StorageService.shared.prepareAccessibleBrowserExtensionDirectory() {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(extDir.path, forType: .string)
+            NSWorkspace.shared.activateFileViewerSelecting([extDir])
+            showToast("已在 Finder 定位插件目录（路径已复制，可直接拖入 chrome://extensions）")
+        } else {
+            showToast("未找到内置浏览器插件目录，请检查应用资源完整性")
+        }
+    }
+
     // MARK: - 登录开机自启控制 (SMAppService)
 
     public var launchAtLoginEnabled: Bool {

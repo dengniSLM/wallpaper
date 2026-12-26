@@ -14,8 +14,35 @@
         <p id="ruleText">正在连接本地桌面端...</p>
       </div>
     </div>
-    <div id="statusBadge" class="badge offline">离线</div>
+    <div class="header-right">
+      <div id="statusBadge" class="badge offline">离线</div>
+      <button id="toggleSettingsBtn" class="icon-btn" title="端口与直传设置" aria-label="端口与直传设置">
+        ⚙
+      </button>
+    </div>
   </header>
+
+  <section id="settingsPanel" class="settings-panel hidden">
+    <div class="setting-row">
+      <label for="portInput">监听端口</label>
+      <div class="port-controls">
+        <input id="portInput" type="number" min="1024" max="65535" value="27182" />
+        <button id="savePortBtn" class="mini-btn" type="button">保存重连</button>
+      </div>
+    </div>
+    <label class="setting-check">
+      <input id="directBinaryToggle" type="checkbox" checked />
+      <span>浏览器会话直传原图数据（绕过 403 / 防盗链）</span>
+    </label>
+  </section>
+
+  <section class="hover-bar">
+    <label class="hover-toggle-label">
+      <input id="hoverGlobalToggle" type="checkbox" checked />
+      <span>网页大图悬停采集按钮</span>
+    </label>
+    <button id="toggleSiteBtn" class="site-pill" type="button">当前网站启用中</button>
+  </section>
 
   <section class="actions">
     <button id="collectPageBtn" class="primary-btn">
