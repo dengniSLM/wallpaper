@@ -2853,5 +2853,65 @@ final class AuraWallCoreTests: XCTestCase {
         monitor?.stopMonitoring()
         monitor = nil
     }
+
+    func testBrowserExtensionAccessibleDirectoryResolutionAndExport() throws {
+        let fm = FileManager.default
+        let sandbox = fm.temporaryDirectory.appendingPathComponent("aurawall_ext_test_\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: sandbox, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: sandbox) }
+
+        // 1. 验证 .app 封闭应用包内部路径识别
+        let bundledExt = sandbox.appendingPathComponent("Apps/AuraWall.app/Contents/Resources/BrowserExtension", isDirectory: true)
+        let normalExt = sandbox.appendingPathComponent("Workspace/BrowserExtension", isDirectory: true)
+        XCTAssertTrue(StorageService.isInsideApplicationBundle(bundledExt))
+        XCTAssertFalse(StorageService.isInsideApplicationBundle(normalExt))
+
+        // 2. 开发工作区场景（如 Workspace/build/AuraWall.app，外层存在真实源码目录）：必须跳过包内路径，直接返回包外源码目录
+        let workspaceApp = sandbox.appendingPathComponent("Workspace/build/AuraWall.app", isDirectory: true)
+        let workspaceBundledRes = workspaceApp.appendingPathComponent("Contents/Resources", isDirectory: true)
+        let workspaceBundledExt = workspaceBundledRes.appendingPathComponent("BrowserExtension", isDirectory: true)
+        try fm.createDirectory(at: workspaceBundledExt, withIntermediateDirectories: true)
+        try fm.createDirectory(at: normalExt, withIntermediateDirectories: true)
+        try Data(#"{"manifest_version":3,"version":"1.0.0"}"#.utf8).write(to: workspaceBundledExt.appendingPathComponent("manifest.json"))
+        try Data(#"{"manifest_version":3,"version":"1.1.0"}"#.utf8).write(to: normalExt.appendingPathComponent("manifest.json"))
+
+        let exportDest = sandbox.appendingPathComponent("Exported/BrowserExtension", isDirectory: true)
+        let resolvedWorkspace = StorageService.shared.prepareAccessibleBrowserExtensionDirectory(
+            bundleURL: workspaceApp,
+            resourceURL: workspaceBundledRes,
+            currentDirectoryPath: "/nonexistent_cwd",
+            exportDestination: exportDest
+        )
+        XCTAssertEqual(resolvedWorkspace?.standardizedFileURL, normalExt.standardizedFileURL)
+        XCTAssertFalse(StorageService.isInsideApplicationBundle(resolvedWorkspace!))
+
+        // 3. 独立安装的 /Applications/AuraWall.app 场景（外层无源码目录）：自动导出至包外目录并保留浏览器生成的 _metadata
+        let standaloneApp = sandbox.appendingPathComponent("IsolatedApps/AuraWall.app", isDirectory: true)
+        let standaloneRes = standaloneApp.appendingPathComponent("Contents/Resources", isDirectory: true)
+        let standaloneBundledExt = standaloneRes.appendingPathComponent("BrowserExtension", isDirectory: true)
+        try fm.createDirectory(at: standaloneBundledExt.appendingPathComponent("icons"), withIntermediateDirectories: true)
+        try Data(#"{"manifest_version":3,"version":"1.1.0"}"#.utf8).write(to: standaloneBundledExt.appendingPathComponent("manifest.json"))
+        try Data("// background v1.1".utf8).write(to: standaloneBundledExt.appendingPathComponent("background.js"))
+        try Data([0x89, 0x50, 0x4E, 0x47]).write(to: standaloneBundledExt.appendingPathComponent("icons/icon16.png"))
+
+        // 预置模拟 Chrome 已生成的 _metadata 与待清理的旧废弃文件
+        try fm.createDirectory(at: exportDest.appendingPathComponent("_metadata"), withIntermediateDirectories: true)
+        try Data("verified".utf8).write(to: exportDest.appendingPathComponent("_metadata/computed_hashes.json"))
+        try Data("obsolete".utf8).write(to: exportDest.appendingPathComponent("legacy_unused.js"))
+
+        let resolvedStandalone = StorageService.shared.prepareAccessibleBrowserExtensionDirectory(
+            bundleURL: standaloneApp,
+            resourceURL: standaloneRes,
+            currentDirectoryPath: "/nonexistent_cwd",
+            exportDestination: exportDest
+        )
+        XCTAssertEqual(resolvedStandalone?.standardizedFileURL, exportDest.standardizedFileURL)
+        XCTAssertFalse(StorageService.isInsideApplicationBundle(resolvedStandalone!))
+        XCTAssertTrue(fm.fileExists(atPath: exportDest.appendingPathComponent("manifest.json").path))
+        XCTAssertTrue(fm.fileExists(atPath: exportDest.appendingPathComponent("background.js").path))
+        XCTAssertTrue(fm.fileExists(atPath: exportDest.appendingPathComponent("icons/icon16.png").path))
+        XCTAssertTrue(fm.fileExists(atPath: exportDest.appendingPathComponent("_metadata/computed_hashes.json").path), "必须保留浏览器生成的 _metadata 目录")
+        XCTAssertFalse(fm.fileExists(atPath: exportDest.appendingPathComponent("legacy_unused.js").path), "应自动清理包内已移除的旧文件")
+    }
 }
 

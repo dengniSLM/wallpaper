@@ -1,5 +1,5 @@
 .aurawall-hover-collect-btn {
-  position: absolute;
+  position: fixed;
   z-index: 2147483645;
   display: inline-flex;
   align-items: center;
@@ -7,7 +7,7 @@
   padding: 6px 12px;
   border-radius: 999px;
   border: 1px solid rgba(255, 255, 255, 0.24);
-  background: rgba(18, 21, 30, 0.82);
+  background: rgba(18, 21, 30, 0.84);
   backdrop-filter: blur(12px);
   -webkit-backdrop-filter: blur(12px);
   color: #ffffff;
@@ -16,8 +16,14 @@
   font-weight: 600;
   line-height: 1;
   cursor: pointer;
+  user-select: none;
   box-shadow: 0 6px 18px rgba(0, 0, 0, 0.32);
-  transition: transform 0.16s ease, background 0.16s ease;
+  transition: transform 0.16s ease, background 0.16s ease, opacity 0.15s ease;
+}
+
+.aurawall-hover-collect-btn.is-loading {
+  opacity: 0.85;
+  pointer-events: none;
 }
 
 .aurawall-hover-collect-btn:hover {

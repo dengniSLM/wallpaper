@@ -41,7 +41,7 @@ public struct WebCollectorView: View {
 
                         HStack(spacing: 6) {
                             PulseDotView(color: coordinator.isCollectorServerOnline ? .green : .red)
-                            Text(coordinator.isCollectorServerOnline ? "本地接收服务在线 (127.0.0.1:\(coordinator.collectorServerPort))" : "接收服务未启动")
+                            Text(coordinator.isCollectorServerOnline ? "本地接收服务在线 (127.0.0.1:\(String(coordinator.collectorServerPort)))" : "接收服务未启动")
                                 .font(.system(size: 11, weight: .semibold))
                                 .foregroundStyle(coordinator.isCollectorServerOnline ? .green : .red)
                         }
@@ -77,7 +77,7 @@ public struct WebCollectorView: View {
                     Text("直接复用你在浏览器中已登录的 Pixiv / Wallhaven 会话，网页图片悬停或右键即可一键将 img-original 真原图（含多 P 作品、画师与原站标签）直传 AuraWall 入库。")
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
-                    Text("安装方式：打开浏览器扩展管理页 (chrome://extensions) -> 开启右上角「开发者模式」 -> 点击「加载已解压的扩展程序」选择 BrowserExtension 目录即可。")
+                    Text("安装方式：打开浏览器扩展管理页 (chrome://extensions) -> 开启右上角「开发者模式」 -> 点击右侧定位后，直接将 BrowserExtension 文件夹拖入扩展页（或在选择框按 ⌘+Shift+G 粘贴路径）。")
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(Color.accentColor)
                         .padding(.top, 2)
@@ -86,7 +86,7 @@ public struct WebCollectorView: View {
                 Spacer()
 
                 Button {
-                    revealExtensionFolderInFinder()
+                    coordinator.revealBrowserExtensionInFinder()
                 } label: {
                     Label("在 Finder 定位插件目录", systemImage: "folder.fill")
                 }
@@ -316,21 +316,6 @@ public struct WebCollectorView: View {
         guard !target.isEmpty else { return }
         coordinator.collectFromWebURLString(target)
         urlInput = ""
-    }
-
-    private func revealExtensionFolderInFinder() {
-        // 优先查找应用包内 Resources/BrowserExtension 或工程目录下 BrowserExtension
-        let candidates: [URL] = [
-            Bundle.main.resourceURL?.appendingPathComponent("BrowserExtension"),
-            URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent("BrowserExtension"),
-            Bundle.main.bundleURL.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("BrowserExtension")
-        ].compactMap { $0 }
-
-        if let found = candidates.first(where: { FileManager.default.fileExists(atPath: $0.path) }) {
-            NSWorkspace.shared.activateFileViewerSelecting([found])
-        } else {
-            coordinator.showToast("插件目录位于工程根目录 BrowserExtension/")
-        }
     }
 
     @ViewBuilder
