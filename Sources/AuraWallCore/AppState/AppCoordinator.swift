@@ -1188,11 +1188,12 @@ public final class AppCoordinator {
 
                 let dims = StorageService.shared.readImageDimensions(at: finalURL) ?? (1920, 1080)
                 let title = srcURL.deletingPathExtension().lastPathComponent
-                let inferred = StorageService.inferPlatformMetadataFromFilename(title)
+                let inferred = StorageService.inferPlatformMetadata(forFileURL: srcURL)
                 var initialTags: [WallpaperTagEntry] = []
                 if let inlineTags = inferred?.inlineTags {
                     initialTags.append(contentsOf: inlineTags.map { WallpaperTagEntry(name: $0, source: .web) })
                 }
+                let cleanArtworkId = (inferred?.artworkId.isEmpty == false) ? inferred?.artworkId : nil
 
                 let item = WallpaperItem(
                     title: title,
@@ -1209,7 +1210,8 @@ public final class AppCoordinator {
                     sourcePlatform: inferred?.platform ?? .local,
                     sourcePageUrl: inferred?.pageUrl,
                     originalTitle: inferred?.extractedOriginalTitle,
-                    artworkId: inferred?.artworkId
+                    authorName: inferred?.extractedAuthorName,
+                    artworkId: cleanArtworkId
                 )
 
                 // 按纯内容指纹查询元数据中心：即使更改了目录或文件名，命中即秒级恢复全套附属信息
@@ -1557,6 +1559,7 @@ public final class AppCoordinator {
             let artworkId: String?
             let pageUrl: String?
             let extractedOriginalTitle: String?
+            let extractedAuthorName: String?
             let initialStyle: WallpaperStyleCategory
         }
 
@@ -1588,7 +1591,7 @@ public final class AppCoordinator {
 
                 let dims = StorageService.shared.readImageDimensions(at: fileURL) ?? (1920, 1080)
                 let title = fileURL.deletingPathExtension().lastPathComponent
-                let inferred = StorageService.inferPlatformMetadataFromFilename(title)
+                let inferred = StorageService.inferPlatformMetadata(forFileURL: fileURL)
                 if let inlineTags = inferred?.inlineTags {
                     for t in inlineTags {
                         initialTags.append(WallpaperTagEntry(name: t, source: .web))
@@ -1596,6 +1599,7 @@ public final class AppCoordinator {
                 }
                 let platform: WallpaperSourcePlatform = inferred?.platform ?? .local
                 let initStyle: WallpaperStyleCategory = (platform == .pixiv || platform == .konachan) ? .anime : .other
+                let cleanArtworkId = (inferred?.artworkId.isEmpty == false) ? inferred?.artworkId : nil
 
                 discovered.append(DiscoveredMeta(
                     title: title,
@@ -1607,9 +1611,10 @@ public final class AppCoordinator {
                     height: dims.height,
                     tags: initialTags,
                     platform: platform,
-                    artworkId: inferred?.artworkId,
+                    artworkId: cleanArtworkId,
                     pageUrl: inferred?.pageUrl,
                     extractedOriginalTitle: inferred?.extractedOriginalTitle,
+                    extractedAuthorName: inferred?.extractedAuthorName,
                     initialStyle: initStyle
                 ))
             }
@@ -1692,6 +1697,7 @@ public final class AppCoordinator {
                         sourcePlatform: meta.platform,
                         sourcePageUrl: meta.pageUrl,
                         originalTitle: meta.extractedOriginalTitle,
+                        authorName: meta.extractedAuthorName,
                         artworkId: meta.artworkId,
                         sourceFolderId: folderId
                     )
@@ -3263,21 +3269,31 @@ public final class AppCoordinator {
 
     // MARK: - 多平台（Pixiv / Wallhaven / Konachan）原始命名与原站标签自动同步 + 全网搜原图升级
 
-    /// 对已有图库中按本地文件名可识别出 Pixiv / Wallhaven / Konachan 作品 ID 的壁纸自动升级补标
+    /// 对已有图库中按本地文件名或系统下载扩展属性 (kMDItemWhereFroms) 可识别出处的壁纸自动升级补标
     public func upgradeExistingLibraryPlatformInferences() {
         var changed = false
         for wp in wallpapers {
-            let stem = wp.fileURL.deletingPathExtension().lastPathComponent
-            guard let inferred = StorageService.inferPlatformMetadataFromFilename(stem) else { continue }
+            guard let inferred = StorageService.inferPlatformMetadata(forFileURL: wp.fileURL) else { continue }
+            let cleanArtId = inferred.artworkId.isEmpty ? nil : inferred.artworkId
 
-            if wp.sourcePlatform == .local || wp.artworkId == nil {
-                wp.sourcePlatform = inferred.platform
-                wp.artworkId = inferred.artworkId
-                wp.sourcePageUrl = inferred.pageUrl
+            if wp.sourcePlatform == .local || (wp.artworkId == nil && cleanArtId != nil) || wp.sourcePageUrl == nil {
+                if wp.sourcePlatform == .local {
+                    wp.sourcePlatform = inferred.platform
+                }
+                if wp.artworkId == nil, let cleanArtId {
+                    wp.artworkId = cleanArtId
+                }
+                if wp.sourcePageUrl == nil {
+                    wp.sourcePageUrl = inferred.pageUrl
+                }
                 changed = true
             }
             if wp.originalTitle == nil, let extractedTitle = inferred.extractedOriginalTitle {
                 wp.originalTitle = extractedTitle
+                changed = true
+            }
+            if wp.authorName == nil, let extractedAuthor = inferred.extractedAuthorName {
+                wp.authorName = extractedAuthor
                 changed = true
             }
             if !inferred.inlineTags.isEmpty {

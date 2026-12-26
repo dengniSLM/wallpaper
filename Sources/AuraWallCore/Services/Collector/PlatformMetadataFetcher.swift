@@ -85,8 +85,158 @@ public actor PlatformMetadataFetcher {
             let host = (sourcePageUrl?.contains("yande.re") == true) ? "yande.re" : "konachan.com"
             return try await fetchMoebooruMetadata(host: host, postId: artworkId, pixivCookie: pixivCookie, auth: resolvedAuth)
         default:
+            let lowerPage = (sourcePageUrl ?? "").lowercased()
+            let cleanArt = artworkId.trimmingCharacters(in: .whitespacesAndNewlines)
+            if cleanArt.lowercased().hasPrefix("md5:") || lowerPage.contains("donmai.us") {
+                return try await fetchDanbooruMetadata(identifier: cleanArt, auth: resolvedAuth)
+            }
+            if lowerPage.contains("zerochan.net") && cleanArt.allSatisfy(\.isNumber) && !cleanArt.isEmpty {
+                return try await fetchZerochanMetadata(postId: cleanArt)
+            }
             throw URLError(.unsupportedURL)
         }
+    }
+
+    /// Danbooru 元数据与上游 Pixiv 源头穿透拉取（支持数字 Post ID 或 "md5:<32位hex>"）
+    public func fetchDanbooruMetadata(
+        identifier: String,
+        auth: SiteAuthBundle = .empty
+    ) async throws -> FetchedPlatformMetadata {
+        let trimmed = identifier.trimmingCharacters(in: .whitespacesAndNewlines)
+        struct DanbooruPost: Decodable {
+            let id: Int
+            let image_width: Int?
+            let image_height: Int?
+            let file_url: String?
+            let large_file_url: String?
+            let preview_file_url: String?
+            let pixiv_id: Int?
+            let source: String?
+            let tag_string_artist: String?
+            let tag_string_character: String?
+            let tag_string_copyright: String?
+            let tag_string_general: String?
+        }
+
+        let post: DanbooruPost
+        if trimmed.lowercased().hasPrefix("md5:") {
+            let md5 = String(trimmed.dropFirst(4)).lowercased()
+            guard let listURL = URL(string: "https://danbooru.donmai.us/posts.json?tags=md5:\(md5)&limit=1") else {
+                throw URLError(.badURL)
+            }
+            var req = URLRequest(url: listURL)
+            req.timeoutInterval = 12.0
+            auth.applyDanbooruHeaders(to: &req)
+            let (data, _) = try await URLSession.shared.data(for: req)
+            guard let found = try JSONDecoder().decode([DanbooruPost].self, from: data).first else {
+                throw URLError(.resourceUnavailable)
+            }
+            post = found
+        } else {
+            guard let postURL = URL(string: "https://danbooru.donmai.us/posts/\(trimmed).json") else {
+                throw URLError(.badURL)
+            }
+            var req = URLRequest(url: postURL)
+            req.timeoutInterval = 12.0
+            auth.applyDanbooruHeaders(to: &req)
+            let (data, _) = try await URLSession.shared.data(for: req)
+            post = try JSONDecoder().decode(DanbooruPost.self, from: data)
+        }
+
+        let postIdStr = String(post.id)
+        let rawFirstArtist = post.tag_string_artist?.split(separator: " ").first.map(String.init)
+        let artistName = post.tag_string_artist?.replacingOccurrences(of: "_", with: " ").trimmingCharacters(in: .whitespaces)
+        var booruTags: [String] = []
+        for group in [post.tag_string_copyright, post.tag_string_character, post.tag_string_general] {
+            if let g = group {
+                for tok in g.split(separator: " ").prefix(5) {
+                    let clean = String(tok).replacingOccurrences(of: "_", with: " ")
+                    if !clean.isEmpty && !booruTags.contains(clean) { booruTags.append(clean) }
+                }
+            }
+        }
+
+        // 若记录了上游 Pixiv 作品 ID，优先追回 Pixiv 原始标题与官方中文标签
+        let pxIdCandidate = post.pixiv_id.map(String.init) ?? post.source.flatMap { Self.extractPixivIdFromSourceURL($0) }
+        if let pxId = pxIdCandidate,
+           let pxMeta = try? await fetchPixivMetadata(illustId: pxId, auth: auth) {
+            var mergedTags = pxMeta.tags
+            for bt in booruTags where !mergedTags.contains(bt) && mergedTags.count < 16 {
+                mergedTags.append(bt)
+            }
+            return FetchedPlatformMetadata(
+                platform: .pixiv,
+                artworkId: pxId,
+                originalTitle: pxMeta.originalTitle,
+                authorName: pxMeta.authorName ?? artistName?.nonEmpty,
+                authorId: pxMeta.authorId,
+                tags: mergedTags,
+                sourcePageUrl: pxMeta.sourcePageUrl,
+                originalImageUrl: post.file_url ?? pxMeta.originalImageUrl,
+                previewImageUrl: post.large_file_url ?? pxMeta.previewImageUrl,
+                pixelWidth: post.image_width ?? pxMeta.pixelWidth,
+                pixelHeight: post.image_height ?? pxMeta.pixelHeight
+            )
+        }
+
+        let charPart = post.tag_string_character?.split(separator: " ").first.map { String($0).replacingOccurrences(of: "_", with: " ") }
+        let copyPart = post.tag_string_copyright?.split(separator: " ").first.map { String($0).replacingOccurrences(of: "_", with: " ") }
+        let titleParts = [charPart, copyPart].compactMap { $0 }.filter { !$0.isEmpty }
+        let readableTitle = titleParts.isEmpty ? "Danbooru #\(postIdStr)" : titleParts.joined(separator: " · ").capitalized
+
+        return FetchedPlatformMetadata(
+            platform: .web,
+            artworkId: postIdStr,
+            originalTitle: readableTitle,
+            authorName: artistName?.nonEmpty,
+            authorId: rawFirstArtist,
+            tags: booruTags,
+            sourcePageUrl: "https://danbooru.donmai.us/posts/\(postIdStr)",
+            originalImageUrl: post.file_url ?? post.large_file_url,
+            previewImageUrl: post.large_file_url ?? post.preview_file_url,
+            pixelWidth: post.image_width,
+            pixelHeight: post.image_height
+        )
+    }
+
+    /// Zerochan 公开 JSON 元数据拉取
+    public func fetchZerochanMetadata(postId: String) async throws -> FetchedPlatformMetadata {
+        let cleanId = postId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: "https://www.zerochan.net/\(cleanId)?json") else {
+            throw URLError(.badURL)
+        }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 12.0
+        req.setValue(SiteCredentialService.apiClientUserAgent, forHTTPHeaderField: "User-Agent")
+
+        struct ZerochanPost: Decodable {
+            let id: Int
+            let small: String?
+            let large: String?
+            let full: String?
+            let width: Int?
+            let height: Int?
+            let primary: String?
+            let tags: [String]?
+        }
+        let (data, _) = try await URLSession.shared.data(for: req)
+        let post = try JSONDecoder().decode(ZerochanPost.self, from: data)
+        let tags = Array((post.tags ?? []).prefix(12))
+        let title = post.primary?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty ?? "Zerochan #\(cleanId)"
+
+        return FetchedPlatformMetadata(
+            platform: .web,
+            artworkId: cleanId,
+            originalTitle: title,
+            authorName: nil,
+            authorId: nil,
+            tags: tags,
+            sourcePageUrl: "https://www.zerochan.net/\(cleanId)",
+            originalImageUrl: post.full,
+            previewImageUrl: post.large ?? post.small,
+            pixelWidth: post.width,
+            pixelHeight: post.height
+        )
     }
 
     // MARK: - 1. Pixiv 专项元数据拉取（带 ?lang=zh 官方中文标签翻译 + 原始作品命名 + 多 P 原图列表）

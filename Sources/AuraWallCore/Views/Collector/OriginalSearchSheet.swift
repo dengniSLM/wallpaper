@@ -12,6 +12,7 @@ public struct OriginalSearchSheet: View {
 
     @State private var isSearchingInternal: Bool = false
     @State private var matches: [OriginalSearchMatch]
+    @State private var channelReports: [OriginalSearchChannelReport]
     @State private var cachedSearchedAt: Date?
     @State private var hasImmediateMemoryCache: Bool
     @State private var searchError: String? = nil
@@ -24,6 +25,7 @@ public struct OriginalSearchSheet: View {
         coordinator: AppCoordinator,
         wallpaper: WallpaperItem,
         presetMatches: [OriginalSearchMatch]? = nil,
+        presetChannelReports: [OriginalSearchChannelReport]? = nil,
         initialShowApiKeyConfig: Bool = false
     ) {
         self.coordinator = coordinator
@@ -32,6 +34,7 @@ public struct OriginalSearchSheet: View {
         self.hasPresetMatches = (presetMatches != nil)
         if let preset = presetMatches {
             self._matches = State(initialValue: OriginalImageSearcher.sortMatchesByQuality(preset))
+            self._channelReports = State(initialValue: presetChannelReports ?? [])
             self._cachedSearchedAt = State(initialValue: nil)
             self._hasImmediateMemoryCache = State(initialValue: false)
         } else if let memCached = OriginalImageSearcher.shared.cachedSearchEntryInMemory(
@@ -39,10 +42,12 @@ public struct OriginalSearchSheet: View {
             auth: coordinator.currentSiteAuthBundle
         ) {
             self._matches = State(initialValue: memCached.matches)
+            self._channelReports = State(initialValue: presetChannelReports ?? memCached.channelReports)
             self._cachedSearchedAt = State(initialValue: memCached.searchedAt)
             self._hasImmediateMemoryCache = State(initialValue: true)
         } else {
             self._matches = State(initialValue: [])
+            self._channelReports = State(initialValue: presetChannelReports ?? [])
             self._cachedSearchedAt = State(initialValue: nil)
             self._hasImmediateMemoryCache = State(initialValue: false)
         }
@@ -287,10 +292,13 @@ public struct OriginalSearchSheet: View {
 
     private func inAppAutomatedMatchesSection(localQuality: LocalImageQualitySummary) -> some View {
         let missingSauceKey = coordinator.sauceNAOApiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let allAreLowConfidence = !matches.isEmpty && matches.allSatisfy(\.isLowConfidenceCandidate)
         let bestUpgradeMatch = matches.first {
-            $0.hdImageUrl != nil && $0.assessQuality(against: localQuality).recommendation == .upgradeRecommended
+            !$0.isLowConfidenceCandidate
+                && $0.hdImageUrl != nil
+                && $0.assessQuality(against: localQuality).recommendation == .upgradeRecommended
         }
-        let hasDownloadableMatches = matches.contains { $0.hdImageUrl != nil }
+        let hasDownloadableMatches = matches.contains { !$0.isLowConfidenceCandidate && $0.hdImageUrl != nil }
 
         return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
@@ -321,10 +329,14 @@ public struct OriginalSearchSheet: View {
                 }
             }
 
+            if !channelReports.isEmpty && !isSearchingInternal {
+                channelDiagnosticsBar
+            }
+
             if isSearchingInternal && matches.isEmpty {
                 VStack(spacing: 10) {
                     ProgressView()
-                    Text("正在生成 25KB 视觉特征并并发穿透 Danbooru / Yande.re / Konachan / Zerochan / Gelbooru -> Pixiv，对比各源真实画质...")
+                    Text("正在提取本地下载线索 / 精确 MD5，并生成高清自适应特征图并发穿透 SauceNAO / IQDB / Ascii2d -> Pixiv & X...")
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
@@ -337,7 +349,7 @@ public struct OriginalSearchSheet: View {
                     Image(systemName: "magnifyingglass.circle")
                         .font(.system(size: 24, weight: .light))
                         .foregroundStyle(.secondary)
-                    Text(searchError ?? "内置插画图站未命中直接无损源（若为三次元摄影、风景或游戏壁纸，请直接点击下方 Yandex / Google Lens 一键全网搜大图）")
+                    Text(searchError ?? "内置插画与精确指纹库未命中直接无损源（若为三次元摄影、自然风景、游戏壁纸或重度裁剪图，请点击下方 Yandex / Google Lens / Ascii2d 一键直达结果页）")
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
@@ -368,8 +380,10 @@ public struct OriginalSearchSheet: View {
                 .padding(20)
                 .glassCard(cornerRadius: 12)
             } else {
-                // 全场画质 PK 选优结论横幅（一眼看清哪个更好、是否值得下，支持一键下载最优源）
-                if let best = bestUpgradeMatch {
+                // 全场画质 PK 选优结论横幅（或疑似局部裁剪核验提示横幅）
+                if allAreLowConfidence {
+                    lowConfidenceCropFallbackBanner
+                } else if let best = bestUpgradeMatch {
                     bestUpgradeRecommendationBanner(best: best, localQuality: localQuality)
                 } else if hasDownloadableMatches {
                     alreadyOptimalQualityBanner(localQuality: localQuality)
@@ -384,6 +398,102 @@ public struct OriginalSearchSheet: View {
                 }
             }
         }
+    }
+
+    /// 多通道检索执行状态与限流/未配密钥透明诊断胶囊栏
+    private var channelDiagnosticsBar: some View {
+        FlowTagLayout(spacing: 6) {
+            ForEach(channelReports) { report in
+                let style = channelChipStyle(for: report.status)
+                let labelText: String = {
+                    if let msg = report.message, !msg.isEmpty {
+                        return "\(report.channelName)：\(msg)"
+                    }
+                    return report.channelName
+                }()
+                let isActionableSauce = report.id == "saucenao" && (report.status == .skippedNoKey || report.status == .authError)
+
+                if isActionableSauce {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.18)) { showApiKeyConfig = true }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: style.icon)
+                                .font(.system(size: 9.5, weight: .semibold))
+                            Text("\(labelText) (点击配置)")
+                                .font(.system(size: 10, weight: .semibold))
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Capsule().fill(style.bg))
+                        .foregroundStyle(style.fg)
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    HStack(spacing: 4) {
+                        Image(systemName: style.icon)
+                            .font(.system(size: 9.5, weight: .semibold))
+                        Text(labelText)
+                            .font(.system(size: 10, weight: report.status == .hit ? .semibold : .medium))
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Capsule().fill(style.bg))
+                    .foregroundStyle(style.fg)
+                }
+            }
+        }
+    }
+
+    private func channelChipStyle(for status: OriginalSearchChannelReport.Status) -> (icon: String, fg: Color, bg: Color) {
+        switch status {
+        case .hit:
+            return ("checkmark.circle.fill", .green, Color.green.opacity(0.13))
+        case .empty:
+            return ("minus.circle", .secondary, Color.primary.opacity(0.05))
+        case .skippedNoKey:
+            return ("key.fill", Color.accentColor, Color.accentColor.opacity(0.12))
+        case .rateLimited:
+            return ("clock.badge.exclamationmark", .orange, Color.orange.opacity(0.14))
+        case .authError:
+            return ("exclamationmark.triangle.fill", .red, Color.red.opacity(0.13))
+        case .unavailable:
+            return ("wifi.exclamationmark", .orange, Color.orange.opacity(0.12))
+        }
+    }
+
+    /// 当无 ≥70% 高确信匹配、自动降级展示 55%~69% 疑似局部裁剪/近似构图候选时的核验提示横幅
+    private var lowConfidenceCropFallbackBanner: some View {
+        HStack(spacing: 10) {
+            ZStack {
+                Circle()
+                    .fill(Color.orange.opacity(0.16))
+                    .frame(width: 32, height: 32)
+                Image(systemName: "crop")
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundStyle(.orange)
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("未命中完全一致的全幅原图，已为您召回 \(matches.count) 条「疑似局部裁剪 / 近似构图」出处候选")
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundStyle(.primary)
+                Text("壁纸经裁切后全局相似度通常会降至 55%~69%。为避免误覆盖，请先点击卡片左侧「对比预览」核实确属同一作品后再手动采用。")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(11)
+        .background(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .fill(Color.orange.opacity(0.08))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .strokeBorder(Color.orange.opacity(0.35), lineWidth: 1)
+        )
     }
 
     /// 顶部「全场最佳画质源」对比选优横幅
@@ -587,12 +697,18 @@ public struct OriginalSearchSheet: View {
                         .padding(.vertical, 2.5)
                         .background(
                             Capsule().fill(
-                                isUpgrade
-                                ? Color.green.opacity(0.17)
-                                : (shouldSkip ? Color.secondary.opacity(0.12) : Color.blue.opacity(0.12))
+                                match.isLowConfidenceCandidate
+                                ? Color.orange.opacity(0.16)
+                                : (isUpgrade
+                                   ? Color.green.opacity(0.17)
+                                   : (shouldSkip ? Color.secondary.opacity(0.12) : Color.blue.opacity(0.12)))
                             )
                         )
-                        .foregroundStyle(isUpgrade ? .green : (shouldSkip ? .secondary : .blue))
+                        .foregroundStyle(
+                            match.isLowConfidenceCandidate
+                            ? .orange
+                            : (isUpgrade ? .green : (shouldSkip ? .secondary : .blue))
+                        )
                 }
 
                 HStack(alignment: .center, spacing: 8) {
@@ -642,12 +758,12 @@ public struct OriginalSearchSheet: View {
 
                 // 画质评估具体依据提示行
                 HStack(spacing: 5) {
-                    Image(systemName: isUpgrade ? "sparkles" : (shouldSkip ? "checkmark.circle.fill" : "info.circle"))
+                    Image(systemName: match.isLowConfidenceCandidate ? "crop" : (isUpgrade ? "sparkles" : (shouldSkip ? "checkmark.circle.fill" : "info.circle")))
                         .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(isUpgrade ? .green : .secondary)
+                        .foregroundStyle(match.isLowConfidenceCandidate ? .orange : (isUpgrade ? .green : .secondary))
                     Text(assessment.reasonDetail)
-                        .font(.system(size: 11, weight: isUpgrade ? .medium : .regular))
-                        .foregroundStyle(isUpgrade ? .green : .secondary)
+                        .font(.system(size: 11, weight: (isUpgrade || match.isLowConfidenceCandidate) ? .medium : .regular))
+                        .foregroundStyle(match.isLowConfidenceCandidate ? .orange : (isUpgrade ? .green : .secondary))
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
@@ -849,6 +965,12 @@ public struct OriginalSearchSheet: View {
     private func performInAppDeepSearch(forceRefresh: Bool) async {
         searchError = nil
         let authSnapshot = coordinator.currentSiteAuthBundle
+        let localHints = OriginalSearchLocalHints(
+            knownPlatform: wallpaper.sourcePlatform,
+            knownArtworkId: wallpaper.artworkId,
+            knownSourcePageUrl: wallpaper.sourcePageUrl,
+            styleCategory: wallpaper.styleCategory
+        )
 
         if !forceRefresh,
            let diskOrMemCached = await OriginalImageSearcher.shared.cachedSearchEntry(
@@ -857,6 +979,7 @@ public struct OriginalSearchSheet: View {
                auth: authSnapshot
            ) {
             matches = diskOrMemCached.matches
+            channelReports = diskOrMemCached.channelReports
             cachedSearchedAt = diskOrMemCached.searchedAt
             return
         }
@@ -867,9 +990,11 @@ public struct OriginalSearchSheet: View {
                 for: wallpaper.fileURL,
                 cacheKey: wallpaper.fileHash,
                 forceRefresh: forceRefresh,
-                auth: authSnapshot
+                auth: authSnapshot,
+                hints: localHints
             )
             matches = result.entry.matches
+            channelReports = result.entry.channelReports
             cachedSearchedAt = result.entry.searchedAt
         } catch {
             searchError = "检索异常：\(error.localizedDescription)"
