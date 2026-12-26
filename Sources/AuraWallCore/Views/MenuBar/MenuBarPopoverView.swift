@@ -110,13 +110,14 @@ public struct MenuBarPopoverView: View {
                     .overlay(alignment: .bottomLeading) {
                         HStack(alignment: .bottom) {
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(current.title)
+                                Text(current.displayTitle)
                                     .font(.system(size: 13, weight: .semibold))
                                     .foregroundStyle(.white)
                                     .lineLimit(1)
-                                Text("\(current.formattedDimensions) · \(current.styleCategory.rawValue) · \(current.standardColor.displayName)系")
+                                Text(previewSubtitle(for: current))
                                     .font(.system(size: 10))
                                     .foregroundStyle(.white.opacity(0.84))
+                                    .lineLimit(1)
                             }
                             Spacer()
                             if coordinator.environment.screens.count > 1 {
@@ -135,6 +136,47 @@ public struct MenuBarPopoverView: View {
                         RoundedRectangle(cornerRadius: 11, style: .continuous)
                             .strokeBorder(Color.primary.opacity(0.1), lineWidth: 1)
                     )
+                    .contextMenu {
+                        if coordinator.canOpenAuthorWorks(for: current) {
+                            Button {
+                                coordinator.openAuthorWorksInBrowser(for: current)
+                            } label: {
+                                Label(
+                                    coordinator.authorWorksMenuTitle(for: current),
+                                    systemImage: "arrow.up.right.square"
+                                )
+                            }
+                        }
+
+                        if let pageUrl = current.sourcePageUrl, let url = URL(string: pageUrl) {
+                            Button {
+                                NSWorkspace.shared.open(url)
+                            } label: {
+                                Label("在浏览器打开来源网页", systemImage: "safari")
+                            }
+                        }
+
+                        if coordinator.canOpenAuthorWorks(for: current) || current.sourcePageUrl != nil {
+                            Divider()
+                        }
+
+                        Button {
+                            coordinator.selectedWallpaperId = current.id
+                            coordinator.selectedSection = .allWallpapers
+                            if !coordinator.isShowingInspector {
+                                coordinator.isShowingInspector = true
+                            }
+                            onOpenMainWindow()
+                        } label: {
+                            Label("在主窗口图库中定位此图", systemImage: "macwindow")
+                        }
+
+                        Button {
+                            NSWorkspace.shared.activateFileViewerSelecting([current.fileURL])
+                        } label: {
+                            Label("在 Finder 中显示原文件", systemImage: "folder")
+                        }
+                    }
             }
         }
     }
@@ -227,6 +269,13 @@ public struct MenuBarPopoverView: View {
             RoundedRectangle(cornerRadius: 9, style: .continuous)
                 .fill(Color.primary.opacity(0.045))
         )
+    }
+
+    private func previewSubtitle(for item: WallpaperItem) -> String {
+        if let author = item.authorName?.trimmingCharacters(in: .whitespacesAndNewlines), !author.isEmpty {
+            return "@\(author) · \(item.formattedDimensions) · \(item.styleCategory.rawValue)"
+        }
+        return "\(item.formattedDimensions) · \(item.styleCategory.rawValue) · \(item.standardColor.displayName)系"
     }
 
     private var countdownSubtitle: String {

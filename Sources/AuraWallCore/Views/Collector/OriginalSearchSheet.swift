@@ -595,16 +595,39 @@ public struct OriginalSearchSheet: View {
                         .foregroundStyle(isUpgrade ? .green : (shouldSkip ? .secondary : .blue))
                 }
 
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                HStack(alignment: .center, spacing: 8) {
                     Text(match.title)
                         .font(.system(size: 13.5, weight: .bold))
                         .lineLimit(1)
 
                     if let author = match.authorName, !author.isEmpty {
-                        Text("画师 / 作者：\(author)")
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
+                        if coordinator.canOpenAuthorWorks(for: match) {
+                            Button {
+                                coordinator.openAuthorWorksInBrowser(for: match)
+                            } label: {
+                                HStack(spacing: 3.5) {
+                                    Image(systemName: "paintbrush.pointed.fill")
+                                        .font(.system(size: 9, weight: .semibold))
+                                    Text(author)
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .lineLimit(1)
+                                    Image(systemName: "arrow.up.right")
+                                        .font(.system(size: 8.5, weight: .bold))
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 2.5)
+                                .background(Capsule().fill(Color.accentColor.opacity(0.13)))
+                                .foregroundStyle(Color.accentColor)
+                            }
+                            .buttonStyle(.plain)
+                            .fixedSize()
+                            .help(coordinator.authorWorksMenuTitle(for: match))
+                        } else {
+                            Text("画师 / 作者：\(author)")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
                     }
                 }
 
@@ -648,7 +671,7 @@ public struct OriginalSearchSheet: View {
                     }
                 }
 
-                HStack(spacing: 8) {
+                HStack(spacing: 6) {
                     // 仅当来源画质更优（或远端规格未知但有直链）时才提供下载覆盖按钮；若画质不如本地或已持平则直接省去下载按钮
                     if match.hdImageUrl != nil && !shouldSkip {
                         if isDownloadingThisMatch {
@@ -712,6 +735,18 @@ public struct OriginalSearchSheet: View {
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
+                    }
+
+                    if coordinator.canOpenAuthorWorks(for: match) {
+                        Button {
+                            coordinator.openAuthorWorksInBrowser(for: match)
+                        } label: {
+                            Label("作者主页", systemImage: "arrow.up.right.square")
+                                .font(.system(size: 11))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .help(coordinator.authorWorksMenuTitle(for: match))
                     }
 
                     Spacer(minLength: 0)
@@ -1129,6 +1164,16 @@ private struct OriginalMatchComparisonSheet: View {
                     .foregroundStyle(isUpgrade ? .green : .secondary)
 
                 Spacer()
+
+                if coordinator.canOpenAuthorWorks(for: match) {
+                    Button {
+                        coordinator.openAuthorWorksInBrowser(for: match)
+                    } label: {
+                        Label("作者主页", systemImage: "arrow.up.right.square")
+                    }
+                    .controlSize(.small)
+                    .help(coordinator.authorWorksMenuTitle(for: match))
+                }
 
                 Button("仅采纳标题与标签") {
                     showAdoptConfirmation = true

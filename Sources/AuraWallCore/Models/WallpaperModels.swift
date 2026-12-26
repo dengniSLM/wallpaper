@@ -48,6 +48,7 @@ public final class WallpaperItem {
     public var originalImageUrl: String?
     public var originalTitle: String?
     public var authorName: String?
+    public var authorId: String?
     public var artworkId: String?
     public var metadataFetched: Bool?
 
@@ -81,6 +82,7 @@ public final class WallpaperItem {
         originalImageUrl: String? = nil,
         originalTitle: String? = nil,
         authorName: String? = nil,
+        authorId: String? = nil,
         artworkId: String? = nil,
         metadataFetched: Bool = false,
         sourceFolderId: UUID? = nil,
@@ -115,6 +117,7 @@ public final class WallpaperItem {
         self.originalImageUrl = originalImageUrl
         self.originalTitle = originalTitle
         self.authorName = authorName
+        self.authorId = authorId
         self.artworkId = artworkId
         self.metadataFetched = metadataFetched
         self.sourceFolderId = sourceFolderId
@@ -273,6 +276,7 @@ public final class WallpaperItem {
             styleCategoryRaw,
             standardColor.displayName,
             authorName ?? "",
+            authorId ?? "",
             artworkId ?? "",
             sourcePlatform.displayName,
             tagNames

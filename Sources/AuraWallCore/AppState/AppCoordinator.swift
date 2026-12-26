@@ -3020,6 +3020,7 @@ public final class AppCoordinator {
                         originalImageUrl: payload.imageUrl,
                         originalTitle: payload.title,
                         authorName: payload.author,
+                        authorId: payload.authorId,
                         artworkId: payload.artworkId,
                         metadataFetched: !webTagNames.isEmpty
                     )
@@ -3252,6 +3253,9 @@ public final class AppCoordinator {
         if let author = meta.authorName?.trimmingCharacters(in: .whitespacesAndNewlines), !author.isEmpty {
             target.authorName = author
         }
+        if let authorId = meta.authorId?.trimmingCharacters(in: .whitespacesAndNewlines), !authorId.isEmpty {
+            target.authorId = authorId
+        }
         target.sourcePageUrl = meta.sourcePageUrl
         if let origImg = meta.originalImageUrl {
             target.originalImageUrl = origImg
@@ -3297,6 +3301,9 @@ public final class AppCoordinator {
         if let author = match.authorName, !author.isEmpty {
             item.authorName = author
         }
+        if let authorId = match.authorId, !authorId.isEmpty {
+            item.authorId = authorId
+        }
         item.sourcePlatform = match.platform
         if let artId = match.artworkId {
             item.artworkId = artId
@@ -3332,6 +3339,197 @@ public final class AppCoordinator {
         showToast("已补全原始命名「\(match.title)」与原站标签")
     }
 
+    // MARK: - 画师 / 作者原站其他作品主页智能跳转（支持存量旧图即时补拉 UID 后精准直达）
+
+    public func authorWorksDestination(for item: WallpaperItem) -> AuthorWorksDestination? {
+        PlatformMetadataFetcher.resolveAuthorWorksDestination(
+            platform: item.sourcePlatform,
+            authorName: item.authorName,
+            authorId: item.authorId,
+            artworkId: item.artworkId,
+            sourcePageUrl: item.sourcePageUrl
+        )
+    }
+
+    public func authorWorksDestination(for match: OriginalSearchMatch) -> AuthorWorksDestination? {
+        PlatformMetadataFetcher.resolveAuthorWorksDestination(
+            platform: match.platform,
+            authorName: match.authorName,
+            authorId: match.authorId,
+            artworkId: match.artworkId,
+            sourcePageUrl: match.sourcePageUrl
+        )
+    }
+
+    public func canOpenAuthorWorks(for item: WallpaperItem) -> Bool {
+        PlatformMetadataFetcher.canResolveOrFetchAuthorWorks(
+            platform: item.sourcePlatform,
+            authorName: item.authorName,
+            authorId: item.authorId,
+            artworkId: item.artworkId,
+            sourcePageUrl: item.sourcePageUrl
+        )
+    }
+
+    public func canOpenAuthorWorks(for match: OriginalSearchMatch) -> Bool {
+        PlatformMetadataFetcher.canResolveOrFetchAuthorWorks(
+            platform: match.platform,
+            authorName: match.authorName,
+            authorId: match.authorId,
+            artworkId: match.artworkId,
+            sourcePageUrl: match.sourcePageUrl
+        )
+    }
+
+    public func authorWorksSiteName(for item: WallpaperItem) -> String {
+        if let dest = authorWorksDestination(for: item) {
+            return dest.siteDisplayName
+        }
+        return PlatformMetadataFetcher.inferredAuthorSiteName(
+            platform: item.sourcePlatform,
+            sourcePageUrl: item.sourcePageUrl
+        )
+    }
+
+    public func authorWorksMenuTitle(for item: WallpaperItem) -> String {
+        let siteName = authorWorksSiteName(for: item)
+        if let author = item.authorName?.trimmingCharacters(in: .whitespacesAndNewlines), !author.isEmpty {
+            return "前往 \(siteName) 查看「\(author)」的其他作品"
+        }
+        return "前往 \(siteName) 查看该作者的其他作品"
+    }
+
+    public func authorWorksMenuTitle(for match: OriginalSearchMatch) -> String {
+        let siteName = authorWorksDestination(for: match)?.siteDisplayName
+            ?? PlatformMetadataFetcher.inferredAuthorSiteName(
+                platform: match.platform,
+                sourcePageUrl: match.sourcePageUrl
+            )
+        if let author = match.authorName?.trimmingCharacters(in: .whitespacesAndNewlines), !author.isEmpty {
+            return "前往 \(siteName) 查看「\(author)」的其他作品"
+        }
+        return "前往 \(siteName) 查看该作者的其他作品"
+    }
+
+    /// 在默认浏览器中打开该壁纸作者在来源网站的主页 / 作品集（若存量壁纸尚无作者 UID 但具备平台作品 ID，自动瞬时拉取回填后精准打开）
+    public func openAuthorWorksInBrowser(for item: WallpaperItem) {
+        let currentDest = authorWorksDestination(for: item)
+        if let dest = currentDest, dest.isExactProfile {
+            NSWorkspace.shared.open(dest.url)
+            return
+        }
+
+        let resolvedPixivId = (item.sourcePlatform == .pixiv ? item.artworkId : nil)
+            ?? item.sourcePageUrl.flatMap { PlatformMetadataFetcher.extractPixivIdFromSourceURL($0) }
+        let fetchTarget: (platform: WallpaperSourcePlatform, artId: String)? = {
+            if let pxId = resolvedPixivId?.trimmingCharacters(in: .whitespacesAndNewlines), !pxId.isEmpty {
+                return (.pixiv, pxId)
+            }
+            if let artId = item.artworkId?.trimmingCharacters(in: .whitespacesAndNewlines), !artId.isEmpty,
+               (item.sourcePlatform == .wallhaven || item.sourcePlatform == .konachan) {
+                return (item.sourcePlatform, artId)
+            }
+            return nil
+        }()
+
+        guard let targetInfo = fetchTarget else {
+            if let fallback = currentDest {
+                NSWorkspace.shared.open(fallback.url)
+            } else {
+                showToast("该壁纸暂无可用的原站作者主页信息")
+            }
+            return
+        }
+
+        let itemId = item.id
+        let pageUrl = item.sourcePageUrl
+        let authSnapshot = currentSiteAuthBundle
+
+        Task { @MainActor [weak self] in
+            guard let self = self else { return }
+            if let meta = try? await PlatformMetadataFetcher.shared.fetchMetadata(
+                platform: targetInfo.platform,
+                artworkId: targetInfo.artId,
+                sourcePageUrl: pageUrl,
+                auth: authSnapshot
+            ) {
+                if let liveItem = self.wallpapers.first(where: { $0.id == itemId }) {
+                    self.applyFetchedMetadata(meta, to: liveItem)
+                    self.bumpLibraryContentRevision()
+                    try? self.modelContext.save()
+                    if let exactDest = self.authorWorksDestination(for: liveItem) {
+                        NSWorkspace.shared.open(exactDest.url)
+                        return
+                    }
+                }
+                if let metaDest = PlatformMetadataFetcher.resolveAuthorWorksDestination(
+                    platform: meta.platform,
+                    authorName: meta.authorName,
+                    authorId: meta.authorId,
+                    artworkId: meta.artworkId,
+                    sourcePageUrl: meta.sourcePageUrl
+                ) {
+                    NSWorkspace.shared.open(metaDest.url)
+                    return
+                }
+            }
+
+            if let fallback = currentDest {
+                NSWorkspace.shared.open(fallback.url)
+            } else if let rawPage = pageUrl, let url = URL(string: rawPage) {
+                NSWorkspace.shared.open(url)
+                self.showToast("未能直接获取作者主页，已为您打开作品原网页")
+            } else {
+                self.showToast("未能获取该作品的原站作者信息")
+            }
+        }
+    }
+
+    /// 在默认浏览器中打开「全网搜原图」匹配条目的作者主页 / 其他作品列表
+    public func openAuthorWorksInBrowser(for match: OriginalSearchMatch) {
+        let currentDest = authorWorksDestination(for: match)
+        if let dest = currentDest, dest.isExactProfile {
+            NSWorkspace.shared.open(dest.url)
+            return
+        }
+
+        let pxId = (match.platform == .pixiv ? match.artworkId : nil)
+            ?? PlatformMetadataFetcher.extractPixivIdFromSourceURL(match.sourcePageUrl)
+        guard let cleanPxId = pxId?.trimmingCharacters(in: .whitespacesAndNewlines), !cleanPxId.isEmpty else {
+            if let fallback = currentDest {
+                NSWorkspace.shared.open(fallback.url)
+            } else if let url = URL(string: match.sourcePageUrl) {
+                NSWorkspace.shared.open(url)
+            }
+            return
+        }
+
+        let authSnapshot = currentSiteAuthBundle
+        Task { @MainActor [weak self] in
+            if let meta = try? await PlatformMetadataFetcher.shared.fetchPixivMetadata(
+                illustId: cleanPxId,
+                auth: authSnapshot
+            ),
+               let exactDest = PlatformMetadataFetcher.resolveAuthorWorksDestination(
+                   platform: .pixiv,
+                   authorName: meta.authorName ?? match.authorName,
+                   authorId: meta.authorId,
+                   artworkId: cleanPxId,
+                   sourcePageUrl: meta.sourcePageUrl
+               ) {
+                NSWorkspace.shared.open(exactDest.url)
+                return
+            }
+            if let fallback = currentDest {
+                NSWorkspace.shared.open(fallback.url)
+            } else if let url = URL(string: match.sourcePageUrl) {
+                NSWorkspace.shared.open(url)
+            } else {
+                self?.showToast("未能获取该作品的原站作者信息")
+            }
+        }
+    }
+
     /// 从「全网搜原图」结果一键下载高清无损原图，并直接原位覆盖当前本地原图（不留多余重复条目）
     public func downloadHDOriginalFromMatch(_ match: OriginalSearchMatch, replaceItem: WallpaperItem?) {
         guard let hdUrl = match.hdImageUrl, !hdUrl.isEmpty else {
@@ -3347,6 +3545,7 @@ public final class AppCoordinator {
             referer: match.referer,
             title: match.title,
             author: match.authorName,
+            authorId: match.authorId,
             artworkId: match.artworkId,
             platform: match.platform.rawValue,
             tags: match.tags
@@ -3503,6 +3702,9 @@ public final class AppCoordinator {
         currentTarget.originalTitle = match.title
         if let author = match.authorName, !author.isEmpty {
             currentTarget.authorName = author
+        }
+        if let authorId = match.authorId, !authorId.isEmpty {
+            currentTarget.authorId = authorId
         }
         currentTarget.sourcePlatform = match.platform
         if let artId = match.artworkId {
@@ -4284,6 +4486,10 @@ public final class AppCoordinator {
                 if (master.authorName == nil || master.authorName?.isEmpty == true),
                    let vAuthor = victim.authorName, !vAuthor.isEmpty {
                     master.authorName = vAuthor
+                }
+                if (master.authorId == nil || master.authorId?.isEmpty == true),
+                   let vAuthorId = victim.authorId, !vAuthorId.isEmpty {
+                    master.authorId = vAuthorId
                 }
                 if (master.artworkId == nil || master.artworkId?.isEmpty == true),
                    let vArtId = victim.artworkId, !vArtId.isEmpty {

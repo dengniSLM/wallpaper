@@ -770,6 +770,7 @@ final class AuraWallCoreTests: XCTestCase {
         if let firstPortrait = coord.wallpapers.first(where: { $0.aspectCategory == .portrait }) {
             firstPortrait.originalTitle = "夏空と潮風のメモリー"
             firstPortrait.authorName = "超凶の狄璐卡"
+            firstPortrait.authorId = "1039353"
             firstPortrait.sourcePlatform = .pixiv
             firstPortrait.artworkId = "94115694"
             firstPortrait.sourcePageUrl = "https://www.pixiv.net/artworks/94115694"
@@ -822,6 +823,7 @@ final class AuraWallCoreTests: XCTestCase {
                     similarityPercent: 97,
                     title: "星降る夜の約束（原画师无损母版）",
                     authorName: "藤原あき",
+                    authorId: "27517",
                     platform: .pixiv,
                     artworkId: "108452310",
                     sourcePageUrl: "https://www.pixiv.net/artworks/108452310",
@@ -2912,6 +2914,218 @@ final class AuraWallCoreTests: XCTestCase {
         XCTAssertTrue(fm.fileExists(atPath: exportDest.appendingPathComponent("icons/icon16.png").path))
         XCTAssertTrue(fm.fileExists(atPath: exportDest.appendingPathComponent("_metadata/computed_hashes.json").path), "必须保留浏览器生成的 _metadata 目录")
         XCTAssertFalse(fm.fileExists(atPath: exportDest.appendingPathComponent("legacy_unused.js").path), "应自动清理包内已移除的旧文件")
+    }
+
+    // MARK: - 19. 多平台画师/作者原站主页路由解析、旧缓存兼容与合并继承测试
+
+    @MainActor
+    func testMultiPlatformAuthorWorksRoutingAndInheritance() throws {
+        // 1. Pixiv：具备精确数字 UID 时直达 /users/<uid>；仅具备昵称时降级至官方搜用户页；仅具备 artworkId 时允许点击即时补拉
+        let pixivExact = PlatformMetadataFetcher.resolveAuthorWorksDestination(
+            platform: .pixiv,
+            authorName: "Mika Pikazo",
+            authorId: "1039353",
+            artworkId: "94115694",
+            sourcePageUrl: "https://www.pixiv.net/artworks/94115694"
+        )
+        XCTAssertEqual(pixivExact?.siteDisplayName, "Pixiv")
+        XCTAssertEqual(pixivExact?.url.absoluteString, "https://www.pixiv.net/users/1039353")
+        XCTAssertEqual(pixivExact?.isExactProfile, true)
+
+        let pixivFallback = PlatformMetadataFetcher.resolveAuthorWorksDestination(
+            platform: .pixiv,
+            authorName: "藤原あき",
+            authorId: nil,
+            artworkId: "108452310"
+        )
+        XCTAssertEqual(pixivFallback?.siteDisplayName, "Pixiv")
+        XCTAssertEqual(pixivFallback?.isExactProfile, false)
+        XCTAssertTrue(pixivFallback?.url.absoluteString.hasPrefix("https://www.pixiv.net/search_user.php?s_mode=s_usr&nick=") == true)
+
+        XCTAssertTrue(
+            PlatformMetadataFetcher.canResolveOrFetchAuthorWorks(
+                platform: .pixiv,
+                authorName: nil,
+                authorId: nil,
+                artworkId: "94115694"
+            ),
+            "尚未拉取作者名但已知 Pixiv 作品 ID 的壁纸应允许触发即时反查并跳转作者主页"
+        )
+
+        // 2. Wallhaven 上传者全部壁纸页
+        let whDest = PlatformMetadataFetcher.resolveAuthorWorksDestination(
+            platform: .wallhaven,
+            authorName: "DigitalArtPro",
+            authorId: "DigitalArtPro",
+            artworkId: "zyxv12"
+        )
+        XCTAssertEqual(whDest?.siteDisplayName, "Wallhaven")
+        XCTAssertEqual(whDest?.url.absoluteString, "https://wallhaven.cc/user/DigitalArtPro/uploads")
+        XCTAssertEqual(whDest?.isExactProfile, true)
+
+        // 3. Danbooru 画师 Tag 作品聚合页（优先使用原始下划线 tag；若无则自动将首画师名转小写下划线）
+        let danbooruRawTagDest = PlatformMetadataFetcher.resolveAuthorWorksDestination(
+            platform: .web,
+            authorName: "mika pikazo",
+            authorId: "mika_pikazo",
+            sourcePageUrl: "https://danbooru.donmai.us/posts/7654321"
+        )
+        XCTAssertEqual(danbooruRawTagDest?.siteDisplayName, "Danbooru")
+        XCTAssertEqual(danbooruRawTagDest?.url.absoluteString, "https://danbooru.donmai.us/posts?tags=mika_pikazo")
+
+        let danbooruMultiNameDest = PlatformMetadataFetcher.resolveAuthorWorksDestination(
+            platform: .web,
+            authorName: "Ask, WLOP",
+            authorId: "1980643", // 即使混入纯数字也不误当作 Danbooru tag
+            sourcePageUrl: "https://danbooru.donmai.us/posts/7654322"
+        )
+        XCTAssertEqual(danbooruMultiNameDest?.url.absoluteString, "https://danbooru.donmai.us/posts?tags=ask")
+
+        // 4. Yande.re / Konachan 上传者页与上游 Pixiv 穿透优先直达
+        let yandeDest = PlatformMetadataFetcher.resolveAuthorWorksDestination(
+            platform: .konachan,
+            authorName: "sakura_uploader",
+            sourcePageUrl: "https://yande.re/post/show/112233"
+        )
+        XCTAssertEqual(yandeDest?.siteDisplayName, "Yande.re")
+        XCTAssertEqual(yandeDest?.url.absoluteString, "https://yande.re/post?tags=user:sakura_uploader")
+
+        let moeUpstreamPixivDest = PlatformMetadataFetcher.resolveAuthorWorksDestination(
+            platform: .konachan,
+            authorName: "原画师",
+            authorId: "445566",
+            sourcePageUrl: "https://www.pixiv.net/artworks/99887766"
+        )
+        XCTAssertEqual(moeUpstreamPixivDest?.siteDisplayName, "Pixiv")
+        XCTAssertEqual(moeUpstreamPixivDest?.url.absoluteString, "https://www.pixiv.net/users/445566")
+
+        // 5. Unsplash、X(Twitter)、Gelbooru、e-shuushuu 与纯本地无来源防误判
+        let unsplashHandleDest = PlatformMetadataFetcher.resolveAuthorWorksDestination(
+            platform: .unsplash,
+            authorName: "neom",
+            sourcePageUrl: "https://unsplash.com/photos/abc"
+        )
+        XCTAssertEqual(unsplashHandleDest?.url.absoluteString, "https://unsplash.com/@neom")
+
+        let xMediaDest = PlatformMetadataFetcher.resolveAuthorWorksDestination(
+            platform: .web,
+            authorName: "Torino",
+            sourcePageUrl: "https://x.com/TorinoAqua/status/18234567890"
+        )
+        XCTAssertEqual(xMediaDest?.siteDisplayName, "X")
+        XCTAssertEqual(xMediaDest?.url.absoluteString, "https://x.com/TorinoAqua/media")
+
+        let xIntentFallback = PlatformMetadataFetcher.resolveAuthorWorksDestination(
+            platform: .web,
+            authorName: "TorinoAqua",
+            sourcePageUrl: "https://x.com/i/web/status/18234567890"
+        )
+        XCTAssertEqual(xIntentFallback?.url.absoluteString, "https://x.com/TorinoAqua/media")
+
+        let localOnlyNoSite = PlatformMetadataFetcher.resolveAuthorWorksDestination(
+            platform: .local,
+            authorName: "仅本地备注作者"
+        )
+        XCTAssertNil(localOnlyNoSite, "无任何来源站点与平台标识的纯本地壁纸不应伪造外部网址")
+        XCTAssertFalse(
+            PlatformMetadataFetcher.canResolveOrFetchAuthorWorks(
+                platform: .local,
+                authorName: "仅本地备注作者"
+            )
+        )
+
+        // 6. 验证旧版搜原图磁盘缓存 JSON（不含 authorId 字段）反序列化 100% 兼容
+        let legacyMatchJSON = """
+        {
+          "id": "E621E1F8-C36C-495A-93FC-0C247A3E6E5F",
+          "engineBadge": "Pixiv 原始出处",
+          "similarityPercent": 96,
+          "title": "旧缓存作品",
+          "authorName": "旧缓存画师",
+          "platform": "pixiv",
+          "artworkId": "88990011",
+          "sourcePageUrl": "https://www.pixiv.net/artworks/88990011",
+          "remoteEncoding": { "unknown": {} },
+          "tags": ["星空"]
+        }
+        """.data(using: .utf8)!
+        if let decodedLegacy = try? JSONDecoder().decode(OriginalSearchMatch.self, from: legacyMatchJSON) {
+            XCTAssertNil(decodedLegacy.authorId)
+            XCTAssertEqual(decodedLegacy.authorName, "旧缓存画师")
+        }
+
+        // 7. 验证 AppCoordinator 采纳搜原图元数据与重复壁纸合并时的 authorId 持久化与无损继承
+        let coord = AppCoordinator(inMemoryOnly: true)
+        let wpMaster = WallpaperItem(
+            title: "高清无元数据母版",
+            filePath: "/tmp/author_id_master.png",
+            fileHash: "hash_author_master",
+            pixelWidth: 3840,
+            pixelHeight: 2160
+        )
+        let wpVictim = WallpaperItem(
+            title: "低清带画师UID副本",
+            filePath: "/tmp/author_id_victim.jpg",
+            fileHash: "hash_author_victim",
+            pixelWidth: 1920,
+            pixelHeight: 1080
+        )
+        coord.modelContext.insert(wpMaster)
+        coord.modelContext.insert(wpVictim)
+        try coord.modelContext.save()
+        coord.reloadAllDataFromStore()
+
+        let searchMatch = OriginalSearchMatch(
+            engineBadge: "✦ Pixiv 原始画师出处",
+            similarityPercent: 98,
+            title: "蒼穹の詩",
+            authorName: "知名画师A",
+            authorId: "3344556",
+            platform: .pixiv,
+            artworkId: "11223344",
+            sourcePageUrl: "https://www.pixiv.net/artworks/11223344",
+            tags: ["苍穹"]
+        )
+        coord.adoptSearchMatchMetadata(searchMatch, for: wpVictim)
+        XCTAssertEqual(wpVictim.authorName, "知名画师A")
+        XCTAssertEqual(wpVictim.authorId, "3344556")
+        XCTAssertEqual(coord.authorWorksMenuTitle(for: wpVictim), "前往 Pixiv 查看「知名画师A」的其他作品")
+        XCTAssertEqual(coord.authorWorksDestination(for: wpVictim)?.url.absoluteString, "https://www.pixiv.net/users/3344556")
+
+        let manualGroup = DuplicateGroup(
+            id: "manual_author_inherit_test",
+            matchKind: .manualSelection,
+            similarityPercent: 100,
+            members: [
+                DuplicateMemberEvaluation(
+                    wallpaperId: wpMaster.id,
+                    quality: LocalImageQualitySummary(pixelWidth: 3840, pixelHeight: 2160, fileSizeBytes: 8_000_000, encoding: .lossless(formatName: "PNG")),
+                    contentFastHash: nil,
+                    storageType: .managed,
+                    sourceFolderId: nil,
+                    tagCount: 0,
+                    isFavorite: false,
+                    hasProvenance: false,
+                    rankScore: 200
+                ),
+                DuplicateMemberEvaluation(
+                    wallpaperId: wpVictim.id,
+                    quality: LocalImageQualitySummary(pixelWidth: 1920, pixelHeight: 1080, fileSizeBytes: 900_000, encoding: .lossyLegacy(formatName: "JPG")),
+                    contentFastHash: nil,
+                    storageType: .managed,
+                    sourceFolderId: nil,
+                    tagCount: 1,
+                    isFavorite: false,
+                    hasProvenance: true,
+                    rankScore: 100
+                )
+            ],
+            recommendedMasterId: wpMaster.id
+        )
+        _ = coord.mergeDuplicateGroup(manualGroup)
+        XCTAssertEqual(wpMaster.authorName, "知名画师A")
+        XCTAssertEqual(wpMaster.authorId, "3344556", "无损合并时高清主图必须一并继承被合并副本的画师原站 UID")
+        XCTAssertEqual(coord.authorWorksDestination(for: wpMaster)?.url.absoluteString, "https://www.pixiv.net/users/3344556")
     }
 }
 

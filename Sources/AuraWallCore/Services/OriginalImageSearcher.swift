@@ -124,6 +124,7 @@ public struct OriginalSearchMatch: Identifiable, Codable, Equatable, Sendable {
     public let similarityPercent: Int       // 相似度百分比 (0...100)
     public let title: String                // 作品原始标题
     public let authorName: String?          // 画师 / 作者
+    public let authorId: String?            // 画师 / 作者原站唯一标识（如 Pixiv 数字 UID 或 Danbooru 画师 Tag）
     public let platform: WallpaperSourcePlatform
     public let artworkId: String?
     public let sourcePageUrl: String        // 原始出处网页
@@ -143,6 +144,7 @@ public struct OriginalSearchMatch: Identifiable, Codable, Equatable, Sendable {
         similarityPercent: Int,
         title: String,
         authorName: String? = nil,
+        authorId: String? = nil,
         platform: WallpaperSourcePlatform,
         artworkId: String? = nil,
         sourcePageUrl: String,
@@ -161,6 +163,7 @@ public struct OriginalSearchMatch: Identifiable, Codable, Equatable, Sendable {
         self.similarityPercent = similarityPercent
         self.title = title
         self.authorName = authorName
+        self.authorId = authorId
         self.platform = platform
         self.artworkId = artworkId
         self.sourcePageUrl = sourcePageUrl
@@ -807,6 +810,7 @@ public actor OriginalImageSearcher {
             if item.fileSizeBytes != nil { score += 20 }
             if item.remoteEncoding != .unknown { score += 15 }
             if item.authorName?.isEmpty == false { score += 10 }
+            if item.authorId?.isEmpty == false { score += 5 }
             score += min(item.tags.count, 10)
             return score
         }
@@ -989,6 +993,7 @@ public actor OriginalImageSearcher {
                 similarityPercent: match.similarityPercent,
                 title: match.title,
                 authorName: match.authorName,
+                authorId: match.authorId,
                 platform: match.platform,
                 artworkId: match.artworkId,
                 sourcePageUrl: match.sourcePageUrl,
@@ -1313,6 +1318,7 @@ public actor OriginalImageSearcher {
 
         guard let post = try? JSONDecoder().decode(DanbooruPost.self, from: data) else { return nil }
 
+        let rawFirstArtistTag = post.tag_string_artist?.split(separator: " ").first.map(String.init)
         let artist = post.tag_string_artist?.replacingOccurrences(of: "_", with: " ")
         let charTag = post.tag_string_character?.split(separator: " ").first.map { String($0).replacingOccurrences(of: "_", with: " ") }
         let copyTag = post.tag_string_copyright?.split(separator: " ").first.map { String($0).replacingOccurrences(of: "_", with: " ") }
@@ -1342,6 +1348,7 @@ public actor OriginalImageSearcher {
                 similarityPercent: similarity,
                 title: pxMeta.originalTitle ?? booruTitle,
                 authorName: pxMeta.authorName ?? artist,
+                authorId: pxMeta.authorId,
                 platform: .pixiv,
                 artworkId: pxId,
                 sourcePageUrl: pxMeta.sourcePageUrl,
@@ -1375,6 +1382,7 @@ public actor OriginalImageSearcher {
             similarityPercent: similarity,
             title: upstreamPixiv?.title ?? booruTitle,
             authorName: upstreamPixiv?.authorName ?? artist,
+            authorId: rawFirstArtistTag,
             platform: .web,
             artworkId: postId,
             sourcePageUrl: "https://danbooru.donmai.us/posts/\(postId)",
@@ -1526,6 +1534,7 @@ public actor OriginalImageSearcher {
                 similarityPercent: similarity,
                 title: pxMeta.originalTitle ?? baseTitle,
                 authorName: pxMeta.authorName ?? artist,
+                authorId: pxMeta.authorId,
                 platform: .pixiv,
                 artworkId: pxId,
                 sourcePageUrl: pxMeta.sourcePageUrl,
@@ -1548,6 +1557,7 @@ public actor OriginalImageSearcher {
             similarityPercent: similarity,
             title: upstreamPixiv?.title ?? baseTitle,
             authorName: upstreamPixiv?.authorName ?? artist,
+            authorId: artist,
             platform: .web,
             artworkId: imageId,
             sourcePageUrl: "https://e-shuushuu.net/images/\(imageId)",
@@ -1604,6 +1614,7 @@ public actor OriginalImageSearcher {
                             similarityPercent: hit.similarity,
                             title: pxMeta.originalTitle ?? "Gelbooru #\(postId)",
                             authorName: pxMeta.authorName,
+                            authorId: pxMeta.authorId,
                             platform: .pixiv,
                             artworkId: pxId,
                             sourcePageUrl: pxMeta.sourcePageUrl,
@@ -1703,6 +1714,7 @@ public actor OriginalImageSearcher {
                 similarityPercent: similarity,
                 title: pxMeta.originalTitle ?? defaultTitle,
                 authorName: pxMeta.authorName,
+                authorId: pxMeta.authorId,
                 platform: .pixiv,
                 artworkId: pxId,
                 sourcePageUrl: pxMeta.sourcePageUrl,
@@ -1723,11 +1735,13 @@ public actor OriginalImageSearcher {
             fallbackExtension: post.file_ext ?? (post.file_url as NSString?)?.pathExtension
         )
 
+        let booruAuthorId = (sourceLink.contains("pixiv.net") ? upstreamPixiv?.authorId : nil) ?? post.author
         let booruMatch = OriginalSearchMatch(
             engineBadge: label,
             similarityPercent: similarity,
             title: upstreamPixiv?.title ?? (defaultTitle.isEmpty ? "\(host) #\(postId)" : defaultTitle),
             authorName: upstreamPixiv?.authorName ?? post.author,
+            authorId: booruAuthorId,
             platform: .konachan,
             artworkId: postId,
             sourcePageUrl: sourceLink,
@@ -1783,6 +1797,7 @@ public actor OriginalImageSearcher {
                 struct DataNode: Decodable {
                     let title: String?
                     let pixiv_id: Int?
+                    let member_id: Int?
                     let danbooru_id: Int?
                     let yandere_id: Int?
                     let konachan_id: Int?
@@ -1814,6 +1829,7 @@ public actor OriginalImageSearcher {
                         similarityPercent: sim,
                         title: pxMeta.originalTitle ?? item.data.title ?? "Pixiv #\(pxIdStr)",
                         authorName: pxMeta.authorName ?? item.data.member_name,
+                        authorId: pxMeta.authorId ?? item.data.member_id.map(String.init),
                         platform: .pixiv,
                         artworkId: pxIdStr,
                         sourcePageUrl: pxMeta.sourcePageUrl,
@@ -1849,6 +1865,7 @@ public actor OriginalImageSearcher {
                     similarityPercent: sim,
                     title: item.data.title ?? "原始画作匹配",
                     authorName: item.data.member_name ?? item.data.creator,
+                    authorId: item.data.member_id.map(String.init),
                     platform: firstUrl.contains("pixiv") ? .pixiv : .web,
                     sourcePageUrl: firstUrl,
                     previewImageUrl: sauceThumb,

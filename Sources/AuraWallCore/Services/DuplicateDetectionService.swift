@@ -130,6 +130,7 @@ public struct DuplicateCandidateSnapshot: Sendable, Equatable {
     public let originalImageUrl: String?
     public let originalTitle: String?
     public let authorName: String?
+    public let authorId: String?
     public let tags: [WallpaperTagEntry]
     public let isFavorite: Bool
     public let createdAt: Date
@@ -159,6 +160,7 @@ public struct DuplicateCandidateSnapshot: Sendable, Equatable {
         originalImageUrl: String?,
         originalTitle: String?,
         authorName: String?,
+        authorId: String? = nil,
         tags: [WallpaperTagEntry],
         isFavorite: Bool,
         createdAt: Date
@@ -183,6 +185,7 @@ public struct DuplicateCandidateSnapshot: Sendable, Equatable {
         self.originalImageUrl = originalImageUrl
         self.originalTitle = originalTitle
         self.authorName = authorName
+        self.authorId = authorId
         self.tags = tags
         self.isFavorite = isFavorite
         self.createdAt = createdAt
@@ -211,6 +214,7 @@ public struct DuplicateCandidateSnapshot: Sendable, Equatable {
             originalImageUrl: item.originalImageUrl,
             originalTitle: item.originalTitle,
             authorName: item.authorName,
+            authorId: item.authorId,
             tags: item.tags,
             isFavorite: item.isFavorite,
             createdAt: item.createdAt
