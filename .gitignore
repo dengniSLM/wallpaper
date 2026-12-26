@@ -3,6 +3,9 @@
 /build
 /.worktrees
 /.swiftpm
+/server/bin
+/server/aurawall-server
+/deploy/.env
 *.xcodeproj/project.xcworkspace/xcuserdata/
 *.xcodeproj/xcuserdata/
 DerivedData/

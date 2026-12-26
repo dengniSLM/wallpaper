@@ -685,7 +685,7 @@ let fm = FileManager.default
 let root = URL(fileURLWithPath: fm.currentDirectoryPath)
 
 // 1. 生成浏览器扩展紧凑高清图标集 (16 / 32 / 48 / 128)
-let extIconDir = root.appendingPathComponent("BrowserExtension/icons", isDirectory: true)
+let extIconDir = root.appendingPathComponent("extension/icons", isDirectory: true)
 try? fm.createDirectory(at: extIconDir, withIntermediateDirectories: true)
 for sz in [16, 32, 48, 128] {
     if let png = renderIcon(size: sz, mode: .compactBadge) {
@@ -694,7 +694,7 @@ for sz in [16, 32, 48, 128] {
 }
 
 // 2. 生成 macOS AppIcon.iconset 并打包 .icns + README 官方高清展示图 AppLogo.png
-let resDir = root.appendingPathComponent("Resources", isDirectory: true)
+let resDir = root.appendingPathComponent("assets", isDirectory: true)
 let iconsetDir = resDir.appendingPathComponent("AppIcon.iconset", isDirectory: true)
 try? fm.removeItem(at: iconsetDir)
 try fm.createDirectory(at: iconsetDir, withIntermediateDirectories: true)
@@ -729,4 +729,4 @@ proc.arguments = ["-c", "icns", iconsetDir.path, "-o", icnsOutput.path]
 try proc.run()
 proc.waitUntilExit()
 try? fm.removeItem(at: iconsetDir)
-print("Successfully generated Liquid Glass AppIcon.icns, AppLogo.png, and BrowserExtension icons.")
+print("Successfully generated Liquid Glass AppIcon.icns, AppLogo.png, and extension icons.")

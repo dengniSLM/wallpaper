@@ -9,6 +9,8 @@ public final class WallpaperItem {
     public var title: String
     public var filePath: String
     @Attribute(.unique) public var fileHash: String
+    /// 与文件路径、文件名、修改时间彻底解耦的纯内容快速哈希（computeFastFileHash，供跨目录与跨设备复用附属信息）
+    public var contentHash: String?
     public var fileSizeBytes: Int64
     public var storageTypeRaw: String
 
@@ -63,6 +65,7 @@ public final class WallpaperItem {
         title: String,
         filePath: String,
         fileHash: String,
+        contentHash: String? = nil,
         fileSizeBytes: Int64 = 0,
         storageType: WallpaperStorageType = .managed,
         pixelWidth: Int = 1920,
@@ -92,6 +95,14 @@ public final class WallpaperItem {
         self.title = title
         self.filePath = filePath
         self.fileHash = fileHash
+        if let explicitContentHash = contentHash?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !explicitContentHash.isEmpty {
+            self.contentHash = explicitContentHash
+        } else if storageType == .managed && !fileHash.hasPrefix("ext:") {
+            self.contentHash = fileHash.lowercased()
+        } else {
+            self.contentHash = nil
+        }
         self.fileSizeBytes = fileSizeBytes
         self.storageTypeRaw = storageType.rawValue
         self.pixelWidth = pixelWidth
@@ -144,6 +155,18 @@ public final class WallpaperItem {
 
     public var fileURL: URL {
         URL(fileURLWithPath: filePath)
+    }
+
+    /// 返回当前已确立的纯内容指纹（托管壁纸自动回退至 fileHash，外部引用壁纸返回已计算的 contentHash）
+    public var resolvedContentHash: String? {
+        if let ch = contentHash?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !ch.isEmpty {
+            return ch
+        }
+        if storageType == .managed && !fileHash.hasPrefix("ext:") && fileHash.count >= 16 {
+            return fileHash.lowercased()
+        }
+        return nil
     }
 
     public var storageType: WallpaperStorageType {

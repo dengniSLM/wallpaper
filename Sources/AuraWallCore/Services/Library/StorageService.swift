@@ -131,15 +131,17 @@ public final class StorageService: Sendable {
     ) -> URL? {
         let fm = FileManager.default
 
-        // 1. 开发态优先定位工程根目录下的真实普通文件夹 BrowserExtension/（确保不在 .app 包内部）
+        // 1. 开发态优先定位工程根目录下的真实普通文件夹 extension/（兼容旧命名 BrowserExtension/，确保不在 .app 包内部）
+        let baseRoot = URL(fileURLWithPath: currentDirectoryPath, isDirectory: true)
         var externalCandidates: [URL] = [
-            URL(fileURLWithPath: currentDirectoryPath, isDirectory: true)
-                .appendingPathComponent("BrowserExtension", isDirectory: true)
+            baseRoot.appendingPathComponent("extension", isDirectory: true),
+            baseRoot.appendingPathComponent("BrowserExtension", isDirectory: true)
         ]
         var cursor = bundleURL.standardizedFileURL
         for _ in 0..<5 {
             cursor.deleteLastPathComponent()
             if cursor.path.isEmpty || cursor.path == "/" { break }
+            externalCandidates.append(cursor.appendingPathComponent("extension", isDirectory: true))
             externalCandidates.append(cursor.appendingPathComponent("BrowserExtension", isDirectory: true))
         }
 

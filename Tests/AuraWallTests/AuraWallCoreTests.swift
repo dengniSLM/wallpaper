@@ -757,9 +757,21 @@ final class AuraWallCoreTests: XCTestCase {
         coord.openSettings(tab: .credentials)
         try snapshotView(MainWindowView(coordinator: coord), width: 1260, height: 960, filename: "05b_settings_credentials.png")
 
-        // 5c. 应用设置中心 — Tab 3 & Tab 4: 图库存储目录 & 采集服务与缓存
+        // 5c. 应用设置中心 — Tab 3 & Tab 4: 图库存储目录（含元数据中心默认本地态与外部自建服务端展开态） & 采集服务与缓存
+        _ = await coord.captureAllLibraryMetadataToCenter()
         coord.openSettings(tab: .storage)
-        try snapshotView(MainWindowView(coordinator: coord), width: 1240, height: 780, filename: "05c_settings_storage.png")
+        try snapshotView(MainWindowView(coordinator: coord), width: 1240, height: 860, filename: "05c_settings_storage.png")
+
+        coord.externalMetadataCenterEnabled = true
+        coord.externalMetadataServerURL = "https://wall-sync.example.com"
+        coord.externalMetadataAPIToken = "aw_live_token_demo_2026"
+        coord.metadataCenterSyncState = .idle
+        coord.metadataCenterRemoteTotalCount = 1926
+        coord.metadataCenterLastSyncDate = Date()
+        coord.metadataCenterFeedbackMessage = "连接正常（服务端 v1.0.0 · 已存储 1926 张图片元数据）"
+        try snapshotView(MainWindowView(coordinator: coord), width: 1200, height: 980, filename: "05c2_settings_storage_external_sync.png")
+        coord.externalMetadataCenterEnabled = false
+
         coord.openSettings(tab: .services)
         try snapshotView(MainWindowView(coordinator: coord), width: 1240, height: 780, filename: "05d_settings_services.png")
 

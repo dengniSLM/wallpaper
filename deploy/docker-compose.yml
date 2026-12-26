@@ -1,0 +1,40 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-aurawall}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-aurawall_change_me}
+      POSTGRES_DB: ${POSTGRES_DB:-aurawall}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-aurawall} -d $${POSTGRES_DB:-aurawall}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  aurawall-server:
+    build:
+      context: ../server
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "${AURAWALL_SYNC_PORT:-27185}:27185"
+    environment:
+      LISTEN_ADDR: ":27185"
+      # 若你服务器上已有现成 PostgreSQL 实例，可直接将 DATABASE_URL 替换为外部连接串并移除上方 postgres 容器
+      DATABASE_URL: "${DATABASE_URL:-postgres://${POSTGRES_USER:-aurawall}:${POSTGRES_PASSWORD:-aurawall_change_me}@postgres:5432/${POSTGRES_DB:-aurawall}?sslmode=disable}"
+      API_TOKEN: "${API_TOKEN:-please-replace-with-a-strong-random-api-token}"
+      MAX_PUSH_BATCH: "${MAX_PUSH_BATCH:-200}"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:27185/healthz >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  postgres_data:
