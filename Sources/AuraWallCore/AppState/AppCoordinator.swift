@@ -600,6 +600,10 @@ public final class AppCoordinator {
     /// 可注入的系统身份鉴权器（默认调用 macOS LocalAuthentication Touch ID / 系统密码；供离线单元测试确定性模拟鉴权通过或拒绝）
     @ObservationIgnored public var biometricAuthenticator: (@Sendable (String) async -> Bool)? = nil
     @ObservationIgnored private var privacyWindowCloseObserver: NSObjectProtocol? = nil
+    /// 后台轻量内容分级校准剩余待处理张数
+    public private(set) var ratingCalibrationRemainingCount: Int = 0
+    @ObservationIgnored private var inFlightRatingCalibrationIds = Set<UUID>()
+    @ObservationIgnored private var ratingCalibrationTask: Task<Void, Never>? = nil
     public var discoverPopularityStrategy: DiscoverPopularityStrategy = .hallOfFame {
         didSet {
             savePreference(discoverPopularityStrategy.rawValue, forKey: "AuraWall.DiscoverPopularityStrategy")
@@ -808,6 +812,7 @@ public final class AppCoordinator {
             self.upgradeExistingLibraryPlatformInferences()
             self.upgradeExistingLibraryContentRatings()
             self.bootstrapMetadataCenterIntegration()
+            self.migrateAndRecalibrateV1ContentRatingsIfNeeded()
             self.bootstrapDiscoverRecommendations()
             self.setupAIModelsStatusSubscription()
             self.setupFolderMonitoring()
@@ -1776,18 +1781,19 @@ public final class AppCoordinator {
     }
 
     private func resumePendingImageAnalyses() {
-        let hasCapableR18Model = (preferredAIModelTier != .nativeVisionOnly) &&
-            (CamieTaggerService.isModelInstalledOnDisk || WDTaggerService.isModelInstalledOnDisk)
-        let pending = wallpapers.filter { wp in
-            if !wp.isAnalyzed { return true }
-            // 对历史存量中尚未评估过 R-18 分级且已安装端侧多标签模型的本地壁纸后台静默补齐分级
-            if hasCapableR18Model && !wp.hasEvaluatedContentRating && !wp.isGlobalBlocked {
-                return true
-            }
-            return false
+        let pendingFullAnalysis = wallpapers.filter { !$0.isAnalyzed }
+        if !pendingFullAnalysis.isEmpty {
+            enqueueAnalysis(for: pendingFullAnalysis)
         }
-        if !pending.isEmpty {
-            enqueueAnalysis(for: pending)
+
+        let hasCapableR18Model = CamieTaggerService.isModelInstalledOnDisk || WDTaggerService.isModelInstalledOnDisk
+        if hasCapableR18Model {
+            let pendingRatingOnly = wallpapers.filter {
+                $0.isAnalyzed && !$0.hasEvaluatedContentRating && !$0.isGlobalBlocked
+            }
+            if !pendingRatingOnly.isEmpty {
+                enqueueFastContentRatingEvaluation(for: pendingRatingOnly)
+            }
         }
     }
 
@@ -6890,9 +6896,49 @@ public final class AppCoordinator {
         setManualContentRating(item.isR18 ? .safe : .r18, for: item)
     }
 
+    /// 启动时自动清洗 v1 未校准 Camie 底噪导致的误标 R-18 记录，并立即触发 CoreML 校准引擎高速重审（保留用户手动锁定项）
+    public func migrateAndRecalibrateV1ContentRatingsIfNeeded() {
+        let migrationKey = "AuraWall.ContentRatingCalibratedV2"
+        guard isInMemoryOnly || !UserDefaults.standard.bool(forKey: migrationKey) else {
+            return
+        }
+        if !isInMemoryOnly {
+            UserDefaults.standard.set(true, forKey: migrationKey)
+        }
+
+        var resetItems: [WallpaperItem] = []
+        var recalibrateTargets: [WallpaperItem] = []
+
+        for wp in wallpapers where !wp.isContentRatingLockedByUser {
+            if wp.isR18 {
+                let hasExplicitSignal = ImageAnalyzer.containsExplicitR18TagOrFolderSignal(
+                    tags: wp.tags.map(\.name),
+                    filePath: wp.filePath
+                )
+                if !hasExplicitSignal {
+                    wp.contentRating = .safe
+                    resetItems.append(wp)
+                    if !wp.isGlobalBlocked {
+                        recalibrateTargets.append(wp)
+                    }
+                }
+            }
+        }
+
+        if !resetItems.isEmpty {
+            bumpLibraryContentRevision()
+            saveStore()
+            memorizeWallpapersMetadata(resetItems)
+        }
+
+        if !recalibrateTargets.isEmpty &&
+           (WDTaggerService.isModelInstalledOnDisk || CamieTaggerService.isModelInstalledOnDisk) {
+            enqueueFastContentRatingEvaluation(for: recalibrateTargets)
+        }
+    }
+
     /// 一键扫描并补齐存量图库中尚未评估过内容分级（`contentRatingRaw == nil`）的壁纸
     public func scanUnevaluatedContentRatings() {
-        // 先基于现有标签和目录做一次零耗时即时筛查
         upgradeExistingLibraryContentRatings()
 
         let pending = wallpapers.filter { !$0.isGlobalBlocked && !$0.hasEvaluatedContentRating }
@@ -6903,15 +6949,138 @@ public final class AppCoordinator {
 
         let hasTaggerModel = CamieTaggerService.isModelInstalledOnDisk || WDTaggerService.isModelInstalledOnDisk
         if !hasTaggerModel {
-            showToast("请先在下方「本地端侧 AI 引擎」下载 Camie-v2 或 WD-SwinV2 模型以启用离线解剖级 R-18 检测")
+            showToast("请先在「AI 视觉与角色」设置页下载 WD-SwinV2 或 Camie-v2 模型以启用离线分级检测")
             return
         }
-        if preferredAIModelTier == .nativeVisionOnly {
-            preferredAIModelTier = CamieTaggerService.isModelInstalledOnDisk ? .camieV2 : .wdSwinV2
+
+        enqueueFastContentRatingEvaluation(for: pending)
+        showToast("已启动 \(pending.count) 张未分级壁纸后台极速检测")
+    }
+
+    /// 对全图库所有未被用户手动锁定的壁纸重新执行一次轻量精准内容分级校准（不改动既有角色、IP 与美学标签）
+    public func recalibrateAllLibraryContentRatings() {
+        let hasTaggerModel = CamieTaggerService.isModelInstalledOnDisk || WDTaggerService.isModelInstalledOnDisk
+        guard hasTaggerModel else {
+            showToast("请先在「AI 视觉与角色」设置页下载 WD-SwinV2 或 Camie-v2 模型")
+            return
         }
 
-        enqueueAnalysis(for: pending, isFullLibraryReanalyze: false)
-        showToast("已启动 \(pending.count) 张未分级壁纸后台智能补检")
+        let targets = wallpapers.filter { !$0.isGlobalBlocked && !$0.isContentRatingLockedByUser }
+        guard !targets.isEmpty else {
+            showToast("当前没有需要重新校准分级的壁纸")
+            return
+        }
+
+        ratingCalibrationTask?.cancel()
+        inFlightRatingCalibrationIds.removeAll()
+        ratingCalibrationRemainingCount = 0
+
+        enqueueFastContentRatingEvaluation(for: targets, replaceExistingQueue: true)
+        showToast("已启动全库 \(targets.count) 张壁纸内容分级校准（保留手动标记项）")
+    }
+
+    /// 后台微批高速执行轻量内容分级评估（优先走 CoreML BCE 校准模型，每 24 张分批写库一次）
+    private func enqueueFastContentRatingEvaluation(
+        for items: [WallpaperItem],
+        replaceExistingQueue: Bool = false
+    ) {
+        let candidates = items.filter {
+            !$0.isContentRatingLockedByUser && !inFlightRatingCalibrationIds.contains($0.id)
+        }
+        guard !candidates.isEmpty else { return }
+
+        struct RatingJob: Sendable {
+            let id: UUID
+            let fileURL: URL
+            let hintTags: [String]
+        }
+
+        var jobs: [RatingJob] = []
+        jobs.reserveCapacity(candidates.count)
+        for item in candidates {
+            inFlightRatingCalibrationIds.insert(item.id)
+            let cleanHints = item.tags
+                .filter { $0.source == .manual || $0.source == .folder || $0.source == .web }
+                .map(\.name)
+            jobs.append(RatingJob(id: item.id, fileURL: item.fileURL, hintTags: cleanHints))
+        }
+        ratingCalibrationRemainingCount += jobs.count
+
+        let worker = Task.detached(priority: .utility) { [weak self] in
+            let batchSize = 24
+            var cursor = 0
+
+            while cursor < jobs.count {
+                if Task.isCancelled {
+                    let remaining = Array(jobs[cursor..<jobs.count])
+                    await MainActor.run { [weak self] in
+                        guard let self = self else { return }
+                        for r in remaining {
+                            self.inFlightRatingCalibrationIds.remove(r.id)
+                        }
+                        self.ratingCalibrationRemainingCount = max(0, self.ratingCalibrationRemainingCount - remaining.count)
+                    }
+                    break
+                }
+
+                let end = min(cursor + batchSize, jobs.count)
+                let slice = Array(jobs[cursor..<end])
+                cursor = end
+
+                var batchOutcomes: [(UUID, WallpaperContentRating?)] = []
+                batchOutcomes.reserveCapacity(slice.count)
+
+                await withTaskGroup(of: (UUID, WallpaperContentRating?).self) { group in
+                    for job in slice {
+                        group.addTask {
+                            let rating = await ImageAnalyzer.shared.evaluateContentRatingOnly(
+                                at: job.fileURL,
+                                hintTags: job.hintTags
+                            )
+                            return (job.id, rating)
+                        }
+                    }
+                    for await pair in group {
+                        batchOutcomes.append(pair)
+                    }
+                }
+
+                let finalBatch = batchOutcomes
+                await MainActor.run { [weak self] in
+                    guard let self = self else { return }
+                    let lookup = Dictionary(self.wallpapers.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+                    var mutated: [WallpaperItem] = []
+                    var newlyFlaggedR18 = false
+
+                    for (itemId, maybeRating) in finalBatch {
+                        self.inFlightRatingCalibrationIds.remove(itemId)
+                        self.ratingCalibrationRemainingCount = max(0, self.ratingCalibrationRemainingCount - 1)
+                        guard let rating = maybeRating, let target = lookup[itemId] else { continue }
+
+                        let wasR18 = target.isR18
+                        if target.applyDetectedContentRatingIfUnlocked(rating) {
+                            mutated.append(target)
+                            if !wasR18 && target.isR18 {
+                                newlyFlaggedR18 = true
+                            }
+                        }
+                    }
+
+                    if !mutated.isEmpty {
+                        self.bumpLibraryContentRevision()
+                        try? self.modelContext.save()
+                        self.memorizeWallpapersMetadata(mutated)
+                    }
+                    if newlyFlaggedR18 {
+                        self.sanitizeSelectionAndDesktopForHiddenR18()
+                    }
+                }
+            }
+        }
+
+        if replaceExistingQueue || ratingCalibrationTask == nil {
+            ratingCalibrationTask = worker
+        }
     }
 
     /// 当本地 R-18 处于隐藏态或某张图刚被标为 R-18 时，清理选中状态、多选篮、搜原图弹窗、重复组与受限桌面壁纸

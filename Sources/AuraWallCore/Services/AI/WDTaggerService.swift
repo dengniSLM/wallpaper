@@ -77,19 +77,23 @@ public struct WDTaggerPrediction: Sendable {
     public let ratingScores: [String: Double]
     /// Camie-Tagger-v2 顺带提取的画功精细度、画师风格指纹与畸形比例检测信号（不影响可见壁纸标签）
     public let camieCraftSignals: CamieCraftAndProportionSignals?
+    /// 是否来自采用 Asymmetric Loss 训练的未校准长尾多标签模型（Camie-v2 为 true，其背景底噪显著高于 BCE 校准的 WD-SwinV2）
+    public let isAsymmetricUncalibratedModel: Bool
 
     public init(
         generalScores: [String: Double],
         characterHits: [WDTaggerCharacterHit],
         copyrightHits: [WDTaggerCharacterHit] = [],
         ratingScores: [String: Double],
-        camieCraftSignals: CamieCraftAndProportionSignals? = nil
+        camieCraftSignals: CamieCraftAndProportionSignals? = nil,
+        isAsymmetricUncalibratedModel: Bool = false
     ) {
         self.generalScores = generalScores
         self.characterHits = characterHits
         self.copyrightHits = copyrightHits
         self.ratingScores = ratingScores
         self.camieCraftSignals = camieCraftSignals
+        self.isAsymmetricUncalibratedModel = isAsymmetricUncalibratedModel
     }
 }
 

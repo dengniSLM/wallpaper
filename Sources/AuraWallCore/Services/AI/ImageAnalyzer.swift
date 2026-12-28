@@ -144,11 +144,28 @@ public actor ImageAnalyzer {
             hintTags: hintTags
         )
 
-        let detectedRating = Self.evaluateStrictR18ContentRating(
+        var detectedRating = Self.evaluateStrictR18ContentRating(
             wdPrediction: aiPred,
             hintTags: hintTags,
             filePath: url.path
         )
+
+        // 双引擎概率校准交叉复核：若 Camie-v2（Asymmetric Loss 未校准概率）初筛疑似 R-18 且并非由显式 R-18 目录/标签硬触发，
+        // 当本机同时安装有标准 BCE 概率校准的 WD-SwinV2-v3 CoreML 模型时，自动对其执行毫秒级校准复核，彻底杜绝风景/3D 场景底噪误报
+        if detectedRating == .r18,
+           aiPred?.isAsymmetricUncalibratedModel == true,
+           !Self.containsExplicitR18TagOrFolderSignal(tags: hintTags, filePath: url.path),
+           WDTaggerService.isModelInstalledOnDisk,
+           let calibratedPred = await WDTaggerService.shared.predict(
+               cgImage: prep.sampleCG,
+               characterThreshold: characterThreshold
+           ) {
+            detectedRating = Self.evaluateStrictR18ContentRating(
+                wdPrediction: calibratedPred,
+                hintTags: hintTags,
+                filePath: url.path
+            )
+        }
 
         return ImageAnalysisResult(
             pixelWidth: prep.width,
@@ -164,6 +181,58 @@ public actor ImageAnalyzer {
             visionTags: outcome.tags,
             detectedContentRating: detectedRating
         )
+    }
+
+    /// 专用于存量图库极速内容分级校准的轻量通道（不改动既有色彩、角色/IP 与美学标签；优先调用 CoreML BCE 校准引擎微批硬件加速）
+    public func evaluateContentRatingOnly(
+        at url: URL,
+        hintTags: [String] = []
+    ) async -> WallpaperContentRating? {
+        if Self.containsExplicitR18TagOrFolderSignal(tags: hintTags, filePath: url.path) {
+            return .r18
+        }
+        await acquireSlot()
+        defer { releaseSlot() }
+
+        guard StorageService.shared.isSupportedImageFile(url) else {
+            return nil
+        }
+
+        let sampleCG: CGImage? = await Task.detached(priority: .utility) {
+            let sourceOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
+            guard let imgSource = CGImageSourceCreateWithURL(url as CFURL, sourceOpts as CFDictionary) else {
+                return nil
+            }
+            let thumbOpts: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceThumbnailMaxPixelSize: 512
+            ]
+            return CGImageSourceCreateThumbnailAtIndex(imgSource, 0, thumbOpts as CFDictionary)
+        }.value
+
+        guard let cg = sampleCG else { return nil }
+
+        if WDTaggerService.isModelInstalledOnDisk,
+           let wdPred = await WDTaggerService.shared.predict(cgImage: cg) {
+            return Self.evaluateStrictR18ContentRating(
+                wdPrediction: wdPred,
+                hintTags: hintTags,
+                filePath: url.path
+            )
+        }
+
+        if CamieTaggerService.isModelInstalledOnDisk,
+           let camiePred = await CamieTaggerService.shared.predict(cgImage: cg) {
+            return Self.evaluateStrictR18ContentRating(
+                wdPrediction: camiePred,
+                hintTags: hintTags,
+                filePath: url.path
+            )
+        }
+
+        return nil
     }
 
     // MARK: - 同步底层分析实现（供内置演示集生成与离线单元测试直接调用）
@@ -714,16 +783,18 @@ public actor ImageAnalyzer {
             outputTags.append(WallpaperTagEntry(name: extCop, source: .copyright))
         }
 
-        // 2. 收集高置信度精选桌面壁纸中文美学标签（按概率 * 权重排序，彻底屏除低俗与生硬部位词）
+        // 2. 收集高置信度精选桌面壁纸中文美学标签（Camie-v2 采用 Asymmetric Loss 未校准分布，需使用官方推荐的 ~0.50 门槛抑制无人场景底噪假标签）
         var candidateCurated: [(name: String, score: Double)] = []
         var sceneScores: [WallpaperStyleCategory: Double] = extSignals.categoryScores
+        let sceneProbGate: Double = wd.isAsymmetricUncalibratedModel ? 0.38 : 0.18
+        let curatedProbGate: Double = wd.isAsymmetricUncalibratedModel ? 0.50 : 0.28
 
         for (rawTag, prob) in g {
             guard let spec = AnimeTagKnowledgeBase.curatedGeneralTags[rawTag] else { continue }
-            if let cat = spec.category, prob >= 0.18 {
+            if let cat = spec.category, prob >= sceneProbGate {
                 sceneScores[cat, default: 0] += prob * spec.weight
             }
-            if prob >= 0.28 {
+            if prob >= curatedProbGate {
                 candidateCurated.append((spec.chineseName, prob * max(0.85, spec.weight)))
             }
         }
@@ -1095,40 +1166,36 @@ public actor ImageAnalyzer {
         }
 
         let g = wd.generalScores
-        let explicitProb = wd.ratingScores["explicit"] ?? 0
+        let generalProb = wd.ratingScores["general"] ?? wd.ratingScores["rating_general"] ?? 0
+        let sensitiveProb = wd.ratingScores["sensitive"] ?? wd.ratingScores["rating_sensitive"] ?? 0
+        let questionableProb = wd.ratingScores["questionable"] ?? wd.ratingScores["rating_questionable"] ?? 0
+        let explicitProb = wd.ratingScores["explicit"] ?? wd.ratingScores["rating_explicit"] ?? 0
 
-        // 1. 直接性器官解剖暴露得分（男女生殖器及肛门生殖特写）
-        let genitalKeys = [
-            "pussy", "spread_pussy", "clitoris", "clitoral_hood", "labia", "pussy_juice",
-            "female_ejaculation", "penis", "erection", "testicles", "glans", "foreskin",
+        // 核心性器官解剖暴露标签（剔除易受雨滴水花误触发的 female_ejaculation 与 pussy_juice 单点直判）
+        let coreGenitalKeys = [
+            "pussy", "spread_pussy", "clitoris", "clitoral_hood", "labia",
+            "penis", "erection", "testicles", "glans", "foreskin",
             "spread_anus", "anus_focus"
         ]
-        let maxGenitalProb = genitalKeys.compactMap { g[$0] }.max() ?? 0
-        if maxGenitalProb >= 0.34 {
-            return .r18
-        }
-        if (g["anus"] ?? 0) >= 0.48 && explicitProb >= 0.40 {
-            return .r18
-        }
+        let maxCoreGenitalProb = coreGenitalKeys.compactMap { g[$0] }.max() ?? 0
 
-        // 2. 露骨性交与性器官交互得分
-        let sexActKeys = [
+        // 核心露骨性交与插入行为标签
+        let coreSexActKeys = [
             "sex", "vaginal", "vaginal_insertion", "vaginal_object_insertion",
-            "anal", "anal_insertion", "anal_object_insertion",
-            "fellatio", "irrumatio", "cunnilingus", "paizuri", "handjob", "footjob",
-            "masturbation", "female_masturbation", "male_masturbation",
+            "anal_insertion", "anal_object_insertion",
+            "fellatio", "irrumatio", "cunnilingus", "paizuri",
             "cum_in_pussy", "cum_in_mouth", "cum_in_ass", "bukkake",
-            "tentacle_sex", "group_sex", "threesome", "orgy", "futanari"
+            "tentacle_sex", "group_sex", "orgy"
         ]
-        let maxSexActProb = sexActKeys.compactMap { g[$0] }.max() ?? 0
-        if maxSexActProb >= 0.38 || (maxSexActProb >= 0.28 && explicitProb >= 0.45) {
-            return .r18
-        }
+        let maxCoreSexActProb = coreSexActKeys.compactMap { g[$0] }.max() ?? 0
 
+        let secondarySexActKeys = [
+            "anal", "handjob", "footjob", "masturbation",
+            "female_masturbation", "male_masturbation",
+            "threesome", "futanari", "female_ejaculation"
+        ]
+        let maxSecondarySexActProb = secondarySexActKeys.compactMap { g[$0] }.max() ?? 0
         let maxSexToyProb = ["dildo", "vibrator", "sex_toy"].compactMap { g[$0] }.max() ?? 0
-        if maxSexToyProb >= 0.45 && explicitProb >= 0.35 {
-            return .r18
-        }
 
         // 泳装与内衣遮挡保护信号（确保比基尼、死库水、微泳装、内衣等大尺度擦边绝不误判为 R-18）
         let swimwearOrUnderwearProb = [
@@ -1136,27 +1203,105 @@ public actor ImageAnalyzer {
             "slingshot_swimsuit", "competition_swimsuit", "panties", "underwear", "lingerie"
         ].compactMap { g[$0] }.max() ?? 0
 
-        // 3. 日系法定马赛克 / 黑条生殖器打码联合识别（打码生殖器有时降低单项 pussy/penis 置信度，但打码 + explicit + 下体无遮挡极高）
         let maxCensorProb = genitalCensorTokens.compactMap { g[$0] }.max() ?? 0
         let convenientCoverProb = max(g["convenient_censoring"] ?? 0, g["steam_censor"] ?? 0)
-        if maxCensorProb >= 0.42 &&
-           explicitProb >= 0.52 &&
+        let uncensoredProb = g["uncensored"] ?? 0
+        let bottomlessProb = g["bottomless"] ?? 0
+        let noPantiesProb = g["no_panties"] ?? 0
+        let nudeProb = g["nude"] ?? 0
+
+        // 分支 A：Camie-Tagger-v2（Asymmetric Loss 未校准分布）专属防底噪判定准则
+        if wd.isAsymmetricUncalibratedModel {
+            let extSig = AnimeTagKnowledgeBase.evaluateExternalTagSignals(hintTags, sourcePlatform: .local)
+            if extSig.hasExplicitNoHumans || (g["no_humans"] ?? 0) >= 0.45 {
+                return .safe
+            }
+            // 在 Camie-v2 下，真实露点图的 rating_general 极低（通常 <= 0.15）；无人 3D 教室/风景/纯黑几何图的 OOD 先验坍缩则表现为 rating_general >= 0.25
+            if generalProb >= 0.25 || (generalProb >= explicitProb && generalProb >= questionableProb) {
+                return .safe
+            }
+            // 必须存在高置信度人物角色主体（过滤空场景 0.60~0.75 的伪人物底噪）
+            let maxPersonProb = [
+                "1girl", "1boy", "2girls", "3girls", "multiple_girls",
+                "2boys", "multiple_boys", "solo", "futanari"
+            ].compactMap { g[$0] }.max() ?? 0
+            if maxPersonProb < 0.85 {
+                return .safe
+            }
+            // 拦截单人无扶他/无男性场景下 pussy 与 penis 同时虚高的典型 OOD 平坦噪声
+            let hasMaleOrFuta = ((g["1boy"] ?? 0) >= 0.72) || ((g["2boys"] ?? 0) >= 0.72) ||
+                ((g["multiple_boys"] ?? 0) >= 0.72) || ((g["futanari"] ?? 0) >= 0.65)
+            if (g["pussy"] ?? 0) >= 0.30 && (g["penis"] ?? 0) >= 0.30 && !hasMaleOrFuta {
+                return .safe
+            }
+
+            if maxCoreGenitalProb >= 0.58 &&
+               (explicitProb >= 0.36 || (questionableProb >= 0.80 && uncensoredProb >= 0.45)) {
+                return .r18
+            }
+            if maxCoreSexActProb >= 0.60 && explicitProb >= 0.48 {
+                return .r18
+            }
+            if maxSecondarySexActProb >= 0.68 && explicitProb >= 0.56 {
+                return .r18
+            }
+            if maxSexToyProb >= 0.65 && explicitProb >= 0.52 {
+                return .r18
+            }
+            if maxCensorProb >= 0.62 &&
+               explicitProb >= 0.68 &&
+               convenientCoverProb < 0.45 &&
+               swimwearOrUnderwearProb < 0.32 &&
+               (maxCoreGenitalProb >= 0.35 || maxCoreSexActProb >= 0.35 || bottomlessProb >= 0.55 || noPantiesProb >= 0.60) {
+                return .r18
+            }
+            return .safe
+        }
+
+        // 分支 B：WD-SwinV2-v3（标准 Binary Cross-Entropy 严格概率校准模型）判定准则
+        if (generalProb + sensitiveProb) >= 0.72 && explicitProb < 0.25 {
+            return .safe
+        }
+
+        // 1. 直接性器官解剖暴露
+        if maxCoreGenitalProb >= 0.40 && (explicitProb >= 0.18 || questionableProb >= 0.45 || (generalProb == 0 && sensitiveProb == 0 && questionableProb == 0 && explicitProb == 0)) {
+            return .r18
+        }
+        if (g["anus"] ?? 0) >= 0.52 && explicitProb >= 0.42 {
+            return .r18
+        }
+
+        // 2. 露骨性交与插入行为
+        if (maxCoreSexActProb >= 0.40 && explicitProb >= 0.24) ||
+           (maxCoreSexActProb >= 0.52 && (explicitProb + questionableProb) >= 0.65) ||
+           (maxCoreSexActProb >= 0.42 && generalProb == 0 && sensitiveProb == 0 && questionableProb == 0 && explicitProb == 0) {
+            return .r18
+        }
+        if maxSecondarySexActProb >= 0.48 && explicitProb >= 0.45 {
+            return .r18
+        }
+        if maxSexToyProb >= 0.48 && explicitProb >= 0.38 {
+            return .r18
+        }
+
+        // 3. 日系法定马赛克 / 黑条生殖器打码联合识别
+        if maxCensorProb >= 0.45 &&
+           explicitProb >= 0.55 &&
            convenientCoverProb < 0.45 &&
-           (maxGenitalProb >= 0.10 ||
-            maxSexActProb >= 0.10 ||
-            ((g["bottomless"] ?? 0) >= 0.26 && swimwearOrUnderwearProb < 0.25) ||
-            ((g["no_panties"] ?? 0) >= 0.32 && swimwearOrUnderwearProb < 0.25) ||
-            ((g["nude"] ?? 0) >= 0.35 && swimwearOrUnderwearProb < 0.22)) {
+           swimwearOrUnderwearProb < 0.24 &&
+           (maxCoreGenitalProb >= 0.14 ||
+            maxCoreSexActProb >= 0.14 ||
+            bottomlessProb >= 0.30 ||
+            noPantiesProb >= 0.36 ||
+            nudeProb >= 0.42) {
             return .r18
         }
 
         // 4. 极高 Explicit 成人级 + 无码下体裸露兜底（排除背影/遮胸等无性器官暴露的艺术裸背）
-        let uncensoredProb = g["uncensored"] ?? 0
-        let bottomlessProb = g["bottomless"] ?? 0
-        if explicitProb >= 0.72 && swimwearOrUnderwearProb < 0.20 {
-            if uncensoredProb >= 0.32 ||
-               (bottomlessProb >= 0.45 && (g["spread_legs"] ?? 0) >= 0.25) ||
-               (maxGenitalProb >= 0.18 && (g["nude"] ?? 0) >= 0.48) {
+        if explicitProb >= 0.76 && swimwearOrUnderwearProb < 0.20 {
+            if uncensoredProb >= 0.34 ||
+               (bottomlessProb >= 0.48 && (g["spread_legs"] ?? 0) >= 0.28) ||
+               (maxCoreGenitalProb >= 0.22 && nudeProb >= 0.50) {
                 return .r18
             }
         }
