@@ -24,6 +24,13 @@ public final class WallpaperApplier {
         return env["XCTestConfigurationFilePath"] != nil || env["XCTestBundlePath"] != nil
     }()
 
+    /// 专属高优桌面图像解码队列（与全局 Swift Cooperative Thread Pool 物理隔离，确保后台任意推荐/AI 负载下点击「换一张」依然毫秒级即刻响应）
+    private static let desktopDecodeQueue = DispatchQueue(
+        label: "com.aurawall.desktop.decode",
+        qos: .userInteractive,
+        attributes: .concurrent
+    )
+
     /// 各显示器最近一次已请求应用的目标壁纸轻量元数据（内存 O(1) 权威状态，避免跨进程轮询 NSWorkspace）
     private var lastAppliedByScreen: [UInt32: LastAppliedMetadata] = [:]
     /// 各显示器最近一次已通知 macOS WallpaperAgent 落盘成功的记录（按空间代数幂等去重并复用本地桥接图）
@@ -32,7 +39,6 @@ public final class WallpaperApplier {
     private var transitionStates: [UInt32: ScreenTransitionState] = [:]
     /// 各显示器异步解码请求代际序号（防止极速连点时慢盘旧解码结果晚到覆盖新请求）
     private var renderGenerationByScreen: [UInt32: UInt64] = [:]
-    private var imageDecodeTasksByScreen: [UInt32: Task<Void, Never>] = [:]
 
     /// 待防抖稳定后通知 NSWorkspace（更新锁屏、系统设置墙纸面板与调度中心空间缩略图）的每块显示器最终作业
     private var pendingJobsByScreen: [UInt32: PendingSystemWallpaperJob] = [:]
@@ -164,69 +170,66 @@ public final class WallpaperApplier {
 
         let generation = (renderGenerationByScreen[screenNum] ?? 0) &+ 1
         renderGenerationByScreen[screenNum] = generation
-        imageDecodeTasksByScreen[screenNum]?.cancel()
 
         let screenSize = screen.frame.size
         let backingScale = screen.backingScaleFactor
 
-        // 后台高优先级硬件降采样解码：彻底释放 @MainActor 主线程，防止多块 4K/云盘大图解码卡顿拆分 CoreAnimation 帧事务
-        imageDecodeTasksByScreen[screenNum] = Task { @MainActor [weak self] in
-            let loaded = await Task.detached(priority: .userInitiated) {
-                Self.loadScreenSizedImage(
-                    from: targetStandard,
-                    screenSize: screenSize,
-                    backingScale: backingScale
-                )
-            }.value
+        // 专属高优 GCD 通道硬件降采样解码：既不阻塞 @MainActor 主线程，又彻底与全局 Swift 协作式线程池物理隔离
+        Self.desktopDecodeQueue.async { [weak self] in
+            let loaded = Self.loadScreenSizedImage(
+                from: targetStandard,
+                screenSize: screenSize,
+                backingScale: backingScale
+            )
 
-            guard !Task.isCancelled,
-                  let self = self,
-                  self.renderGenerationByScreen[screenNum] == generation,
-                  !self.isReleasingOverlays else {
-                return
-            }
-            self.imageDecodeTasksByScreen[screenNum] = nil
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self,
+                      self.renderGenerationByScreen[screenNum] == generation,
+                      !self.isReleasingOverlays,
+                      let liveScreen = Self.findLiveScreen(forNumber: screenNum) ?? NSScreen.screens.first else {
+                    return
+                }
 
-            let liveScreen = Self.findLiveScreen(forNumber: screenNum) ?? screen
-            var renderedCGImage: CGImage? = nil
+                var renderedCGImage: CGImage? = nil
 
-            if let newLoaded = loaded {
-                renderedCGImage = newLoaded.cgImage
-                let (newScaling, newClip) = Self.nsScalingAndClipping(for: scalingMode)
-                let newSpec = BackdropRenderSpec(
-                    cgImage: newLoaded.cgImage,
-                    dpiPointScale: newLoaded.dpiPointScale,
-                    scaling: newScaling,
-                    allowClipping: newClip,
-                    fillColor: backdropColor
-                )
-                let oldSpec: BackdropRenderSpec? = duration > 0.05
-                    ? self.resolveOldBackdropSpec(
+                if let newLoaded = loaded {
+                    renderedCGImage = newLoaded.cgImage
+                    let (newScaling, newClip) = Self.nsScalingAndClipping(for: scalingMode)
+                    let newSpec = BackdropRenderSpec(
+                        cgImage: newLoaded.cgImage,
+                        dpiPointScale: newLoaded.dpiPointScale,
+                        scaling: newScaling,
+                        allowClipping: newClip,
+                        fillColor: backdropColor
+                    )
+                    let oldSpec: BackdropRenderSpec? = duration > 0.05
+                        ? self.resolveOldBackdropSpec(
+                            screenNumber: screenNum,
+                            previousApplied: previousApplied,
+                            on: liveScreen
+                        )
+                        : nil
+
+                    self.presentDesktopLayer(
+                        oldSpec: oldSpec,
+                        newSpec: newSpec,
+                        duration: duration,
                         screenNumber: screenNum,
-                        previousApplied: previousApplied,
                         on: liveScreen
                     )
-                    : nil
+                }
 
-                self.presentDesktopLayer(
-                    oldSpec: oldSpec,
-                    newSpec: newSpec,
-                    duration: duration,
-                    screenNumber: screenNum,
-                    on: liveScreen
-                )
-            }
-
-            if syncToSystem {
-                self.enqueuePendingSystemSyncJob(
-                    screenNumber: screenNum,
-                    screen: liveScreen,
-                    sourceStandardURL: targetStandard,
-                    scalingMode: scalingMode,
-                    renderedCGImage: renderedCGImage,
-                    options: options,
-                    debounceSeconds: Self.systemSyncDebounceSeconds
-                )
+                if syncToSystem {
+                    self.enqueuePendingSystemSyncJob(
+                        screenNumber: screenNum,
+                        screen: liveScreen,
+                        sourceStandardURL: targetStandard,
+                        scalingMode: scalingMode,
+                        renderedCGImage: renderedCGImage,
+                        options: options,
+                        debounceSeconds: Self.systemSyncDebounceSeconds
+                    )
+                }
             }
         }
 
@@ -286,10 +289,9 @@ public final class WallpaperApplier {
         debouncedSystemSyncTask = nil
         pendingJobsByScreen.removeAll()
         pendingScreenOrder.removeAll()
-        for task in imageDecodeTasksByScreen.values {
-            task.cancel()
+        for key in Array(renderGenerationByScreen.keys) {
+            renderGenerationByScreen[key] = (renderGenerationByScreen[key] ?? 0) &+ 1
         }
-        imageDecodeTasksByScreen.removeAll()
 
         let visibleStates = transitionStates.values.filter { $0.window.isVisible }
         guard !visibleStates.isEmpty else {
@@ -802,8 +804,7 @@ public final class WallpaperApplier {
             lastAppliedByScreen.removeValue(forKey: key)
             lastSystemSyncedByScreen.removeValue(forKey: key)
             pendingJobsByScreen.removeValue(forKey: key)
-            imageDecodeTasksByScreen[key]?.cancel()
-            imageDecodeTasksByScreen.removeValue(forKey: key)
+            renderGenerationByScreen[key] = (renderGenerationByScreen[key] ?? 0) &+ 1
             if let removed = transitionStates.removeValue(forKey: key) {
                 removed.settleTask?.cancel()
                 removed.window.orderOut(nil)

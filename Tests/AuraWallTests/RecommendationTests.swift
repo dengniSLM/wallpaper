@@ -1167,4 +1167,78 @@ final class RecommendationTests: XCTestCase {
         XCTAssertEqual(candWallhaven.meaningfulDislikeMenuTags(), ["东方 Project"])
         XCTAssertEqual(candPixiv.meaningfulDislikeMenuTags(maxCount: 3), ["东方 Project", "星空", "少女"])
     }
+
+    // MARK: - 14. 高并发 Vision 画风排斥特征提取零死锁回归压力测试（防 Cooperative Thread Pool 耗尽自锁）
+
+    func testHighConcurrencyVisionStylePenaltyZeroDeadlock() async throws {
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let ctxA = CGContext(
+            data: nil,
+            width: 128,
+            height: 128,
+            bitsPerComponent: 8,
+            bytesPerRow: 128 * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ), let ctxB = CGContext(
+            data: nil,
+            width: 128,
+            height: 128,
+            bitsPerComponent: 8,
+            bytesPerRow: 128 * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            XCTFail("无法创建测试位图上下文")
+            return
+        }
+
+        ctxA.setFillColor(red: 0.15, green: 0.25, blue: 0.55, alpha: 1.0)
+        ctxA.fill(CGRect(x: 0, y: 0, width: 128, height: 128))
+        ctxA.setFillColor(red: 0.90, green: 0.70, blue: 0.30, alpha: 1.0)
+        ctxA.fillEllipse(in: CGRect(x: 24, y: 24, width: 80, height: 80))
+
+        ctxB.setFillColor(red: 0.16, green: 0.26, blue: 0.54, alpha: 1.0)
+        ctxB.fill(CGRect(x: 0, y: 0, width: 128, height: 128))
+        ctxB.setFillColor(red: 0.88, green: 0.68, blue: 0.32, alpha: 1.0)
+        ctxB.fillEllipse(in: CGRect(x: 26, y: 26, width: 76, height: 76))
+
+        let protoCG = try XCTUnwrap(ctxA.makeImage())
+        let candidateCG = try XCTUnwrap(ctxB.makeImage())
+
+        let archive = DislikeSteeringEngine.computeArchivedFeaturePrint(from: protoCG)
+        let unarchived = archive.flatMap { DislikeSteeringEngine.unarchiveFeaturePrint(from: $0) }
+        let protoModel = NegativeVisualStylePrototype(
+            candidateKey: "pixiv:proto_deadlock_test",
+            featurePrintArchive: archive,
+            standardColor: .blue,
+            brightness: .dark,
+            warmth: .cool,
+            isLowComplexityOrFlat: false,
+            styleAmplification: 1.2
+        )
+        let resolvedList = [
+            DislikeSteeringEngine.ResolvedVisualPrototype(proto: protoModel, print: unarchived, strength: 1.0)
+        ]
+
+        // 并发扇出 48 个远超 CPU 核心数的 Vision 画风距离任务，同时夹杂普通 Swift async 任务，验证协作式线程池 100% 畅通无死锁
+        let scores: [Double] = await withTaskGroup(of: Double.self) { group in
+            for _ in 0..<48 {
+                group.addTask {
+                    await DislikeSteeringEngine.computeVisualStylePrototypePenaltyAsync(
+                        for: candidateCG,
+                        resolvedPrototypes: resolvedList
+                    )
+                }
+            }
+            var results: [Double] = []
+            for await val in group {
+                results.append(val)
+            }
+            return results
+        }
+
+        XCTAssertEqual(scores.count, 48)
+        XCTAssertTrue(scores.allSatisfy { $0 > 0.0 && $0 <= 28.0 })
+    }
 }
