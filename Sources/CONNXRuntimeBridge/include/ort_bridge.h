@@ -57,6 +57,30 @@ int aura_ort_run_square_nchw(
     size_t err_buf_len
 );
 
+/// 动态加载 libonnxruntime.dylib 并同时绑定两个指定输出节点（例如 Kaloscope 3.0 同时提取 "logits" 44,129 维画师分布与 "style" 256 维画风向量）
+AuraOrtRunner* aura_ort_create_dual_runner(
+    const char* dylib_path,
+    const char* model_path,
+    const char* output_name_0,
+    const char* output_name_1,
+    int intra_op_threads,
+    char* err_buf,
+    size_t err_buf_len
+);
+
+/// 单次执行 [1, 3, input_dim, input_dim] NCHW float32 双输出推理，同时写出两个目标输出张量（成功返回 0）
+int aura_ort_run_dual_square_nchw(
+    AuraOrtRunner* runner,
+    int32_t input_dim,
+    const float* input_nchw,
+    float* out_0,
+    size_t out_0_capacity,
+    float* out_1,
+    size_t out_1_capacity,
+    char* err_buf,
+    size_t err_buf_len
+);
+
 /// 销毁会话与环境对象，立即向操作系统归还模型占用的内存
 void aura_ort_destroy_runner(AuraOrtRunner* runner);
 

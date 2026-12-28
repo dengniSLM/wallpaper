@@ -5,13 +5,45 @@ import CryptoKit
 import Accelerate
 import CONNXRuntimeBridge
 
-// MARK: - 单图端侧画功美学质检、像素构图适格性与 256 维纯画风特征记录
+// MARK: - 二次元人脸检测框与单图端侧画功美学、抠脸神态专审、256 维纯画风特征记录
+
+public struct DetectedAnimeFaceBox: Codable, Equatable, Sendable {
+    public let minX: Double
+    public let minY: Double
+    public let maxX: Double
+    public let maxY: Double
+    public let confidence: Float
+
+    public init(minX: Double, minY: Double, maxX: Double, maxY: Double, confidence: Float) {
+        self.minX = minX
+        self.minY = minY
+        self.maxX = max(minX + 1.0, maxX)
+        self.maxY = max(minY + 1.0, maxY)
+        self.confidence = confidence
+    }
+
+    public var width: Double { maxX - minX }
+    public var height: Double { maxY - minY }
+    public var area: Double { width * height }
+    public var centerX: Double { (minX + maxX) * 0.5 }
+    public var centerY: Double { (minY + maxY) * 0.5 }
+}
 
 public struct VisualQualityAndStyleRecord: Codable, Equatable, Sendable {
-    /// 综合画功与美学完成度得分 (0.0 ... 1.0；< 0.48 代表笔触稚嫩、涂鸦草稿或质感粗糙，>= 0.65 代表商业插画级精细质感)
+    /// 归一化综合画功与美学完成度得分 (0.0 ... 1.0；由 CaFormer-S36 七档分类加权期望 fullTierScore / 6.0 映射)
     public let aestheticScore: Float
-    /// 是否由专精 ConvNeXt-V2 美学模型 (`skytnt/anime-aesthetic`) 推理产出（用于模型安装后自动升级旧启发式缓存）
+    /// 是否由专精 CaFormer-S36 七档美学分类模型 (`deepghs/anime_aesthetic`) 推理产出
     public let hasDedicatedAestheticModel: Bool
+    /// CaFormer-S36 全图七档加权连续分 (0.0 ... 6.0；masterpiece=6, best=5, great=4, good=3, normal=2, low=1, worst=0)
+    public let fullTierScore: Float
+    /// 检出二次元人脸时，前 2 张主脸以 1.35x 头肩半径抠图放大复审后的最低神态画功档位分 (0.0 ... 6.0；无人脸时为 nil)
+    public let minFaceTierScore: Float?
+    /// 画面中检出的二次元人脸数量
+    public let detectedFaceCount: Int
+    /// 全图或主脸落入 low + worst 劣质崩坏档位的最大概率和 (0.0 ... 1.0)
+    public let worstLowProbability: Float
+    /// 是否已完成二次元人脸检测与抠脸放大神态专审（用于缓存自动升级）
+    public let hasFaceAuditCompleted: Bool
     /// 简陋纯白/纯灰单调背景单人立绘或草稿风险 (0.0 ... 1.0)
     public let amateurOrStandeeRisk: Float
     /// 极端畸形夸张身体比例（超巨乳/巨臀/人体结构崩坏）视觉风险 (0.0 ... 1.0)
@@ -29,10 +61,21 @@ public struct VisualQualityAndStyleRecord: Codable, Equatable, Sendable {
         extremeProportionRisk: Float,
         styleVector256: [Float]? = nil,
         sparseArtistStyle: [Int: Float]? = nil,
+        fullTierScore: Float? = nil,
+        minFaceTierScore: Float? = nil,
+        detectedFaceCount: Int = 0,
+        worstLowProbability: Float = 0.0,
+        hasFaceAuditCompleted: Bool = false,
         updatedAt: Date = Date()
     ) {
-        self.aestheticScore = max(0.0, min(1.0, aestheticScore))
+        let clampedAes = max(0.0, min(1.0, aestheticScore))
+        self.aestheticScore = clampedAes
         self.hasDedicatedAestheticModel = hasDedicatedAestheticModel
+        self.fullTierScore = max(0.0, min(6.0, fullTierScore ?? (clampedAes * 6.0)))
+        self.minFaceTierScore = minFaceTierScore.map { max(0.0, min(6.0, $0)) }
+        self.detectedFaceCount = max(0, detectedFaceCount)
+        self.worstLowProbability = max(0.0, min(1.0, worstLowProbability))
+        self.hasFaceAuditCompleted = hasFaceAuditCompleted
         self.amateurOrStandeeRisk = max(0.0, min(1.0, amateurOrStandeeRisk))
         self.extremeProportionRisk = max(0.0, min(1.0, extremeProportionRisk))
         self.styleVector256 = styleVector256
@@ -40,11 +83,119 @@ public struct VisualQualityAndStyleRecord: Codable, Equatable, Sendable {
         self.updatedAt = updatedAt
     }
 
+    private enum CodingKeys: String, CodingKey {
+        case aestheticScore
+        case hasDedicatedAestheticModel
+        case fullTierScore
+        case minFaceTierScore
+        case detectedFaceCount
+        case worstLowProbability
+        case hasFaceAuditCompleted
+        case amateurOrStandeeRisk
+        case extremeProportionRisk
+        case styleVector256
+        case sparseArtistStyle
+        case updatedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let aes = try c.decode(Float.self, forKey: .aestheticScore)
+        let hasDed = try c.decode(Bool.self, forKey: .hasDedicatedAestheticModel)
+        let fullTier = try c.decodeIfPresent(Float.self, forKey: .fullTierScore)
+        let minFace = try c.decodeIfPresent(Float.self, forKey: .minFaceTierScore)
+        let faceCnt = try c.decodeIfPresent(Int.self, forKey: .detectedFaceCount) ?? 0
+        let worstProb = try c.decodeIfPresent(Float.self, forKey: .worstLowProbability) ?? 0.0
+        let faceDone = try c.decodeIfPresent(Bool.self, forKey: .hasFaceAuditCompleted) ?? false
+        let standee = try c.decode(Float.self, forKey: .amateurOrStandeeRisk)
+        let prop = try c.decode(Float.self, forKey: .extremeProportionRisk)
+        let vec = try c.decodeIfPresent([Float].self, forKey: .styleVector256)
+        let sparse = try c.decodeIfPresent([Int: Float].self, forKey: .sparseArtistStyle)
+        let updated = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
+
+        self.init(
+            aestheticScore: aes,
+            hasDedicatedAestheticModel: hasDed,
+            amateurOrStandeeRisk: standee,
+            extremeProportionRisk: prop,
+            styleVector256: vec,
+            sparseArtistStyle: sparse,
+            fullTierScore: fullTier,
+            minFaceTierScore: minFace,
+            detectedFaceCount: faceCnt,
+            worstLowProbability: worstProb,
+            hasFaceAuditCompleted: faceDone,
+            updatedAt: updated
+        )
+    }
+
     /// 综合考量画功低分与草稿/立绘风险后的有效作品工艺水准 (0.0 ... 1.0)
     public var effectiveCraftQuality: Double {
-        let base = Double(aestheticScore)
+        let core01: Double
+        if hasDedicatedAestheticModel, detectedFaceCount > 0, let ft = minFaceTierScore {
+            // 若有人物面部，将抠脸神态得分以 55% 权重纳入有效工艺分，彻底防止背景花哨特效掩盖五官崩坏
+            core01 = Double(fullTierScore * 0.45 + ft * 0.55) / 6.0
+        } else {
+            core01 = Double(aestheticScore)
+        }
         let penalty = Double(amateurOrStandeeRisk) * (hasDedicatedAestheticModel ? 0.22 : 0.38)
-        return max(0.0, min(1.0, base - penalty))
+        return max(0.0, min(1.0, core01 - penalty))
+    }
+
+    /// 铁血画功与人物抠脸神态双层准入门控（彻底拦截“唐脸”、特效诈骗脸、稚嫩草稿，并对竖屏候选施加更高精品标准）
+    public func passesStrictFaceAndCraftGate(
+        isPortrait: Bool,
+        isAnime: Bool,
+        hardFloor01: Double? = nil
+    ) -> Bool {
+        if isAnime && hasDedicatedAestheticModel {
+            let minFullTier: Float = isPortrait ? 3.60 : 3.45
+            if fullTierScore < minFullTier {
+                return false
+            }
+            if worstLowProbability > 0.22 {
+                return false
+            }
+            if detectedFaceCount > 0 {
+                guard let faceTier = minFaceTierScore else { return false }
+                let minFaceTier: Float = isPortrait ? 3.48 : 3.40
+                if faceTier < minFaceTier {
+                    return false
+                }
+                // 拦截全图靠高饱和光效拿高分但人物面部崩坏的「特效诈骗图」
+                if (fullTierScore - faceTier) > 1.50 {
+                    return false
+                }
+            }
+            if let floor = hardFloor01, effectiveCraftQuality < min(0.56, floor) {
+                return false
+            }
+            return true
+        }
+
+        let fallbackFloor = hardFloor01 ?? (isAnime ? (isPortrait ? 0.52 : 0.46) : 0.30)
+        if !isAnime && hasDedicatedAestheticModel && fullTierScore < 3.10 {
+            return false
+        }
+        return effectiveCraftQuality >= fallbackFloor
+    }
+
+    /// 计算注入推荐精排的画功与面部神态质量加减分（奖励神颜精绘，压制 4 人以上拥挤缩脸群像）
+    public func faceAwareQualityBonus(isAnime: Bool) -> Double {
+        if isAnime && hasDedicatedAestheticModel {
+            let coreTier: Double
+            if detectedFaceCount > 0, let ft = minFaceTierScore {
+                coreTier = Double(fullTierScore) * 0.42 + Double(ft) * 0.58
+            } else {
+                coreTier = Double(fullTierScore)
+            }
+            var bonus = (coreTier - 3.45) * 14.5 - Double(amateurOrStandeeRisk) * 10.0
+            if detectedFaceCount >= 4 {
+                bonus -= 7.0
+            }
+            return max(-18.0, min(28.0, bonus))
+        }
+        return (effectiveCraftQuality - 0.48) * 18.0
     }
 }
 
@@ -109,6 +260,8 @@ public struct PersonalAestheticBaseline: Sendable, Equatable {
     public let styleCentroids256: [[Float]]
     /// 从本地收藏壁纸提取的 Camie 稀疏画师流派中心（供 Kaloscope 未就绪时保底对齐）
     public let sparseArtistCentroids: [[Int: Float]]
+    /// 由 Kaloscope 3.0 (4.4万画师分类头) × 高产知名画师词表从本地收藏代表作推演出的同流派大师名单（驱动全模式名家直连召回）
+    public let inferredMasterArtists: [String]
     public let sampledCount: Int
 
     public init(
@@ -116,12 +269,14 @@ public struct PersonalAestheticBaseline: Sendable, Equatable {
         libraryMedianAesthetic: Double = 0.68,
         styleCentroids256: [[Float]] = [],
         sparseArtistCentroids: [[Int: Float]] = [],
+        inferredMasterArtists: [String] = [],
         sampledCount: Int = 0
     ) {
         self.animeCraftHardFloor = animeCraftHardFloor
         self.libraryMedianAesthetic = libraryMedianAesthetic
         self.styleCentroids256 = styleCentroids256
         self.sparseArtistCentroids = sparseArtistCentroids
+        self.inferredMasterArtists = inferredMasterArtists
         self.sampledCount = sampledCount
     }
 
@@ -170,31 +325,43 @@ public struct PixelCraftMetrics: Sendable, Equatable {
     }
 }
 
-// MARK: - 端侧二次元画功美学质检 (ConvNeXt-V2) 与纯画风解耦编码 (Kaloscope 3.0 DINOv3) 核心服务
+// MARK: - 端侧二次元抠脸神态专审 (Face-Detect + CaFormer-S36 七档美学) 与 Kaloscope 3.0 纯画风/名家基因推演核心服务
 
 public actor AnimeQualityAndStyleService {
     public static let shared = AnimeQualityAndStyleService()
 
-    public static let aestheticInputDim: Int32 = 768
+    public static let caformerInputDim: Int32 = 384
+    public static let faceDetectInputDim: Int32 = 640
+    public static let faceDetectAnchorsCount: Int = 8400
     public static let kaloscopeInputDim: Int32 = 512
+    public static let kaloscopeArtistCount: Int = 44_129
     public static let styleEmbeddingDim: Int = 256
-    public static let estimatedTotalMB: Double = 268.2
+    public static let estimatedTotalMB: Double = 316.1
 
     // 微软官方 ONNX Runtime v1.32.0 macOS arm64 签名动态库（优先零拷贝共享 CamieV2 已安装的 dylib）
     private static let ortReleaseArchiveURL = "https://github.com/microsoft/onnxruntime/releases/download/v1.32.0/onnxruntime-osx-arm64-1.32.0.tgz"
     private static let ortReleaseSHA256 = "8ddca23f532b9d4fbb279ba9b08dab6c0ac94fdc9aec2eb44a1db7049216c043"
     private static let ortArchiveApproxBytes: Int64 = 38_721_388
 
-    // 1. skytnt/anime-aesthetic (ConvNeXt-V2 768px 连续画功美学评分模型，107.0 MB)
-    private static let aestheticLocalFilename = "anime-aesthetic.onnx"
-    private static let aestheticRemoteURLs: [String] = [
-        "https://huggingface.co/skytnt/anime-aesthetic/resolve/main/model.onnx",
-        "https://hf-mirror.com/skytnt/anime-aesthetic/resolve/main/model.onnx"
+    // 1. deepghs/anime_aesthetic (CaFormer-S36 384px 七档美学分类模型：masterpiece..worst，142.7 MB)
+    private static let caformerLocalFilename = "dghs-caformer-s36.onnx"
+    private static let caformerRemoteURLs: [String] = [
+        "https://huggingface.co/deepghs/anime_aesthetic/resolve/main/caformer_s36_v0_ls0.2/model.onnx",
+        "https://hf-mirror.com/deepghs/anime_aesthetic/resolve/main/caformer_s36_v0_ls0.2/model.onnx"
     ]
-    private static let aestheticSHA256 = "2ba57a7a71f57d453133e77059183cf4266aa28bce8c034f65cc658118371fef"
-    private static let aestheticApproxBytes: Int64 = 112_193_244
+    private static let caformerSHA256 = "40a3605d20ec71b22799304008d89b9c1f64574c6ea873a8751f7c281b5951ea"
+    private static let caformerApproxBytes: Int64 = 149_615_684
 
-    // 2. Kaloscope 3.0 (DINOv3 ViT-B/16 256-D L2 纯画风嵌入模型，161.2 MB)
+    // 2. deepghs/anime_face_detection (YOLOv8 二次元人脸检测模型 v1.4n，640px，11.5 MB)
+    private static let faceDetectLocalFilename = "anime-face-detect-v1.4n.onnx"
+    private static let faceDetectRemoteURLs: [String] = [
+        "https://huggingface.co/deepghs/anime_face_detection/resolve/main/face_detect_v1.4_n/model.onnx",
+        "https://hf-mirror.com/deepghs/anime_face_detection/resolve/main/face_detect_v1.4_n/model.onnx"
+    ]
+    private static let faceDetectSHA256 = "fd860b650a4377046842c3cd80d01b0b408bdfbdb4acee5759630f82c6ef04a9"
+    private static let faceDetectApproxBytes: Int64 = 12_102_558
+
+    // 3. Kaloscope 3.0 (DINOv3 ViT-B/16 44,129 画师分类头 + 256-D L2 纯画风嵌入模型，161.2 MB)
     private static let kaloscopeLocalFilename = "kaloscope3-style.onnx"
     private static let kaloscopeRemoteURLs: [String] = [
         "https://huggingface.co/Mooshie/kaloscope-web/resolve/main/kaloscope3_v1_artist_web.onnx",
@@ -203,8 +370,32 @@ public actor AnimeQualityAndStyleService {
     private static let kaloscopeSHA256 = "6085bde6d76d241e4ff288efd0d02e3e80d526228d3222d457d9997a79955c85"
     private static let kaloscopeApproxBytes: Int64 = 169_079_820
 
+    // 4. Kaloscope 3.0 44,129 画师标签词表 (0.6 MB)
+    private static let kaloscopeLabelsLocalFilename = "kaloscope3-labels.json"
+    private static let kaloscopeLabelsRemoteURLs: [String] = [
+        "https://huggingface.co/Mooshie/kaloscope-web/resolve/main/labels.json",
+        "https://hf-mirror.com/Mooshie/kaloscope-web/resolve/main/labels.json"
+    ]
+    private static let kaloscopeLabelsSHA256 = "197a6d5ea42d0f72a73d52079864891868e7c1d66ba80bc9b1f45cfcacd71635"
+    private static let kaloscopeLabelsApproxBytes: Int64 = 634_396
+
     private static let imageNetMean: (Float, Float, Float) = (0.485, 0.456, 0.406)
     private static let imageNetStd: (Float, Float, Float) = (0.229, 0.224, 0.225)
+
+    /// 内置核心商业级高产二次元名家保底词表（与 Camie 7,007 高产画师词表求并集，覆盖未装 Camie 环境及特殊大师 ID）
+    public static let builtInCuratedMasterArtists: Set<String> = [
+        "sheya", "csyday", "zhibuji_loom", "tianqing_mw", "anmi", "loundraw", "miv4t",
+        "ask_(askzy)", "wlop", "torino_aqua", "void_0", "swd3e2", "fuzichoco", "morikura_en",
+        "mika_pikazo", "rei_(sanbonzakura)", "ciloranko", "dino_(dinoartforame)", "yoneyama_mai",
+        "kuroduki_(pieat)", "tidsean", "houkisei", "momoko_(momopoco)", "gomzi", "pottsness",
+        "matcha_(matchach)", "rurudo", "chyan", "namie", "ttosom", "hiten_(hitenkei)", "atdan-",
+        "dishwasher1910", "neco", "liduke", "kincora", "ohisashiburi", "starshadowmagician",
+        "quasarcake", "saberiii", "nixeu", "guweiz", "raikoart", "sakimichan", "rossdraws",
+        "maccha_(mochancc)", "kogecha", "lack", "redjuice", "vofan", "kantoku", "huke",
+        "ke-ta", "tony_taka", "Tiv", "tiv", "sayori_(neko_works)", "pillo", "yun_216",
+        "binggong_asylum", "novelance", "alchemaniac", "infukun", "lm7_(op-center)", "miwabe_sakura",
+        "yasumo", "ogipote", "tokkyu", "DSmile", "dsmile", "u35", "mocha_(cotton)", "arsenixc"
+    ]
 
     private struct SendableRunnerHandle: @unchecked Sendable {
         let ptr: OpaquePointer
@@ -212,8 +403,12 @@ public actor AnimeQualityAndStyleService {
 
     // MARK: - 运行时会话与持久化特征缓存状态
 
-    private var aestheticRunner: SendableRunnerHandle?
+    private var caformerRunner: SendableRunnerHandle?
+    private var faceDetectRunner: SendableRunnerHandle?
     private var kaloscopeRunner: SendableRunnerHandle?
+    private var kaloscopeDualRunner: SendableRunnerHandle?
+    private var kaloscopeLabelsCache: [String]?
+    private var prolificArtistsCache: Set<String>?
     private var activeInferenceCount: Int = 0
     private var idleUnloadTask: Task<Void, Never>?
     private var activeDownloadTask: Task<Void, Never>?
@@ -266,28 +461,44 @@ public actor AnimeQualityAndStyleService {
         return nil
     }
 
-    private nonisolated static var aestheticModelURL: URL {
-        modelStorageDirectory.appendingPathComponent(aestheticLocalFilename)
+    private nonisolated static var caformerModelURL: URL {
+        modelStorageDirectory.appendingPathComponent(caformerLocalFilename)
+    }
+
+    private nonisolated static var faceDetectModelURL: URL {
+        modelStorageDirectory.appendingPathComponent(faceDetectLocalFilename)
     }
 
     private nonisolated static var kaloscopeModelURL: URL {
         modelStorageDirectory.appendingPathComponent(kaloscopeLocalFilename)
     }
 
+    private nonisolated static var kaloscopeLabelsURL: URL {
+        modelStorageDirectory.appendingPathComponent(kaloscopeLabelsLocalFilename)
+    }
+
     public nonisolated static var isAestheticModelInstalled: Bool {
-        resolvedDylibURL != nil && FileManager.default.fileExists(atPath: aestheticModelURL.path)
+        resolvedDylibURL != nil && FileManager.default.fileExists(atPath: caformerModelURL.path)
+    }
+
+    public nonisolated static var isFaceDetectModelInstalled: Bool {
+        resolvedDylibURL != nil && FileManager.default.fileExists(atPath: faceDetectModelURL.path)
     }
 
     public nonisolated static var isKaloscopeModelInstalled: Bool {
         resolvedDylibURL != nil && FileManager.default.fileExists(atPath: kaloscopeModelURL.path)
     }
 
+    public nonisolated static var isKaloscopeLabelsInstalled: Bool {
+        FileManager.default.fileExists(atPath: kaloscopeLabelsURL.path)
+    }
+
     public nonisolated static var isSuiteInstalledOnDisk: Bool {
-        isAestheticModelInstalled && isKaloscopeModelInstalled
+        isAestheticModelInstalled && isFaceDetectModelInstalled && isKaloscopeModelInstalled && isKaloscopeLabelsInstalled
     }
 
     private var cacheFileURL: URL {
-        StorageService.shared.recommendationsDirectory.appendingPathComponent("visual_quality_style_cache_v1.json")
+        StorageService.shared.recommendationsDirectory.appendingPathComponent("visual_quality_style_cache_v2.json")
     }
 
     public func status() -> WDTaggerModelStatus {
@@ -315,12 +526,15 @@ public actor AnimeQualityAndStyleService {
         }
     }
 
+    private var hasAnyRunnerLoaded: Bool {
+        caformerRunner != nil || faceDetectRunner != nil || kaloscopeRunner != nil || kaloscopeDualRunner != nil
+    }
+
     private func refreshReadyDiskStatusIfNeeded() {
         if case .downloading = currentStatus { return }
         if Self.isSuiteInstalledOnDisk {
             let size = Self.directorySizeBytes(at: Self.modelStorageDirectory)
-            let loaded = (aestheticRunner != nil || kaloscopeRunner != nil)
-            currentStatus = .ready(diskSizeBytes: size, isLoadedInMemory: loaded)
+            currentStatus = .ready(diskSizeBytes: size, isLoadedInMemory: hasAnyRunnerLoaded)
         } else if case .ready = currentStatus {
             destroyLoadedRunnersIfIdle()
             currentStatus = .notInstalled
@@ -356,7 +570,7 @@ public actor AnimeQualityAndStyleService {
         try? FileManager.default.removeItem(at: stagingDir)
         if Self.isSuiteInstalledOnDisk {
             let size = Self.directorySizeBytes(at: Self.modelStorageDirectory)
-            updateStatus(.ready(diskSizeBytes: size, isLoadedInMemory: aestheticRunner != nil || kaloscopeRunner != nil))
+            updateStatus(.ready(diskSizeBytes: size, isLoadedInMemory: hasAnyRunnerLoaded))
         } else {
             updateStatus(.notInstalled)
         }
@@ -370,6 +584,7 @@ public actor AnimeQualityAndStyleService {
         try? FileManager.default.removeItem(at: Self.modelStorageDirectory)
         _ = Self.modelStorageDirectory
         cachedBaseline = nil
+        kaloscopeLabelsCache = nil
         updateStatus(.notInstalled)
     }
 
@@ -378,6 +593,12 @@ public actor AnimeQualityAndStyleService {
         let stagingDir = baseDir.appendingPathComponent("staging", isDirectory: true)
         try? FileManager.default.removeItem(at: stagingDir)
         try? FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+
+        // 自动清理早期废弃的旧版单分模型文件释放空间
+        let legacyOldModel = baseDir.appendingPathComponent("anime-aesthetic.onnx")
+        if FileManager.default.fileExists(atPath: legacyOldModel.path) {
+            try? FileManager.default.removeItem(at: legacyOldModel)
+        }
 
         // 若 CamieV2 已安装过 libonnxruntime.dylib，直接本地链接/复制共享，免去 38MB 重复下载
         if !FileManager.default.fileExists(atPath: Self.localDylibURL.path),
@@ -389,13 +610,17 @@ public actor AnimeQualityAndStyleService {
         }
 
         let needOrt = (Self.resolvedDylibURL == nil)
-        let needAesthetic = !FileManager.default.fileExists(atPath: Self.aestheticModelURL.path)
+        let needFaceDetect = !FileManager.default.fileExists(atPath: Self.faceDetectModelURL.path)
+        let needCaformer = !FileManager.default.fileExists(atPath: Self.caformerModelURL.path)
         let needKaloscope = !FileManager.default.fileExists(atPath: Self.kaloscopeModelURL.path)
+        let needLabels = !FileManager.default.fileExists(atPath: Self.kaloscopeLabelsURL.path)
 
         let totalExpectedBytes =
             (needOrt ? Self.ortArchiveApproxBytes : 0) +
-            (needAesthetic ? Self.aestheticApproxBytes : 0) +
-            (needKaloscope ? Self.kaloscopeApproxBytes : 0)
+            (needFaceDetect ? Self.faceDetectApproxBytes : 0) +
+            (needCaformer ? Self.caformerApproxBytes : 0) +
+            (needKaloscope ? Self.kaloscopeApproxBytes : 0) +
+            (needLabels ? Self.kaloscopeLabelsApproxBytes : 0)
         let totalMB = max(1.0, Double(totalExpectedBytes) / (1024.0 * 1024.0))
         var completedBytes: Int64 = 0
 
@@ -403,7 +628,7 @@ public actor AnimeQualityAndStyleService {
             progress: 0.01,
             downloadedMB: 0,
             totalMB: totalMB,
-            stageText: "正在准备画功美学质检与 Kaloscope 纯画风引擎..."
+            stageText: "正在准备二次元抠脸专审、CaFormer 七档美学与 Kaloscope 纯画风引擎..."
         ))
 
         do {
@@ -436,14 +661,14 @@ public actor AnimeQualityAndStyleService {
                 completedBytes += Self.ortArchiveApproxBytes
             }
 
-            if needAesthetic {
+            if needFaceDetect {
                 try Task.checkCancellation()
-                let stagedAesthetic = stagingDir.appendingPathComponent(Self.aestheticLocalFilename)
+                let stagedFace = stagingDir.appendingPathComponent(Self.faceDetectLocalFilename)
                 let baseBefore = completedBytes
                 try await downloadWithMirrorFallback(
-                    urls: Self.aestheticRemoteURLs,
-                    expectedSHA256: Self.aestheticSHA256,
-                    destination: stagedAesthetic
+                    urls: Self.faceDetectRemoteURLs,
+                    expectedSHA256: Self.faceDetectSHA256,
+                    destination: stagedFace
                 ) { [weak self] written in
                     let cur = baseBefore + written
                     let mb = Double(cur) / (1024.0 * 1024.0)
@@ -453,13 +678,39 @@ public actor AnimeQualityAndStyleService {
                             progress: pct,
                             downloadedMB: min(mb, totalMB),
                             totalMB: totalMB,
-                            stageText: "正在下载 (1/2) ConvNeXt-V2 二次元画功美学质检模型..."
+                            stageText: "正在下载 (1/4) 二次元人脸定位检测引擎..."
                         ))
                     }
                 }
-                try? FileManager.default.removeItem(at: Self.aestheticModelURL)
-                try FileManager.default.moveItem(at: stagedAesthetic, to: Self.aestheticModelURL)
-                completedBytes += Self.aestheticApproxBytes
+                try? FileManager.default.removeItem(at: Self.faceDetectModelURL)
+                try FileManager.default.moveItem(at: stagedFace, to: Self.faceDetectModelURL)
+                completedBytes += Self.faceDetectApproxBytes
+            }
+
+            if needCaformer {
+                try Task.checkCancellation()
+                let stagedCaformer = stagingDir.appendingPathComponent(Self.caformerLocalFilename)
+                let baseBefore = completedBytes
+                try await downloadWithMirrorFallback(
+                    urls: Self.caformerRemoteURLs,
+                    expectedSHA256: Self.caformerSHA256,
+                    destination: stagedCaformer
+                ) { [weak self] written in
+                    let cur = baseBefore + written
+                    let mb = Double(cur) / (1024.0 * 1024.0)
+                    let pct = min(0.97, max(0.03, Double(cur) / Double(max(1, totalExpectedBytes)) * 0.97))
+                    Task {
+                        await self?.updateStatus(.downloading(
+                            progress: pct,
+                            downloadedMB: min(mb, totalMB),
+                            totalMB: totalMB,
+                            stageText: "正在下载 (2/4) CaFormer-S36 七档画功与神态质检模型..."
+                        ))
+                    }
+                }
+                try? FileManager.default.removeItem(at: Self.caformerModelURL)
+                try FileManager.default.moveItem(at: stagedCaformer, to: Self.caformerModelURL)
+                completedBytes += Self.caformerApproxBytes
             }
 
             if needKaloscope {
@@ -479,7 +730,7 @@ public actor AnimeQualityAndStyleService {
                             progress: pct,
                             downloadedMB: min(mb, totalMB),
                             totalMB: totalMB,
-                            stageText: "正在下载 (2/2) Kaloscope 3.0 纯画风 256 维嵌入引擎..."
+                            stageText: "正在下载 (3/4) Kaloscope 3.0 纯画风与名家基因引擎..."
                         ))
                     }
                 }
@@ -488,8 +739,35 @@ public actor AnimeQualityAndStyleService {
                 completedBytes += Self.kaloscopeApproxBytes
             }
 
+            if needLabels {
+                try Task.checkCancellation()
+                let stagedLabels = stagingDir.appendingPathComponent(Self.kaloscopeLabelsLocalFilename)
+                let baseBefore = completedBytes
+                try await downloadWithMirrorFallback(
+                    urls: Self.kaloscopeLabelsRemoteURLs,
+                    expectedSHA256: Self.kaloscopeLabelsSHA256,
+                    destination: stagedLabels
+                ) { [weak self] written in
+                    let cur = baseBefore + written
+                    let mb = Double(cur) / (1024.0 * 1024.0)
+                    let pct = min(0.99, max(0.05, Double(cur) / Double(max(1, totalExpectedBytes)) * 0.99))
+                    Task {
+                        await self?.updateStatus(.downloading(
+                            progress: pct,
+                            downloadedMB: min(mb, totalMB),
+                            totalMB: totalMB,
+                            stageText: "正在下载 (4/4) 44,129 维画师流派标签词表..."
+                        ))
+                    }
+                }
+                try? FileManager.default.removeItem(at: Self.kaloscopeLabelsURL)
+                try FileManager.default.moveItem(at: stagedLabels, to: Self.kaloscopeLabelsURL)
+                completedBytes += Self.kaloscopeLabelsApproxBytes
+            }
+
             try? FileManager.default.removeItem(at: stagingDir)
             cachedBaseline = nil
+            kaloscopeLabelsCache = nil
             let finalBytes = Self.directorySizeBytes(at: baseDir)
             updateStatus(.ready(diskSizeBytes: finalBytes, isLoadedInMemory: false))
         } catch is CancellationError {
@@ -539,18 +817,18 @@ public actor AnimeQualityAndStyleService {
 
     // MARK: - 按需加载 ONNX 会话与 15 秒空闲零内存卸载
 
-    private func ensureAestheticRunnerLoaded() -> SendableRunnerHandle? {
-        if let existing = aestheticRunner { return existing }
+    private func ensureCaFormerRunnerLoaded() -> SendableRunnerHandle? {
+        if let existing = caformerRunner { return existing }
         guard let dylib = Self.resolvedDylibURL,
-              FileManager.default.fileExists(atPath: Self.aestheticModelURL.path) else {
+              FileManager.default.fileExists(atPath: Self.caformerModelURL.path) else {
             return nil
         }
         var errBuf = [CChar](repeating: 0, count: 512)
         let threads = max(2, min(4, ProcessInfo.processInfo.activeProcessorCount / 2))
         guard let ptr = aura_ort_create_named_runner(
             dylib.path,
-            Self.aestheticModelURL.path,
-            "score",
+            Self.caformerModelURL.path,
+            "output",
             Int32(threads),
             &errBuf,
             errBuf.count
@@ -558,7 +836,31 @@ public actor AnimeQualityAndStyleService {
             return nil
         }
         let handle = SendableRunnerHandle(ptr: ptr)
-        self.aestheticRunner = handle
+        self.caformerRunner = handle
+        refreshReadyDiskStatusIfNeeded()
+        return handle
+    }
+
+    private func ensureFaceDetectRunnerLoaded() -> SendableRunnerHandle? {
+        if let existing = faceDetectRunner { return existing }
+        guard let dylib = Self.resolvedDylibURL,
+              FileManager.default.fileExists(atPath: Self.faceDetectModelURL.path) else {
+            return nil
+        }
+        var errBuf = [CChar](repeating: 0, count: 512)
+        let threads = max(2, min(4, ProcessInfo.processInfo.activeProcessorCount / 2))
+        guard let ptr = aura_ort_create_named_runner(
+            dylib.path,
+            Self.faceDetectModelURL.path,
+            "output0",
+            Int32(threads),
+            &errBuf,
+            errBuf.count
+        ) else {
+            return nil
+        }
+        let handle = SendableRunnerHandle(ptr: ptr)
+        self.faceDetectRunner = handle
         refreshReadyDiskStatusIfNeeded()
         return handle
     }
@@ -571,7 +873,7 @@ public actor AnimeQualityAndStyleService {
         }
         var errBuf = [CChar](repeating: 0, count: 512)
         let threads = max(2, min(4, ProcessInfo.processInfo.activeProcessorCount / 2))
-        // 显式指定仅计算 "style" (256 维画风向量)，使 ORT 自动剪枝 44,129 维画师分类大矩阵提升吞吐率
+        // 批量候选评估时显式指定仅计算 "style" (256 维画风向量)，ORT 自动剪枝 44,129 维画师分类大矩阵提升吞吐率
         guard let ptr = aura_ort_create_named_runner(
             dylib.path,
             Self.kaloscopeModelURL.path,
@@ -588,9 +890,81 @@ public actor AnimeQualityAndStyleService {
         return handle
     }
 
+    private func ensureKaloscopeDualRunnerLoaded() -> SendableRunnerHandle? {
+        if let existing = kaloscopeDualRunner { return existing }
+        guard let dylib = Self.resolvedDylibURL,
+              FileManager.default.fileExists(atPath: Self.kaloscopeModelURL.path) else {
+            return nil
+        }
+        var errBuf = [CChar](repeating: 0, count: 512)
+        let threads = max(2, min(4, ProcessInfo.processInfo.activeProcessorCount / 2))
+        guard let ptr = aura_ort_create_dual_runner(
+            dylib.path,
+            Self.kaloscopeModelURL.path,
+            "logits",
+            "style",
+            Int32(threads),
+            &errBuf,
+            errBuf.count
+        ) else {
+            return nil
+        }
+        let handle = SendableRunnerHandle(ptr: ptr)
+        self.kaloscopeDualRunner = handle
+        refreshReadyDiskStatusIfNeeded()
+        return handle
+    }
+
+    private func ensureKaloscopeLabelsLoaded() -> [String] {
+        if let cached = kaloscopeLabelsCache, !cached.isEmpty {
+            return cached
+        }
+        guard FileManager.default.fileExists(atPath: Self.kaloscopeLabelsURL.path),
+              let data = try? Data(contentsOf: Self.kaloscopeLabelsURL, options: .mappedIfSafe),
+              let rawList = try? JSONDecoder().decode([String].self, from: data),
+              !rawList.isEmpty else {
+            return []
+        }
+        let cleaned = rawList.map {
+            $0.trimmingCharacters(in: .whitespacesAndNewlines)
+              .lowercased()
+              .replacingOccurrences(of: " ", with: "_")
+        }
+        kaloscopeLabelsCache = cleaned
+        return cleaned
+    }
+
+    private func ensureProlificMasterArtistSetLoaded() -> Set<String> {
+        if let cached = prolificArtistsCache, cached.count > Self.builtInCuratedMasterArtists.count {
+            return cached
+        }
+        var merged = Set(Self.builtInCuratedMasterArtists.map { $0.lowercased() })
+        let camieMetaURL = CamieTaggerService.sharedMetadataFileURL
+        if FileManager.default.fileExists(atPath: camieMetaURL.path),
+           let data = try? Data(contentsOf: camieMetaURL, options: .mappedIfSafe),
+           let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let ds = root["dataset_info"] as? [String: Any],
+           let tm = ds["tag_mapping"] as? [String: Any],
+           let tagToCat = tm["tag_to_category"] as? [String: String] {
+            for (tag, cat) in tagToCat where cat == "artist" {
+                let normalized = tag
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .lowercased()
+                    .replacingOccurrences(of: " ", with: "_")
+                if !normalized.isEmpty {
+                    merged.insert(normalized)
+                }
+            }
+        }
+        if merged.count > Self.builtInCuratedMasterArtists.count || prolificArtistsCache == nil {
+            prolificArtistsCache = merged
+        }
+        return merged
+    }
+
     private func scheduleIdleUnloadTimer() {
         idleUnloadTask?.cancel()
-        guard (aestheticRunner != nil || kaloscopeRunner != nil), activeInferenceCount == 0 else { return }
+        guard hasAnyRunnerLoaded, activeInferenceCount == 0 else { return }
         let delay = idleUnloadNanoseconds
         idleUnloadTask = Task {
             try? await Task.sleep(nanoseconds: delay)
@@ -604,14 +978,24 @@ public actor AnimeQualityAndStyleService {
     private func destroyLoadedRunnersIfIdle() {
         guard activeInferenceCount == 0 else { return }
         var releasedAny = false
-        if let a = aestheticRunner {
-            aestheticRunner = nil
-            aura_ort_destroy_runner(a.ptr)
+        if let c = caformerRunner {
+            caformerRunner = nil
+            aura_ort_destroy_runner(c.ptr)
+            releasedAny = true
+        }
+        if let f = faceDetectRunner {
+            faceDetectRunner = nil
+            aura_ort_destroy_runner(f.ptr)
             releasedAny = true
         }
         if let k = kaloscopeRunner {
             kaloscopeRunner = nil
             aura_ort_destroy_runner(k.ptr)
+            releasedAny = true
+        }
+        if let kd = kaloscopeDualRunner {
+            kaloscopeDualRunner = nil
+            aura_ort_destroy_runner(kd.ptr)
             releasedAny = true
         }
         if releasedAny && Self.isSuiteInstalledOnDisk {
@@ -654,8 +1038,10 @@ public actor AnimeQualityAndStyleService {
     public func cachedRecord(forKey key: String) -> VisualQualityAndStyleRecord? {
         ensureCacheLoaded()
         guard let hit = recordCache[key] else { return nil }
-        // 若此前仅缓存了无专精模型的启发式分数，而此刻专精模型已安装就绪，则触发重评升级
         if !hit.hasDedicatedAestheticModel && Self.isAestheticModelInstalled {
+            return nil
+        }
+        if !hit.hasFaceAuditCompleted && Self.isFaceDetectModelInstalled && Self.isAestheticModelInstalled {
             return nil
         }
         if hit.styleVector256 == nil && Self.isKaloscopeModelInstalled {
@@ -664,7 +1050,7 @@ public actor AnimeQualityAndStyleService {
         return hit
     }
 
-    // MARK: - 单图端侧全维画功、构图、比例与纯画风评估主入口
+    // MARK: - 单图端侧全维画功、二次元抠脸放大专审、比例与纯画风评估主入口
 
     public func evaluateImage(
         cgImage: CGImage,
@@ -679,15 +1065,17 @@ public actor AnimeQualityAndStyleService {
         }
 
         let pixelCraft = Self.analyzePixelCraftAndStandee(from: cgImage)
-        let aesHandle = ensureAestheticRunnerLoaded()
+        let cafHandle = ensureCaFormerRunnerLoaded()
+        let faceHandle = ensureFaceDetectRunnerLoaded()
         let kaloHandle = ensureKaloscopeRunnerLoaded()
+        let usedAnyRunner = (cafHandle != nil || faceHandle != nil || kaloHandle != nil)
 
-        if aesHandle != nil || kaloHandle != nil {
+        if usedAnyRunner {
             idleUnloadTask?.cancel()
             activeInferenceCount += 1
         }
         defer {
-            if aesHandle != nil || kaloHandle != nil {
+            if usedAnyRunner {
                 activeInferenceCount = max(0, activeInferenceCount - 1)
                 if activeInferenceCount == 0 {
                     scheduleIdleUnloadTimer()
@@ -695,18 +1083,95 @@ public actor AnimeQualityAndStyleService {
             }
         }
 
-        let dedicatedPair: (aesthetic: Float?, style256: [Float]?) = await Task.detached(priority: .utility) {
-            var aesScore: Float? = nil
-            if let aRunner = aesHandle,
-               let nchw768 = Self.renderAestheticPad768(from: cgImage) {
-                var outVal: Float = 0.0
+        struct DedicatedEvalOutcome: Sendable {
+            let fullTier: Float?
+            let minFaceTier: Float?
+            let faceCount: Int
+            let worstLowProb: Float
+            let faceAuditDone: Bool
+            let style256: [Float]?
+        }
+
+        let dedicated = await Task.detached(priority: .utility) { () -> DedicatedEvalOutcome in
+            var fullTierVal: Float? = nil
+            var maxWorstLowProb: Float = 0.0
+            var minFaceVal: Float? = nil
+            var detectedCount: Int = 0
+            var faceAuditCompleted = false
+
+            if let cRunner = cafHandle,
+               let nchw384 = Self.renderCaFormer384(from: cgImage) {
+                var logits = [Float](repeating: 0, count: 7)
                 var errBuf = [CChar](repeating: 0, count: 256)
-                let rc = nchw768.withUnsafeBufferPointer { inBuf -> Int32 in
-                    guard let base = inBuf.baseAddress else { return -1 }
-                    return aura_ort_run_square_nchw(aRunner.ptr, Self.aestheticInputDim, base, &outVal, 1, &errBuf, errBuf.count)
+                let rc = nchw384.withUnsafeBufferPointer { inBuf -> Int32 in
+                    logits.withUnsafeMutableBufferPointer { outBuf -> Int32 in
+                        guard let inBase = inBuf.baseAddress, let outBase = outBuf.baseAddress else { return -1 }
+                        return aura_ort_run_square_nchw(cRunner.ptr, Self.caformerInputDim, inBase, outBase, 7, &errBuf, errBuf.count)
+                    }
                 }
-                if rc == 0 && outVal.isFinite {
-                    aesScore = max(0.0, min(1.0, outVal))
+                if rc == 0 {
+                    let parsed = Self.computeCaFormerTierScore(fromLogits: logits)
+                    fullTierVal = parsed.tierScore
+                    maxWorstLowProb = max(maxWorstLowProb, parsed.lowWorstProb)
+                }
+
+                // 二次元人脸定位与 1.35x 头肩特写抠图放大专审（彻底终结占画面 2% 的五官崩坏“唐脸”）
+                if let fRunner = faceHandle,
+                   let letterbox = Self.renderFaceDetectLetterbox640(from: cgImage) {
+                    let rawCap = 5 * Self.faceDetectAnchorsCount
+                    var rawDet = [Float](repeating: 0, count: rawCap)
+                    var fErr = [CChar](repeating: 0, count: 256)
+                    let frc = letterbox.tensor.withUnsafeBufferPointer { inBuf -> Int32 in
+                        rawDet.withUnsafeMutableBufferPointer { outBuf -> Int32 in
+                            guard let inBase = inBuf.baseAddress, let outBase = outBuf.baseAddress else { return -1 }
+                            return aura_ort_run_square_nchw(
+                                fRunner.ptr,
+                                Self.faceDetectInputDim,
+                                inBase,
+                                outBase,
+                                rawCap,
+                                &fErr,
+                                fErr.count
+                            )
+                        }
+                    }
+                    if frc == 0 {
+                        faceAuditCompleted = true
+                        let faces = Self.decodeAndNMSAnimeFaces(
+                            rawOutput: rawDet,
+                            anchorsCount: Self.faceDetectAnchorsCount,
+                            scale: letterbox.scale,
+                            padX: letterbox.padX,
+                            padY: letterbox.padY,
+                            imageWidth: cgImage.width,
+                            imageHeight: cgImage.height
+                        )
+                        detectedCount = faces.count
+                        // 对主画面前 2 张面积最大的核心人物面部逐张抠出 1.35x 头肩特写单独过 CaFormer 显微镜
+                        for faceBox in faces.prefix(2) {
+                            guard let faceCrop = Self.cropExpandedFacePatch(from: cgImage, box: faceBox, radiusMultiplier: 1.35),
+                                  let faceNCHW = Self.renderCaFormer384(from: faceCrop) else {
+                                continue
+                            }
+                            var faceLogits = [Float](repeating: 0, count: 7)
+                            var fcErr = [CChar](repeating: 0, count: 256)
+                            let fcRc = faceNCHW.withUnsafeBufferPointer { inBuf -> Int32 in
+                                faceLogits.withUnsafeMutableBufferPointer { outBuf -> Int32 in
+                                    guard let inBase = inBuf.baseAddress, let outBase = outBuf.baseAddress else { return -1 }
+                                    return aura_ort_run_square_nchw(cRunner.ptr, Self.caformerInputDim, inBase, outBase, 7, &fcErr, fcErr.count)
+                                }
+                            }
+                            if fcRc == 0 {
+                                let faceParsed = Self.computeCaFormerTierScore(fromLogits: faceLogits)
+                                if let curMin = minFaceVal {
+                                    minFaceVal = min(curMin, faceParsed.tierScore)
+                                } else {
+                                    minFaceVal = faceParsed.tierScore
+                                }
+                                maxWorstLowProb = max(maxWorstLowProb, faceParsed.lowWorstProb)
+                            }
+                        }
+                    }
                 }
             }
 
@@ -734,13 +1199,20 @@ public actor AnimeQualityAndStyleService {
                 }
             }
 
-            return (aesScore, styleVec)
+            return DedicatedEvalOutcome(
+                fullTier: fullTierVal,
+                minFaceTier: minFaceVal,
+                faceCount: detectedCount,
+                worstLowProb: maxWorstLowProb,
+                faceAuditDone: faceAuditCompleted,
+                style256: styleVec
+            )
         }.value
 
         // 当专精美学模型尚未就绪，或需要对无标签二次元候选执行视觉级畸形身体比例复核时，按需调用本机已安装的 Camie-Tagger-v2
         var camieSignals: CamieCraftAndProportionSignals? = nil
         let shouldConsultCamie = CamieTaggerService.isModelInstalledOnDisk && (
-            runCamieProportionCheck || dedicatedPair.aesthetic == nil || dedicatedPair.style256 == nil
+            runCamieProportionCheck || dedicated.fullTier == nil || dedicated.style256 == nil
         )
         if shouldConsultCamie {
             camieSignals = await CamieTaggerService.shared.predict(
@@ -750,16 +1222,18 @@ public actor AnimeQualityAndStyleService {
             )?.camieCraftSignals
         }
 
-        let resolvedAesthetic: Float
+        let resolvedAesthetic01: Float
+        let resolvedFullTier: Float
         let usedDedicatedAesthetic: Bool
-        if let dedicated = dedicatedPair.aesthetic {
+
+        if let ft = dedicated.fullTier {
             usedDedicatedAesthetic = true
-            // 若 Camie 同时发现了明显未完成草稿信号，做轻度协同修正
             if let cs = camieSignals, cs.amateurSketchRisk >= 0.55 {
-                resolvedAesthetic = max(0.0, dedicated - Float(cs.amateurSketchRisk) * 0.16)
+                resolvedFullTier = max(0.0, ft - Float(cs.amateurSketchRisk) * 0.95)
             } else {
-                resolvedAesthetic = dedicated
+                resolvedFullTier = ft
             }
+            resolvedAesthetic01 = max(0.0, min(1.0, resolvedFullTier / 6.0))
         } else if let cs = camieSignals {
             usedDedicatedAesthetic = false
             let combined =
@@ -768,11 +1242,13 @@ public actor AnimeQualityAndStyleService {
                 cs.modernEraScore * 0.16 +
                 pixelCraft.pixelRichnessScore * 0.16 -
                 cs.amateurSketchRisk * 0.34
-            resolvedAesthetic = Float(max(0.05, min(0.96, combined)))
+            resolvedAesthetic01 = Float(max(0.05, min(0.96, combined)))
+            resolvedFullTier = resolvedAesthetic01 * 6.0
         } else {
             usedDedicatedAesthetic = false
             let fallback = pixelCraft.pixelRichnessScore * 0.82 + (1.0 - pixelCraft.standeeMonotoneRisk) * 0.18
-            resolvedAesthetic = Float(max(0.08, min(0.92, fallback)))
+            resolvedAesthetic01 = Float(max(0.08, min(0.92, fallback)))
+            resolvedFullTier = resolvedAesthetic01 * 6.0
         }
 
         let combinedAmateurStandeeRisk = Float(max(
@@ -782,12 +1258,17 @@ public actor AnimeQualityAndStyleService {
         let proportionRisk = Float(camieSignals?.extremeProportionRisk ?? 0.0)
 
         let record = VisualQualityAndStyleRecord(
-            aestheticScore: resolvedAesthetic,
+            aestheticScore: resolvedAesthetic01,
             hasDedicatedAestheticModel: usedDedicatedAesthetic,
             amateurOrStandeeRisk: combinedAmateurStandeeRisk,
             extremeProportionRisk: proportionRisk,
-            styleVector256: dedicatedPair.style256,
+            styleVector256: dedicated.style256,
             sparseArtistStyle: camieSignals?.sparseArtistStyleWeights,
+            fullTierScore: resolvedFullTier,
+            minFaceTierScore: dedicated.minFaceTier,
+            detectedFaceCount: dedicated.faceCount,
+            worstLowProbability: dedicated.worstLowProb,
+            hasFaceAuditCompleted: dedicated.faceAuditDone,
             updatedAt: Date()
         )
 
@@ -798,7 +1279,137 @@ public actor AnimeQualityAndStyleService {
         return record
     }
 
-    /// 从本地文件 URL 一步硬件降采样至 768px 并执行全维画功与纯画风评估（严守 SF_DATALESS 云盘安全与零原图全量解码红线）
+    // MARK: - Kaloscope 3.0 (44,129 画师分类头 × 高产名家词表) 同流派大师直连推演引擎
+
+    /// 从任意图像（种子图或本地收藏代表作）单次推理 Kaloscope 3.0，推演出画风血统最接近的高产知名二次元大师 Danbooru 标签列表
+    public func inferStyleMatchedMasterArtists(
+        from cgImage: CGImage,
+        excludedArtists: Set<String> = [],
+        maxCount: Int = 14
+    ) async -> [String] {
+        guard maxCount > 0 else { return [] }
+        let labels = ensureKaloscopeLabelsLoaded()
+        guard labels.count >= 1000,
+              let dualHandle = ensureKaloscopeDualRunnerLoaded() else {
+            return []
+        }
+        let prolificSet = ensureProlificMasterArtistSetLoaded()
+
+        idleUnloadTask?.cancel()
+        activeInferenceCount += 1
+        defer {
+            activeInferenceCount = max(0, activeInferenceCount - 1)
+            if activeInferenceCount == 0 {
+                scheduleIdleUnloadTimer()
+            }
+        }
+
+        return await Task.detached(priority: .utility) {
+            guard let nchw512 = Self.renderKaloscopeCenterCrop512(from: cgImage) else {
+                return []
+            }
+            let logitsCap = max(Self.kaloscopeArtistCount, labels.count)
+            var logits = [Float](repeating: -20.0, count: logitsCap)
+            var styleDummy = [Float](repeating: 0.0, count: Self.styleEmbeddingDim)
+            var errBuf = [CChar](repeating: 0, count: 256)
+
+            let rc = nchw512.withUnsafeBufferPointer { inBuf -> Int32 in
+                logits.withUnsafeMutableBufferPointer { logBuf -> Int32 in
+                    styleDummy.withUnsafeMutableBufferPointer { styBuf -> Int32 in
+                        guard let inBase = inBuf.baseAddress,
+                              let logBase = logBuf.baseAddress,
+                              let styBase = styBuf.baseAddress else { return -1 }
+                        return aura_ort_run_dual_square_nchw(
+                            dualHandle.ptr,
+                            Self.kaloscopeInputDim,
+                            inBase,
+                            logBase,
+                            logitsCap,
+                            styBase,
+                            Self.styleEmbeddingDim,
+                            &errBuf,
+                            errBuf.count
+                        )
+                    }
+                }
+            }
+            guard rc == 0 else { return [] }
+            return Self.selectMasterArtistsFromKaloscopeLogits(
+                logits: logits,
+                labels: labels,
+                prolificSet: prolificSet,
+                excludedArtists: excludedArtists,
+                maxCount: maxCount
+            )
+        }.value
+    }
+
+    /// 纯函数：从 Kaloscope 44,129 维画师分类 logits 中遴选「Top 4 直出高置信画师 + Top 350 内与高产名家交集画师」
+    public nonisolated static func selectMasterArtistsFromKaloscopeLogits(
+        logits: [Float],
+        labels: [String],
+        prolificSet: Set<String>,
+        excludedArtists: Set<String> = [],
+        topWindow: Int = 350,
+        directTopCount: Int = 4,
+        maxCount: Int = 14
+    ) -> [String] {
+        let n = min(logits.count, labels.count)
+        guard n > 0, maxCount > 0 else { return [] }
+
+        // 先线性扫描滤掉绝大多数负值/低分画师，避免对全部 44,129 元素全排序
+        var activePairs: [(idx: Int, val: Float)] = []
+        activePairs.reserveCapacity(1024)
+        for i in 0..<n {
+            let v = logits[i]
+            if v.isFinite && v > 0.5 {
+                activePairs.append((i, v))
+            }
+        }
+        if activePairs.count < min(topWindow, n) {
+            activePairs.removeAll(keepingCapacity: true)
+            for i in 0..<n where logits[i].isFinite {
+                activePairs.append((i, logits[i]))
+            }
+        }
+        activePairs.sort { $0.val > $1.val }
+        let windowSlice = activePairs.prefix(max(directTopCount, topWindow))
+
+        let lowerExcluded = Set(excludedArtists.map { $0.lowercased().replacingOccurrences(of: " ", with: "_") })
+        var selected: [String] = []
+        var seen = Set<String>()
+
+        func isUsableTag(_ raw: String) -> String? {
+            let t = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard t.count >= 2, !t.contains(" "), !lowerExcluded.contains(t) else { return nil }
+            return t
+        }
+
+        // 1. 保留绝对排名前 directTopCount 位的高置信有效直出画师（被屏蔽画师不占用直出配额）
+        var directPickedCount = 0
+        for pair in windowSlice {
+            if directPickedCount >= directTopCount { break }
+            guard pair.val >= 2.2, let tag = isUsableTag(labels[pair.idx]) else { continue }
+            directPickedCount += 1
+            if seen.insert(tag).inserted {
+                selected.append(tag)
+                if selected.count >= maxCount { return selected }
+            }
+        }
+
+        // 2. 在 Top 350 流派近邻窗口内取命中高产知名画师词表（Camie 7,007 + 精选商业名家）的代表画师
+        for pair in windowSlice {
+            guard let tag = isUsableTag(labels[pair.idx]), prolificSet.contains(tag) else { continue }
+            if seen.insert(tag).inserted {
+                selected.append(tag)
+                if selected.count >= maxCount { break }
+            }
+        }
+
+        return selected
+    }
+
+    /// 从本地文件 URL 一步硬件降采样至 768px 并执行全维画功、抠脸与纯画风评估（严守 SF_DATALESS 云盘安全与零原图全量解码红线）
     public func evaluateLocalFile(
         at url: URL,
         cacheKey: String?,
@@ -812,7 +1423,12 @@ public actor AnimeQualityAndStyleService {
         }
         guard StorageService.shared.isSupportedImageFile(url) else { return nil }
 
-        let downsampled: CGImage? = await Task.detached(priority: .utility) {
+        guard let cg = await Self.downsampleLocalCGImage(at: url, maxPixel: 768) else { return nil }
+        return await evaluateImage(cgImage: cg, cacheKey: cacheKey, runCamieProportionCheck: runCamieProportionCheck)
+    }
+
+    private nonisolated static func downsampleLocalCGImage(at url: URL, maxPixel: Int = 768) async -> CGImage? {
+        await Task.detached(priority: .utility) {
             let sourceOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
             guard let src = CGImageSourceCreateWithURL(url as CFURL, sourceOpts as CFDictionary) else {
                 return nil
@@ -821,16 +1437,13 @@ public actor AnimeQualityAndStyleService {
                 kCGImageSourceCreateThumbnailFromImageAlways: true,
                 kCGImageSourceCreateThumbnailWithTransform: true,
                 kCGImageSourceShouldCacheImmediately: true,
-                kCGImageSourceThumbnailMaxPixelSize: 768
+                kCGImageSourceThumbnailMaxPixelSize: maxPixel
             ]
             return CGImageSourceCreateThumbnailAtIndex(src, 0, thumbOpts as CFDictionary)
         }.value
-
-        guard let cg = downsampled else { return nil }
-        return await evaluateImage(cgImage: cg, cacheKey: cacheKey, runCamieProportionCheck: runCamieProportionCheck)
     }
 
-    // MARK: - 构建用户本地收藏图库「自体审美高地锚点」（画功底线 + 多中心 256-D 纯画风流形）
+    // MARK: - 构建用户本地收藏图库「自体审美高地锚点」（画功底线 + 多中心 256-D 纯画风流形 + 同流派名家基因库）
 
     public func buildOrRefreshPersonalBaseline(
         from anchorRefs: [LocalAestheticAnchorRef],
@@ -842,7 +1455,7 @@ public actor AnimeQualityAndStyleService {
 
         let sampleSlice = Array(anchorRefs.prefix(max(4, maxSampleCount)))
         let fingerprint = sampleSlice.map(\.contentKey).joined(separator: "|")
-            + "::aes=\(Self.isAestheticModelInstalled)::kalo=\(Self.isKaloscopeModelInstalled)"
+            + "::caf=\(Self.isAestheticModelInstalled)::face=\(Self.isFaceDetectModelInstalled)::kalo=\(Self.isKaloscopeModelInstalled)::lbl=\(Self.isKaloscopeLabelsInstalled)"
 
         if let existing = cachedBaseline, cachedBaselineLibraryFingerprint == fingerprint {
             return existing
@@ -867,9 +1480,8 @@ public actor AnimeQualityAndStyleService {
         let median = sortedScores[sortedScores.count / 2]
         let p25 = sortedScores[max(0, Int(Double(sortedScores.count - 1) * 0.25))]
 
-        // 画功硬底线：既吸收用户个人收藏高标准（P25 微留 0.03 容差），又坚守绝对反稚嫩红线 (>= 0.50)
-        let absoluteMinFloor = Self.isAestheticModelInstalled ? 0.51 : 0.46
-        let calibratedFloor = max(absoluteMinFloor, min(0.64, p25 - 0.03))
+        let absoluteMinFloor = Self.isAestheticModelInstalled ? 0.54 : 0.46
+        let calibratedFloor = max(absoluteMinFloor, min(0.66, p25 - 0.03))
 
         let denseVectors = records.compactMap(\.styleVector256).filter { $0.count == Self.styleEmbeddingDim }
         let styleCentroids = Self.selectDiverseStyleCentroids(from: denseVectors, maxCentroids: 6)
@@ -877,11 +1489,38 @@ public actor AnimeQualityAndStyleService {
         let sparseVectors = records.compactMap(\.sparseArtistStyle).filter { !$0.isEmpty }
         let sparseCentroids = Array(sparseVectors.prefix(8))
 
+        // 从前 6 张用户最偏爱的核心二次元收藏锚点推演同流派知名大师，供「每日特辑」与「猜你喜欢」源头直召
+        var artistVotes: [String: Double] = [:]
+        if Self.isKaloscopeModelInstalled && Self.isKaloscopeLabelsInstalled {
+            let animeAnchors = sampleSlice.filter { $0.styleCategory == .anime || $0.isFavorite }.prefix(6)
+            for (anchorRank, ref) in animeAnchors.enumerated() {
+                if Task.isCancelled { break }
+                guard StorageService.shared.isSupportedImageFile(ref.fileURL),
+                      let cg = await Self.downsampleLocalCGImage(at: ref.fileURL, maxPixel: 640) else {
+                    continue
+                }
+                let anchorWeight = (ref.isFavorite ? 1.35 : 1.0) * max(0.6, 1.0 - Double(anchorRank) * 0.08)
+                let inferred = await inferStyleMatchedMasterArtists(from: cg, maxCount: 10)
+                for (idx, artistTag) in inferred.enumerated() {
+                    let rankScore = max(0.25, 1.0 - Double(idx) * 0.075) * anchorWeight
+                    artistVotes[artistTag, default: 0.0] += rankScore
+                }
+            }
+        }
+        let rankedMasterArtists = artistVotes
+            .sorted { a, b in
+                if abs(a.value - b.value) > 0.001 { return a.value > b.value }
+                return a.key < b.key
+            }
+            .prefix(16)
+            .map(\.key)
+
         let baseline = PersonalAestheticBaseline(
             animeCraftHardFloor: calibratedFloor,
             libraryMedianAesthetic: median,
             styleCentroids256: styleCentroids,
             sparseArtistCentroids: sparseCentroids,
+            inferredMasterArtists: rankedMasterArtists,
             sampledCount: records.count
         )
         self.cachedBaseline = baseline
@@ -900,7 +1539,6 @@ public actor AnimeQualityAndStyleService {
         var chosen: [[Float]] = [vectors[0]]
         var minSimToChosen = [Double](repeating: -1.0, count: vectors.count)
 
-        // 记录每个点到已选中心集合的「最大余弦相似度」，每次挑出与已选中心最不重复的新画风代表
         for i in 0..<vectors.count {
             minSimToChosen[i] = cosineSimilarity256(vectors[i], chosen[0])
         }
@@ -914,7 +1552,6 @@ public actor AnimeQualityAndStyleService {
                     farthestIdx = i
                 }
             }
-            // 若剩余样本与现有某中心的画风余弦相似度全部 >= 0.88，说明流形已充分覆盖，无需冗余中心
             guard let nextIdx = farthestIdx, smallestMaxSim < 0.88 else {
                 break
             }
@@ -930,7 +1567,7 @@ public actor AnimeQualityAndStyleService {
         return chosen
     }
 
-    // MARK: - 硬件加速向量相似度与图像张量预处理纯函数
+    // MARK: - 硬件加速向量相似度、二次元人脸检测 NMS、1.35x 头肩裁切与张量预处理纯函数
 
     /// 计算两个 L2-归一化 256 维纯画风向量的余弦相似度 (-1.0 ... 1.0，基于 Accelerate vDSP SIMD 点积)
     public nonisolated static func cosineSimilarity256(_ a: [Float], _ b: [Float]) -> Double {
@@ -964,27 +1601,64 @@ public actor AnimeQualityAndStyleService {
         return out
     }
 
-    /// 严格对齐 `skytnt/anime-aesthetic` 官方预处理：等比缩放长边至 768，居中黑边 (0,0,0) 填充，RGB 除以 255 转为 [0, 1] NCHW
-    public nonisolated static func renderAestheticPad768(from cgImage: CGImage) -> [Float]? {
-        let dim = Int(aestheticInputDim)
-        let srcW = Double(cgImage.width)
-        let srcH = Double(cgImage.height)
-        guard srcW > 0, srcH > 0 else { return nil }
+    /// 将 CaFormer-S36 输出的 7 维张量 (masterpiece, best, great, good, normal, low, worst) 转换为连续加权档位分 (0.0 ... 6.0) 与劣质概率
+    /// 自动识别 ONNX 图末尾已内置 Softmax 概率输出（和为 1.0）与原始未归一化 logits 两种形态，杜绝二次 Softmax 失真
+    public nonisolated static func computeCaFormerTierScore(fromLogits logits: [Float]) -> (tierScore: Float, lowWorstProb: Float) {
+        guard logits.count >= 7 else { return (3.0, 0.0) }
 
-        let newW: Int
-        let newH: Int
-        if srcH > srcW {
-            newH = dim
-            newW = max(1, Int(Double(dim) * srcW / srcH))
-        } else {
-            newW = dim
-            newH = max(1, Int(Double(dim) * srcH / srcW))
+        var probs = [Float](repeating: 0, count: 7)
+        var rawSum: Float = 0.0
+        var allProbLike = true
+        for i in 0..<7 {
+            let v = logits[i]
+            if !v.isFinite || v < -0.01 || v > 1.01 {
+                allProbLike = false
+                break
+            }
+            rawSum += v
         }
-        let padW = (dim - newW) / 2
-        let padH = (dim - newH) / 2
 
-        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
-        var rgba = [UInt8](repeating: 0, count: dim * dim * 4)
+        if allProbLike && abs(rawSum - 1.0) < 0.05 {
+            let invSum: Float = 1.0 / max(1e-6, rawSum)
+            for i in 0..<7 {
+                probs[i] = max(0.0, logits[i]) * invSum
+            }
+        } else {
+            var maxLogit: Float = -Float.greatestFiniteMagnitude
+            for i in 0..<7 where logits[i].isFinite {
+                if logits[i] > maxLogit { maxLogit = logits[i] }
+            }
+            guard maxLogit.isFinite else { return (3.0, 0.0) }
+
+            var expSum: Float = 0.0
+            for i in 0..<7 {
+                let e = exp(max(-40.0, logits[i] - maxLogit))
+                probs[i] = e
+                expSum += e
+            }
+            guard expSum > 1e-9 else { return (3.0, 0.0) }
+            for i in 0..<7 {
+                probs[i] /= expSum
+            }
+        }
+
+        let tierWeights: [Float] = [6.0, 5.0, 4.0, 3.0, 2.0, 1.0, 0.0]
+        var weightedTier: Float = 0.0
+        for i in 0..<7 {
+            weightedTier += probs[i] * tierWeights[i]
+        }
+        let lowWorst = max(0.0, min(1.0, probs[5] + probs[6]))
+        return (max(0.0, min(6.0, weightedTier)), lowWorst)
+    }
+
+    /// 严格对齐 `deepghs/imgutils ClassifyModel._img_encode` 官方预处理：白底合成缩放至 384×384，mean=0.5, std=0.5 归一化至 [-1, 1] NCHW
+    public nonisolated static func renderCaFormer384(from cgImage: CGImage) -> [Float]? {
+        let dim = Int(caformerInputDim)
+        guard cgImage.width > 0, cgImage.height > 0,
+              let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) else {
+            return nil
+        }
+        var rgba = [UInt8](repeating: 255, count: dim * dim * 4)
         guard let ctx = CGContext(
             data: &rgba,
             width: dim,
@@ -997,11 +1671,64 @@ public actor AnimeQualityAndStyleService {
             return nil
         }
 
-        ctx.setFillColor(red: 0, green: 0, blue: 0, alpha: 1)
+        ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
         ctx.fill(CGRect(x: 0, y: 0, width: dim, height: dim))
         ctx.interpolationQuality = .high
-        let cgPasteY = dim - padH - newH
-        ctx.draw(cgImage, in: CGRect(x: padW, y: cgPasteY, width: newW, height: newH))
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: dim, height: dim))
+
+        let pixelCount = dim * dim
+        var planar = [Float](repeating: 0, count: 3 * pixelCount)
+        let gOffset = pixelCount
+        let bOffset = pixelCount * 2
+        let scaleTwo255: Float = 2.0 / 255.0
+
+        for i in 0..<pixelCount {
+            let base = i * 4
+            planar[i] = Float(rgba[base]) * scaleTwo255 - 1.0
+            planar[gOffset + i] = Float(rgba[base + 1]) * scaleTwo255 - 1.0
+            planar[bOffset + i] = Float(rgba[base + 2]) * scaleTwo255 - 1.0
+        }
+        return planar
+    }
+
+    /// 严格对齐 `deepghs/anime_face_detection (YOLOv8 v1.4n)` 官方预处理：等比缩放长边至 640，居中填充 RGB(114,114,114)，归一化至 [0, 1] NCHW
+    public nonisolated static func renderFaceDetectLetterbox640(
+        from cgImage: CGImage
+    ) -> (tensor: [Float], scale: Double, padX: Double, padY: Double)? {
+        let dim = Int(faceDetectInputDim)
+        let srcW = Double(cgImage.width)
+        let srcH = Double(cgImage.height)
+        guard srcW > 0, srcH > 0,
+              let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) else {
+            return nil
+        }
+
+        let scale = Double(dim) / max(srcW, srcH)
+        let newW = max(1, min(dim, Int(round(srcW * scale))))
+        let newH = max(1, min(dim, Int(round(srcH * scale))))
+        let padX = (dim - newW) / 2
+        let padY = (dim - newH) / 2
+
+        var rgba = [UInt8](repeating: 114, count: dim * dim * 4)
+        guard let ctx = CGContext(
+            data: &rgba,
+            width: dim,
+            height: dim,
+            bitsPerComponent: 8,
+            bytesPerRow: dim * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return nil
+        }
+
+        let padGray = CGFloat(114.0 / 255.0)
+        ctx.setFillColor(red: padGray, green: padGray, blue: padGray, alpha: 1.0)
+        ctx.fill(CGRect(x: 0, y: 0, width: dim, height: dim))
+        ctx.interpolationQuality = .high
+        // CGContext 坐标系原点在左下，使图像顶部严格落在内存第 padY 行（与 YOLOv8 左上原点一致）
+        let cgPasteY = dim - padY - newH
+        ctx.draw(cgImage, in: CGRect(x: padX, y: cgPasteY, width: newW, height: newH))
 
         let pixelCount = dim * dim
         var planar = [Float](repeating: 0, count: 3 * pixelCount)
@@ -1015,7 +1742,117 @@ public actor AnimeQualityAndStyleService {
             planar[gOffset + i] = Float(rgba[base + 1]) * inv255
             planar[bOffset + i] = Float(rgba[base + 2]) * inv255
         }
-        return planar
+        return (planar, scale, Double(padX), Double(padY))
+    }
+
+    /// 解码 YOLOv8 `[1, 5, 8400]` 二次元人脸输出并执行 NMS 去重，按「人脸面积 × 置信度」降序返回主人物脸框（原图左上原点像素坐标）
+    public nonisolated static func decodeAndNMSAnimeFaces(
+        rawOutput: [Float],
+        anchorsCount: Int = 8400,
+        scale: Double,
+        padX: Double,
+        padY: Double,
+        imageWidth: Int,
+        imageHeight: Int,
+        confThreshold: Float = 0.38,
+        iouThreshold: Double = 0.35
+    ) -> [DetectedAnimeFaceBox] {
+        guard anchorsCount > 0,
+              rawOutput.count >= 5 * anchorsCount,
+              scale > 1e-6,
+              imageWidth > 8,
+              imageHeight > 8 else {
+            return []
+        }
+
+        let imgW = Double(imageWidth)
+        let imgH = Double(imageHeight)
+        let cyOff = anchorsCount
+        let wOff = anchorsCount * 2
+        let hOff = anchorsCount * 3
+        let confOff = anchorsCount * 4
+
+        var proposals: [DetectedAnimeFaceBox] = []
+        for i in 0..<anchorsCount {
+            let conf = rawOutput[confOff + i]
+            guard conf.isFinite, conf >= confThreshold else { continue }
+
+            let cx640 = Double(rawOutput[i])
+            let cy640 = Double(rawOutput[cyOff + i])
+            let bw640 = Double(rawOutput[wOff + i])
+            let bh640 = Double(rawOutput[hOff + i])
+            guard bw640 > 2.0, bh640 > 2.0 else { continue }
+
+            let x1 = max(0.0, min(imgW, (cx640 - bw640 * 0.5 - padX) / scale))
+            let y1 = max(0.0, min(imgH, (cy640 - bh640 * 0.5 - padY) / scale))
+            let x2 = max(0.0, min(imgW, (cx640 + bw640 * 0.5 - padX) / scale))
+            let y2 = max(0.0, min(imgH, (cy640 + bh640 * 0.5 - padY) / scale))
+            guard (x2 - x1) >= 14.0, (y2 - y1) >= 14.0 else { continue }
+
+            proposals.append(DetectedAnimeFaceBox(minX: x1, minY: y1, maxX: x2, maxY: y2, confidence: conf))
+        }
+
+        guard !proposals.isEmpty else { return [] }
+        proposals.sort { $0.confidence > $1.confidence }
+
+        var kept: [DetectedAnimeFaceBox] = []
+        for cand in proposals {
+            var suppressed = false
+            for existing in kept {
+                let interMinX = max(cand.minX, existing.minX)
+                let interMinY = max(cand.minY, existing.minY)
+                let interMaxX = min(cand.maxX, existing.maxX)
+                let interMaxY = min(cand.maxY, existing.maxY)
+                let interW = max(0.0, interMaxX - interMinX)
+                let interH = max(0.0, interMaxY - interMinY)
+                let interArea = interW * interH
+                if interArea > 0 {
+                    let unionArea = max(1.0, cand.area + existing.area - interArea)
+                    if (interArea / unionArea) > iouThreshold {
+                        suppressed = true
+                        break
+                    }
+                }
+            }
+            if !suppressed {
+                kept.append(cand)
+            }
+        }
+
+        // 按「主脸面积 × 置信度」降序排列，确保画面核心主角优先送审，不被远处路人微缩脸干扰
+        kept.sort { ($0.area * Double($0.confidence)) > ($1.area * Double($1.confidence)) }
+        return kept
+    }
+
+    /// 以人脸框中心按 `radiusMultiplier` (默认 1.35x 头肩半径，总边长 2.7x 脸宽) 裁切正方形头肩特写供 CaFormer 显微镜复审
+    public nonisolated static func cropExpandedFacePatch(
+        from cgImage: CGImage,
+        box: DetectedAnimeFaceBox,
+        radiusMultiplier: Double = 1.35
+    ) -> CGImage? {
+        let imgW = Double(cgImage.width)
+        let imgH = Double(cgImage.height)
+        guard imgW >= 16, imgH >= 16 else { return nil }
+
+        let baseSpan = max(box.width, box.height)
+        let side = min(min(imgW, imgH), max(24.0, baseSpan * radiusMultiplier * 2.0))
+        let half = side * 0.5
+
+        var x0 = box.centerX - half
+        var y0 = box.centerY - half
+        if x0 < 0 { x0 = 0 }
+        if y0 < 0 { y0 = 0 }
+        if x0 + side > imgW { x0 = max(0.0, imgW - side) }
+        if y0 + side > imgH { y0 = max(0.0, imgH - side) }
+
+        let cropRect = CGRect(
+            x: floor(x0),
+            y: floor(y0),
+            width: min(imgW - floor(x0), ceil(side)),
+            height: min(imgH - floor(y0), ceil(side))
+        )
+        guard cropRect.width >= 16, cropRect.height >= 16 else { return nil }
+        return cgImage.cropping(to: cropRect)
     }
 
     /// 严格对齐 `Kaloscope 3.0` 官方预处理：短边等比缩放至 512，居中裁切 512×512，ImageNet mean/std 归一化为 NCHW
@@ -1169,11 +2006,24 @@ public actor AnimeQualityAndStyleService {
         var smoothShadingPairs = 0
         var harshJaggedPairs = 0
         var flatIdenticalPairs = 0
+        var starkWhitePixelCount = 0
+        var outerRingWhiteCount = 0
+        var outerRingTotalCount = 0
         var totalPairs = 0
 
         for y in 0..<(dim - 1) {
             for x in 0..<(dim - 1) {
                 let p = pixelAt(x, y)
+                let isStarkWhite = (p.lum >= 0.94 && p.sat <= 0.04)
+                if isStarkWhite {
+                    starkWhitePixelCount += 1
+                }
+                if x < 16 || x >= 79 || y < 14 || y >= 81 {
+                    outerRingTotalCount += 1
+                    if isStarkWhite {
+                        outerRingWhiteCount += 1
+                    }
+                }
                 let qx = pixelAt(x + 1, y)
                 let qy = pixelAt(x, y + 1)
 
@@ -1213,6 +2063,12 @@ public actor AnimeQualityAndStyleService {
             // 若同时超过 52% 的相邻像素完全死平无任何光影过渡，立绘/简笔画风险进一步放大
             if flatRatio > 0.52 && standeeRisk > 0.35 {
                 standeeRisk += (flatRatio - 0.52) * 0.65
+            }
+            // 拦截外圈加了细黑框伪装、实则画面大面积或外围环带留死白的单调立绘与大白框图
+            let starkWhiteRatio = Double(starkWhitePixelCount) / Double(max(1, (dim - 1) * (dim - 1)))
+            let outerWhiteRatio = Double(outerRingWhiteCount) / Double(max(1, outerRingTotalCount))
+            if starkWhiteRatio >= 0.28 || outerWhiteRatio >= 0.40 {
+                standeeRisk = max(standeeRisk, 0.62 + min(0.25, max(starkWhiteRatio - 0.28, outerWhiteRatio - 0.40) * 0.8))
             }
         }
 

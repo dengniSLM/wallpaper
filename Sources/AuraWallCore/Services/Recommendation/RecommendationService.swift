@@ -982,23 +982,67 @@ public actor RecommendationService {
 
     private func waitPoliteSlot(forDomain domain: String) async {
         let now = DispatchTime.now().uptimeNanoseconds
-        if let last = lastRequestTimeByDomain[domain] {
-            let elapsed = now >= last ? (now - last) : minDomainIntervalNanoseconds
-            if elapsed < minDomainIntervalNanoseconds {
-                let waitNs = minDomainIntervalNanoseconds - elapsed
-                lastRequestTimeByDomain[domain] = now + waitNs
-                try? await Task.sleep(nanoseconds: waitNs)
-                return
-            }
+        let scheduled: UInt64
+        if let last = lastRequestTimeByDomain[domain], last + minDomainIntervalNanoseconds > now {
+            scheduled = last + minDomainIntervalNanoseconds
+        } else {
+            scheduled = now
         }
-        lastRequestTimeByDomain[domain] = DispatchTime.now().uptimeNanoseconds
+        lastRequestTimeByDomain[domain] = scheduled
+        if scheduled > now {
+            try? await Task.sleep(nanoseconds: scheduled - now)
+        }
     }
 
-    // MARK: - 1. 生成「每日灵感特辑」（60% 核心审美 + 25% 同画风/喜爱画师 + 15% 破茧奇遇）
+    // MARK: - 1. 生成「每日灵感特辑」（60% 核心审美 + 25% 同画风/喜爱画师/同流派名家 + 15% 破茧奇遇）
+
+    public struct PageVisualAuditContext: Sendable {
+        public let seedForVisualRerank: SeedWallpaperDescriptor?
+        public let focusMode: SimilarExploreFocusMode
+        public let exemptQuotaTagKeys: Set<String>
+        public let personalBaseline: PersonalAestheticBaseline?
+        public let maxPerArtistPerPage: Int
+        public let maxPerTagPerPage: Int
+        public let prewarmThumbnails: Bool
+
+        public init(
+            seedForVisualRerank: SeedWallpaperDescriptor? = nil,
+            focusMode: SimilarExploreFocusMode = .comprehensive,
+            exemptQuotaTagKeys: Set<String> = [],
+            personalBaseline: PersonalAestheticBaseline? = nil,
+            maxPerArtistPerPage: Int = 2,
+            maxPerTagPerPage: Int = 2,
+            prewarmThumbnails: Bool = true
+        ) {
+            self.seedForVisualRerank = seedForVisualRerank
+            self.focusMode = focusMode
+            self.exemptQuotaTagKeys = exemptQuotaTagKeys
+            self.personalBaseline = personalBaseline
+            self.maxPerArtistPerPage = maxPerArtistPerPage
+            self.maxPerTagPerPage = maxPerTagPerPage
+            self.prewarmThumbnails = prewarmThumbnails
+        }
+    }
 
     public struct FinalizedRecommendationBatch: Sendable {
         public let candidates: [RecommendationCandidate]
         public let visualAnchorsByKey: [String: DuplicateDetectionService.VisualDedupAnchor]
+        /// 单次大容量礼貌召回中尚未消耗的排好序高分候选储备池（供后续翻页按需零风控懒执行端侧抠脸审查）
+        public let remainingUnverifiedPool: [RecommendationCandidate]
+        /// 供后续翻页懒审复用的视觉与配额上下文
+        public let auditContext: PageVisualAuditContext?
+
+        public init(
+            candidates: [RecommendationCandidate],
+            visualAnchorsByKey: [String: DuplicateDetectionService.VisualDedupAnchor],
+            remainingUnverifiedPool: [RecommendationCandidate] = [],
+            auditContext: PageVisualAuditContext? = nil
+        ) {
+            self.candidates = candidates
+            self.visualAnchorsByKey = visualAnchorsByKey
+            self.remainingUnverifiedPool = remainingUnverifiedPool
+            self.auditContext = auditContext
+        }
     }
 
     public func generateDailyDigest(
@@ -1010,7 +1054,7 @@ public actor RecommendationService {
         strictScreenAspect: Bool,
         popularityStrategy: DiscoverPopularityStrategy = .hallOfFame,
         prewarmThumbnails: Bool = true,
-        targetCount: Int = 18,
+        targetCount: Int = 20,
         pageOffset: Int = 0,
         personalBaseline: PersonalAestheticBaseline? = nil
     ) async -> FinalizedRecommendationBatch {
@@ -1023,10 +1067,11 @@ public actor RecommendationService {
             strictScreenAspect: strictScreenAspect,
             popularityStrategy: popularityStrategy,
             pageOffset: pageOffset,
-            includeSerendipity: true
+            includeSerendipity: true,
+            personalBaseline: personalBaseline
         )
 
-        // 先保留约 2.6 倍高分打散余量，以留足端侧画功美学硬门控与 128-bit 视觉去重淘汰后的高品质递补空间
+        // 构建大容量多页储备池（最高 120 张高分多样化候选），首屏仅懒审第 1 页 targetCount 张，剩余留供用户零风控丝滑翻页
         let overfetched = Self.filterScoreAndDiversify(
             candidates: rawPool,
             profile: profile,
@@ -1036,9 +1081,9 @@ public actor RecommendationService {
             strictScreenAspect: strictScreenAspect,
             popularityStrategy: popularityStrategy,
             excludeRecentDailyExposures: true,
-            maxPerArtist: 2,
-            maxPerTag: 2,
-            maxResults: max(targetCount * 2 + 10, 44)
+            maxPerArtist: 6,
+            maxPerTag: 6,
+            maxResults: max(targetCount * 5, 110)
         )
 
         return await finalizeWithVisualDedupAndPrewarm(
@@ -1046,6 +1091,7 @@ public actor RecommendationService {
             ownership: ownership,
             feedback: feedback,
             prewarmThumbnails: prewarmThumbnails,
+            maxPerArtist: 2,
             maxPerTag: 2,
             targetCount: targetCount,
             personalBaseline: personalBaseline
@@ -1065,7 +1111,7 @@ public actor RecommendationService {
         popularityStrategy: DiscoverPopularityStrategy = .hallOfFame,
         prewarmThumbnails: Bool = true,
         page: Int = 1,
-        targetCount: Int = 24,
+        targetCount: Int = 20,
         personalBaseline: PersonalAestheticBaseline? = nil
     ) async -> FinalizedRecommendationBatch {
         let rawPool = await recallMultiChannelCandidates(
@@ -1078,7 +1124,8 @@ public actor RecommendationService {
             strictScreenAspect: strictScreenAspect,
             popularityStrategy: popularityStrategy,
             pageOffset: max(0, page - 1),
-            includeSerendipity: focusedClusterId == nil
+            includeSerendipity: focusedClusterId == nil,
+            personalBaseline: personalBaseline
         )
 
         let overfetched = Self.filterScoreAndDiversify(
@@ -1090,9 +1137,9 @@ public actor RecommendationService {
             strictScreenAspect: strictScreenAspect,
             popularityStrategy: popularityStrategy,
             excludeRecentDailyExposures: page > 1,
-            maxPerArtist: 3,
-            maxPerTag: 2,
-            maxResults: max(targetCount * 2 + 8, 52)
+            maxPerArtist: 6,
+            maxPerTag: 6,
+            maxResults: max(targetCount * 5, 120)
         )
 
         return await finalizeWithVisualDedupAndPrewarm(
@@ -1100,6 +1147,7 @@ public actor RecommendationService {
             ownership: ownership,
             feedback: feedback,
             prewarmThumbnails: prewarmThumbnails,
+            maxPerArtist: 3,
             maxPerTag: 2,
             targetCount: targetCount,
             personalBaseline: personalBaseline
@@ -1304,7 +1352,7 @@ public actor RecommendationService {
             return keys
         }()
 
-        // 1. 原站协同相似与同画师通道（扩大协同池容量至 36 张，保障原站同画风图谱充当绝对主力）
+        // 1. 原站协同相似与同画师通道（单次请求零风控拉满 limit=160 原站协同池，充当高质量多页翻页主力）
         var collabRecalledCount = 0
         if let pxId = seed.resolvedPixivId, auth.pixivCookieHeader != nil {
             if focusMode != .sameArtist {
@@ -1313,7 +1361,7 @@ public actor RecommendationService {
                     seedTitle: seed.title,
                     seedHex: seed.primaryHex,
                     auth: auth,
-                    limit: 36,
+                    limit: 160,
                     pageOffset: pageOffset,
                     isDirectSeedMode: true
                 )
@@ -1323,7 +1371,7 @@ public actor RecommendationService {
 
             if focusMode != .colorAndMood,
                let uid = seed.authorId, uid.allSatisfy(\.isNumber), !uid.isEmpty {
-                let artistLimit = (focusMode == .sameArtist) ? 20 : 8
+                let artistLimit = (focusMode == .sameArtist) ? 24 : 10
                 let artistWorks = await fetchPixivArtistWorks(
                     authorId: uid,
                     authorName: seed.authorName ?? "同画师",
@@ -1335,6 +1383,19 @@ public actor RecommendationService {
                 )
                 gathered.append(contentsOf: artistWorks)
             }
+        }
+
+        // 1A-Plus. Kaloscope 3.0 (4.4万画师分类头 × 高产名家交集) 同流派大师直连召回（从源头补充商业插画级神作，消灭业余同人凑数）
+        if seed.styleCategory == .anime && focusMode != .sameArtist && prewarmThumbnails {
+            let masterWorks = await recallStyleMatchedMasterArtistsForSeed(
+                seed: seed,
+                profile: profile,
+                feedback: feedback,
+                strictScreenAspect: strictScreenAspect,
+                pageOffset: pageOffset,
+                auth: auth
+            )
+            gathered.append(contentsOf: masterWorks)
         }
 
         // 1B. 「同画师佳作」专项多站补召回（支持免 Pixiv Cookie 检索画师名及 Danbooru/Konachan 画师作品）
@@ -1480,6 +1541,7 @@ public actor RecommendationService {
                         reason: reason,
                         primaryHexHint: seed.primaryHex,
                         clusterId: nil,
+                        strictScreenAspect: strictScreenAspect,
                         popularityStrategy: popularityStrategy,
                         page: page,
                         auth: auth
@@ -1495,6 +1557,7 @@ public actor RecommendationService {
                             reason: reason,
                             primaryHexHint: seed.primaryHex,
                             clusterId: nil,
+                            strictScreenAspect: strictScreenAspect,
                             popularityStrategy: popularityStrategy,
                             page: page,
                             auth: auth
@@ -1505,36 +1568,41 @@ public actor RecommendationService {
             }
         }
 
-        // 4. Wallhaven 同题材与色调氛围检索（在「同色调搭子」模式下强制注入主色系寻觅和谐配对壁纸）
+        // 4. Wallhaven 同题材与色调氛围检索（对二次元非色调模式严格要求具备明确关键词，禁止无关键词按色号盲搜引发写实怪图乱入）
         if focusMode != .sameArtist || gathered.isEmpty {
             let moodTags = (focusMode == .colorAndMood)
                 ? chosenTagEntries.filter { $0.source != .character && $0.source != .copyright }
                 : chosenTagEntries
             let whKeyword = moodTags.compactMap { AnimeTagKnowledgeBase.reverseWallhavenQueryTerm(for: $0.name) }.first
-            let shouldUseColorHex = (focusMode == .colorAndMood)
-                || (whKeyword == nil && !DislikeSteeringEngine.isColorSoftPenalized(seed.standardColor, in: feedback))
-            let whColor = shouldUseColorHex ? Self.closestWallhavenColorHex(to: seed.standardColor) : nil
+            let allowWallhavenQuery = (focusMode == .colorAndMood) || (seed.styleCategory != .anime) || (whKeyword != nil)
 
-            let whFallbackReason = RecommendationReason(
-                kind: .similarToSeed,
-                badgeText: "同氛围色调 · \(seed.standardColor.displayName)系",
-                detailText: "与《\(seed.title)》拥有相近的\(seed.standardColor.displayName)调与\(seed.styleCategory.rawValue)质感",
-                anchorTag: whKeyword
-            )
-            let whMood = await fetchWallhavenByQuery(
-                keyword: (focusMode == .colorAndMood) ? nil : whKeyword,
-                style: seed.styleCategory,
-                colorHexParam: whColor,
-                targetAspects: profile.targetAspectCategories,
-                profile: profile,
-                feedback: feedback,
-                reason: whFallbackReason,
-                clusterId: nil,
-                popularityStrategy: popularityStrategy,
-                page: page,
-                auth: auth
-            )
-            gathered.append(contentsOf: whMood)
+            if allowWallhavenQuery {
+                let shouldUseColorHex = (focusMode == .colorAndMood)
+                    || (whKeyword == nil && !DislikeSteeringEngine.isColorSoftPenalized(seed.standardColor, in: feedback))
+                let whColor = shouldUseColorHex ? Self.closestWallhavenColorHex(to: seed.standardColor) : nil
+
+                let whFallbackReason = RecommendationReason(
+                    kind: .similarToSeed,
+                    badgeText: "同氛围色调 · \(seed.standardColor.displayName)系",
+                    detailText: "与《\(seed.title)》拥有相近的\(seed.standardColor.displayName)调与\(seed.styleCategory.rawValue)质感",
+                    anchorTag: whKeyword
+                )
+                let whMood = await fetchWallhavenByQuery(
+                    keyword: (focusMode == .colorAndMood) ? nil : whKeyword,
+                    style: seed.styleCategory,
+                    colorHexParam: whColor,
+                    targetAspects: profile.targetAspectCategories,
+                    profile: profile,
+                    feedback: feedback,
+                    reason: whFallbackReason,
+                    clusterId: nil,
+                    strictScreenAspect: strictScreenAspect,
+                    popularityStrategy: popularityStrategy,
+                    page: page,
+                    auth: auth
+                )
+                gathered.append(contentsOf: whMood)
+            }
         }
 
         let seedScoringContext = SeedScoringContext(
@@ -1542,7 +1610,8 @@ public actor RecommendationService {
             focusMode: focusMode,
             activeAnchorTags: activeAnchorTags
         )
-        let effectiveMaxPerArtist = (focusMode == .sameArtist) ? 0 : 4
+        let poolMaxPerArtist = (focusMode == .sameArtist) ? 0 : 6
+        let pageMaxPerArtist = (focusMode == .sameArtist) ? 0 : 3
 
         let overfetched = Self.filterScoreAndDiversify(
             candidates: gathered,
@@ -1553,9 +1622,9 @@ public actor RecommendationService {
             strictScreenAspect: strictScreenAspect,
             popularityStrategy: popularityStrategy,
             excludeRecentDailyExposures: pageOffset > 0,
-            maxPerArtist: effectiveMaxPerArtist,
-            maxPerTag: 2,
-            maxResults: max(targetCount * 2 + 12, 54),
+            maxPerArtist: poolMaxPerArtist,
+            maxPerTag: 6,
+            maxResults: max(targetCount * 5, 120),
             seedContext: seedScoringContext,
             exemptQuotaTagKeys: exemptQuotaTagKeys
         )
@@ -1565,6 +1634,7 @@ public actor RecommendationService {
             ownership: ownership,
             feedback: feedback,
             prewarmThumbnails: prewarmThumbnails,
+            maxPerArtist: pageMaxPerArtist,
             maxPerTag: 2,
             targetCount: targetCount,
             seedForVisualRerank: seed,
@@ -1597,7 +1667,8 @@ public actor RecommendationService {
         strictScreenAspect: Bool = true,
         popularityStrategy: DiscoverPopularityStrategy = .hallOfFame,
         pageOffset: Int = 0,
-        includeSerendipity: Bool = true
+        includeSerendipity: Bool = true,
+        personalBaseline: PersonalAestheticBaseline? = nil
     ) async -> [RecommendationCandidate] {
         let activeClusters: [TasteInterestCluster] = {
             if let focusId = focusedClusterId,
@@ -1781,10 +1852,38 @@ public actor RecommendationService {
                                 seedTitle: seed.title,
                                 seedHex: seed.primaryHex,
                                 auth: auth,
-                                limit: 20,
+                                limit: 80,
                                 pageOffset: deepBatchIndex,
                                 isDirectSeedMode: false
                             )
+                        }
+                    }
+                }
+
+                // 通道 A2：从用户本地收藏推演出的 Kaloscope 同流派知名大师直连召回（全模式对齐收藏级商业画功）
+                if let masterPool = personalBaseline?.inferredMasterArtists, !masterPool.isEmpty {
+                    let blockedLower = feedback.blockedArtists
+                    let healthyMasters = masterPool.filter { tag in
+                        !blockedLower.contains(tag) && !blockedLower.contains("web:\(tag)") && !blockedLower.contains("name:\(tag)")
+                    }
+                    if !healthyMasters.isEmpty {
+                        let pickCount = min(4, healthyMasters.count)
+                        let mStart = (pageOffset * pickCount) % healthyMasters.count
+                        let mDeepPage = ((pageOffset * pickCount) / healthyMasters.count) + 1
+                        let selectedMasters = Array((healthyMasters + healthyMasters).dropFirst(mStart).prefix(pickCount))
+                        for artistTag in selectedMasters {
+                            group.addTask {
+                                await self.fetchMasterArtistWorksFromDanbooru(
+                                    artistTag: artistTag,
+                                    seedTitle: nil,
+                                    primaryHexHint: "#2C3A57",
+                                    sourceSeedId: nil,
+                                    strictScreenAspect: strictScreenAspect,
+                                    profile: profile,
+                                    page: mDeepPage,
+                                    auth: auth
+                                )
+                            }
                         }
                     }
                 }
@@ -1843,7 +1942,9 @@ public actor RecommendationService {
                                     reason: reason,
                                     primaryHexHint: "#313D5A",
                                     clusterId: "fav_artists",
+                                    strictScreenAspect: strictScreenAspect,
                                     popularityStrategy: popularityStrategy,
+                                    customMinFavThreshold: 20,
                                     page: artistDeepOffset + 1,
                                     auth: auth
                                 )
@@ -1877,7 +1978,8 @@ public actor RecommendationService {
                 let usePixivForSlot = slot.styleCategory != .minimalist && (isPrimarySlot || slot.slotIndex % 2 == 1)
                 let useDanbooruForSlot = (slot.styleCategory == .anime || isCharacterOrIP) && (isPrimarySlot || slot.slotIndex % 2 == 0)
                 let useKonachanForSlot = (slot.styleCategory == .anime || isCharacterOrIP) && (isPrimarySlot || slot.slotIndex == 4)
-                let useWallhavenForSlot = isPrimarySlot || (!isCharacterOrIP && whTerm != nil)
+                // 二次元方向严格要求有明确英文检索词才查 Wallhaven，杜绝无词色号盲搜混入写实杂图
+                let useWallhavenForSlot = (slot.styleCategory != .anime && isPrimarySlot) || (!isCharacterOrIP && whTerm != nil)
 
                 // Pixiv 高收藏 (`users入り` + `popular` 殿堂榜) 标签直搜主力通道
                 if usePixivForSlot {
@@ -1911,6 +2013,7 @@ public actor RecommendationService {
                                 reason: clusterReason,
                                 primaryHexHint: slot.dominantHex,
                                 clusterId: slot.clusterId,
+                                strictScreenAspect: strictScreenAspect,
                                 popularityStrategy: popularityStrategy,
                                 page: tagPage,
                                 auth: auth
@@ -1927,6 +2030,7 @@ public actor RecommendationService {
                                 reason: clusterReason,
                                 primaryHexHint: slot.dominantHex,
                                 clusterId: slot.clusterId,
+                                strictScreenAspect: strictScreenAspect,
                                 popularityStrategy: popularityStrategy,
                                 page: tagPage,
                                 auth: auth
@@ -1950,6 +2054,7 @@ public actor RecommendationService {
                             feedback: feedback,
                             reason: clusterReason,
                             clusterId: slot.clusterId,
+                            strictScreenAspect: strictScreenAspect,
                             popularityStrategy: popularityStrategy,
                             page: tagPage,
                             auth: auth
@@ -1958,7 +2063,7 @@ public actor RecommendationService {
                 }
             }
 
-            // 通道 E：15% 破茧奇遇与冷启动 4K 精选（Wallhaven TopList + Bing 每日 4K UHD）
+            // 通道 E：15% 破茧奇遇与冷启动 4K 精选（二次元重度用户不混入 Bing 写实新闻摄影，保持纯粹插画画风）
             if includeSerendipity {
                 group.addTask {
                     await self.fetchSerendipityCandidates(
@@ -1967,7 +2072,8 @@ public actor RecommendationService {
                         auth: auth
                     )
                 }
-                if page == 1 {
+                let animeDominantShare = profile.styleShares.first(where: { $0.style == .anime })?.share ?? 0.0
+                if page == 1 && !(profile.prefersAnimeFocus && animeDominantShare >= 0.55) {
                     group.addTask {
                         await self.fetchBingDaily4KCandidates()
                     }
@@ -2033,7 +2139,7 @@ public actor RecommendationService {
             let start = ((pageOffset - 1) * chunk) % nextIds.count
             let selectedIds = Array((nextIds + nextIds).dropFirst(start).prefix(chunk))
             var comps = URLComponents(string: "https://www.pixiv.net/ajax/illust/recommend/illusts")
-            var qItems = selectedIds.map { URLQueryItem(name: "illustIds[]", value: $0) }
+            var qItems = selectedIds.map { URLQueryItem(name: "illust_ids[]", value: $0) }
             qItems.append(URLQueryItem(name: "lang", value: "zh"))
             comps?.queryItems = qItems
             if let moreURL = comps?.url {
@@ -2253,6 +2359,14 @@ public actor RecommendationService {
         }
 
         let sMode = (milestoneHint == nil && !queryWord.contains(" ")) ? "s_tag_full" : "s_tag"
+        let minWidthParam: String = {
+            if !strictScreenAspect { return "1200" }
+            return prefersPortraitOnly ? "1080" : "1920"
+        }()
+        let minHeightParam: String = {
+            if !strictScreenAspect { return "1200" }
+            return prefersPortraitOnly ? "1920" : "1080"
+        }()
         var qItems: [URLQueryItem] = [
             URLQueryItem(name: "word", value: queryWord),
             URLQueryItem(name: "order", value: "date_d"),
@@ -2260,8 +2374,8 @@ public actor RecommendationService {
             URLQueryItem(name: "p", value: String(max(1, page))),
             URLQueryItem(name: "s_mode", value: sMode),
             URLQueryItem(name: "type", value: "illust"),
-            URLQueryItem(name: "wlt", value: prefersPortraitOnly ? "1080" : "1920"),
-            URLQueryItem(name: "hlt", value: prefersPortraitOnly ? "1920" : "1080"),
+            URLQueryItem(name: "wlt", value: minWidthParam),
+            URLQueryItem(name: "hlt", value: minHeightParam),
             URLQueryItem(name: "lang", value: "zh")
         ]
         if strictScreenAspect {
@@ -2297,6 +2411,131 @@ public actor RecommendationService {
         )
     }
 
+    /// 2A. Kaloscope 同流派知名大师代表作直连召回（围绕单图种子推演 12 位同流派大师并轮换并发拉取高赞作品）
+    private func recallStyleMatchedMasterArtistsForSeed(
+        seed: SeedWallpaperDescriptor,
+        profile: UserTasteProfile,
+        feedback: RecommendationFeedbackStore,
+        strictScreenAspect: Bool,
+        pageOffset: Int,
+        auth: SiteAuthBundle
+    ) async -> [RecommendationCandidate] {
+        guard AnimeQualityAndStyleService.isKaloscopeModelInstalled,
+              AnimeQualityAndStyleService.isKaloscopeLabelsInstalled else {
+            return []
+        }
+
+        var seedCG: CGImage? = nil
+        if let localURL = seed.localFileURL {
+            seedCG = await Task.detached(priority: .userInitiated) {
+                Self.downsampleLocalSeedCGImage(at: localURL, maxPixel: 640)
+            }.value
+        } else if let remotePrev = seed.remotePreviewURL {
+            if let nsImg = await ThumbnailCache.shared.remotePreviewImage(
+                primaryURL: remotePrev,
+                fallbackURL: seed.remoteFallbackPreviewURL,
+                referer: seed.remoteRefererURL,
+                maxPixel: 640
+            ) {
+                seedCG = nsImg.cgImage(forProposedRect: nil, context: nil, hints: nil)
+            }
+        }
+        guard let cg = seedCG else { return [] }
+
+        var excluded = feedback.blockedArtists
+        let inferred = await AnimeQualityAndStyleService.shared.inferStyleMatchedMasterArtists(
+            from: cg,
+            excludedArtists: excluded,
+            maxCount: 12
+        )
+        guard !inferred.isEmpty else { return [] }
+        excluded.removeAll()
+
+        let pickCount = min(6, inferred.count)
+        let start = (pageOffset * pickCount) % inferred.count
+        let deepPage = ((pageOffset * pickCount) / inferred.count) + 1
+        let chosenMasters = Array((inferred + inferred).dropFirst(start).prefix(pickCount))
+
+        return await withTaskGroup(of: [RecommendationCandidate].self) { group in
+            for artistTag in chosenMasters {
+                group.addTask {
+                    await self.fetchMasterArtistWorksFromDanbooru(
+                        artistTag: artistTag,
+                        seedTitle: seed.title,
+                        primaryHexHint: seed.primaryHex,
+                        sourceSeedId: seed.seedKey,
+                        strictScreenAspect: strictScreenAspect,
+                        profile: profile,
+                        page: deepPage,
+                        auth: auth
+                    )
+                }
+            }
+            var merged: [RecommendationCandidate] = []
+            for await part in group {
+                merged.append(contentsOf: part)
+            }
+            return merged
+        }
+    }
+
+    private func fetchMasterArtistWorksFromDanbooru(
+        artistTag: String,
+        seedTitle: String?,
+        primaryHexHint: String,
+        sourceSeedId: String?,
+        strictScreenAspect: Bool,
+        profile: UserTasteProfile,
+        page: Int,
+        auth: SiteAuthBundle
+    ) async -> [RecommendationCandidate] {
+        let cleanArtist = artistTag.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !cleanArtist.isEmpty, !cleanArtist.contains(" ") else { return [] }
+
+        let readableArtist = cleanArtist.replacingOccurrences(of: "_", with: " ")
+        let reason: RecommendationReason
+        if let st = seedTitle, !st.isEmpty {
+            let shortSeed = st.count > 12 ? String(st.prefix(12)) + "…" : st
+            reason = RecommendationReason(
+                kind: .similarToSeed,
+                badgeText: "同流派名家 · @\(readableArtist)",
+                detailText: "经 Kaloscope 纯画风基因识别与《\(shortSeed)》同流派的知名画师 @\(readableArtist) 代表作",
+                anchorArtist: readableArtist
+            )
+        } else {
+            reason = RecommendationReason(
+                kind: .collaborativeStyle,
+                badgeText: "同流派名家 · @\(readableArtist)",
+                detailText: "与你本地收藏壁纸的画风笔触基因高度契合的知名画师 @\(readableArtist) 代表作",
+                anchorArtist: readableArtist
+            )
+        }
+
+        let hasAuth = auth.danbooruParsed.hasUsablePayload
+        let prefersLandscape = !profile.targetAspectCategories.isSubset(of: [.portrait])
+        let authExtra: [String] = hasAuth
+            ? (["-rating:explicit", "-rating:questionable"] + ((strictScreenAspect && prefersLandscape) ? ["ratio:>=1.25"] : []))
+            : []
+        let query = ([cleanArtist, "order:favcount"] + authExtra).joined(separator: " ")
+
+        let rawResults = await executeDanbooruPostsQuery(
+            rawTags: query,
+            useSafebooruMirror: !hasAuth,
+            popularityStrategy: .hallOfFame,
+            customMinFavThreshold: 20,
+            limitCount: 28,
+            displayTag: readableArtist,
+            reason: reason,
+            primaryHexHint: primaryHexHint,
+            clusterId: "collab_style",
+            sourceSeedId: sourceSeedId,
+            extraCraftBonus: 5.5,
+            page: page,
+            auth: auth
+        )
+        return rawResults
+    }
+
     /// 2. Danbooru / Safebooru 角色 / 作品 IP / 视觉标签高收藏直搜
     /// - 匿名态自动路由至官方全年龄镜像域 `safebooru.donmai.us`（0 tag 配额消耗锁定安全分级，释放宝贵的 2-tag 配额给 `order:favcount` / `order:rank`）
     /// - 鉴权态路由至 `danbooru.donmai.us`，解锁安全排除、屏幕宽高比与负向 `-tag` 制导
@@ -2308,7 +2547,9 @@ public actor RecommendationService {
         reason: RecommendationReason,
         primaryHexHint: String,
         clusterId: String?,
+        strictScreenAspect: Bool = false,
         popularityStrategy: DiscoverPopularityStrategy = .hallOfFame,
+        customMinFavThreshold: Int? = nil,
         page: Int,
         auth: SiteAuthBundle
     ) async -> [RecommendationCandidate] {
@@ -2337,7 +2578,7 @@ public actor RecommendationService {
 
         let prefersLandscape = !profile.targetAspectCategories.isSubset(of: [.portrait])
         let authExtraTokens: [String] = hasAuth
-            ? (["-rating:explicit", "-rating:questionable"] + (prefersLandscape ? ["ratio:>=1.25"] : []))
+            ? (["-rating:explicit", "-rating:questionable"] + ((strictScreenAspect && prefersLandscape) ? ["ratio:>=1.25"] : []))
             : []
 
         let primaryQuery = ([cleanTag, sortToken] + authExtraTokens + negTokens).joined(separator: " ")
@@ -2345,6 +2586,7 @@ public actor RecommendationService {
             rawTags: primaryQuery,
             useSafebooruMirror: !hasAuth,
             popularityStrategy: popularityStrategy,
+            customMinFavThreshold: customMinFavThreshold,
             displayTag: displayTag,
             reason: reason,
             primaryHexHint: primaryHexHint,
@@ -2360,6 +2602,7 @@ public actor RecommendationService {
                 rawTags: fallbackQuery,
                 useSafebooruMirror: !hasAuth,
                 popularityStrategy: popularityStrategy,
+                customMinFavThreshold: customMinFavThreshold,
                 displayTag: displayTag,
                 reason: reason,
                 primaryHexHint: primaryHexHint,
@@ -2375,10 +2618,14 @@ public actor RecommendationService {
         rawTags: String,
         useSafebooruMirror: Bool,
         popularityStrategy: DiscoverPopularityStrategy,
+        customMinFavThreshold: Int? = nil,
+        limitCount: Int = 60,
         displayTag: String,
         reason: RecommendationReason,
         primaryHexHint: String,
         clusterId: String?,
+        sourceSeedId: String? = nil,
+        extraCraftBonus: Double = 0.0,
         page: Int,
         auth: SiteAuthBundle
     ) async -> [RecommendationCandidate] {
@@ -2386,7 +2633,7 @@ public actor RecommendationService {
         var comps = URLComponents(string: hostBase)
         comps?.queryItems = [
             URLQueryItem(name: "tags", value: rawTags),
-            URLQueryItem(name: "limit", value: "60"),
+            URLQueryItem(name: "limit", value: String(max(10, min(100, limitCount)))),
             URLQueryItem(name: "page", value: String(max(1, page)))
         ]
         guard let url = comps?.url else { return [] }
@@ -2424,10 +2671,10 @@ public actor RecommendationService {
             return []
         }
 
-        // 拉齐 Danbooru 高品质收藏准入门槛（宁缺毋滥，严禁回退至几赞/二十几赞的粗糙练习稿凑数）
-        let minFavThreshold: Int = {
+        // 拉齐 Danbooru 高品质收藏准入门槛（认证名家专搜支持 customMinFavThreshold=20，避免误杀中日名家在英文站的佳作）
+        let minFavThreshold: Int = customMinFavThreshold ?? {
             switch popularityStrategy {
-            case .hallOfFame: return 180
+            case .hallOfFame: return 150
             case .risingPopular: return 65
             case .balanced: return 85
             }
@@ -2519,7 +2766,7 @@ public actor RecommendationService {
 
             let favs = post.fav_count ?? 0
             let sc = post.score ?? 0
-            let craftBonus = Self.computeBooruCraftsmanshipBonus(generalTokens: generalTokens, metaTokens: metaTokens)
+            let craftBonus = min(11.5, Self.computeBooruCraftsmanshipBonus(generalTokens: generalTokens, metaTokens: metaTokens) + extraCraftBonus)
             let postIdStr = String(post.id)
             let candidate = RecommendationCandidate(
                 uniqueKey: "danbooru:\(postIdStr)",
@@ -2547,10 +2794,11 @@ public actor RecommendationService {
                 isAIGenerated: isAI,
                 reason: reason,
                 matchedClusterId: clusterId,
+                sourceSeedId: sourceSeedId,
                 craftBonusHint: craftBonus > 0 ? craftBonus : nil
             )
 
-            if favs >= minFavThreshold || sc >= max(60, minFavThreshold * 2 / 3) {
+            if favs >= minFavThreshold || sc >= max(customMinFavThreshold != nil ? 25 : 60, minFavThreshold * 2 / 3) {
                 qualifiedResults.append(candidate)
             }
         }
@@ -2566,6 +2814,7 @@ public actor RecommendationService {
         reason: RecommendationReason,
         primaryHexHint: String,
         clusterId: String?,
+        strictScreenAspect: Bool = false,
         popularityStrategy: DiscoverPopularityStrategy = .hallOfFame,
         page: Int,
         auth: SiteAuthBundle
@@ -2591,7 +2840,7 @@ public actor RecommendationService {
         }()
         let prefersLandscape = !profile.targetAspectCategories.isSubset(of: [.portrait])
         var baseTokens = [orderToken, "rating:safe"]
-        if prefersLandscape {
+        if strictScreenAspect && prefersLandscape {
             baseTokens.append("width:>=1920")
         }
         baseTokens.append(cleanTag)
@@ -2609,7 +2858,7 @@ public actor RecommendationService {
             auth: auth
         )
         if primaryResults.count < 3 && (!negTokens.isEmpty || orderToken != "order:score") {
-            let fallbackBase = (["order:score", "rating:safe"] + (prefersLandscape ? ["width:>=1920"] : []) + [cleanTag]).joined(separator: " ")
+            let fallbackBase = (["order:score", "rating:safe"] + ((strictScreenAspect && prefersLandscape) ? ["width:>=1920"] : []) + [cleanTag]).joined(separator: " ")
             return await executeKonachanPostsQuery(
                 tagsQuery: fallbackBase,
                 popularityStrategy: popularityStrategy,
@@ -2807,12 +3056,14 @@ public actor RecommendationService {
         feedback: RecommendationFeedbackStore,
         reason: RecommendationReason,
         clusterId: String?,
+        strictScreenAspect: Bool = true,
         popularityStrategy: DiscoverPopularityStrategy = .hallOfFame,
         page: Int,
         auth: SiteAuthBundle
     ) async -> [RecommendationCandidate] {
         let categoryBits = (style == .anime) ? "010" : "100"
         let ratioParam: String = {
+            if !strictScreenAspect { return "16x9,16x10,21x9,9x16,10x16" }
             if targetAspects == [.ultrawide] { return "21x9,32x9" }
             if targetAspects == [.portrait] { return "9x16,10x16" }
             if targetAspects.contains(.ultrawide) { return "16x9,16x10,21x9" }
@@ -3489,7 +3740,7 @@ public actor RecommendationService {
         "ラフ画", "下書き", "線画", "ワンドロ", "1ドロ", "60分一本勝負",
         "塗りの練習", "習作", "模写", "デッサン",
         "立ち絵", "フリー立ち絵", "表情差分", "三面図", "設定画", "キャラシート",
-        "漫画", "4コマ", "四格", "ログ", "講座", "メイキング", "ドット絵"
+        "漫画", "4コマ", "四格", "ログ", "講座", "メイキング", "ドット絵", "セリフ", "台詞"
     ]
 
     private static let draftExactWords: Set<String> = [
@@ -3498,6 +3749,8 @@ public actor RecommendationService {
         "simple_background", "white_background", "grey_background", "transparent_background",
         "monochrome_background", "sketch_background", "character_sheet", "reference_sheet",
         "multiple_views", "turnaround", "concept_art", "comic", "4koma", "manga", "silent_comic",
+        "speech_bubble", "thought_bubble", "spoken_question_mark", "spoken_ellipsis", "dialogue",
+        "white_border", "framed", "photo_inset",
         "animated", "lowres", "jpeg_artifacts", "corrupted_file", "scan_artifacts",
         "microsoft_paint_(medium)", "tegaki_draw_and_tweet", "picrew_(medium)", "kisekae",
         "草稿", "线稿", "涂鸦", "摸鱼", "速涂", "黑白线稿", "简单背景", "白底立绘", "设定图"
@@ -3513,6 +3766,7 @@ public actor RecommendationService {
         "gigantic_breasts", "hyper_breasts", "absurdly_large_breasts", "oversized_breasts",
         "enormous_breasts", "colossal_breasts",
         "huge_ass", "gigantic_ass", "hyper_ass", "oversized_ass", "enormous_ass",
+        "fat_ass", "giant_ass", "extreme_proportions", "absurdly_wide_hips",
         "absurdly_fat_mons", "fat_mons", "inflation", "body_inflation", "belly_inflation",
         "stomach_bulge", "cum_inflation", "pregnant", "hyper", "hyper_muscle", "macrophilia",
         "bad_anatomy", "bad_proportions", "bad_hands", "anatomical_nonsense", "disembodied_limb"
@@ -3813,6 +4067,9 @@ public actor RecommendationService {
             if profile.targetAspectCategories.contains(item.aspectCategory) {
                 screenFitScore += 13.0
             } else if item.aspectCategory == .standardLandscape || item.aspectCategory == .ultrawide {
+                screenFitScore += 9.5
+            } else if !strictScreenAspect && item.aspectCategory == .portrait {
+                // 未开启「仅限横屏」时允许高画功竖版作品与横屏自然混排，交由卡片醒目标注「竖版佳作」
                 screenFitScore += 8.5
             } else {
                 screenFitScore += 2.0
@@ -3897,9 +4154,26 @@ public actor RecommendationService {
 
         var quotaTagKeysByUniqueKey: [String: Set<String>] = [:]
         quotaTagKeysByUniqueKey.reserveCapacity(scoredPool.count)
+        var collabTagFreq: [String: Int] = [:]
         for cand in scoredPool {
-            quotaTagKeysByUniqueKey[cand.uniqueKey] = extractQuotaTagKeys(for: cand)
+            let qks = extractQuotaTagKeys(for: cand)
+            quotaTagKeysByUniqueKey[cand.uniqueKey] = qks
+            if seedContext != nil && cand.sourceSeedId != nil {
+                for tk in qks {
+                    collabTagFreq[tk, default: 0] += 1
+                }
+            }
         }
+        // 单图「以图寻觅」模式下：自动从原站协同池高频共现词中识别本命主题与伴随外貌词予以协同豁免，防止同角色好图被伴随标签误截断为单页 2~4 张
+        let inferredSeedCollabExemptKeys: Set<String> = {
+            guard seedContext != nil, !collabTagFreq.isEmpty else { return [] }
+            let dominant = collabTagFreq
+                .filter { $0.value >= 3 }
+                .sorted { $0.value > $1.value }
+                .prefix(6)
+                .map(\.key)
+            return Set(dominant)
+        }()
 
         while selected.count < maxResults && !remaining.isEmpty {
             var bestIndex: Int? = nil
@@ -3915,7 +4189,9 @@ public actor RecommendationService {
                 // 在单图「以图寻觅」模式下，原站协同图谱直接衍生出的同画风作品豁免种子自身激活标签的 2 张截断，防止同画风主力被泛标签挤出
                 let effectiveExemptForCand: Set<String> = {
                     if let seedCtx = seedContext, cand.sourceSeedId != nil {
-                        return exemptQuotaTagKeys.union(seedCtx.activeTagQuotaKeys)
+                        return exemptQuotaTagKeys
+                            .union(seedCtx.activeTagQuotaKeys)
+                            .union(inferredSeedCollabExemptKeys)
                     }
                     return exemptQuotaTagKeys
                 }()
@@ -3963,7 +4239,9 @@ public actor RecommendationService {
             if let winnerTags = quotaTagKeysByUniqueKey[winner.uniqueKey] {
                 let winnerExempt: Set<String> = {
                     if let seedCtx = seedContext, winner.sourceSeedId != nil {
-                        return exemptQuotaTagKeys.union(seedCtx.activeTagQuotaKeys)
+                        return exemptQuotaTagKeys
+                            .union(seedCtx.activeTagQuotaKeys)
+                            .union(inferredSeedCollabExemptKeys)
                     }
                     return exemptQuotaTagKeys
                 }()
@@ -3999,6 +4277,7 @@ public actor RecommendationService {
         ownership: LocalLibraryOwnershipIndex,
         feedback: RecommendationFeedbackStore,
         prewarmThumbnails: Bool,
+        maxPerArtist: Int = 2,
         maxPerTag: Int = 2,
         targetCount: Int,
         seedForVisualRerank: SeedWallpaperDescriptor? = nil,
@@ -4006,17 +4285,64 @@ public actor RecommendationService {
         exemptQuotaTagKeys: Set<String> = [],
         personalBaseline: PersonalAestheticBaseline? = nil
     ) async -> FinalizedRecommendationBatch {
-        guard !rankedCandidates.isEmpty else {
-            return FinalizedRecommendationBatch(candidates: [], visualAnchorsByKey: [:])
+        let context = PageVisualAuditContext(
+            seedForVisualRerank: seedForVisualRerank,
+            focusMode: focusMode,
+            exemptQuotaTagKeys: exemptQuotaTagKeys,
+            personalBaseline: personalBaseline,
+            maxPerArtistPerPage: maxPerArtist,
+            maxPerTagPerPage: maxPerTag,
+            prewarmThumbnails: prewarmThumbnails
+        )
+        return await auditNextRecommendationPage(
+            unverifiedPool: rankedCandidates,
+            alreadyAcceptedAcrossPages: [],
+            alreadyAcceptedAnchors: [],
+            ownership: ownership,
+            feedback: feedback,
+            context: context,
+            targetPageSize: targetCount
+        )
+    }
+
+    /// 按需从大容量未审储备池中流式抠脸精审出单页（默认 20 张）无唐脸、无重复精品，并将剩余未审池原样交回供零风控翻页复用
+    public func auditNextRecommendationPage(
+        unverifiedPool: [RecommendationCandidate],
+        alreadyAcceptedAcrossPages: [RecommendationCandidate] = [],
+        alreadyAcceptedAnchors: [DuplicateDetectionService.VisualDedupAnchor] = [],
+        ownership: LocalLibraryOwnershipIndex,
+        feedback: RecommendationFeedbackStore,
+        context: PageVisualAuditContext,
+        targetPageSize: Int = 20
+    ) async -> FinalizedRecommendationBatch {
+        guard !unverifiedPool.isEmpty, targetPageSize > 0 else {
+            return FinalizedRecommendationBatch(
+                candidates: [],
+                visualAnchorsByKey: [:],
+                remainingUnverifiedPool: [],
+                auditContext: context
+            )
         }
 
-        // 1. 加载本地图库已拥有壁纸的视觉感知签名集合 + 近期已推荐曝光壁纸的视觉签名
+        let seedForVisualRerank = context.seedForVisualRerank
+        let focusMode = context.focusMode
+        let exemptQuotaTagKeys = context.exemptQuotaTagKeys
+        let personalBaseline = context.personalBaseline
+        let prewarmThumbnails = context.prewarmThumbnails
+        let maxPerTag = context.maxPerTagPerPage
+        let maxPerArtist = context.maxPerArtistPerPage
+
+        // 1. 加载本地图库、历史曝光与当前多页会话前序页面的视觉签名集合（确保跨页 100% 零重复）
         let libraryAnchors = await DuplicateDetectionService.shared.collectLibraryVisualAnchors(
             for: ownership.localFileRefsForVisualCheck
         )
-        let exposedAnchors = feedback.recentExposedVisualRecords.map(\.anchor)
+        let exposedAnchors = feedback.recentExposedVisualRecords.map(\.anchor) + alreadyAcceptedAnchors
+        var alreadyShownIdentityKeys = Set<String>()
+        for prev in alreadyAcceptedAcrossPages {
+            alreadyShownIdentityKeys.formUnion(prev.allDeduplicationIdentityKeys)
+        }
 
-        // 2. 彻底消除「以图寻觅」首屏特征 nil 竞态：若种子尚未完成特征提取，在此同步补齐 Vision FeaturePrint 与 256 维纯画风向量
+        // 2. 准备种子图的 Vision FeaturePrint 与 CaFormer/Kaloscope 质量风格基准
         let now = Date()
         let activeVisualPrototypes: [DislikeSteeringEngine.ResolvedVisualPrototype] = feedback.negativeVisualPrototypes.compactMap { proto in
             let strength = proto.effectiveStrength(at: now)
@@ -4062,11 +4388,27 @@ public actor RecommendationService {
 
         let seedActiveQuotaKeys: Set<String> = {
             guard let seed = seedForVisualRerank else { return [] }
-            return SeedScoringContext(seed: seed, focusMode: focusMode, activeAnchorTags: nil).activeTagQuotaKeys
+            var base = SeedScoringContext(seed: seed, focusMode: focusMode, activeAnchorTags: nil).activeTagQuotaKeys
+            var collabFreq: [String: Int] = [:]
+            for cand in unverifiedPool where cand.sourceSeedId != nil {
+                for tk in Self.extractQuotaTagKeys(for: cand) {
+                    collabFreq[tk, default: 0] += 1
+                }
+            }
+            for (tk, cnt) in collabFreq.sorted(by: { $0.value > $1.value }).prefix(6) where cnt >= 3 {
+                base.insert(tk)
+            }
+            return base
         }()
-
-        let inspectSlice = Array(rankedCandidates.prefix(max(targetCount * 2 + 8, 44)))
-        let maxVisualConcurrency = 6
+        let seedLocalSignature: PerceptualImageSignature? = {
+            guard seedForVisualRerank?.originKind == .externalImage,
+                  let cg = resolvedSeedCGImage else {
+                return nil
+            }
+            return DuplicateDetectionService.computePerceptualSignature(from: cg)
+        }()
+        let seedAllowsProportion = Double(resolvedSeedQualityRecord?.extremeProportionRisk ?? 0) >= 0.38
+        let isMinimalistSeed = (seedForVisualRerank?.styleCategory == .minimalist)
 
         struct CandidateInspectedBundle: Sendable {
             let uniqueKey: String
@@ -4075,228 +4417,20 @@ public actor RecommendationService {
             let qualityStyle: VisualQualityAndStyleRecord?
         }
 
-        let computedVisuals: [CandidateInspectedBundle] = await withTaskGroup(
-            of: CandidateInspectedBundle.self
-        ) { group in
-            var nextIndex = 0
-            let initialBatch = min(maxVisualConcurrency, inspectSlice.count)
-            let seedPrintSnap = resolvedSeedPrint
-
-            func enqueueCandidate(_ cand: RecommendationCandidate) {
-                group.addTask {
-                    guard prewarmThumbnails, !Task.isCancelled else {
-                        return CandidateInspectedBundle(
-                            uniqueKey: cand.uniqueKey,
-                            anchor: nil,
-                            visionEval: DislikeSteeringEngine.CandidateVisualEvaluation(),
-                            qualityStyle: nil
-                        )
-                    }
-                    guard let nsImg = await ThumbnailCache.shared.remotePreviewImage(
-                        primaryURL: cand.previewImageUrl,
-                        fallbackURL: cand.fallbackPreviewUrl,
-                        referer: cand.refererUrl,
-                        maxPixel: 768
-                    ), let cgImg = nsImg.cgImage(forProposedRect: nil, context: nil, hints: nil),
-                       let sig = DuplicateDetectionService.computePerceptualSignature(from: cgImg) else {
-                        return CandidateInspectedBundle(
-                            uniqueKey: cand.uniqueKey,
-                            anchor: nil,
-                            visionEval: DislikeSteeringEngine.CandidateVisualEvaluation(),
-                            qualityStyle: nil
-                        )
-                    }
-                    let decodedRatio = Double(cgImg.width) / Double(max(1, cgImg.height))
-                    let needsVisionEval = !activeVisualPrototypes.isEmpty || seedForVisualRerank != nil
-                    let evalResult = needsVisionEval
-                        ? await DislikeSteeringEngine.evaluateCandidateVisualsAsync(
-                            for: cgImg,
-                            resolvedPrototypes: activeVisualPrototypes,
-                            seedPrint: seedPrintSnap,
-                            seedColor: seedForVisualRerank?.standardColor,
-                            seedBrightness: seedForVisualRerank?.brightnessLevel,
-                            seedWarmth: seedForVisualRerank?.warmthLevel,
-                            seedPrimaryHex: seedForVisualRerank?.primaryHex
-                        )
-                        : DislikeSteeringEngine.CandidateVisualEvaluation()
-
-                    let isAnimeCandidate = (cand.styleHint == .anime || cand.platform == .pixiv || cand.platform == .konachan || cand.siteBadge == "Danbooru")
-                    let qualityRec = await AnimeQualityAndStyleService.shared.evaluateImage(
-                        cgImage: cgImg,
-                        cacheKey: "cand:\(cand.uniqueKey)",
-                        runCamieProportionCheck: isAnimeCandidate
-                    )
-
-                    return CandidateInspectedBundle(
-                        uniqueKey: cand.uniqueKey,
-                        anchor: DuplicateDetectionService.VisualDedupAnchor(signature: sig, aspectRatio: decodedRatio),
-                        visionEval: evalResult,
-                        qualityStyle: qualityRec
-                    )
-                }
-            }
-
-            while nextIndex < initialBatch {
-                enqueueCandidate(inspectSlice[nextIndex])
-                nextIndex += 1
-            }
-
-            var dictList: [CandidateInspectedBundle] = []
-            dictList.reserveCapacity(inspectSlice.count)
-            for await bundle in group {
-                dictList.append(bundle)
-                if nextIndex < inspectSlice.count {
-                    enqueueCandidate(inspectSlice[nextIndex])
-                    nextIndex += 1
-                }
-            }
-            return dictList
-        }
-
-        let candByKey = Dictionary(uniqueKeysWithValues: inspectSlice.map { ($0.uniqueKey, $0) })
-        var anchorByKey: [String: DuplicateDetectionService.VisualDedupAnchor] = [:]
-        var scoreDeltaByKey: [String: Double] = [:]
-        var hardRejectedKeys = Set<String>()
-
-        let seedAllowsProportion = Double(resolvedSeedQualityRecord?.extremeProportionRisk ?? 0) >= 0.38
-        let isMinimalistSeed = (seedForVisualRerank?.styleCategory == .minimalist)
-
-        for bundle in computedVisuals {
-            let k = bundle.uniqueKey
-            if let anchor = bundle.anchor {
-                anchorByKey[k] = anchor
-            }
-            guard let cand = candByKey[k] else { continue }
-
-            var delta = -bundle.visionEval.dislikePenalty
-
-            if let qr = bundle.qualityStyle {
-                let isAnimeCand = (cand.styleHint == .anime || cand.platform == .pixiv || cand.platform == .konachan || cand.siteBadge == "Danbooru")
-
-                // 铁血门控 A：视觉级极端畸形夸张身体比例（如未打标签的超巨乳/巨臀/人体比例崩坏）一票否决
-                if !seedAllowsProportion && qr.extremeProportionRisk >= 0.40 {
-                    hardRejectedKeys.insert(k)
-                    continue
-                }
-
-                // 铁血门控 B：纯白/纯灰无背景单人站桩立绘与涂鸦草稿一票否决
-                if cand.styleHint != .minimalist && !isMinimalistSeed && qr.amateurOrStandeeRisk >= 0.56 {
-                    hardRejectedKeys.insert(k)
-                    continue
-                }
-
-                // 铁血门控 C：全模式反稚嫩笔触画功硬底线（低于自体收藏基线或商业完成度红线的粗糙作品一律淘汰）
-                if isAnimeCand {
-                    let baseFloor = personalBaseline?.animeCraftHardFloor
-                        ?? (qr.hasDedicatedAestheticModel ? 0.51 : 0.44)
-                    let seedCalibratedFloor: Double = {
-                        if let sq = resolvedSeedQualityRecord, sq.hasDedicatedAestheticModel == qr.hasDedicatedAestheticModel {
-                            return max(baseFloor, min(0.64, Double(sq.aestheticScore) - 0.15))
-                        }
-                        return baseFloor
-                    }()
-                    if qr.effectiveCraftQuality < seedCalibratedFloor {
-                        hardRejectedKeys.insert(k)
-                        continue
-                    }
-                    // 画功精细度奖励（大师级光影质感作品显著提权）
-                    delta += (qr.effectiveCraftQuality - 0.52) * 38.0
-                } else {
-                    // 实景摄影/风景壁纸温和检查单调脏灰低层次
-                    if qr.effectiveCraftQuality < 0.30 {
-                        hardRejectedKeys.insert(k)
-                        continue
-                    }
-                    delta += (qr.effectiveCraftQuality - 0.48) * 18.0
-                }
-
-                // 纯画风解耦向量（Kaloscope 3.0 256-D / Camie 画师流派指纹）精排与异画风熔断
-                if seedForVisualRerank != nil, let seedQR = resolvedSeedQualityRecord {
-                    var pureStyleSim: Double? = nil
-                    if let cVec = qr.styleVector256, let sVec = seedQR.styleVector256, cVec.count == 256, sVec.count == 256 {
-                        let rawCos = AnimeQualityAndStyleService.cosineSimilarity256(cVec, sVec)
-                        // 若仅靠泛标签搜出（非协同、非同画师），但纯画风余弦相似度极低 (< 0.22)，说明画风迥异，直接熔断淘汰！
-                        let isPureTagFallback = (cand.sourceSeedId == nil && cand.reason.kind == .similarToSeed)
-                        if isPureTagFallback && focusMode == .comprehensive && rawCos < 0.22 {
-                            hardRejectedKeys.insert(k)
-                            continue
-                        }
-                        pureStyleSim = max(0.0, min(1.0, (rawCos + 0.10) / 0.90))
-                    } else if let cSp = qr.sparseArtistStyle, let sSp = seedQR.sparseArtistStyle, !cSp.isEmpty, !sSp.isEmpty {
-                        pureStyleSim = AnimeQualityAndStyleService.sparseCosineSimilarity(cSp, sSp)
-                    }
-
-                    if let pSim = pureStyleSim {
-                        switch focusMode {
-                        case .comprehensive:
-                            delta += pSim * 32.0
-                        case .colorAndMood:
-                            delta += pSim * 22.0
-                        case .sameArtist:
-                            delta += pSim * 18.0
-                        }
-                    }
-                } else if let baseline = personalBaseline,
-                          let manifoldSim = baseline.bestStyleAlignment(with: qr) {
-                    // 「每日特辑」与「猜你喜欢」：对齐用户本地收藏图库的多中心纯画风流形
-                    if manifoldSim < 0.20 && isAnimeCand {
-                        delta -= 14.0
-                    } else {
-                        delta += manifoldSim * 22.0
-                    }
-                }
-            }
-
-            if seedForVisualRerank != nil {
-                switch focusMode {
-                case .comprehensive:
-                    delta += bundle.visionEval.seedVisualSimilarity * 12.0 + bundle.visionEval.colorMoodSimilarity * 9.0
-                case .colorAndMood:
-                    delta += bundle.visionEval.colorMoodSimilarity * 26.0 + bundle.visionEval.seedVisualSimilarity * 14.0
-                case .sameArtist:
-                    delta += bundle.visionEval.seedVisualSimilarity * 10.0 + bundle.visionEval.colorMoodSimilarity * 8.0
-                }
-            }
-            if abs(delta) > 0.05 {
-                scoreDeltaByKey[k] = delta
-            }
-        }
-
-        // 剔除未通过端侧画功/比例/立绘铁血质检的候选，并按注入纯画风契合度与画功分后的净得分二次重排
-        let survivingSlice = inspectSlice.filter { !hardRejectedKeys.contains($0.uniqueKey) }
-        let refinedSlice: [RecommendationCandidate]
-        if scoreDeltaByKey.isEmpty {
-            refinedSlice = survivingSlice
-        } else {
-            refinedSlice = survivingSlice
-                .map { item -> RecommendationCandidate in
-                    var copy = item
-                    if let delta = scoreDeltaByKey[item.uniqueKey] {
-                        copy.score = max(1.0, min(165.0, copy.score + delta))
-                    }
-                    return copy
-                }
-                .sorted { $0.score > $1.score }
-        }
-
-        // 3. 顺序执行视觉级三重查重（对比本地图库 -> 对比已推荐历史 -> 对比本批已入选同图择优替换）并守护单标签上限不变式
-        var accepted: [RecommendationCandidate] = []
-        var acceptedAnchors: [DuplicateDetectionService.VisualDedupAnchor?] = []
-        var acceptedTagCounts: [String: Int] = [:]
-        let seedLocalSignature: PerceptualImageSignature? = {
-            guard seedForVisualRerank?.originKind == .externalImage,
-                  let cg = resolvedSeedCGImage else {
-                return nil
-            }
-            return DuplicateDetectionService.computePerceptualSignature(from: cg)
-        }()
-
         func effectiveExemptKeys(for candidate: RecommendationCandidate) -> Set<String> {
             if seedForVisualRerank != nil && candidate.sourceSeedId != nil {
                 return exemptQuotaTagKeys.union(seedActiveQuotaKeys)
             }
             return exemptQuotaTagKeys
         }
+
+        var accepted: [RecommendationCandidate] = []
+        var acceptedAnchors: [DuplicateDetectionService.VisualDedupAnchor?] = []
+        var acceptedTagCounts: [String: Int] = [:]
+        var acceptedArtistCounts: [String: Int] = [:]
+        var finalAnchorsMap: [String: DuplicateDetectionService.VisualDedupAnchor] = [:]
+        // 本页因单页单标签/单画师配额暂满但自身已通过抠脸质检的好图，自动顺延留入下一页储备池头部，绝不白白丢弃！
+        var deferredQualifiedForNextPages: [RecommendationCandidate] = []
 
         func wouldExceedTagQuota(_ tagKeys: Set<String>, exempt: Set<String>, subtracting removedKeys: Set<String> = []) -> Bool {
             guard maxPerTag > 0 else { return false }
@@ -4310,90 +4444,339 @@ public actor RecommendationService {
             return false
         }
 
-        for cand in refinedSlice {
-            let candExempt = effectiveExemptKeys(for: cand)
-            let candTagKeys = Self.extractQuotaTagKeys(for: cand).subtracting(candExempt)
+        func wouldExceedArtistQuota(_ candidate: RecommendationCandidate, replacing oldCandidate: RecommendationCandidate? = nil) -> Bool {
+            guard maxPerArtist > 0, let ak = candidate.normalizedArtistKey else { return false }
+            var cur = acceptedArtistCounts[ak] ?? 0
+            if let oldAk = oldCandidate?.normalizedArtistKey, oldAk == ak {
+                cur = max(0, cur - 1)
+            }
+            return cur >= maxPerArtist
+        }
 
-            if let anchor = anchorByKey[cand.uniqueKey] {
-                // 若种子为外部拖入截图，同样过滤掉与该外部种子图本身 100% 视觉相同的原图帖，专注推荐新相似图
-                if let extSig = seedLocalSignature,
-                   let seedRatio = seedForVisualRerank?.aspectRatioValue,
-                   DuplicateDetectionService.isVisuallyDuplicateImage(
-                       anchor.signature, aspectRatioA: anchor.aspectRatio,
-                       extSig, aspectRatioB: seedRatio
-                   ) {
+        let chunkSize = max(targetPageSize + 10, 30)
+        let maxVisualConcurrency = 6
+        var poolCursor = 0
+
+        while accepted.count < targetPageSize && poolCursor < unverifiedPool.count {
+            if Task.isCancelled { break }
+            let endIdx = min(unverifiedPool.count, poolCursor + chunkSize)
+            let rawChunk = unverifiedPool[poolCursor..<endIdx].filter { cand in
+                cand.allDeduplicationIdentityKeys.isDisjoint(with: alreadyShownIdentityKeys)
+            }
+            poolCursor = endIdx
+            if rawChunk.isEmpty { continue }
+
+            let inspectSlice = Array(rawChunk)
+            let seedPrintSnap = resolvedSeedPrint
+
+            let computedVisuals: [CandidateInspectedBundle] = await withTaskGroup(
+                of: CandidateInspectedBundle.self
+            ) { group in
+                var nextIndex = 0
+                let initialBatch = min(maxVisualConcurrency, inspectSlice.count)
+
+                func enqueueCandidate(_ cand: RecommendationCandidate) {
+                    group.addTask {
+                        guard prewarmThumbnails, !Task.isCancelled else {
+                            return CandidateInspectedBundle(
+                                uniqueKey: cand.uniqueKey,
+                                anchor: nil,
+                                visionEval: DislikeSteeringEngine.CandidateVisualEvaluation(),
+                                qualityStyle: nil
+                            )
+                        }
+                        guard let nsImg = await ThumbnailCache.shared.remotePreviewImage(
+                            primaryURL: cand.previewImageUrl,
+                            fallbackURL: cand.fallbackPreviewUrl,
+                            referer: cand.refererUrl,
+                            maxPixel: 768
+                        ), let cgImg = nsImg.cgImage(forProposedRect: nil, context: nil, hints: nil),
+                           let sig = DuplicateDetectionService.computePerceptualSignature(from: cgImg) else {
+                            return CandidateInspectedBundle(
+                                uniqueKey: cand.uniqueKey,
+                                anchor: nil,
+                                visionEval: DislikeSteeringEngine.CandidateVisualEvaluation(),
+                                qualityStyle: nil
+                            )
+                        }
+                        let decodedRatio = Double(cgImg.width) / Double(max(1, cgImg.height))
+                        let needsVisionEval = !activeVisualPrototypes.isEmpty || seedForVisualRerank != nil
+                        let evalResult = needsVisionEval
+                            ? await DislikeSteeringEngine.evaluateCandidateVisualsAsync(
+                                for: cgImg,
+                                resolvedPrototypes: activeVisualPrototypes,
+                                seedPrint: seedPrintSnap,
+                                seedColor: seedForVisualRerank?.standardColor,
+                                seedBrightness: seedForVisualRerank?.brightnessLevel,
+                                seedWarmth: seedForVisualRerank?.warmthLevel,
+                                seedPrimaryHex: seedForVisualRerank?.primaryHex
+                            )
+                            : DislikeSteeringEngine.CandidateVisualEvaluation()
+
+                        let isAnimeCandidate = (cand.styleHint == .anime || cand.platform == .pixiv || cand.platform == .konachan || cand.siteBadge == "Danbooru")
+                        let qualityRec = await AnimeQualityAndStyleService.shared.evaluateImage(
+                            cgImage: cgImg,
+                            cacheKey: "cand:\(cand.uniqueKey)",
+                            runCamieProportionCheck: isAnimeCandidate
+                        )
+
+                        return CandidateInspectedBundle(
+                            uniqueKey: cand.uniqueKey,
+                            anchor: DuplicateDetectionService.VisualDedupAnchor(signature: sig, aspectRatio: decodedRatio),
+                            visionEval: evalResult,
+                            qualityStyle: qualityRec
+                        )
+                    }
+                }
+
+                while nextIndex < initialBatch {
+                    enqueueCandidate(inspectSlice[nextIndex])
+                    nextIndex += 1
+                }
+
+                var dictList: [CandidateInspectedBundle] = []
+                dictList.reserveCapacity(inspectSlice.count)
+                for await bundle in group {
+                    dictList.append(bundle)
+                    if nextIndex < inspectSlice.count {
+                        enqueueCandidate(inspectSlice[nextIndex])
+                        nextIndex += 1
+                    }
+                }
+                return dictList
+            }
+
+            let candByKey = Dictionary(uniqueKeysWithValues: inspectSlice.map { ($0.uniqueKey, $0) })
+            var chunkAnchors: [String: DuplicateDetectionService.VisualDedupAnchor] = [:]
+            var scoreDeltaByKey: [String: Double] = [:]
+            var hardRejectedKeys = Set<String>()
+
+            for bundle in computedVisuals {
+                let k = bundle.uniqueKey
+                if let anchor = bundle.anchor {
+                    chunkAnchors[k] = anchor
+                }
+                guard let cand = candByKey[k] else { continue }
+
+                let isAnimeCand = (cand.styleHint == .anime || cand.platform == .pixiv || cand.platform == .konachan || cand.siteBadge == "Danbooru")
+                // 对启用视觉预热的二次元候选，若远程缩略图无法拉取（404 死链）导致无法完成抠脸审查，直接拒之门外不放盲盒入场
+                if prewarmThumbnails && isAnimeCand && bundle.qualityStyle == nil {
+                    hardRejectedKeys.insert(k)
                     continue
                 }
 
-                // (a) 与本地图库任意存量壁纸视觉相同 -> 本地已拥有，直接过滤
-                let matchesOwnedLocal = libraryAnchors.contains { lib in
-                    DuplicateDetectionService.isVisuallyDuplicateImage(
-                        anchor.signature, aspectRatioA: anchor.aspectRatio,
-                        lib.signature, aspectRatioB: lib.aspectRatio
-                    )
-                }
-                if matchesOwnedLocal { continue }
+                var delta = -bundle.visionEval.dislikePenalty
 
-                // (b) 与之前批次已推荐展示过的壁纸视觉相同 -> 跨站重发副本，直接过滤
-                let matchesExposedHistory = exposedAnchors.contains { hist in
-                    DuplicateDetectionService.isVisuallyDuplicateImage(
-                        anchor.signature, aspectRatioA: anchor.aspectRatio,
-                        hist.signature, aspectRatioB: hist.aspectRatio
-                    )
-                }
-                if matchesExposedHistory { continue }
-
-                // (c) 与本批次已入选的某张候选壁纸视觉相同（如 Konachan 不同人上传的 4K vs 5K+ 双胞胎帖）-> 原地保留分辨率更高者！
-                if let dupIdx = acceptedAnchors.firstIndex(where: { existing in
-                    guard let existing else { return false }
-                    return DuplicateDetectionService.isVisuallyDuplicateImage(
-                        anchor.signature, aspectRatioA: anchor.aspectRatio,
-                        existing.signature, aspectRatioB: existing.aspectRatio
-                    )
-                }) {
-                    let oldPixels = accepted[dupIdx].pixelWidth * accepted[dupIdx].pixelHeight
-                    let newPixels = cand.pixelWidth * cand.pixelHeight
-                    let oldExempt = effectiveExemptKeys(for: accepted[dupIdx])
-                    let oldTagKeys = Self.extractQuotaTagKeys(for: accepted[dupIdx]).subtracting(oldExempt)
-                    if newPixels > oldPixels && !wouldExceedTagQuota(candTagKeys, exempt: candExempt, subtracting: oldTagKeys) {
-                        for tk in oldTagKeys {
-                            acceptedTagCounts[tk] = max(0, (acceptedTagCounts[tk] ?? 1) - 1)
-                        }
-                        for tk in candTagKeys {
-                            acceptedTagCounts[tk, default: 0] += 1
-                        }
-                        accepted[dupIdx] = cand
-                        acceptedAnchors[dupIdx] = anchor
+                if let qr = bundle.qualityStyle {
+                    // 铁血门控 A：视觉级极端畸形夸张身体比例（超巨乳/巨臀/人体比例崩坏）一票否决
+                    if !seedAllowsProportion && qr.extremeProportionRisk >= 0.40 {
+                        hardRejectedKeys.insert(k)
+                        continue
                     }
-                    continue
-                }
 
-                if accepted.count < targetCount && !wouldExceedTagQuota(candTagKeys, exempt: candExempt) {
-                    accepted.append(cand)
-                    acceptedAnchors.append(anchor)
-                    for tk in candTagKeys {
-                        acceptedTagCounts[tk, default: 0] += 1
+                    // 铁血门控 B：纯白/纯灰无背景单人站桩立绘与涂鸦草稿一票否决
+                    if cand.styleHint != .minimalist && !isMinimalistSeed && qr.amateurOrStandeeRisk >= 0.56 {
+                        hardRejectedKeys.insert(k)
+                        continue
+                    }
+
+                    // 铁血门控 C：二次元人脸 1.35x 头肩抠图神态专审 + CaFormer 七档美学硬底线（竖屏候选门槛更严）
+                    let isPortraitCand = (cand.aspectCategory == .portrait)
+                    let baseFloor = personalBaseline?.animeCraftHardFloor
+                    let calibratedFloor: Double? = {
+                        guard isAnimeCand else { return 0.30 }
+                        if let sq = resolvedSeedQualityRecord, sq.hasDedicatedAestheticModel == qr.hasDedicatedAestheticModel {
+                            return max(baseFloor ?? 0.52, min(0.64, Double(sq.aestheticScore) - 0.12))
+                        }
+                        return baseFloor
+                    }()
+                    if !qr.passesStrictFaceAndCraftGate(
+                        isPortrait: isPortraitCand,
+                        isAnime: isAnimeCand,
+                        hardFloor01: calibratedFloor
+                    ) {
+                        hardRejectedKeys.insert(k)
+                        continue
+                    }
+                    delta += qr.faceAwareQualityBonus(isAnime: isAnimeCand)
+
+                    // 纯画风解耦向量（Kaloscope 3.0 256-D / Camie 画师流派指纹）精排与异画风熔断
+                    if seedForVisualRerank != nil, let seedQR = resolvedSeedQualityRecord {
+                        var pureStyleSim: Double? = nil
+                        if let cVec = qr.styleVector256, let sVec = seedQR.styleVector256, cVec.count == 256, sVec.count == 256 {
+                            let rawCos = AnimeQualityAndStyleService.cosineSimilarity256(cVec, sVec)
+                            let isPureTagFallback = (cand.sourceSeedId == nil && cand.reason.kind == .similarToSeed)
+                            if isPureTagFallback && focusMode == .comprehensive && rawCos < 0.24 {
+                                hardRejectedKeys.insert(k)
+                                continue
+                            }
+                            pureStyleSim = max(0.0, min(1.0, (rawCos + 0.10) / 0.90))
+                        } else if let cSp = qr.sparseArtistStyle, let sSp = seedQR.sparseArtistStyle, !cSp.isEmpty, !sSp.isEmpty {
+                            pureStyleSim = AnimeQualityAndStyleService.sparseCosineSimilarity(cSp, sSp)
+                        }
+
+                        if let pSim = pureStyleSim {
+                            switch focusMode {
+                            case .comprehensive: delta += pSim * 34.0
+                            case .colorAndMood: delta += pSim * 22.0
+                            case .sameArtist: delta += pSim * 18.0
+                            }
+                        }
+                    } else if let baseline = personalBaseline,
+                              let manifoldSim = baseline.bestStyleAlignment(with: qr) {
+                        if manifoldSim < 0.22 && isAnimeCand {
+                            delta -= 15.0
+                        } else {
+                            delta += manifoldSim * 24.0
+                        }
                     }
                 }
-            } else {
-                // 离线或缩略图暂不可达时保留已通过元数据去重的候选
-                if accepted.count < targetCount && !wouldExceedTagQuota(candTagKeys, exempt: candExempt) {
-                    accepted.append(cand)
-                    acceptedAnchors.append(nil)
-                    for tk in candTagKeys {
-                        acceptedTagCounts[tk, default: 0] += 1
+
+                if seedForVisualRerank != nil {
+                    switch focusMode {
+                    case .comprehensive:
+                        delta += bundle.visionEval.seedVisualSimilarity * 12.0 + bundle.visionEval.colorMoodSimilarity * 9.0
+                    case .colorAndMood:
+                        delta += bundle.visionEval.colorMoodSimilarity * 26.0 + bundle.visionEval.seedVisualSimilarity * 14.0
+                    case .sameArtist:
+                        delta += bundle.visionEval.seedVisualSimilarity * 10.0 + bundle.visionEval.colorMoodSimilarity * 8.0
+                    }
+                }
+                if abs(delta) > 0.05 {
+                    scoreDeltaByKey[k] = delta
+                }
+            }
+
+            let survivingChunk = inspectSlice
+                .filter { !hardRejectedKeys.contains($0.uniqueKey) }
+                .map { item -> RecommendationCandidate in
+                    var copy = item
+                    if let d = scoreDeltaByKey[copy.uniqueKey] {
+                        copy.score = max(1.0, min(175.0, copy.score + d))
+                    }
+                    return copy
+                }
+                .sorted { $0.score > $1.score }
+
+            for cand in survivingChunk {
+                let candExempt = effectiveExemptKeys(for: cand)
+                let candTagKeys = Self.extractQuotaTagKeys(for: cand).subtracting(candExempt)
+
+                if let anchor = chunkAnchors[cand.uniqueKey] {
+                    if let extSig = seedLocalSignature,
+                       let seedRatio = seedForVisualRerank?.aspectRatioValue,
+                       DuplicateDetectionService.isVisuallyDuplicateImage(
+                           anchor.signature, aspectRatioA: anchor.aspectRatio,
+                           extSig, aspectRatioB: seedRatio
+                       ) {
+                        continue
+                    }
+
+                    let matchesOwnedLocal = libraryAnchors.contains { lib in
+                        DuplicateDetectionService.isVisuallyDuplicateImage(
+                            anchor.signature, aspectRatioA: anchor.aspectRatio,
+                            lib.signature, aspectRatioB: lib.aspectRatio
+                        )
+                    }
+                    if matchesOwnedLocal { continue }
+
+                    let matchesExposedHistory = exposedAnchors.contains { hist in
+                        DuplicateDetectionService.isVisuallyDuplicateImage(
+                            anchor.signature, aspectRatioA: anchor.aspectRatio,
+                            hist.signature, aspectRatioB: hist.aspectRatio
+                        )
+                    }
+                    if matchesExposedHistory { continue }
+
+                    if let dupIdx = acceptedAnchors.firstIndex(where: { existing in
+                        guard let existing else { return false }
+                        return DuplicateDetectionService.isVisuallyDuplicateImage(
+                            anchor.signature, aspectRatioA: anchor.aspectRatio,
+                            existing.signature, aspectRatioB: existing.aspectRatio
+                        )
+                    }) {
+                        let oldCand = accepted[dupIdx]
+                        let oldPixels = oldCand.pixelWidth * oldCand.pixelHeight
+                        let newPixels = cand.pixelWidth * cand.pixelHeight
+                        let oldExempt = effectiveExemptKeys(for: oldCand)
+                        let oldTagKeys = Self.extractQuotaTagKeys(for: oldCand).subtracting(oldExempt)
+                        if newPixels > oldPixels,
+                           !wouldExceedTagQuota(candTagKeys, exempt: candExempt, subtracting: oldTagKeys),
+                           !wouldExceedArtistQuota(cand, replacing: oldCand) {
+                            for tk in oldTagKeys {
+                                acceptedTagCounts[tk] = max(0, (acceptedTagCounts[tk] ?? 1) - 1)
+                            }
+                            if let oldAk = oldCand.normalizedArtistKey {
+                                acceptedArtistCounts[oldAk] = max(0, (acceptedArtistCounts[oldAk] ?? 1) - 1)
+                            }
+                            finalAnchorsMap.removeValue(forKey: oldCand.uniqueKey)
+                            for tk in candTagKeys {
+                                acceptedTagCounts[tk, default: 0] += 1
+                            }
+                            if let newAk = cand.normalizedArtistKey {
+                                acceptedArtistCounts[newAk, default: 0] += 1
+                            }
+                            accepted[dupIdx] = cand
+                            acceptedAnchors[dupIdx] = anchor
+                            finalAnchorsMap[cand.uniqueKey] = anchor
+                        }
+                        continue
+                    }
+
+                    if accepted.count < targetPageSize {
+                        if wouldExceedTagQuota(candTagKeys, exempt: candExempt) || wouldExceedArtistQuota(cand) {
+                            deferredQualifiedForNextPages.append(cand)
+                        } else {
+                            accepted.append(cand)
+                            acceptedAnchors.append(anchor)
+                            finalAnchorsMap[cand.uniqueKey] = anchor
+                            alreadyShownIdentityKeys.formUnion(cand.allDeduplicationIdentityKeys)
+                            for tk in candTagKeys {
+                                acceptedTagCounts[tk, default: 0] += 1
+                            }
+                            if let ak = cand.normalizedArtistKey {
+                                acceptedArtistCounts[ak, default: 0] += 1
+                            }
+                        }
+                    } else {
+                        deferredQualifiedForNextPages.append(cand)
+                    }
+                } else if !prewarmThumbnails {
+                    // 仅离线单元测试（prewarmThumbnails == false）保留无图像解码直通路径
+                    if accepted.count < targetPageSize {
+                        if wouldExceedTagQuota(candTagKeys, exempt: candExempt) || wouldExceedArtistQuota(cand) {
+                            deferredQualifiedForNextPages.append(cand)
+                        } else {
+                            accepted.append(cand)
+                            acceptedAnchors.append(nil)
+                            alreadyShownIdentityKeys.formUnion(cand.allDeduplicationIdentityKeys)
+                            for tk in candTagKeys {
+                                acceptedTagCounts[tk, default: 0] += 1
+                            }
+                            if let ak = cand.normalizedArtistKey {
+                                acceptedArtistCounts[ak, default: 0] += 1
+                            }
+                        }
+                    } else {
+                        deferredQualifiedForNextPages.append(cand)
                     }
                 }
             }
         }
 
-        var finalAnchorsMap: [String: DuplicateDetectionService.VisualDedupAnchor] = [:]
-        for item in accepted {
-            if let a = anchorByKey[item.uniqueKey] {
-                finalAnchorsMap[item.uniqueKey] = a
-            }
+        let untouchedTail = poolCursor < unverifiedPool.count
+            ? Array(unverifiedPool[poolCursor...])
+            : []
+        let nextRemainingPool = (deferredQualifiedForNextPages + untouchedTail).filter { cand in
+            cand.allDeduplicationIdentityKeys.isDisjoint(with: alreadyShownIdentityKeys)
         }
-        return FinalizedRecommendationBatch(candidates: accepted, visualAnchorsByKey: finalAnchorsMap)
+
+        return FinalizedRecommendationBatch(
+            candidates: accepted,
+            visualAnchorsByKey: finalAnchorsMap,
+            remainingUnverifiedPool: nextRemainingPool,
+            auditContext: context
+        )
     }
 
     // MARK: - 同源 URL 与 MD5 规范化提取纯函数

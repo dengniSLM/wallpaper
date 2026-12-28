@@ -15,7 +15,9 @@ struct AuraOrtRunner {
     OrtMemoryInfo* memory_info;
     char* input_name;
     char* target_output_name;
+    char* secondary_output_name;
     size_t num_classes;
+    size_t secondary_num_classes;
 };
 
 static void write_err(char* buf, size_t len, const char* msg) {
@@ -452,6 +454,185 @@ int aura_ort_run_square_nchw(
     return 0;
 }
 
+AuraOrtRunner* aura_ort_create_dual_runner(
+    const char* dylib_path,
+    const char* model_path,
+    const char* output_name_0,
+    const char* output_name_1,
+    int intra_op_threads,
+    char* err_buf,
+    size_t err_buf_len
+) {
+    if (!output_name_0 || !output_name_1) {
+        write_err(err_buf, err_buf_len, "Invalid output names for dual runner");
+        return NULL;
+    }
+
+    AuraOrtRunner* runner = aura_ort_create_named_runner(
+        dylib_path,
+        model_path,
+        output_name_0,
+        intra_op_threads,
+        err_buf,
+        err_buf_len
+    );
+    if (!runner) return NULL;
+
+    const OrtApi* api = runner->api;
+    OrtAllocator* allocator = NULL;
+    if (check_ort_status(api, api->GetAllocatorWithDefaultOptions(&allocator), err_buf, err_buf_len) != 0) {
+        aura_ort_destroy_runner(runner);
+        return NULL;
+    }
+
+    size_t out_count = 0;
+    if (check_ort_status(api, api->SessionGetOutputCount(runner->session, &out_count), err_buf, err_buf_len) != 0 || out_count < 2) {
+        write_err(err_buf, err_buf_len, "Model does not expose two outputs");
+        aura_ort_destroy_runner(runner);
+        return NULL;
+    }
+
+    size_t sec_idx = (out_count > 1) ? 1 : 0;
+    for (size_t i = 0; i < out_count; i++) {
+        char* candidate_name = NULL;
+        if (api->SessionGetOutputName(runner->session, i, allocator, &candidate_name) == NULL && candidate_name != NULL) {
+            int matched = (strcmp(candidate_name, output_name_1) == 0);
+            (void)api->AllocatorFree(allocator, candidate_name);
+            if (matched) {
+                sec_idx = i;
+                break;
+            }
+        }
+    }
+
+    char* sec_name_ort = NULL;
+    if (check_ort_status(api, api->SessionGetOutputName(runner->session, sec_idx, allocator, &sec_name_ort), err_buf, err_buf_len) != 0) {
+        aura_ort_destroy_runner(runner);
+        return NULL;
+    }
+    runner->secondary_output_name = strdup(sec_name_ort);
+    (void)api->AllocatorFree(allocator, sec_name_ort);
+
+    runner->secondary_num_classes = 1;
+    OrtTypeInfo* type_info = NULL;
+    if (api->SessionGetOutputTypeInfo(runner->session, sec_idx, &type_info) == NULL && type_info != NULL) {
+        const OrtTensorTypeAndShapeInfo* shape_info = NULL;
+        if (api->CastTypeInfoToTensorInfo(type_info, &shape_info) == NULL && shape_info != NULL) {
+            size_t dim_count = 0;
+            if (api->GetDimensionsCount(shape_info, &dim_count) == NULL && dim_count >= 1 && dim_count <= 4) {
+                int64_t dims[4] = {0};
+                if (api->GetDimensions(shape_info, dims, dim_count) == NULL) {
+                    int64_t last_dim = dims[dim_count - 1];
+                    if (last_dim > 0) {
+                        runner->secondary_num_classes = (size_t)last_dim;
+                    }
+                }
+            }
+        }
+        api->ReleaseTypeInfo(type_info);
+    }
+
+    return runner;
+}
+
+int aura_ort_run_dual_square_nchw(
+    AuraOrtRunner* runner,
+    int32_t input_dim,
+    const float* input_nchw,
+    float* out_0,
+    size_t out_0_capacity,
+    float* out_1,
+    size_t out_1_capacity,
+    char* err_buf,
+    size_t err_buf_len
+) {
+    if (!runner || !runner->api || !runner->session || !runner->secondary_output_name ||
+        input_dim <= 0 || !input_nchw || !out_0 || out_0_capacity == 0 || !out_1 || out_1_capacity == 0) {
+        write_err(err_buf, err_buf_len, "Invalid dual runner, input_dim, or output buffers");
+        return -1;
+    }
+
+    const OrtApi* api = runner->api;
+    int64_t dim64 = (int64_t)input_dim;
+    int64_t input_shape[4] = {1, 3, dim64, dim64};
+    size_t input_byte_len = (size_t)(3 * dim64 * dim64) * sizeof(float);
+
+    OrtValue* input_tensor = NULL;
+    if (check_ort_status(
+            api,
+            api->CreateTensorWithDataAsOrtValue(
+                runner->memory_info,
+                (void*)input_nchw,
+                input_byte_len,
+                input_shape,
+                4,
+                ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+                &input_tensor
+            ),
+            err_buf,
+            err_buf_len) != 0) {
+        return -1;
+    }
+
+    const char* input_names[1] = {runner->input_name};
+    const OrtValue* input_values[1] = {input_tensor};
+    const char* output_names[2] = {runner->target_output_name, runner->secondary_output_name};
+    OrtValue* output_tensors[2] = {NULL, NULL};
+
+    OrtStatus* run_status = api->Run(
+        runner->session,
+        NULL,
+        input_names,
+        input_values,
+        1,
+        output_names,
+        2,
+        output_tensors
+    );
+
+    api->ReleaseValue(input_tensor);
+
+    if (check_ort_status(api, run_status, err_buf, err_buf_len) != 0) {
+        if (output_tensors[0]) api->ReleaseValue(output_tensors[0]);
+        if (output_tensors[1]) api->ReleaseValue(output_tensors[1]);
+        return -1;
+    }
+
+    float* data_0 = NULL;
+    float* data_1 = NULL;
+    if (check_ort_status(api, api->GetTensorMutableData(output_tensors[0], (void**)&data_0), err_buf, err_buf_len) != 0 || !data_0 ||
+        check_ort_status(api, api->GetTensorMutableData(output_tensors[1], (void**)&data_1), err_buf, err_buf_len) != 0 || !data_1) {
+        if (output_tensors[0]) api->ReleaseValue(output_tensors[0]);
+        if (output_tensors[1]) api->ReleaseValue(output_tensors[1]);
+        return -1;
+    }
+
+    size_t elems_0 = runner->num_classes;
+    OrtTensorTypeAndShapeInfo* info_0 = NULL;
+    if (api->GetTensorTypeAndShape(output_tensors[0], &info_0) == NULL && info_0 != NULL) {
+        size_t cnt = 0;
+        if (api->GetTensorShapeElementCount(info_0, &cnt) == NULL && cnt > 0) elems_0 = cnt;
+        api->ReleaseTensorTypeAndShapeInfo(info_0);
+    }
+
+    size_t elems_1 = runner->secondary_num_classes;
+    OrtTensorTypeAndShapeInfo* info_1 = NULL;
+    if (api->GetTensorTypeAndShape(output_tensors[1], &info_1) == NULL && info_1 != NULL) {
+        size_t cnt = 0;
+        if (api->GetTensorShapeElementCount(info_1, &cnt) == NULL && cnt > 0) elems_1 = cnt;
+        api->ReleaseTensorTypeAndShapeInfo(info_1);
+    }
+
+    size_t copy_0 = elems_0 < out_0_capacity ? elems_0 : out_0_capacity;
+    size_t copy_1 = elems_1 < out_1_capacity ? elems_1 : out_1_capacity;
+    memcpy(out_0, data_0, copy_0 * sizeof(float));
+    memcpy(out_1, data_1, copy_1 * sizeof(float));
+
+    api->ReleaseValue(output_tensors[0]);
+    api->ReleaseValue(output_tensors[1]);
+    return 0;
+}
+
 void aura_ort_destroy_runner(AuraOrtRunner* runner) {
     if (!runner) return;
     const OrtApi* api = runner->api;
@@ -463,6 +644,7 @@ void aura_ort_destroy_runner(AuraOrtRunner* runner) {
     }
     if (runner->input_name) free(runner->input_name);
     if (runner->target_output_name) free(runner->target_output_name);
+    if (runner->secondary_output_name) free(runner->secondary_output_name);
     if (runner->dylib_handle) dlclose(runner->dylib_handle);
     free(runner);
 }

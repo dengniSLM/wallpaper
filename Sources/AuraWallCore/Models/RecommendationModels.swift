@@ -1097,30 +1097,34 @@ public struct RecommendationFeedbackStore: Codable, Equatable, Sendable {
 // MARK: - 每日灵感特辑本地磁盘快照
 
 public struct DailyDigestSnapshot: Codable, Equatable, Sendable {
-    public static let currentSchemaVersion: Int = 5
+    public static let currentSchemaVersion: Int = 6
 
     public let schemaVersion: Int
     public let dateKey: String
     public let generatedAt: Date
     public var isRead: Bool
     public var candidates: [RecommendationCandidate]
+    /// 已通过端侧抠脸质检的多页候选列表（支持打开即翻页浏览）
+    public var pages: [[RecommendationCandidate]]?
 
     public init(
         schemaVersion: Int = Self.currentSchemaVersion,
         dateKey: String,
         generatedAt: Date = Date(),
         isRead: Bool = false,
-        candidates: [RecommendationCandidate]
+        candidates: [RecommendationCandidate],
+        pages: [[RecommendationCandidate]]? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.dateKey = dateKey
         self.generatedAt = generatedAt
         self.isRead = isRead
         self.candidates = candidates
+        self.pages = pages
     }
 
     private enum CodingKeys: String, CodingKey {
-        case schemaVersion, dateKey, generatedAt, isRead, candidates
+        case schemaVersion, dateKey, generatedAt, isRead, candidates, pages
     }
 
     public init(from decoder: Decoder) throws {
@@ -1130,6 +1134,7 @@ public struct DailyDigestSnapshot: Codable, Equatable, Sendable {
         self.generatedAt = try c.decode(Date.self, forKey: .generatedAt)
         self.isRead = try c.decode(Bool.self, forKey: .isRead)
         self.candidates = try c.decode([RecommendationCandidate].self, forKey: .candidates)
+        self.pages = try c.decodeIfPresent([[RecommendationCandidate]].self, forKey: .pages)
     }
 
     public static func makeDateKey(for date: Date = Date(), calendar: Calendar = .current) -> String {

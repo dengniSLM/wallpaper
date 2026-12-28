@@ -449,8 +449,22 @@ public final class StorageService: Sendable {
 
     /// 从本地文件名智能推断 Pixiv / Wallhaven / Konachan / Yande.re / Danbooru / Zerochan / Unsplash / Pexels 作品 ID、原始标题、作者、MD5 与溯源网址
     public static func inferPlatformMetadataFromFilename(_ filenameWithoutExt: String) -> InferredPlatformMeta? {
-        let trimmed = filenameWithoutExt.trimmingCharacters(in: .whitespacesAndNewlines)
+        var trimmed = filenameWithoutExt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
+
+        // 自动剥离尾部常见图像文件扩展名（兼容调用方直接传入含 .jpg/.png/.webp 的 localFileName）
+        if let dotRange = trimmed.range(of: ".", options: .backwards) {
+            let extCandidate = String(trimmed[dotRange.upperBound...]).lowercased()
+            let knownImageExts: Set<String> = [
+                "jpg", "jpeg", "png", "webp", "heic", "heif", "gif", "bmp", "tiff", "tif", "avif", "jxl"
+            ]
+            if supportedExtensions.contains(extCandidate) || knownImageExts.contains(extCandidate) {
+                let stemPart = String(trimmed[..<dotRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !stemPart.isEmpty {
+                    trimmed = stemPart
+                }
+            }
+        }
 
         // 1. Wallhaven 标准与简写命名格式: "wallhaven-5779j8" / "wh-5779j8"
         if let regex = try? NSRegularExpression(pattern: #"(?:wallhaven|^wh)[-_]([a-z0-9]{6})(?:$|[-_\s])"#, options: .caseInsensitive),

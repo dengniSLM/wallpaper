@@ -116,7 +116,8 @@ public struct DiscoverView: View {
                 .fixedSize()
 
                 if coordinator.discoverFeedMode == .dailyDigest,
-                   coordinator.dailyDigestSnapshot != nil {
+                   coordinator.dailyDigestSnapshot != nil,
+                   !coordinator.shouldShowDiscoverPaginationControls {
                     Text("今日 \(visibleCandidates.count) 张")
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(.secondary)
@@ -128,7 +129,7 @@ public struct DiscoverView: View {
 
                 // 右侧筛选与审美画像工具栏
                 FilterPillButton(
-                    title: "适配屏幕",
+                    title: "仅限横屏",
                     icon: "display",
                     isSelected: coordinator.discoverMatchScreenAspect
                 ) {
@@ -136,7 +137,7 @@ public struct DiscoverView: View {
                         coordinator.discoverMatchScreenAspect.toggle()
                     }
                 }
-                .help("开启后优先推荐符合当前显示器长宽比（如 16:9 横屏或 21:9 带鱼屏）的桌面壁纸")
+                .help("未开启时同时收录高画功竖版插画并醒目标注「竖版佳作」；开启后仅展示横屏/带鱼屏桌面壁纸")
 
                 FilterPillButton(
                     title: "过滤 AI",
@@ -196,6 +197,10 @@ public struct DiscoverView: View {
                     TasteDNAPopoverView(coordinator: coordinator)
                 }
                 .help("查看本地图库提炼出的题材、画师、角色偏好权重并管理屏蔽词")
+
+                if coordinator.shouldShowDiscoverPaginationControls && !visibleCandidates.isEmpty {
+                    compactHeaderPager
+                }
 
                 Button {
                     coordinator.refreshCurrentDiscoverFeed(forceNextBatch: true)
@@ -849,31 +854,264 @@ public struct DiscoverView: View {
             let localSimilar = (coordinator.discoverFeedMode == .similarSeed)
                 ? coordinator.localSimilarMatchesForCurrentSeed
                 : []
-            ScrollView(.vertical) {
-                VStack(alignment: .leading, spacing: 14) {
-                    if !localSimilar.isEmpty {
-                        localSimilarMatchesSection(matches: localSimilar)
-                    }
+            ScrollViewReader { scrollProxy in
+                ScrollView(.vertical) {
+                    VStack(alignment: .leading, spacing: 14) {
+                        Color.clear
+                            .frame(height: 0.5)
+                            .id("discover_grid_top")
 
-                    LazyVGrid(
-                        columns: [GridItem(.adaptive(minimum: 274, maximum: 380), spacing: 14)],
-                        spacing: 14
-                    ) {
-                        ForEach(visibleCandidates) { candidate in
-                            DiscoverCandidateCardView(
-                                coordinator: coordinator,
-                                candidate: candidate,
-                                onRequestNewAlbumSave: { target in
-                                    newAlbumNameForSave = ""
-                                    pendingAlbumSaveCandidate = target
-                                }
-                            )
+                        if !localSimilar.isEmpty {
+                            localSimilarMatchesSection(matches: localSimilar)
+                        }
+
+                        LazyVGrid(
+                            columns: [GridItem(.adaptive(minimum: 274, maximum: 380), spacing: 14)],
+                            spacing: 14
+                        ) {
+                            ForEach(visibleCandidates) { candidate in
+                                DiscoverCandidateCardView(
+                                    coordinator: coordinator,
+                                    candidate: candidate,
+                                    onRequestNewAlbumSave: { target in
+                                        newAlbumNameForSave = ""
+                                        pendingAlbumSaveCandidate = target
+                                    }
+                                )
+                            }
+                        }
+
+                        if coordinator.shouldShowDiscoverPaginationControls {
+                            discoverPaginationFooterBar
                         }
                     }
+                    .padding(18)
                 }
-                .padding(18)
+                .onChange(of: coordinator.currentDiscoverPageIndex) { _, _ in
+                    withAnimation(.easeOut(duration: 0.2)) {
+                        scrollProxy.scrollTo("discover_grid_top", anchor: .top)
+                    }
+                }
             }
         }
+    }
+
+    // MARK: - 3A. 顶栏紧凑快捷翻页胶囊组与网格底部毛玻璃完整分页导航栏
+
+    private var compactHeaderPager: some View {
+        HStack(spacing: 2) {
+            Button {
+                withAnimation(AuraWallAnimation.pillMicro) {
+                    coordinator.previousDiscoverPage()
+                }
+            } label: {
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 10, weight: .bold))
+                    .frame(width: 22, height: 22)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(!coordinator.canGoPreviousDiscoverPage)
+            .opacity(coordinator.canGoPreviousDiscoverPage ? 1.0 : 0.35)
+            .help("上一页")
+
+            if coordinator.isAuditingNextDiscoverPage {
+                ProgressView()
+                    .controlSize(.mini)
+                    .scaleEffect(0.68)
+                    .frame(width: 34, height: 16)
+            } else {
+                Text("\(coordinator.currentDiscoverPageNumber)/\(coordinator.estimatedTotalDiscoverPages)")
+                    .font(.system(size: 11, weight: .semibold, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(.primary)
+                    .padding(.horizontal, 3)
+            }
+
+            Button {
+                withAnimation(AuraWallAnimation.pillMicro) {
+                    coordinator.nextDiscoverPage()
+                }
+            } label: {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 10, weight: .bold))
+                    .frame(width: 22, height: 22)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(!coordinator.canGoNextDiscoverPage)
+            .opacity(coordinator.canGoNextDiscoverPage ? 1.0 : 0.35)
+            .help(
+                coordinator.currentDiscoverPageIndex + 1 < coordinator.verifiedDiscoverPageCount
+                    ? "下一页（已审缓存秒切）"
+                    : "从储备池精审下一页（免重发搜索请求）"
+            )
+        }
+        .padding(.horizontal, 4)
+        .padding(.vertical, 2)
+        .background(Capsule().fill(Color.primary.opacity(0.055)))
+        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.1), lineWidth: 1))
+        .fixedSize()
+    }
+
+    private var discoverPaginationFooterBar: some View {
+        let curIdx = coordinator.currentDiscoverPageIndex
+        let verifiedCount = coordinator.verifiedDiscoverPageCount
+        let estTotal = coordinator.estimatedTotalDiscoverPages
+        let hasPending = coordinator.pendingUnverifiedDiscoverCount > 0
+        let portraitCount = visibleCandidates.filter { $0.aspectCategory == .portrait }.count
+
+        return HStack(spacing: 12) {
+            HStack(spacing: 8) {
+                Label(
+                    "第 \(curIdx + 1) / \(estTotal) 页 · 本页 \(visibleCandidates.count) 张",
+                    systemImage: "square.grid.2x2"
+                )
+                .font(.system(size: 12, weight: .semibold, design: .rounded))
+                .foregroundStyle(.primary)
+
+                if portraitCount > 0 {
+                    HStack(spacing: 3.5) {
+                        Image(systemName: "rectangle.portrait.fill")
+                            .font(.system(size: 9, weight: .bold))
+                        Text("含 \(portraitCount) 张竖版佳作")
+                            .font(.system(size: 10.5, weight: .semibold))
+                    }
+                    .padding(.horizontal, 7.5)
+                    .padding(.vertical, 2.5)
+                    .background(Capsule().fill(Color(hex: "#7C3AED").opacity(0.14)))
+                    .foregroundStyle(Color(hex: "#7C3AED"))
+                }
+
+                if hasPending {
+                    Text("储备池余 \(coordinator.pendingUnverifiedDiscoverCount) 张 · 翻页免请求零风控")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+
+            Spacer(minLength: 8)
+
+            HStack(spacing: 6) {
+                Button {
+                    withAnimation(AuraWallAnimation.pillMicro) {
+                        coordinator.previousDiscoverPage()
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 10.5, weight: .bold))
+                        Text("上一页")
+                            .font(.system(size: 12, weight: .medium))
+                    }
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 6)
+                    .background(Capsule().fill(Color.primary.opacity(0.06)))
+                }
+                .buttonStyle(.plain)
+                .disabled(!coordinator.canGoPreviousDiscoverPage)
+                .opacity(coordinator.canGoPreviousDiscoverPage ? 1.0 : 0.4)
+
+                // 已审页码直跳按钮（0ms 瞬时切换）
+                ForEach(0..<min(verifiedCount, 8), id: \.self) { pageIdx in
+                    let isCurrent = (pageIdx == curIdx)
+                    Button {
+                        withAnimation(AuraWallAnimation.pillMicro) {
+                            coordinator.goToDiscoverPage(pageIdx)
+                        }
+                    } label: {
+                        Text("\(pageIdx + 1)")
+                            .font(.system(size: 12, weight: isCurrent ? .bold : .medium, design: .rounded))
+                            .monospacedDigit()
+                            .frame(minWidth: 28, minHeight: 28)
+                            .background(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .fill(isCurrent ? Color.accentColor : Color.primary.opacity(0.055))
+                            )
+                            .foregroundStyle(isCurrent ? .white : .primary)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(coordinator.isAuditingNextDiscoverPage)
+                }
+
+                // 若仍有未审储备池，展示待解锁的下一页页码入口
+                if hasPending && verifiedCount < 8 {
+                    Button {
+                        withAnimation(AuraWallAnimation.pillMicro) {
+                            coordinator.nextDiscoverPage()
+                        }
+                    } label: {
+                        Text("\(verifiedCount + 1)")
+                            .font(.system(size: 12, weight: .medium, design: .rounded))
+                            .monospacedDigit()
+                            .frame(minWidth: 28, minHeight: 28)
+                            .background(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .fill(Color.accentColor.opacity(0.08))
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .strokeBorder(Color.accentColor.opacity(0.28), style: StrokeStyle(lineWidth: 1, dash: [3, 2]))
+                            )
+                            .foregroundStyle(Color.accentColor)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!coordinator.canGoNextDiscoverPage)
+                    .help("点击从储备池抠脸精审第 \(verifiedCount + 1) 页")
+                }
+
+                if coordinator.canGoNextDiscoverPage || coordinator.isAuditingNextDiscoverPage {
+                    Button {
+                        withAnimation(AuraWallAnimation.pillMicro) {
+                            coordinator.nextDiscoverPage()
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            if coordinator.isAuditingNextDiscoverPage {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                    .scaleEffect(0.75)
+                                Text("精审下一页...")
+                                    .font(.system(size: 12, weight: .semibold))
+                            } else {
+                                Text("下一页")
+                                    .font(.system(size: 12, weight: .semibold))
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 10.5, weight: .bold))
+                            }
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(Capsule().fill(Color.accentColor))
+                        .foregroundStyle(.white)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!coordinator.canGoNextDiscoverPage)
+                } else {
+                    Button {
+                        coordinator.refreshCurrentDiscoverFeed(forceNextBatch: true)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.system(size: 10.5, weight: .semibold))
+                            Text("拉取新一批")
+                                .font(.system(size: 12, weight: .semibold))
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(Capsule().fill(Color.accentColor.opacity(0.15)))
+                        .foregroundStyle(Color.accentColor)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(coordinator.isDiscoverLoading)
+                }
+            }
+            .fixedSize()
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .glassCard(cornerRadius: 12)
     }
 
     // MARK: - 3B. 「以图寻觅」未选图时的零污染灵感种子投放台 + 本地图库快选网格
@@ -1516,21 +1754,59 @@ private struct DiscoverCandidateCardView: View {
         coordinator.isCandidateSoftDisliked(candidate)
     }
 
+    private var isPortraitArtwork: Bool {
+        candidate.aspectCategory == .portrait
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            // 1. 严格锁定边界的远程硬件降采样预览框（标记不喜欢时原位叠加局部缩略图高斯模糊暗化蒙版，防手抖可一键点回恢复）
+            // 1. 严格锁定边界的远程硬件降采样预览框（竖版佳作采用柔焦氛围衬底 + .fit 完整竖幅画框防切头）
             Color.clear
                 .frame(height: 172)
                 .overlay {
-                    RemoteDiscoverThumbnailView(
-                        primaryURL: candidate.previewImageUrl,
-                        fallbackURL: candidate.fallbackPreviewUrl,
-                        referer: candidate.refererUrl,
-                        primaryHex: candidate.primaryHexHint,
-                        maxPixel: 720,
-                        isFrostedBlur: isSoftDisliked,
-                        contentMode: .fill
-                    )
+                    if isPortraitArtwork {
+                        GeometryReader { geo in
+                            ZStack {
+                                RemoteDiscoverThumbnailView(
+                                    primaryURL: candidate.previewImageUrl,
+                                    fallbackURL: candidate.fallbackPreviewUrl,
+                                    referer: candidate.refererUrl,
+                                    primaryHex: candidate.primaryHexHint,
+                                    maxPixel: 720,
+                                    isFrostedBlur: true,
+                                    contentMode: .fill
+                                )
+                                .frame(width: geo.size.width, height: geo.size.height)
+                                .clipped()
+
+                                Color.black.opacity(0.22)
+
+                                RemoteDiscoverThumbnailView(
+                                    primaryURL: candidate.previewImageUrl,
+                                    fallbackURL: candidate.fallbackPreviewUrl,
+                                    referer: candidate.refererUrl,
+                                    primaryHex: candidate.primaryHexHint,
+                                    maxPixel: 720,
+                                    isFrostedBlur: isSoftDisliked,
+                                    contentMode: .fit
+                                )
+                                .frame(maxWidth: max(40, geo.size.width - 16), maxHeight: max(40, geo.size.height - 10))
+                                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                .shadow(color: .black.opacity(0.38), radius: 6, y: 2)
+                            }
+                            .frame(width: geo.size.width, height: geo.size.height)
+                        }
+                    } else {
+                        RemoteDiscoverThumbnailView(
+                            primaryURL: candidate.previewImageUrl,
+                            fallbackURL: candidate.fallbackPreviewUrl,
+                            referer: candidate.refererUrl,
+                            primaryHex: candidate.primaryHexHint,
+                            maxPixel: 720,
+                            isFrostedBlur: isSoftDisliked,
+                            contentMode: .fill
+                        )
+                    }
                 }
                 .clipped()
                 .overlay {
@@ -1621,6 +1897,28 @@ private struct DiscoverCandidateCardView: View {
                                     .padding(.vertical, 2.5)
                                     .background(Capsule().fill(.black.opacity(0.48)))
                                     .foregroundStyle(.white.opacity(0.92))
+                            }
+
+                            if isPortraitArtwork {
+                                HStack(spacing: 3) {
+                                    Image(systemName: "rectangle.portrait.fill")
+                                        .font(.system(size: 8.5, weight: .bold))
+                                    Text("竖版佳作")
+                                        .font(.system(size: 10, weight: .bold))
+                                }
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(
+                                    Capsule().fill(
+                                        LinearGradient(
+                                            colors: [Color(hex: "#7C3AED"), Color(hex: "#DB2777")],
+                                            startPoint: .leading,
+                                            endPoint: .trailing
+                                        )
+                                    )
+                                )
+                                .foregroundStyle(.white)
+                                .shadow(color: .black.opacity(0.26), radius: 3, y: 1)
                             }
                         }
                         .padding(8)
@@ -1752,10 +2050,21 @@ private struct DiscoverCandidateCardView: View {
                                 .font(.system(size: 11))
                                 .foregroundStyle(.tertiary)
                         }
-                        Text("\(candidate.formattedDimensions) · \(candidate.aspectCategory.shortLabel)")
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
+                        if isPortraitArtwork {
+                            Text("\(candidate.formattedDimensions) ·")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                            Text("竖版佳作")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(Color(hex: "#7C3AED"))
+                                .lineLimit(1)
+                        } else {
+                            Text("\(candidate.formattedDimensions) · \(candidate.aspectCategory.shortLabel)")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
                     }
                 }
 
@@ -1998,6 +2307,10 @@ private struct DiscoverCandidateCardView: View {
             if savedWallpaperId != nil && !isCurrentlyTrialing && !isSoftDisliked {
                 RoundedRectangle(cornerRadius: 13, style: .continuous)
                     .strokeBorder(Color.green.opacity(0.45), lineWidth: 1.25)
+                    .allowsHitTesting(false)
+            } else if isPortraitArtwork && !isCurrentlyTrialing && !isSoftDisliked {
+                RoundedRectangle(cornerRadius: 13, style: .continuous)
+                    .strokeBorder(Color(hex: "#7C3AED").opacity(0.28), lineWidth: 1.1)
                     .allowsHitTesting(false)
             }
         }
@@ -2375,6 +2688,27 @@ private struct DiscoverCandidateDetailSheet: View {
                             .font(.system(size: 15, weight: .bold))
                             .lineLimit(1)
 
+                        if candidate.aspectCategory == .portrait {
+                            HStack(spacing: 3.5) {
+                                Image(systemName: "rectangle.portrait.fill")
+                                    .font(.system(size: 9.5, weight: .bold))
+                                Text("竖版佳作")
+                                    .font(.system(size: 10.5, weight: .bold))
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 2.5)
+                            .background(
+                                Capsule().fill(
+                                    LinearGradient(
+                                        colors: [Color(hex: "#7C3AED"), Color(hex: "#DB2777")],
+                                        startPoint: .leading,
+                                        endPoint: .trailing
+                                    )
+                                )
+                            )
+                            .foregroundStyle(.white)
+                        }
+
                         if savedWallpaperId != nil {
                             HStack(spacing: 4) {
                                 Image(systemName: "checkmark.circle.fill")
@@ -2628,6 +2962,7 @@ private struct DiscoverSchedulePopoverView: View {
                 Picker("", selection: $coordinator.discoverDailyTargetCount) {
                     Text("12 张").tag(12)
                     Text("18 张").tag(18)
+                    Text("20 张").tag(20)
                     Text("24 张").tag(24)
                     Text("30 张").tag(30)
                 }

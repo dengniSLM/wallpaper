@@ -571,7 +571,7 @@ public struct SettingsView: View {
                     .strokeBorder(isWDSelected ? Color.indigo.opacity(0.30) : Color.primary.opacity(0.07), lineWidth: 1)
             )
 
-            // 4. 灵感推荐专属：端侧画功美学质检 (ConvNeXt-V2) + Kaloscope 3.0 纯画风解耦双引擎
+            // 4. 灵感推荐专属：二次元抠脸神态专审 + CaFormer-S36 七档美学 + Kaloscope 3.0 纯画风/名家引擎
             VStack(alignment: .leading, spacing: 9) {
                 HStack(alignment: .center, spacing: 11) {
                     ZStack {
@@ -585,11 +585,11 @@ public struct SettingsView: View {
 
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: 7) {
-                            Text("推荐专属 · 画功美学质检 & Kaloscope 3.0 纯画风引擎")
+                            Text("推荐专属 · 二次元抠脸神态专审 & Kaloscope 3.0 纯画风引擎")
                                 .font(.system(size: 13, weight: .semibold))
                             aiModelStatusBadge(coordinator.aestheticStyleStatus, isPreferred: coordinator.aestheticStyleStatus.isReady)
                         }
-                        Text("融合 ConvNeXt-V2 画功评分器与 DINOv3 256 维纯画风编码器：在每日特辑、猜你喜欢、以图寻觅全模式统一拦截稚嫩涂鸦、白底立绘与畸形人体比例，对齐本地收藏画风质感。")
+                        Text("融合二次元人脸检测 1.35x 头肩抠图放大专审、CaFormer-S36 七档画功评估与 Kaloscope 3.0 纯画风/4.4万名家流派推演：全模式拦截五官崩坏、稚嫩草稿与畸形比例，直连同流派大师水准。")
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                     }
@@ -597,15 +597,15 @@ public struct SettingsView: View {
                 }
 
                 FlowTagLayout(spacing: 6) {
-                    aiSpecPill(icon: "checkmark.seal.fill", text: "全模式一票否决稚嫩草稿与白底立绘", tint: .teal)
-                    aiSpecPill(icon: "swatchpalette.fill", text: "Kaloscope 256 维内容解耦纯画风对齐", tint: .orange)
+                    aiSpecPill(icon: "face.smiling", text: "1.35x 二次元抠脸放大专审 · 拒绝面部崩坏", tint: .teal)
+                    aiSpecPill(icon: "swatchpalette.fill", text: "Kaloscope 4.4万画师流派推演 + 256维纯画风", tint: .orange)
                     aiSpecPill(icon: "memorychip", text: "空闲常驻内存：0 MB（15s 自动释放）", tint: .green)
                 }
 
                 modelActionRow(
                     status: coordinator.aestheticStyleStatus,
                     isPreferred: true,
-                    downloadTitle: "下载画功质检与纯画风双引擎 (~268 MB)",
+                    downloadTitle: "下载抠脸专审与纯画风引擎套件 (~316 MB)",
                     tintColor: .teal,
                     onDownload: { coordinator.startAestheticStyleModelDownload() },
                     onCancel: { coordinator.cancelAestheticStyleModelDownload() },
