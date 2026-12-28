@@ -2453,4 +2453,181 @@ final class RecommendationTests: XCTestCase {
         XCTAssertEqual(coord.currentDiscoverPageNumber, 1)
         XCTAssertEqual(coord.activeDiscoverCandidates.first?.artworkId, "900000")
     }
+
+    // MARK: - 25. Pixiv Premium 会员状态、Danbooru 等级标签配额、Yande.re 隔离去重与系统设置 R-18 分级开关测试
+
+    @MainActor
+    func testPixivPremiumTierDanbooruQuotaYandereOwnershipAndNSFWGate() throws {
+        // 1. 验证 SiteAuthBundle 的会员与 Danbooru 账号等级普通标签配额计算
+        let memberAuth = SiteAuthBundle(
+            pixivRaw: "PHPSESSID=17447933_demo",
+            isPixivPremium: true,
+            danbooruRaw: "evyla:demo_api_key",
+            danbooruAccountTier: "Member"
+        )
+        XCTAssertEqual(memberAuth.isPixivPremium, true)
+        XCTAssertEqual(memberAuth.danbooruMaxRegularTags, 2, "Danbooru Member 等级必须严格锁定最多 2 个普通标签以防 HTTP 422")
+
+        let goldAuth = SiteAuthBundle(
+            danbooruRaw: "evyla:demo_api_key",
+            danbooruAccountTier: "Gold"
+        )
+        XCTAssertEqual(goldAuth.danbooruMaxRegularTags, 6)
+
+        let platAuth = SiteAuthBundle(
+            danbooruRaw: "evyla:demo_api_key",
+            danbooruAccountTier: "Platinum"
+        )
+        XCTAssertEqual(platAuth.danbooruMaxRegularTags, 12)
+
+        // 2. 验证 Pixiv 解析层对 xRestrict=0/1/2 及猎奇标签的分级控制
+        let mockPixivSearchJSON = """
+        {
+          "error": false,
+          "body": {
+            "illust": {
+              "data": [
+                {
+                  "id": "110001",
+                  "title": "全年龄大海",
+                  "illustType": 0,
+                  "xRestrict": 0,
+                  "width": 3840,
+                  "height": 2160,
+                  "userId": "9901",
+                  "userName": "Sheya",
+                  "url": "https://i.pximg.net/c/250x250_80_a2/img-master/img/2025/01/01/00/00/00/110001_p0_square1200.jpg",
+                  "tags": ["アズールレーン", "海"]
+                },
+                {
+                  "id": "110002",
+                  "title": "泳装晚礼服特典",
+                  "illustType": 0,
+                  "xRestrict": 1,
+                  "width": 3200,
+                  "height": 1800,
+                  "userId": "9902",
+                  "userName": "ATDAN",
+                  "url": "https://i.pximg.net/c/250x250_80_a2/img-master/img/2025/01/01/00/00/00/110002_p0_square1200.jpg",
+                  "tags": ["R-18", "アズールレーン", "水着"]
+                },
+                {
+                  "id": "110003",
+                  "title": "重口违规猎奇",
+                  "illustType": 0,
+                  "xRestrict": 2,
+                  "width": 3200,
+                  "height": 1800,
+                  "userId": "9903",
+                  "userName": "BadAuthor",
+                  "url": "https://i.pximg.net/c/250x250_80_a2/img-master/img/2025/01/01/00/00/00/110003_p0_square1200.jpg",
+                  "tags": ["R-18G"]
+                },
+                {
+                  "id": "110004",
+                  "title": "猎奇标签伪装",
+                  "illustType": 0,
+                  "xRestrict": 1,
+                  "width": 3200,
+                  "height": 1800,
+                  "userId": "9904",
+                  "userName": "BadAuthor2",
+                  "url": "https://i.pximg.net/c/250x250_80_a2/img-master/img/2025/01/01/00/00/00/110004_p0_square1200.jpg",
+                  "tags": ["R-18", "guro"]
+                }
+              ]
+            }
+          }
+        }
+        """.data(using: .utf8)!
+
+        let testReason = RecommendationReason(kind: .characterOrIP, badgeText: "测试", detailText: "测试")
+        let nsfwAllowedParsed = RecommendationService.parsePixivSearchResponse(
+            fromJSON: mockPixivSearchJSON,
+            milestoneHint: 3000,
+            allowNSFW: true,
+            reason: testReason,
+            primaryHexHint: "#223344",
+            clusterId: nil
+        )
+        // xRestrict=0 与 xRestrict=1 正常作品保留，xRestrict=2 (R-18G) 与 guro 永远封禁
+        XCTAssertEqual(nsfwAllowedParsed.map(\.artworkId), ["110001", "110002"])
+        XCTAssertFalse(nsfwAllowedParsed[0].isRestrictedNSFW)
+        XCTAssertTrue(nsfwAllowedParsed[1].isRestrictedNSFW)
+        XCTAssertEqual(nsfwAllowedParsed[1].compactPopularityLabel, "★ 3000+ 收藏")
+
+        let safeOnlyParsed = RecommendationService.parsePixivSearchResponse(
+            fromJSON: mockPixivSearchJSON,
+            milestoneHint: 3000,
+            allowNSFW: false,
+            reason: testReason,
+            primaryHexHint: "#223344",
+            clusterId: nil
+        )
+        XCTAssertEqual(safeOnlyParsed.map(\.artworkId), ["110001"])
+
+        // 3. 验证 Yande.re 与 Konachan 相同数字 ID 的拥有权精准隔离
+        let yandeOwnedWP = WallpaperItem(
+            title: "Yande 画集原图",
+            filePath: "/tmp/yande_778899.jpg",
+            fileHash: "yande_hash_778899",
+            fileSizeBytes: 5_000_000,
+            storageType: .managed,
+            pixelWidth: 3840,
+            pixelHeight: 2160,
+            sourcePlatform: .konachan,
+            sourcePageUrl: "https://yande.re/post/show/778899",
+            artworkId: "778899"
+        )
+        let ownership = LocalLibraryOwnershipIndex(wallpapers: [yandeOwnedWP])
+        let lookup = LocalLibraryOwnershipIndex.buildOwnedWallpaperIdLookup(wallpapers: [yandeOwnedWP])
+
+        let yandeCand = RecommendationCandidate(
+            uniqueKey: "yandere:778899",
+            platform: .konachan,
+            siteBadge: "Yande.re",
+            artworkId: "778899",
+            title: "Yande #778899",
+            previewImageUrl: "https://files.yande.re/sample/778899.jpg",
+            originalImageUrl: "https://files.yande.re/image/778899.jpg",
+            sourcePageUrl: "https://yande.re/post/show/778899",
+            pixelWidth: 3840,
+            pixelHeight: 2160,
+            rawFavoritesCount: 680,
+            reason: testReason
+        )
+        let konaSameNumberCand = RecommendationCandidate(
+            uniqueKey: "konachan:778899",
+            platform: .konachan,
+            siteBadge: "Konachan",
+            artworkId: "778899",
+            title: "Konachan #778899",
+            previewImageUrl: "https://konachan.com/sample/778899.jpg",
+            originalImageUrl: "https://konachan.com/image/778899.jpg",
+            sourcePageUrl: "https://konachan.com/post/show/778899",
+            pixelWidth: 3840,
+            pixelHeight: 2160,
+            rawFavoritesCount: 92,
+            reason: testReason
+        )
+        XCTAssertTrue(ownership.alreadyOwns(yandeCand))
+        XCTAssertEqual(LocalLibraryOwnershipIndex.matchExistingWallpaperId(for: yandeCand, in: lookup), yandeOwnedWP.id)
+        XCTAssertFalse(ownership.alreadyOwns(konaSameNumberCand), "Yande.re 已入库 ID 不应误伤 Konachan 同号不同图作品")
+
+        // 4. 验证系统设置「允许性感与 R-18 分级作品」开关默认开启，关闭时 0ms 瞬时隐藏受限卡片
+        let coord = AppCoordinator(inMemoryOnly: true)
+        XCTAssertTrue(coord.discoverAllowNSFW, "系统设置中的性感/R-18 分级开关平时应默认开启")
+        coord.injectDiscoverStateForTesting(
+            dailyCandidates: nsfwAllowedParsed,
+            dailyPages: [nsfwAllowedParsed],
+            isRead: true
+        )
+        coord.discoverFeedMode = .dailyDigest
+        XCTAssertEqual(coord.activeDiscoverCandidates.count, 2)
+
+        coord.discoverAllowNSFW = false
+        XCTAssertEqual(coord.activeDiscoverCandidates.map(\.artworkId), ["110001"], "关闭开关后应立即隐藏 R-18 卡片")
+        coord.discoverAllowNSFW = true
+        XCTAssertEqual(coord.activeDiscoverCandidates.count, 2)
+    }
 }

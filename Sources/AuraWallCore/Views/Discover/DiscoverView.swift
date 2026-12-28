@@ -79,9 +79,9 @@ public struct DiscoverView: View {
 
     private var topHeaderBar: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
+            HStack(spacing: 7) {
                 // 左侧模式分段切换器（常驻开放「每日特辑 / 猜你喜欢 / 以图寻觅」，锁定单行水平测量严防折行）
-                HStack(spacing: 4) {
+                HStack(spacing: 3) {
                     ForEach(DiscoverFeedMode.allCases) { mode in
                         let isSelected = (coordinator.discoverFeedMode == mode)
                         Button {
@@ -89,14 +89,14 @@ public struct DiscoverView: View {
                                 coordinator.selectDiscoverFeedMode(mode)
                             }
                         } label: {
-                            HStack(spacing: 5) {
+                            HStack(spacing: 4.5) {
                                 Image(systemName: mode.iconName)
                                     .font(.system(size: 11, weight: .semibold))
                                 Text(mode.displayName)
                                     .font(.system(size: 12.5, weight: isSelected ? .semibold : .medium))
                                     .lineLimit(1)
                             }
-                            .padding(.horizontal, 10.5)
+                            .padding(.horizontal, 9.5)
                             .padding(.vertical, 5.5)
                             .background(
                                 RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -186,7 +186,7 @@ public struct DiscoverView: View {
                             .font(.system(size: 12, weight: .medium))
                             .lineLimit(1)
                     }
-                    .padding(.horizontal, 10)
+                    .padding(.horizontal, 9)
                     .padding(.vertical, 5)
                     .background(Capsule().fill(Color.primary.opacity(0.055)))
                     .overlay(Capsule().strokeBorder(Color.primary.opacity(0.1), lineWidth: 1))
@@ -219,7 +219,7 @@ public struct DiscoverView: View {
                             .font(.system(size: 12, weight: .semibold))
                             .lineLimit(1)
                     }
-                    .padding(.horizontal, 10.5)
+                    .padding(.horizontal, 9)
                     .padding(.vertical, 5)
                     .background(Capsule().fill(Color.accentColor.opacity(0.15)))
                     .foregroundStyle(Color.accentColor)
@@ -248,7 +248,7 @@ public struct DiscoverView: View {
                 pixivAuthUnlockHintBar
             }
         }
-        .padding(.horizontal, 18)
+        .padding(.horizontal, 16)
         .padding(.vertical, 11)
         .background(AuraWallSurfaceColors.toolbarBackground)
     }
@@ -899,15 +899,15 @@ public struct DiscoverView: View {
     // MARK: - 3A. 顶栏紧凑快捷翻页胶囊组与网格底部毛玻璃完整分页导航栏
 
     private var compactHeaderPager: some View {
-        HStack(spacing: 2) {
+        HStack(spacing: 1) {
             Button {
                 withAnimation(AuraWallAnimation.pillMicro) {
                     coordinator.previousDiscoverPage()
                 }
             } label: {
                 Image(systemName: "chevron.left")
-                    .font(.system(size: 10, weight: .bold))
-                    .frame(width: 22, height: 22)
+                    .font(.system(size: 9.5, weight: .bold))
+                    .frame(width: 19, height: 22)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -919,13 +919,13 @@ public struct DiscoverView: View {
                 ProgressView()
                     .controlSize(.mini)
                     .scaleEffect(0.68)
-                    .frame(width: 34, height: 16)
+                    .frame(width: 30, height: 16)
             } else {
                 Text("\(coordinator.currentDiscoverPageNumber)/\(coordinator.estimatedTotalDiscoverPages)")
                     .font(.system(size: 11, weight: .semibold, design: .rounded))
                     .monospacedDigit()
                     .foregroundStyle(.primary)
-                    .padding(.horizontal, 3)
+                    .padding(.horizontal, 2)
             }
 
             Button {
@@ -934,8 +934,8 @@ public struct DiscoverView: View {
                 }
             } label: {
                 Image(systemName: "chevron.right")
-                    .font(.system(size: 10, weight: .bold))
-                    .frame(width: 22, height: 22)
+                    .font(.system(size: 9.5, weight: .bold))
+                    .frame(width: 19, height: 22)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -947,7 +947,7 @@ public struct DiscoverView: View {
                     : "从储备池精审下一页（免重发搜索请求）"
             )
         }
-        .padding(.horizontal, 4)
+        .padding(.horizontal, 2.5)
         .padding(.vertical, 2)
         .background(Capsule().fill(Color.primary.opacity(0.055)))
         .overlay(Capsule().strokeBorder(Color.primary.opacity(0.1), lineWidth: 1))
@@ -1920,6 +1920,16 @@ private struct DiscoverCandidateCardView: View {
                                 .foregroundStyle(.white)
                                 .shadow(color: .black.opacity(0.26), radius: 3, y: 1)
                             }
+
+                            if candidate.isRestrictedNSFW {
+                                Text("R-18")
+                                    .font(.system(size: 9.5, weight: .bold, design: .rounded))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2.5)
+                                    .background(Capsule().fill(Color(hex: "#E11D48").opacity(0.88)))
+                                    .foregroundStyle(.white)
+                                    .shadow(color: .black.opacity(0.24), radius: 2, y: 1)
+                            }
                         }
                         .padding(8)
                     }
@@ -2707,6 +2717,15 @@ private struct DiscoverCandidateDetailSheet: View {
                                 )
                             )
                             .foregroundStyle(.white)
+                        }
+
+                        if candidate.isRestrictedNSFW {
+                            Text("R-18")
+                                .font(.system(size: 10, weight: .bold, design: .rounded))
+                                .padding(.horizontal, 7.5)
+                                .padding(.vertical, 2.5)
+                                .background(Capsule().fill(Color(hex: "#E11D48").opacity(0.88)))
+                                .foregroundStyle(.white)
                         }
 
                         if savedWallpaperId != nil {

@@ -204,6 +204,7 @@ extension AppCoordinator {
         let authSnap = currentSiteAuthBundle
         let filterAI = discoverFilterAI
         let strictAspect = discoverMatchScreenAspect
+        let allowNSFW = discoverAllowNSFW
         let popStrategy = discoverPopularityStrategy
         let prewarm = discoverPrewarmThumbnails
         let targetCount = discoverDailyTargetCount
@@ -222,6 +223,7 @@ extension AppCoordinator {
                 auth: authSnap,
                 filterAI: filterAI,
                 strictScreenAspect: strictAspect,
+                allowNSFW: allowNSFW,
                 popularityStrategy: popStrategy,
                 prewarmThumbnails: prewarm,
                 targetCount: targetCount,
@@ -313,6 +315,9 @@ extension AppCoordinator {
 
         return rawList.filter { item in
             if discoverFilterAI && item.isAIGenerated {
+                return false
+            }
+            if !discoverAllowNSFW && item.isRestrictedNSFW {
                 return false
             }
             if discoverMatchScreenAspect && !prefersPortraitMonitor && item.aspectCategory == .portrait {
@@ -466,7 +471,9 @@ extension AppCoordinator {
             personalBaseline: nil,
             maxPerArtistPerPage: (mode == .similarSeed && similarExploreFocusMode == .sameArtist) ? 0 : 3,
             maxPerTagPerPage: 2,
-            prewarmThumbnails: discoverPrewarmThumbnails
+            prewarmThumbnails: discoverPrewarmThumbnails,
+            allowNSFW: discoverAllowNSFW,
+            auth: currentSiteAuthBundle
         )
         let auditCtx = session.auditContext ?? fallbackContext
 
@@ -1032,6 +1039,7 @@ extension AppCoordinator {
         let authSnap = currentSiteAuthBundle
         let filterAI = discoverFilterAI
         let strictAspect = discoverMatchScreenAspect
+        let allowNSFW = discoverAllowNSFW
         let popStrategy = discoverPopularityStrategy
         let prewarm = discoverPrewarmThumbnails
         let dailyTarget = discoverDailyTargetCount
@@ -1071,6 +1079,7 @@ extension AppCoordinator {
                 auth: authSnap,
                 filterAI: filterAI,
                 strictAspect: strictAspect,
+                allowNSFW: allowNSFW,
                 popularityStrategy: popStrategy,
                 prewarm: prewarm,
                 dailyTarget: dailyTarget,
@@ -1108,6 +1117,7 @@ extension AppCoordinator {
                     auth: authSnap,
                     filterAI: filterAI,
                     strictAspect: strictAspect,
+                    allowNSFW: allowNSFW,
                     popularityStrategy: popStrategy,
                     prewarm: prewarm,
                     dailyTarget: dailyTarget,
@@ -1178,6 +1188,7 @@ extension AppCoordinator {
         auth: SiteAuthBundle,
         filterAI: Bool,
         strictAspect: Bool,
+        allowNSFW: Bool,
         popularityStrategy: DiscoverPopularityStrategy,
         prewarm: Bool,
         dailyTarget: Int,
@@ -1199,6 +1210,7 @@ extension AppCoordinator {
                 auth: auth,
                 filterAI: filterAI,
                 strictScreenAspect: strictAspect,
+                allowNSFW: allowNSFW,
                 popularityStrategy: popularityStrategy,
                 prewarmThumbnails: prewarm,
                 targetCount: dailyTarget,
@@ -1214,6 +1226,7 @@ extension AppCoordinator {
                 focusedClusterId: focusCluster,
                 filterAI: filterAI,
                 strictScreenAspect: strictAspect,
+                allowNSFW: allowNSFW,
                 popularityStrategy: popularityStrategy,
                 prewarmThumbnails: prewarm,
                 page: fyPage,
@@ -1234,6 +1247,7 @@ extension AppCoordinator {
                 activeAnchorTags: simActiveTags,
                 filterAI: filterAI,
                 strictScreenAspect: strictAspect,
+                allowNSFW: allowNSFW,
                 popularityStrategy: popularityStrategy,
                 pageOffset: simPage,
                 prewarmThumbnails: prewarm,

@@ -942,9 +942,11 @@ final class AuraWallCoreTests: XCTestCase {
         coord.setValidationResultForTesting(
             CredentialValidationResult(
                 state: .valid,
-                summary: "Pixiv Cookie 验证可用 · 灵境画师 (UID: 28491023)",
-                detail: "已成功解析 4 项 Cookie 并通过在线登录态校验，支持直链下载无损原图、多 P 图集与受限作品中文标签。",
+                summary: "Pixiv Cookie 验证可用 · Premium 会员 · 灵境画师 (UID: 28491023)",
+                detail: "已识别为 Pixiv Premium 高级会员：灵感推荐已自动解锁全站热度直排 (order=popular_d) 与真实高收藏筛选 (blt)，同时支持无损原图直下与受限作品中文标签。",
                 accountLabel: "灵境画师 (UID: 28491023)",
+                isPremiumAccount: true,
+                accountTier: "Premium",
                 checkedAt: Date()
             ),
             for: .pixiv
@@ -1677,12 +1679,37 @@ final class AuraWallCoreTests: XCTestCase {
                 rawFavoritesCount: 10000,
                 popularityBadgeLabel: "★ 1w+ 收藏",
                 isAIGenerated: false,
+                isNSFW: true,
                 reason: RecommendationReason(
                     kind: .similarToSeed,
                     badgeText: "同流派名家 · @csyday",
                     detailText: "经 Kaloscope 纯画风基因推演的同流派知名画师高赞竖版佳作"
                 )
             )
+            if mixedPage1.count > 2 {
+                let third = mixedPage1[2]
+                mixedPage1[2] = RecommendationCandidate(
+                    uniqueKey: "yandere:998877",
+                    platform: .konachan,
+                    siteBadge: "Yande.re",
+                    artworkId: "998877",
+                    title: third.title,
+                    authorName: third.authorName,
+                    authorId: third.authorId,
+                    tags: third.tags,
+                    previewImageUrl: third.previewImageUrl,
+                    originalImageUrl: third.originalImageUrl,
+                    sourcePageUrl: "https://yande.re/post/show/998877",
+                    pixelWidth: third.pixelWidth,
+                    pixelHeight: third.pixelHeight,
+                    primaryHexHint: third.primaryHexHint,
+                    styleHint: .anime,
+                    popularityCount: 9800,
+                    rawFavoritesCount: 685,
+                    isAIGenerated: false,
+                    reason: third.reason
+                )
+            }
             let mockPage2 = Array(mockDiscoverList.dropFirst(3))
             coord.isShowingLocalSimilarStrip = false
             coord.injectDiscoverStateForTesting(

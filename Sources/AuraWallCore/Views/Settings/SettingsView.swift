@@ -304,7 +304,7 @@ public struct SettingsView: View {
     private var discoverAutoScheduleSection: some View {
         VStack(alignment: .leading, spacing: 13) {
             HStack {
-                Label("「灵感推荐」每日后台定时自动准备", systemImage: "sparkles")
+                Label("「灵感推荐」内容分级与每日后台自动准备", systemImage: "sparkles")
                     .font(.system(size: 14, weight: .semibold))
                 Spacer()
                 Button {
@@ -315,9 +315,12 @@ public struct SettingsView: View {
                 .controlSize(.small)
             }
 
-            Text("每天在指定时刻于后台静默结合你的最新图库偏好拉取、视觉去重并预热缩略图（若彼时 Mac 处于合盖睡眠，唤醒后将自动补跑），让你任何时候点开都零等待秒出新图。")
+            Text("统一配置灵感推荐的内容分级范围与每日后台静默预热计划（若设定时刻 Mac 处于合盖睡眠，唤醒后将自动补跑），让你任何时候点开都零等待秒出新图。")
                 .font(.system(size: 11.5))
                 .foregroundStyle(.secondary)
+
+            Toggle("允许召回性感擦边与 R-18 分级作品（永久拦截猎奇重口与夸张畸形比例；关闭后即时隐藏受限卡片）", isOn: $coordinator.discoverAllowNSFW)
+                .font(.system(size: 13))
 
             Toggle("启用每日定时后台自动生成「每日特辑」推荐列表", isOn: $coordinator.discoverAutoRefreshEnabled)
                 .font(.system(size: 13))
@@ -1050,6 +1053,28 @@ public struct SettingsView: View {
                             .padding(.vertical, 3)
                             .background(Capsule().fill(siteColor.opacity(0.14)))
                             .foregroundStyle(siteColor)
+                    }
+
+                    if site == .pixiv && status.isPremiumAccount == true {
+                        HStack(spacing: 3.5) {
+                            Image(systemName: "crown.fill")
+                                .font(.system(size: 9.5, weight: .bold))
+                            Text("Pixiv Premium 高级会员 ✓")
+                                .font(.system(size: 10.5, weight: .bold))
+                        }
+                        .padding(.horizontal, 8.5)
+                        .padding(.vertical, 3)
+                        .background(Capsule().fill(Color.orange.opacity(0.18)))
+                        .foregroundStyle(Color.orange)
+                    }
+
+                    if site == .danbooru, let tier = status.accountTier, !tier.isEmpty {
+                        Text("账号等级：\(tier)")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Capsule().fill(Color.green.opacity(0.14)))
+                            .foregroundStyle(.green)
                     }
 
                     if site == .wallhaven && !coordinator.wallhavenDiscoveredApiKey.isEmpty {
