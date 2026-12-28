@@ -33,6 +33,7 @@ public struct SettingsView: View {
                     case .general:
                         generalAndPowerSection
                         defaultScheduleAndFallbackSection
+                        discoverAutoScheduleSection
                     case .aiEngine:
                         aiModelEngineCard
                         libraryBatchReanalyzeCard
@@ -277,6 +278,133 @@ public struct SettingsView: View {
                 }
                 .controlSize(.mini)
                 .help("暂停 AuraWall 自动轮播并隐藏桌面接管层，以查看 macOS 系统设置中的动态视频壁纸")
+            }
+        }
+        .padding(16)
+        .glassCard(cornerRadius: 14)
+    }
+
+    private var discoverAutoScheduleSection: some View {
+        VStack(alignment: .leading, spacing: 13) {
+            HStack {
+                Label("「灵感推荐」每日后台定时自动准备", systemImage: "sparkles")
+                    .font(.system(size: 14, weight: .semibold))
+                Spacer()
+                Button {
+                    coordinator.selectedSection = .discover
+                } label: {
+                    Label("打开灵感推荐", systemImage: "arrow.right.circle")
+                }
+                .controlSize(.small)
+            }
+
+            Text("每天在指定时刻于后台静默结合你的最新图库偏好拉取、视觉去重并预热缩略图（若彼时 Mac 处于合盖睡眠，唤醒后将自动补跑），让你任何时候点开都零等待秒出新图。")
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
+
+            Toggle("启用每日定时后台自动生成「每日特辑」推荐列表", isOn: $coordinator.discoverAutoRefreshEnabled)
+                .font(.system(size: 13))
+
+            Toggle("后台生成推荐时同步预缓存预览缩略图（打开页面 0 毫秒直接出图）", isOn: $coordinator.discoverPrewarmThumbnails)
+                .font(.system(size: 13))
+
+            Divider().opacity(0.45)
+
+            HStack(spacing: 16) {
+                HStack(spacing: 6) {
+                    Text("每日自动更新时间：")
+                        .font(.system(size: 12.5))
+                    DatePicker(
+                        "",
+                        selection: Binding(
+                            get: { coordinator.discoverAutoRefreshTimeBindingDate },
+                            set: { coordinator.discoverAutoRefreshTimeBindingDate = $0 }
+                        ),
+                        displayedComponents: .hourAndMinute
+                    )
+                    .labelsHidden()
+                    .controlSize(.small)
+                    .disabled(!coordinator.discoverAutoRefreshEnabled)
+                }
+
+                // 常用时间一键快选胶囊
+                HStack(spacing: 5) {
+                    ForEach([(480, "08:00"), (540, "09:00"), (750, "12:30"), (1200, "20:00")], id: \.0) { mins, label in
+                        let selected = coordinator.discoverAutoRefreshEnabled && coordinator.discoverAutoRefreshMinuteOfDay == mins
+                        Button {
+                            coordinator.discoverAutoRefreshEnabled = true
+                            coordinator.discoverAutoRefreshMinuteOfDay = mins
+                        } label: {
+                            Text(label)
+                                .font(.system(size: 11, weight: selected ? .semibold : .regular, design: .rounded))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(
+                                    Capsule().fill(selected ? Color.accentColor.opacity(0.18) : Color.primary.opacity(0.05))
+                                )
+                                .foregroundStyle(selected ? Color.accentColor : .secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+
+                Spacer(minLength: 8)
+
+                HStack(spacing: 6) {
+                    Text("每期张数：")
+                        .font(.system(size: 12.5))
+                    Picker("", selection: $coordinator.discoverDailyTargetCount) {
+                        Text("12 张").tag(12)
+                        Text("18 张").tag(18)
+                        Text("24 张").tag(24)
+                        Text("30 张").tag(30)
+                    }
+                    .labelsHidden()
+                    .frame(width: 86)
+                    .controlSize(.small)
+                }
+            }
+
+            HStack(spacing: 10) {
+                Image(systemName: "clock.badge.checkmark")
+                    .font(.system(size: 11))
+                    .foregroundStyle(coordinator.discoverAutoRefreshEnabled ? .green : .secondary)
+
+                if let snap = coordinator.dailyDigestSnapshot {
+                    let timeStr = snap.generatedAt.formatted(date: .abbreviated, time: .shortened)
+                    Text("最近就绪：\(timeStr)（\(snap.candidates.count) 张）")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("本地尚无缓存特辑")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+
+                if coordinator.discoverAutoRefreshEnabled, let nextDate = coordinator.discoverNextScheduledDate {
+                    Text("· 下次计划：\(nextDate.formatted(date: .abbreviated, time: .shortened))")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer(minLength: 8)
+
+                Button {
+                    coordinator.triggerBackgroundDailyDigestPrewarm(manual: true)
+                } label: {
+                    HStack(spacing: 4) {
+                        if coordinator.isDiscoverLoading {
+                            ProgressView().controlSize(.mini).scaleEffect(0.75)
+                        } else {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.system(size: 10.5, weight: .semibold))
+                        }
+                        Text(coordinator.isDiscoverLoading ? "正在生成..." : "立即后台准备一期")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                }
+                .controlSize(.small)
+                .disabled(coordinator.isDiscoverLoading)
             }
         }
         .padding(16)

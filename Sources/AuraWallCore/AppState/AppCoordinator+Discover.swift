@@ -16,12 +16,238 @@ extension AppCoordinator {
         StorageService.shared.recommendationsDirectory.appendingPathComponent("daily_\(dateKey).json")
     }
 
-    /// 应用启动时加载历史负反馈与当日已缓存的每日灵感特辑（0 网络请求）
+    /// 应用启动时加载历史负反馈与当日已缓存的每日灵感特辑，并启动每日定时后台静默预热调度器
     internal func bootstrapDiscoverRecommendations() {
         StorageService.shared.cleanupStaleTrialPreviewFiles(maxAgeHours: 36)
         loadRecommendationFeedbackFromDisk()
         loadTodayDailyDigestFromDiskIfAvailable()
         rebuildDiscoverTasteProfile()
+
+        if !isInMemoryOnly {
+            setupDiscoverBackgroundScheduler()
+        }
+    }
+
+    /// 格式化显示每日自动更新时间（如 "08:30"）
+    public var formattedDiscoverAutoRefreshTime: String {
+        let h = max(0, min(23, discoverAutoRefreshMinuteOfDay / 60))
+        let m = max(0, min(59, discoverAutoRefreshMinuteOfDay % 60))
+        return String(format: "%02d:%02d", h, m)
+    }
+
+    /// 桥接 SwiftUI DatePicker (hourAndMinute) 的双向时间绑定
+    public var discoverAutoRefreshTimeBindingDate: Date {
+        get {
+            let cal = Calendar.current
+            var comps = cal.dateComponents([.year, .month, .day], from: Date())
+            comps.hour = discoverAutoRefreshMinuteOfDay / 60
+            comps.minute = discoverAutoRefreshMinuteOfDay % 60
+            comps.second = 0
+            return cal.date(from: comps) ?? Date()
+        }
+        set {
+            let comps = Calendar.current.dateComponents([.hour, .minute], from: newValue)
+            let minuteOfDay = (comps.hour ?? 8) * 60 + (comps.minute ?? 30)
+            discoverAutoRefreshMinuteOfDay = max(0, min(1439, minuteOfDay))
+        }
+    }
+
+    // MARK: - 每日定时后台静默预热调度引擎（含睡眠唤醒智能补跑）
+
+    /// 计算给定基准时间之后的下一次每日定时刷新目标时间（纯函数，供调度与单测复用）
+    public nonisolated static func nextScheduledDiscoverRefreshDate(
+        minuteOfDay: Int,
+        after now: Date = Date(),
+        calendar: Calendar = .current
+    ) -> Date {
+        let clamped = max(0, min(1439, minuteOfDay))
+        let targetHour = clamped / 60
+        let targetMinute = clamped % 60
+
+        var todayComps = calendar.dateComponents([.year, .month, .day], from: now)
+        todayComps.hour = targetHour
+        todayComps.minute = targetMinute
+        todayComps.second = 0
+
+        if let todayTarget = calendar.date(from: todayComps),
+           todayTarget.timeIntervalSince(now) > 2.0 {
+            return todayTarget
+        }
+        let tomorrow = calendar.date(byAdding: .day, value: 1, to: now) ?? now.addingTimeInterval(86400)
+        var tomorrowComps = calendar.dateComponents([.year, .month, .day], from: tomorrow)
+        tomorrowComps.hour = targetHour
+        tomorrowComps.minute = targetMinute
+        tomorrowComps.second = 0
+        return calendar.date(from: tomorrowComps) ?? now.addingTimeInterval(86400)
+    }
+
+    /// 判定启动或从睡眠唤醒时是否应当立即在后台补跑今日推荐特辑（纯函数）
+    public nonisolated static func shouldCatchUpScheduledDailyDigest(
+        autoRefreshEnabled: Bool,
+        scheduledMinuteOfDay: Int,
+        existingSnapshot: DailyDigestSnapshot?,
+        isColdStart: Bool,
+        now: Date = Date(),
+        calendar: Calendar = .current
+    ) -> Bool {
+        guard autoRefreshEnabled, !isColdStart else { return false }
+
+        // 1. 本地尚无任何有效快照：立即在后台预热首期数据，确保用户首次点开即有完整数据秒出
+        guard let snap = existingSnapshot, !snap.candidates.isEmpty else {
+            return true
+        }
+
+        let todayKey = DailyDigestSnapshot.makeDateKey(for: now, calendar: calendar)
+        var todayComps = calendar.dateComponents([.year, .month, .day], from: now)
+        todayComps.hour = max(0, min(23, scheduledMinuteOfDay / 60))
+        todayComps.minute = max(0, min(59, scheduledMinuteOfDay % 60))
+        todayComps.second = 0
+        let todayScheduledTime = calendar.date(from: todayComps) ?? now
+
+        // 2. 当前已到达或超过今日设定时刻（如设定 08:30，用户在 09:20 开机或唤醒 Mac）：
+        //    若快照仍停留在昨天，或是在今日设定时刻之前生成的旧快照 -> 自动后台补跑！
+        if now >= todayScheduledTime {
+            if snap.dateKey != todayKey || snap.generatedAt < todayScheduledTime {
+                return true
+            }
+        }
+        return false
+    }
+
+    internal func setupDiscoverBackgroundScheduler() {
+        scheduleDiscoverAutoRefreshTimer()
+
+        if discoverWakeObserver == nil {
+            discoverWakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.didWakeNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self = self else { return }
+                    self.scheduleDiscoverAutoRefreshTimer()
+                    // 睡眠唤醒后等待 3 秒待 Wi-Fi 网络恢复，按需静默补跑错过的每日特辑
+                    try? await Task.sleep(nanoseconds: 3_000_000_000)
+                    self.checkAndCatchUpDailyDigestIfNeeded()
+                }
+            }
+        }
+
+        // 启动后延迟 2 秒静默检查是否需要后台预热首期或补跑今日特辑（不抢占主窗口首帧启动资源）
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            self?.checkAndCatchUpDailyDigestIfNeeded()
+        }
+    }
+
+    public func scheduleDiscoverAutoRefreshTimer() {
+        discoverAutoRefreshTimer?.invalidate()
+        discoverAutoRefreshTimer = nil
+
+        guard discoverAutoRefreshEnabled else {
+            discoverNextScheduledDate = nil
+            return
+        }
+
+        let now = Date()
+        let nextDate = Self.nextScheduledDiscoverRefreshDate(
+            minuteOfDay: discoverAutoRefreshMinuteOfDay,
+            after: now
+        )
+        discoverNextScheduledDate = nextDate
+        let delay = max(5.0, nextDate.timeIntervalSince(now))
+
+        discoverAutoRefreshTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self = self else { return }
+                self.triggerBackgroundDailyDigestPrewarm(manual: false)
+                self.scheduleDiscoverAutoRefreshTimer()
+            }
+        }
+    }
+
+    private func checkAndCatchUpDailyDigestIfNeeded() {
+        guard !isInMemoryOnly, !isDiscoverLoading else { return }
+        rebuildDiscoverTasteProfile()
+        let isCold = discoverTasteProfile?.isColdStart ?? true
+        if Self.shouldCatchUpScheduledDailyDigest(
+            autoRefreshEnabled: discoverAutoRefreshEnabled,
+            scheduledMinuteOfDay: discoverAutoRefreshMinuteOfDay,
+            existingSnapshot: dailyDigestSnapshot,
+            isColdStart: isCold
+        ) {
+            triggerBackgroundDailyDigestPrewarm(manual: false)
+        }
+    }
+
+    /// 在后台静默（或从设置页手动触发）跑完一批最新「每日特辑」并预缓存全部预览缩略图
+    public func triggerBackgroundDailyDigestPrewarm(manual: Bool = false) {
+        if isDiscoverLoading && !manual { return }
+        rebuildDiscoverTasteProfile()
+        guard let profile = discoverTasteProfile else { return }
+
+        if manual {
+            dailyRefreshPageCursor += 1
+        }
+        discoverFetchTask?.cancel()
+        isDiscoverLoading = true
+        discoverErrorMessage = nil
+
+        let ownership = LocalLibraryOwnershipIndex(wallpapers: wallpapers)
+        var feedbackSnap = recommendationFeedback
+        feedbackSnap.pruneExpiredExposures()
+        let authSnap = currentSiteAuthBundle
+        let filterAI = discoverFilterAI
+        let strictAspect = discoverMatchScreenAspect
+        let prewarm = discoverPrewarmThumbnails
+        let targetCount = discoverDailyTargetCount
+        let pageCursor = dailyRefreshPageCursor
+
+        discoverFetchTask = Task { @MainActor [weak self] in
+            guard let self = self else { return }
+            let batch = await RecommendationService.shared.generateDailyDigest(
+                profile: profile,
+                ownership: ownership,
+                feedback: feedbackSnap,
+                auth: authSnap,
+                filterAI: filterAI,
+                strictScreenAspect: strictAspect,
+                prewarmThumbnails: prewarm,
+                targetCount: targetCount,
+                pageOffset: pageCursor
+            )
+            guard !Task.isCancelled else { return }
+            self.isDiscoverLoading = false
+
+            guard !batch.candidates.isEmpty else {
+                if manual {
+                    self.showToast("当前网络下暂未获取到新推荐，请稍后重试")
+                }
+                return
+            }
+
+            let now = Date()
+            let todayKey = DailyDigestSnapshot.makeDateKey(for: now)
+            let snap = DailyDigestSnapshot(
+                dateKey: todayKey,
+                generatedAt: now,
+                isRead: self.selectedSection == .discover,
+                candidates: batch.candidates
+            )
+            self.dailyDigestSnapshot = snap
+            self.saveDailyDigestToDisk(snap)
+            self.recommendationFeedback.recordExposedBatch(
+                batch.candidates,
+                visualAnchorsByKey: batch.visualAnchorsByKey,
+                now: now
+            )
+            self.recommendationFeedback.pruneExpiredExposures(now: now)
+            self.saveRecommendationFeedbackToDisk()
+
+            if manual {
+                self.showToast("已更新今日灵感特辑（共 \(batch.candidates.count) 张，缩略图已就绪）")
+            }
+        }
     }
 
     public func rebuildDiscoverTasteProfile() {
@@ -129,6 +355,7 @@ extension AppCoordinator {
         let seed = SeedWallpaperDescriptor(from: item)
         self.similarSeedDescriptor = seed
         self.similarSeedCandidates = []
+        self.similarSeedPageCursor = 0
         self.discoverFocusedClusterId = nil
         self.discoverFeedMode = .similarSeed
         if selectedSection != .discover {
@@ -139,7 +366,7 @@ extension AppCoordinator {
         }
     }
 
-    /// 刷新当前激活的推荐流（forceNextBatch == true 表示用户主动点击「换一批」向后翻页）
+    /// 刷新当前激活的推荐流（forceNextBatch == true 表示用户主动点击「换一批」向后翻页，100% 排除已推荐过的壁纸）
     public func refreshCurrentDiscoverFeed(forceNextBatch: Bool) {
         rebuildDiscoverTasteProfile()
         guard let profile = discoverTasteProfile else { return }
@@ -155,96 +382,176 @@ extension AppCoordinator {
         let authSnap = currentSiteAuthBundle
         let filterAI = discoverFilterAI
         let strictAspect = discoverMatchScreenAspect
+        let prewarm = discoverPrewarmThumbnails
+        let dailyTarget = discoverDailyTargetCount
         let focusCluster = discoverFocusedClusterId
         let seedSnap = similarSeedDescriptor
 
         if forceNextBatch {
-            if mode == .dailyDigest {
+            switch mode {
+            case .dailyDigest:
                 dailyRefreshPageCursor += 1
-            } else if mode == .forYou {
+            case .forYou:
                 forYouPageCursor += 1
+            case .similarSeed:
+                similarSeedPageCursor += 1
             }
         }
         let dailyPage = dailyRefreshPageCursor
         let fyPage = forYouPageCursor
+        let simPage = similarSeedPageCursor
 
         discoverFetchTask = Task { @MainActor [weak self] in
             guard let self = self else { return }
 
-            let fetched: [RecommendationCandidate]
-            switch mode {
-            case .dailyDigest:
-                fetched = await RecommendationService.shared.generateDailyDigest(
-                    profile: profile,
-                    ownership: ownership,
-                    feedback: feedbackSnap,
-                    auth: authSnap,
-                    filterAI: filterAI,
-                    strictScreenAspect: strictAspect,
-                    targetCount: 18,
-                    pageOffset: dailyPage
-                )
-            case .forYou:
-                fetched = await RecommendationService.shared.fetchForYouRecommendations(
-                    profile: profile,
-                    ownership: ownership,
-                    feedback: feedbackSnap,
-                    auth: authSnap,
-                    focusedClusterId: focusCluster,
-                    filterAI: filterAI,
-                    strictScreenAspect: strictAspect,
-                    page: fyPage,
-                    targetCount: 28
-                )
-            case .similarSeed:
-                if let seed = seedSnap {
-                    fetched = await RecommendationService.shared.fetchSimilarStyleRecommendations(
-                        for: seed,
-                        profile: profile,
-                        ownership: ownership,
-                        feedback: feedbackSnap,
-                        auth: authSnap,
-                        filterAI: filterAI,
-                        strictScreenAspect: strictAspect,
-                        targetCount: 24
-                    )
-                } else {
-                    fetched = []
+            var batch = await Self.executeDiscoverRecall(
+                mode: mode,
+                profile: profile,
+                ownership: ownership,
+                feedback: feedbackSnap,
+                auth: authSnap,
+                filterAI: filterAI,
+                strictAspect: strictAspect,
+                prewarm: prewarm,
+                dailyTarget: dailyTarget,
+                focusCluster: focusCluster,
+                seedSnap: seedSnap,
+                dailyPage: dailyPage,
+                fyPage: fyPage,
+                simPage: simPage
+            )
+
+            // 若用户连续多次点击「换一批」已耗尽某细分方向近期未见库存，自动清理最早一半曝光历史并回绕页码重新洗牌，避免空屏死锁
+            if batch.candidates.isEmpty && forceNextBatch && !feedbackSnap.recentDailyExposedAt.isEmpty {
+                let sortedKeys = feedbackSnap.recentDailyExposedAt.sorted { $0.value < $1.value }.map(\.key)
+                let dropCount = max(1, sortedKeys.count / 2)
+                for k in sortedKeys.prefix(dropCount) {
+                    feedbackSnap.recentDailyExposedAt.removeValue(forKey: k)
+                    self.recommendationFeedback.recentDailyExposedAt.removeValue(forKey: k)
                 }
+                if feedbackSnap.recentExposedVisualRecords.count > 1 {
+                    let vDrop = max(1, feedbackSnap.recentExposedVisualRecords.count / 2)
+                    feedbackSnap.recentExposedVisualRecords.removeFirst(vDrop)
+                    self.recommendationFeedback.recentExposedVisualRecords = feedbackSnap.recentExposedVisualRecords
+                }
+                self.dailyRefreshPageCursor = 0
+                self.forYouPageCursor = 1
+                self.similarSeedPageCursor = 0
+                batch = await Self.executeDiscoverRecall(
+                    mode: mode,
+                    profile: profile,
+                    ownership: ownership,
+                    feedback: feedbackSnap,
+                    auth: authSnap,
+                    filterAI: filterAI,
+                    strictAspect: strictAspect,
+                    prewarm: prewarm,
+                    dailyTarget: dailyTarget,
+                    focusCluster: focusCluster,
+                    seedSnap: seedSnap,
+                    dailyPage: 0,
+                    fyPage: 1,
+                    simPage: 0
+                )
             }
 
             guard !Task.isCancelled else { return }
             self.isDiscoverLoading = false
 
-            if fetched.isEmpty {
-                self.discoverErrorMessage = "暂未找到符合当前筛选与网络环境的推荐壁纸，可尝试关闭严格比例限制或点击重试"
+            if batch.candidates.isEmpty {
+                self.discoverErrorMessage = "暂未找到符合当前筛选与网络环境的新壁纸，可尝试关闭严格比例限制或点击重试"
                 return
             }
 
+            let now = Date()
+            // 全量记录本批展示的每一张壁纸同源 ID、MD5 与 128-bit 视觉感知签名，杜绝下一次「换一批」再次出现
+            self.recommendationFeedback.recordExposedBatch(
+                batch.candidates,
+                visualAnchorsByKey: batch.visualAnchorsByKey,
+                now: now
+            )
+            self.recommendationFeedback.pruneExpiredExposures(now: now)
+            self.saveRecommendationFeedbackToDisk()
+
             switch mode {
             case .dailyDigest:
-                let todayKey = DailyDigestSnapshot.makeDateKey()
+                let todayKey = DailyDigestSnapshot.makeDateKey(for: now)
                 let snap = DailyDigestSnapshot(
                     dateKey: todayKey,
-                    generatedAt: Date(),
+                    generatedAt: now,
                     isRead: self.selectedSection == .discover,
-                    candidates: fetched
+                    candidates: batch.candidates
                 )
                 self.dailyDigestSnapshot = snap
                 self.saveDailyDigestToDisk(snap)
-                let now = Date()
-                for c in fetched.prefix(12) {
-                    self.recommendationFeedback.recentDailyExposedAt[c.uniqueKey] = now
-                }
-                self.recommendationFeedback.pruneExpiredExposures(now: now)
-                self.saveRecommendationFeedbackToDisk()
 
             case .forYou:
-                self.forYouCandidates = fetched
+                self.forYouCandidates = batch.candidates
 
             case .similarSeed:
-                self.similarSeedCandidates = fetched
+                self.similarSeedCandidates = batch.candidates
             }
+        }
+    }
+
+    private static func executeDiscoverRecall(
+        mode: DiscoverFeedMode,
+        profile: UserTasteProfile,
+        ownership: LocalLibraryOwnershipIndex,
+        feedback: RecommendationFeedbackStore,
+        auth: SiteAuthBundle,
+        filterAI: Bool,
+        strictAspect: Bool,
+        prewarm: Bool,
+        dailyTarget: Int,
+        focusCluster: String?,
+        seedSnap: SeedWallpaperDescriptor?,
+        dailyPage: Int,
+        fyPage: Int,
+        simPage: Int
+    ) async -> RecommendationService.FinalizedRecommendationBatch {
+        switch mode {
+        case .dailyDigest:
+            return await RecommendationService.shared.generateDailyDigest(
+                profile: profile,
+                ownership: ownership,
+                feedback: feedback,
+                auth: auth,
+                filterAI: filterAI,
+                strictScreenAspect: strictAspect,
+                prewarmThumbnails: prewarm,
+                targetCount: dailyTarget,
+                pageOffset: dailyPage
+            )
+        case .forYou:
+            return await RecommendationService.shared.fetchForYouRecommendations(
+                profile: profile,
+                ownership: ownership,
+                feedback: feedback,
+                auth: auth,
+                focusedClusterId: focusCluster,
+                filterAI: filterAI,
+                strictScreenAspect: strictAspect,
+                prewarmThumbnails: prewarm,
+                page: fyPage,
+                targetCount: 24
+            )
+        case .similarSeed:
+            guard let seed = seedSnap else {
+                return RecommendationService.FinalizedRecommendationBatch(candidates: [], visualAnchorsByKey: [:])
+            }
+            return await RecommendationService.shared.fetchSimilarStyleRecommendations(
+                for: seed,
+                profile: profile,
+                ownership: ownership,
+                feedback: feedback,
+                auth: auth,
+                filterAI: filterAI,
+                strictScreenAspect: strictAspect,
+                pageOffset: simPage,
+                prewarmThumbnails: prewarm,
+                targetCount: 24
+            )
         }
     }
 
@@ -747,7 +1054,12 @@ extension AppCoordinator {
         if FileManager.default.fileExists(atPath: url.path),
            let data = try? Data(contentsOf: url),
            let snap = try? JSONDecoder().decode(DailyDigestSnapshot.self, from: data) {
-            self.dailyDigestSnapshot = snap
+            if snap.schemaVersion >= DailyDigestSnapshot.currentSchemaVersion {
+                self.dailyDigestSnapshot = snap
+            } else {
+                // 旧版未经过四重视觉去重与 1080P+ 清晰度升级的缓存自动失效重建
+                try? FileManager.default.removeItem(at: url)
+            }
         }
 
         // 顺手清理超过 10 天的过期每日快照文件

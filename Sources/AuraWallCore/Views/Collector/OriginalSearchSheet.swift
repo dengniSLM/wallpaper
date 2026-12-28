@@ -116,6 +116,7 @@ public struct OriginalSearchSheet: View {
             }
         }
         .frame(width: 780, height: 700)
+        .dismissSheetOnOutsideClick()
     }
 
     // MARK: - 1. 顶部标题栏
@@ -1324,6 +1325,7 @@ private struct OriginalMatchComparisonSheet: View {
             .background(AuraWallSurfaceColors.toolbarBackground)
         }
         .frame(width: 860, height: 560)
+        .dismissSheetOnOutsideClick()
         .alert("确认采纳该来源的命名与标签？", isPresented: $showAdoptConfirmation) {
             Button("确认采纳") {
                 coordinator.adoptSearchMatchMetadata(match, for: wallpaper)

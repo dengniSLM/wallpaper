@@ -80,6 +80,10 @@ public struct RecommendationCandidate: Codable, Identifiable, Equatable, Sendabl
     public let artworkId: String
     /// 若来自 Danbooru / Konachan 且记录了上游 Pixiv 作品 ID，用于与本地/Pixiv 通道跨站精准去重
     public let upstreamPixivId: String?
+    /// 原站或文件 URL 携带的 32 位十六进制 MD5 内容摘要（用于跨图站精确去重）
+    public var remoteMD5: String?
+    /// 规范化后的上游原始出处指纹（如 "pixiv:12345"、"twitter_status:98765"、"seiga:im1234" 或规范化来源 URL）
+    public var canonicalSourceKey: String?
 
     public var title: String
     public var authorName: String?
@@ -112,6 +116,8 @@ public struct RecommendationCandidate: Codable, Identifiable, Equatable, Sendabl
         siteBadge: String,
         artworkId: String,
         upstreamPixivId: String? = nil,
+        remoteMD5: String? = nil,
+        canonicalSourceKey: String? = nil,
         title: String,
         authorName: String? = nil,
         authorId: String? = nil,
@@ -136,6 +142,8 @@ public struct RecommendationCandidate: Codable, Identifiable, Equatable, Sendabl
         self.siteBadge = siteBadge
         self.artworkId = artworkId
         self.upstreamPixivId = upstreamPixivId
+        self.remoteMD5 = remoteMD5?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self.canonicalSourceKey = canonicalSourceKey?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         self.title = title
         self.authorName = authorName
         self.authorId = authorId
@@ -154,6 +162,25 @@ public struct RecommendationCandidate: Codable, Identifiable, Equatable, Sendabl
         self.score = score
         self.reason = reason
         self.matchedClusterId = matchedClusterId
+    }
+
+    /// 提取该候选用于跨批次「换一批」与同批防重的全部同源标识键集合
+    public var allDeduplicationIdentityKeys: Set<String> {
+        var keys: Set<String> = [uniqueKey.lowercased()]
+        if let upPx = upstreamPixivId?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !upPx.isEmpty {
+            keys.insert("pixiv:\(upPx)")
+        }
+        if platform == .pixiv {
+            let cleanArt = artworkId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !cleanArt.isEmpty { keys.insert("pixiv:\(cleanArt)") }
+        }
+        if let md5 = remoteMD5?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), md5.count == 32 {
+            keys.insert("md5:\(md5)")
+        }
+        if let src = canonicalSourceKey?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !src.isEmpty {
+            keys.insert("src:\(src)")
+        }
+        return keys
     }
 
     public var aspectCategory: AspectCategory {
@@ -403,6 +430,22 @@ public struct UserTasteProfile: Codable, Equatable, Sendable {
 
 // MARK: - 推荐负反馈、历史曝光去重与冷启动偏好持久化
 
+public struct ExposedVisualSignatureRecord: Codable, Equatable, Sendable {
+    public let candidateKey: String
+    public let anchor: DuplicateDetectionService.VisualDedupAnchor
+    public let exposedAt: Date
+
+    public init(
+        candidateKey: String,
+        anchor: DuplicateDetectionService.VisualDedupAnchor,
+        exposedAt: Date = Date()
+    ) {
+        self.candidateKey = candidateKey
+        self.anchor = anchor
+        self.exposedAt = exposedAt
+    }
+}
+
 public struct RecommendationFeedbackStore: Codable, Equatable, Sendable {
     /// 用户显式点过「不再推荐此图」的候选 uniqueKey
     public var dismissedCandidateKeys: Set<String>
@@ -410,8 +453,10 @@ public struct RecommendationFeedbackStore: Codable, Equatable, Sendable {
     public var dislikedTags: Set<String>
     /// 用户显式选择「屏蔽该画师推荐」的规范化画师标识或画师名（小写）
     public var blockedArtists: Set<String>
-    /// 近期在「每日特辑」已展示过的候选 uniqueKey 及其曝光时间（保留 14 天防重）
+    /// 近期在任意推荐模式（每日特辑 / 猜你喜欢 / 换一批）已展示过的全部同源标识键及其曝光时间（保留 14 天防重）
     public var recentDailyExposedAt: [String: Date]
+    /// 近期已展示推荐图片的视觉感知签名（防止「换一批」从另一图站推出同一张画的无 ID 搬运副本，上限滚动保留 240 条）
+    public var recentExposedVisualRecords: [ExposedVisualSignatureRecord]
     /// 0 图冷启动时用户点选的偏好题材流派
     public var coldStartPreferredStyles: Set<WallpaperStyleCategory>
     /// 0 图冷启动时用户点选的明暗倾向
@@ -422,6 +467,7 @@ public struct RecommendationFeedbackStore: Codable, Equatable, Sendable {
         dislikedTags: Set<String> = [],
         blockedArtists: Set<String> = [],
         recentDailyExposedAt: [String: Date] = [:],
+        recentExposedVisualRecords: [ExposedVisualSignatureRecord] = [],
         coldStartPreferredStyles: Set<WallpaperStyleCategory> = [],
         coldStartBrightness: BrightnessLevel? = nil
     ) {
@@ -429,35 +475,116 @@ public struct RecommendationFeedbackStore: Codable, Equatable, Sendable {
         self.dislikedTags = dislikedTags
         self.blockedArtists = blockedArtists
         self.recentDailyExposedAt = recentDailyExposedAt
+        self.recentExposedVisualRecords = recentExposedVisualRecords
         self.coldStartPreferredStyles = coldStartPreferredStyles
         self.coldStartBrightness = coldStartBrightness
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case dismissedCandidateKeys
+        case dislikedTags
+        case blockedArtists
+        case recentDailyExposedAt
+        case recentExposedVisualRecords
+        case coldStartPreferredStyles
+        case coldStartBrightness
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.dismissedCandidateKeys = try c.decodeIfPresent(Set<String>.self, forKey: .dismissedCandidateKeys) ?? []
+        self.dislikedTags = try c.decodeIfPresent(Set<String>.self, forKey: .dislikedTags) ?? []
+        self.blockedArtists = try c.decodeIfPresent(Set<String>.self, forKey: .blockedArtists) ?? []
+        self.recentDailyExposedAt = try c.decodeIfPresent([String: Date].self, forKey: .recentDailyExposedAt) ?? [:]
+        self.recentExposedVisualRecords = try c.decodeIfPresent([ExposedVisualSignatureRecord].self, forKey: .recentExposedVisualRecords) ?? []
+        self.coldStartPreferredStyles = try c.decodeIfPresent(Set<WallpaperStyleCategory>.self, forKey: .coldStartPreferredStyles) ?? []
+        self.coldStartBrightness = try c.decodeIfPresent(BrightnessLevel.self, forKey: .coldStartBrightness)
+    }
+
+    /// 判断某个候选是否已在近期批次中推荐展示过（同时检查 uniqueKey、pixivId、MD5 与规范化来源键）
+    public func hasRecentlyExposed(_ candidate: RecommendationCandidate) -> Bool {
+        for key in candidate.allDeduplicationIdentityKeys {
+            if recentDailyExposedAt[key] != nil {
+                return true
+            }
+        }
+        if recentDailyExposedAt[candidate.uniqueKey] != nil {
+            return true
+        }
+        return false
+    }
+
+    /// 将一批已展示的推荐候选及其视觉感知签名写入防重记忆库
+    public mutating func recordExposedBatch(
+        _ candidates: [RecommendationCandidate],
+        visualAnchorsByKey: [String: DuplicateDetectionService.VisualDedupAnchor] = [:],
+        now: Date = Date()
+    ) {
+        for item in candidates {
+            recentDailyExposedAt[item.uniqueKey] = now
+            for idKey in item.allDeduplicationIdentityKeys {
+                recentDailyExposedAt[idKey] = now
+            }
+            if let anchor = visualAnchorsByKey[item.uniqueKey] {
+                recentExposedVisualRecords.removeAll { $0.candidateKey == item.uniqueKey }
+                recentExposedVisualRecords.append(
+                    ExposedVisualSignatureRecord(
+                        candidateKey: item.uniqueKey,
+                        anchor: anchor,
+                        exposedAt: now
+                    )
+                )
+            }
+        }
+        if recentExposedVisualRecords.count > 240 {
+            recentExposedVisualRecords = Array(recentExposedVisualRecords.suffix(240))
+        }
     }
 
     /// 清理超过 14 天的陈旧曝光记录，防止 JSON 无限增长
     public mutating func pruneExpiredExposures(now: Date = Date(), retentionDays: Double = 14) {
         let cutoff = now.addingTimeInterval(-retentionDays * 86400)
         recentDailyExposedAt = recentDailyExposedAt.filter { $0.value >= cutoff }
+        recentExposedVisualRecords = recentExposedVisualRecords.filter { $0.exposedAt >= cutoff }
     }
 }
 
 // MARK: - 每日灵感特辑本地磁盘快照
 
 public struct DailyDigestSnapshot: Codable, Equatable, Sendable {
+    public static let currentSchemaVersion: Int = 2
+
+    public let schemaVersion: Int
     public let dateKey: String
     public let generatedAt: Date
     public var isRead: Bool
     public var candidates: [RecommendationCandidate]
 
     public init(
+        schemaVersion: Int = Self.currentSchemaVersion,
         dateKey: String,
         generatedAt: Date = Date(),
         isRead: Bool = false,
         candidates: [RecommendationCandidate]
     ) {
+        self.schemaVersion = schemaVersion
         self.dateKey = dateKey
         self.generatedAt = generatedAt
         self.isRead = isRead
         self.candidates = candidates
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case schemaVersion, dateKey, generatedAt, isRead, candidates
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.schemaVersion = try c.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 1
+        self.dateKey = try c.decode(String.self, forKey: .dateKey)
+        self.generatedAt = try c.decode(Date.self, forKey: .generatedAt)
+        self.isRead = try c.decode(Bool.self, forKey: .isRead)
+        self.candidates = try c.decode([RecommendationCandidate].self, forKey: .candidates)
     }
 
     public static func makeDateKey(for date: Date = Date(), calendar: Calendar = .current) -> String {

@@ -1317,6 +1317,130 @@ public actor DuplicateDetectionService {
         hasLoadedDiskCache = true
         try? FileManager.default.removeItem(at: cacheFileURL)
     }
+
+    // MARK: - 面向灵感推荐系统的本地图库视觉感知签名快照与同图判定接口
+
+    public struct VisualDedupAnchor: Codable, Equatable, Sendable {
+        public let signature: PerceptualImageSignature
+        public let aspectRatio: Double
+
+        public init(signature: PerceptualImageSignature, aspectRatio: Double) {
+            self.signature = signature
+            self.aspectRatio = aspectRatio
+        }
+    }
+
+    /// 判定两张图片的 128-bit 感知签名与长宽比是否属于同一张原画（涵盖跨图站重发、不同上传者超分放大、重压缩及轻度桌面比例裁边副本）
+    public nonisolated static func isVisuallyDuplicateImage(
+        _ sigA: PerceptualImageSignature,
+        aspectRatioA: Double,
+        _ sigB: PerceptualImageSignature,
+        aspectRatioB: Double
+    ) -> Bool {
+        let minRatio = max(0.1, min(aspectRatioA, aspectRatioB))
+        let ratioDiff = abs(aspectRatioA - aspectRatioB) / minRatio
+        guard ratioDiff <= 0.30 else { return false }
+
+        let hamming = sigA.hammingDistance128(to: sigB)
+        let colorDelta = sigA.maxChannelColorDelta(to: sigB)
+
+        if sigA.isLowTextureGradient || sigB.isLowTextureGradient {
+            return ratioDiff <= 0.09 && hamming <= 6 && colorDelta <= 12
+        }
+        // 标准同画幅（含超分放大与轻微去黑边）
+        if ratioDiff <= 0.12 {
+            return hamming <= 20 && colorDelta <= 28
+        }
+        // 轻度桌面比例裁边（如 3:2 / 4:3 原画与本地已存的 16:9 桌面裁切版，要求更高梯度吻合度防误伤）
+        return hamming <= 13 && colorDelta <= 20
+    }
+
+    /// 快速收集本地图库已拥有壁纸的视觉感知签名集合（优先直读内存/磁盘签名缓存与已预热小缩略图，跳过云盘未下载文件）
+    public func collectLibraryVisualAnchors(
+        for items: [(fileURL: URL, fileHash: String, aspectRatio: Double)]
+    ) async -> [VisualDedupAnchor] {
+        loadDiskSignatureCacheIfNeeded()
+        guard !items.isEmpty else { return [] }
+
+        var anchors: [VisualDedupAnchor] = []
+        anchors.reserveCapacity(items.count)
+        var uncached: [(fileURL: URL, fileHash: String, aspectRatio: Double)] = []
+
+        for entry in items {
+            if let hit = signatureCache[entry.fileHash] {
+                anchors.append(VisualDedupAnchor(signature: hit, aspectRatio: entry.aspectRatio))
+            } else {
+                uncached.append(entry)
+            }
+        }
+
+        if !uncached.isEmpty {
+            var dirty = false
+            // 全量分批（每批 64 张控制峰值内存）覆盖整个本地图库（无数量截断，算完一次持久化至磁盘缓存，后续全库毫秒级直出）
+            let chunkSize = 64
+            var cursor = 0
+            while cursor < uncached.count {
+                if Task.isCancelled { break }
+                let end = min(cursor + chunkSize, uncached.count)
+                let batchSlice = Array(uncached[cursor..<end])
+                cursor = end
+
+                let computed: [(String, Double, PerceptualImageSignature?)] = await withTaskGroup(
+                    of: (String, Double, PerceptualImageSignature?).self
+                ) { group in
+                    for item in batchSlice {
+                        group.addTask {
+                            let thumbDiskURL = StorageService.shared.thumbnailCacheDirectory
+                                .appendingPathComponent("\(item.fileHash)_grid.jpg")
+                            let sourceURL: URL? = {
+                                if FileManager.default.fileExists(atPath: thumbDiskURL.path) {
+                                    return thumbDiskURL
+                                }
+                                if StorageService.shared.isSupportedImageFile(item.fileURL) {
+                                    return item.fileURL
+                                }
+                                return nil
+                            }()
+                            guard let validURL = sourceURL else {
+                                return (item.fileHash, item.aspectRatio, nil)
+                            }
+                            let srcOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
+                            guard let src = CGImageSourceCreateWithURL(validURL as CFURL, srcOpts as CFDictionary),
+                                  let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, [
+                                      kCGImageSourceCreateThumbnailFromImageAlways: true,
+                                      kCGImageSourceCreateThumbnailWithTransform: true,
+                                      kCGImageSourceShouldCacheImmediately: true,
+                                      kCGImageSourceThumbnailMaxPixelSize: 64
+                                  ] as CFDictionary) else {
+                                return (item.fileHash, item.aspectRatio, nil)
+                            }
+                            let sig = Self.computePerceptualSignature(from: cg)
+                            return (item.fileHash, item.aspectRatio, sig)
+                        }
+                    }
+                    var list: [(String, Double, PerceptualImageSignature?)] = []
+                    list.reserveCapacity(batchSlice.count)
+                    for await res in group {
+                        list.append(res)
+                    }
+                    return list
+                }
+
+                for (fHash, ratio, maybeSig) in computed {
+                    if let sig = maybeSig {
+                        signatureCache[fHash] = sig
+                        anchors.append(VisualDedupAnchor(signature: sig, aspectRatio: ratio))
+                        dirty = true
+                    }
+                }
+            }
+            if dirty {
+                persistDiskSignatureCache()
+            }
+        }
+
+        return anchors
+    }
 }
 
 // MARK: - 轻量路径压缩并查集
