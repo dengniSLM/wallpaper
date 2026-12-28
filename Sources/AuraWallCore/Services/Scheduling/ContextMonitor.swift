@@ -38,6 +38,11 @@ private final class LocationDelegateProxy: NSObject, CLLocationManagerDelegate {
 @MainActor
 @Observable
 public final class ContextMonitor {
+    /// 实时天气拉取缓存周期（30 分钟）
+    public static let weatherRefreshIntervalSeconds: TimeInterval = 1800
+    /// 系统自动定位坐标校准周期（7 天，期间直接复用本地缓存坐标刷新天气，零后台定位开销）
+    public static let autoLocationRefreshIntervalSeconds: TimeInterval = 7 * 24 * 3600
+
     /// 常用国内外核心城市快捷候选（供手动指定城市模式一键快选）
     public static let popularCities: [(label: String, query: String)] = [
         ("北京", "北京"),
@@ -101,6 +106,7 @@ public final class ContextMonitor {
     private var cachedIsAutoLocated: Bool = false
     private var cachedLocationLabel: String = "上海"
     private var cachedWeatherUpdatedAt: Date? = nil
+    public private(set) var lastAutoLocationUpdatedAt: Date? = nil
     @ObservationIgnored private var cachedAutoCoordinate: (lat: Double, lon: Double, label: String)? = nil
     @ObservationIgnored private var lastWeatherFetchTime: Date?
 
@@ -527,6 +533,10 @@ public final class ContextMonitor {
                 lon: defaults.double(forKey: "AuraWall.WeatherCachedAutoLon"),
                 label: autoLabel
             )
+            let locTs = defaults.double(forKey: "AuraWall.WeatherCachedAutoLocatedAt")
+            if locTs > 0 {
+                self.lastAutoLocationUpdatedAt = Date(timeIntervalSince1970: locTs)
+            }
         }
     }
 
@@ -555,6 +565,9 @@ public final class ContextMonitor {
             defaults.set(autoCoord.lat, forKey: "AuraWall.WeatherCachedAutoLat")
             defaults.set(autoCoord.lon, forKey: "AuraWall.WeatherCachedAutoLon")
             defaults.set(autoCoord.label, forKey: "AuraWall.WeatherCachedAutoLabel")
+        }
+        if let autoLocAt = lastAutoLocationUpdatedAt {
+            defaults.set(autoLocAt.timeIntervalSince1970, forKey: "AuraWall.WeatherCachedAutoLocatedAt")
         }
     }
 
@@ -629,7 +642,7 @@ public final class ContextMonitor {
         if mapped == .authorized {
             isAwaitingPermissionPrompt = false
             if locationMode == .autoLocation {
-                Task { _ = await fetchLiveWeather(force: true) }
+                Task { _ = await fetchLiveWeather(force: true, forceLocationRefresh: true) }
             }
         } else if mapped == .denied || mapped == .serviceDisabled {
             isAwaitingPermissionPrompt = false
@@ -668,8 +681,10 @@ public final class ContextMonitor {
         if isInMemoryOnly {
             locationAuthState = .authorized
             cachedIsAutoLocated = true
-            cachedWeatherUpdatedAt = Date()
-            weatherFetchStatus = .succeeded(Date())
+            let now = Date()
+            lastAutoLocationUpdatedAt = now
+            cachedWeatherUpdatedAt = now
+            weatherFetchStatus = .succeeded(now)
             refreshSnapshot(reason: "测试环境模拟开启自动定位")
             return
         }
@@ -684,7 +699,7 @@ public final class ContextMonitor {
 
         switch locationAuthState {
         case .authorized:
-            Task { _ = await fetchLiveWeather(force: true) }
+            Task { _ = await fetchLiveWeather(force: true, forceLocationRefresh: true) }
         case .notDetermined:
             isAwaitingPermissionPrompt = true
             weatherFetchStatus = .locating
@@ -768,19 +783,38 @@ public final class ContextMonitor {
         }
     }
 
+    /// 判定当前缓存的系统自动定位坐标是否仍在 7 天有效期内（有效期内直接复用经纬度查天气，免唤醒定位）
+    public static func shouldReuseCachedAutoLocation(
+        hasCachedCoordinate: Bool,
+        locatedAt: Date?,
+        now: Date = Date(),
+        forceLocationRefresh: Bool
+    ) -> Bool {
+        guard !forceLocationRefresh, hasCachedCoordinate, let locatedAt else {
+            return false
+        }
+        let elapsed = now.timeIntervalSince(locatedAt)
+        return elapsed >= 0 && elapsed < autoLocationRefreshIntervalSeconds
+    }
+
     @discardableResult
-    public func fetchLiveWeather(force: Bool) async -> Bool {
+    public func fetchLiveWeather(force: Bool, forceLocationRefresh: Bool = false) async -> Bool {
         if isInMemoryOnly {
             cachedLocationLabel = (locationMode == .manualCity) ? manualCityStorage : cachedLocationLabel
             cachedIsAutoLocated = (locationMode == .autoLocation && locationAuthState.isAuthorized)
             let now = Date()
+            if cachedIsAutoLocated && (forceLocationRefresh || lastAutoLocationUpdatedAt == nil) {
+                lastAutoLocationUpdatedAt = now
+            }
             cachedWeatherUpdatedAt = now
             weatherFetchStatus = .succeeded(now)
             refreshSnapshot(reason: "内存模式刷新天气")
             return true
         }
 
-        if !force, let last = lastWeatherFetchTime, Date().timeIntervalSince(last) < 1800 {
+        if !force && !forceLocationRefresh,
+           let last = lastWeatherFetchTime,
+           Date().timeIntervalSince(last) < Self.weatherRefreshIntervalSeconds {
             return true
         }
         lastWeatherFetchTime = Date()
@@ -789,34 +823,49 @@ public final class ContextMonitor {
         var fallbackNotice: String? = nil
         var targetPlace: ResolvedWeatherPlace? = nil
 
-        // 1. 自动定位模式：优先走 CoreLocation 系统实时位置
+        // 1. 自动定位模式：系统位置每 7 天更新一次，有效期内零定位开销直接复用缓存坐标刷新天气
         if locationMode == .autoLocation {
             if locationAuthState == .authorized {
-                weatherFetchStatus = .locating
-                do {
-                    let loc = try await obtainCurrentSystemLocation()
-                    let label = await reverseGeocodeLocationName(
-                        latitude: loc.coordinate.latitude,
-                        longitude: loc.coordinate.longitude
-                    )
-                    cachedAutoCoordinate = (loc.coordinate.latitude, loc.coordinate.longitude, label)
+                if let cachedAuto = cachedAutoCoordinate,
+                   Self.shouldReuseCachedAutoLocation(
+                       hasCachedCoordinate: true,
+                       locatedAt: lastAutoLocationUpdatedAt,
+                       forceLocationRefresh: forceLocationRefresh
+                   ) {
                     targetPlace = ResolvedWeatherPlace(
-                        displayName: label,
-                        latitude: loc.coordinate.latitude,
-                        longitude: loc.coordinate.longitude,
+                        displayName: cachedAuto.label,
+                        latitude: cachedAuto.lat,
+                        longitude: cachedAuto.lon,
                         isAutoLocated: true
                     )
-                } catch {
-                    if let lastAuto = cachedAutoCoordinate {
+                } else {
+                    weatherFetchStatus = .locating
+                    do {
+                        let loc = try await obtainCurrentSystemLocation()
+                        let label = await reverseGeocodeLocationName(
+                            latitude: loc.coordinate.latitude,
+                            longitude: loc.coordinate.longitude
+                        )
+                        cachedAutoCoordinate = (loc.coordinate.latitude, loc.coordinate.longitude, label)
+                        lastAutoLocationUpdatedAt = Date()
                         targetPlace = ResolvedWeatherPlace(
-                            displayName: lastAuto.label,
-                            latitude: lastAuto.lat,
-                            longitude: lastAuto.lon,
+                            displayName: label,
+                            latitude: loc.coordinate.latitude,
+                            longitude: loc.coordinate.longitude,
                             isAutoLocated: true
                         )
-                        fallbackNotice = "实时定位暂时超时，已沿用上次定位位置「\(lastAuto.label)」刷新天气"
-                    } else {
-                        fallbackNotice = "暂时无法获取 Wi-Fi 定位，已按备用城市「\(manualCityStorage)」查询天气"
+                    } catch {
+                        if let lastAuto = cachedAutoCoordinate {
+                            targetPlace = ResolvedWeatherPlace(
+                                displayName: lastAuto.label,
+                                latitude: lastAuto.lat,
+                                longitude: lastAuto.lon,
+                                isAutoLocated: true
+                            )
+                            fallbackNotice = "实时定位暂时超时，已沿用上次定位位置「\(lastAuto.label)」刷新天气"
+                        } else {
+                            fallbackNotice = "暂时无法获取 Wi-Fi 定位，已按备用城市「\(manualCityStorage)」查询天气"
+                        }
                     }
                 }
             } else if locationAuthState == .notDetermined {

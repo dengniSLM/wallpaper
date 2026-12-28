@@ -4072,6 +4072,39 @@ final class AuraWallCoreTests: XCTestCase {
         XCTAssertEqual(monitor.weatherCityQuery, "杭州")
         XCTAssertEqual(monitor.currentSnapshot.weatherLocationName, "杭州")
         XCTAssertFalse(monitor.currentSnapshot.isAutoLocated)
+
+        // 5. 验证系统自动定位 7 天缓存复用周期（7 天内直接复用经纬度查天气，满 7 天或手动点击重新定位才刷新坐标）
+        XCTAssertEqual(ContextMonitor.autoLocationRefreshIntervalSeconds, 7 * 24 * 3600)
+        let baseNow = Date()
+        let sixDaysAgo = baseNow.addingTimeInterval(-6 * 24 * 3600)
+        let eightDaysAgo = baseNow.addingTimeInterval(-8 * 24 * 3600)
+        XCTAssertTrue(
+            ContextMonitor.shouldReuseCachedAutoLocation(
+                hasCachedCoordinate: true,
+                locatedAt: sixDaysAgo,
+                now: baseNow,
+                forceLocationRefresh: false
+            ),
+            "距离上次定位未满 7 天时，应直接复用缓存坐标刷新天气"
+        )
+        XCTAssertFalse(
+            ContextMonitor.shouldReuseCachedAutoLocation(
+                hasCachedCoordinate: true,
+                locatedAt: sixDaysAgo,
+                now: baseNow,
+                forceLocationRefresh: true
+            ),
+            "用户手动点击重新定位时，应跳过缓存立即刷新位置"
+        )
+        XCTAssertFalse(
+            ContextMonitor.shouldReuseCachedAutoLocation(
+                hasCachedCoordinate: true,
+                locatedAt: eightDaysAgo,
+                now: baseNow,
+                forceLocationRefresh: false
+            ),
+            "距离上次定位超过 7 天时，应自动重新校准一次系统位置"
+        )
     }
 }
 

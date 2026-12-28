@@ -1886,15 +1886,15 @@ public struct SettingsView: View {
                     .font(.system(size: 15))
                     .foregroundStyle(.green)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("已开启 macOS 系统位置自动跟随")
+                    Text("已开启 macOS 系统位置自动跟随（每 7 天更新一次位置）")
                         .font(.system(size: 12.5, weight: .semibold))
-                    Text("每 30 分钟及笔记本合盖跨城唤醒时自动同步最新所在城市天气（仅使用城市级粗略定位，零额外后台耗电）。")
+                    Text("日常每 30 分钟直接复用缓存位置更新实时天气（零后台定位耗电），系统位置每 7 天自动校准一次；跨城出行也可点击右侧按钮立即重新定位。")
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 8)
                 Button {
-                    refreshLiveWeatherManually()
+                    refreshLiveWeatherManually(forceRelocate: true)
                 } label: {
                     Label("重新定位", systemImage: "location.fill")
                 }
@@ -2122,12 +2122,15 @@ public struct SettingsView: View {
 
     // MARK: - 内部辅助方法
 
-    private func refreshLiveWeatherManually() {
+    private func refreshLiveWeatherManually(forceRelocate: Bool = false) {
         Task {
-            let ok = await coordinator.contextMonitor.fetchLiveWeather(force: true)
+            let ok = await coordinator.contextMonitor.fetchLiveWeather(
+                force: true,
+                forceLocationRefresh: forceRelocate
+            )
             let loc = coordinator.environment.weatherLocationName
             if ok {
-                coordinator.showToast("已更新「\(loc)」实时天气")
+                coordinator.showToast(forceRelocate ? "已重新定位至「\(loc)」并更新实时天气" : "已更新「\(loc)」实时天气")
             } else {
                 coordinator.showToast("未能刷新实时天气，请查看卡片提示")
             }
