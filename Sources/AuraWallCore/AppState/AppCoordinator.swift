@@ -188,11 +188,14 @@ public final class AppCoordinator {
             savePreference(isEnginePaused, forKey: "AuraWall.EnginePaused")
             if !isLoadingPreferences && !isSuppressingEnginePauseObserver {
                 if !isEnginePaused {
+                    isDesktopReleasedToSystem = false
                     if rotationSourceMode == .smartRules {
                         evaluateAndApplyRules(reason: "恢复自动轮播引擎", forceSwitch: false)
                     } else {
                         if activeScreenWallpapers.isEmpty {
                             dispatchCurrentRotationPool()
+                        } else {
+                            _ = reconcileConnectedScreensAndRestoreOverlays(allowDispatchForUncoveredScreens: true)
                         }
                         scheduleRotationTimer()
                     }
@@ -286,10 +289,21 @@ public final class AppCoordinator {
     public private(set) var activeRuleId: UUID? = nil
     public private(set) var activeTriggerReason: String = "初始化就绪"
     public private(set) var nextRotationDate: Date? = nil
-    /// 每块屏幕 ID -> 当前应用的 WallpaperItem ID
-    public internal(set) var activeScreenWallpapers: [String: UUID] = [:]
-    /// 每块屏幕 ID -> 最近一次应用的缩放填充模式（用于跨桌面空间补刷时保持一致）
-    public internal(set) var activeScreenScalingModes: [String: WallpaperScalingMode] = [:]
+    /// 每块屏幕 ID -> 当前应用的 WallpaperItem ID（自动持久化，确保重启与唤醒后第 0 秒即刻恢复桌面托底层）
+    public internal(set) var activeScreenWallpapers: [String: UUID] = [:] {
+        didSet { persistActiveScreenDesktopState() }
+    }
+    /// 每块屏幕 ID -> 最近一次应用的缩放填充模式（用于跨桌面空间及唤醒补刷时保持一致）
+    public internal(set) var activeScreenScalingModes: [String: WallpaperScalingMode] = [:] {
+        didSet { persistActiveScreenDesktopState() }
+    }
+    /// 按显示器可读名称归档的最近壁纸与缩放模式（应对外接显示器/虚拟屏重启或重连后 NSScreenNumber 漂移）
+    @ObservationIgnored internal var persistedWallpapersByScreenName: [String: UUID] = [:]
+    @ObservationIgnored internal var persistedScalingByScreenName: [String: WallpaperScalingMode] = [:]
+    /// 用户是否主动点击了「恢复系统原生壁纸」（为 true 时启动与唤醒不自动挂载 AuraWall 桌面托底层，直至用户再次切图或开启轮播）
+    public internal(set) var isDesktopReleasedToSystem: Bool = false {
+        didSet { savePreference(isDesktopReleasedToSystem, forKey: "AuraWall.DesktopReleasedToSystem") }
+    }
 
     /// 默认兜底池与全局交互偏好配置
     public var fallbackFollowAppearance: Bool = true {
@@ -771,6 +785,39 @@ public final class AppCoordinator {
         }
 
         isEnginePaused = defaults.bool(forKey: "AuraWall.EnginePaused")
+        isDesktopReleasedToSystem = defaults.bool(forKey: "AuraWall.DesktopReleasedToSystem")
+        if let wpMapData = defaults.data(forKey: "AuraWall.ActiveScreenWallpapersJSON"),
+           let rawMap = try? JSONDecoder().decode([String: String].self, from: wpMapData) {
+            var restored: [String: UUID] = [:]
+            for (k, v) in rawMap {
+                if let id = UUID(uuidString: v) { restored[k] = id }
+            }
+            activeScreenWallpapers = restored
+        }
+        if let wpNameData = defaults.data(forKey: "AuraWall.ActiveScreenWallpapersByNameJSON"),
+           let rawNameMap = try? JSONDecoder().decode([String: String].self, from: wpNameData) {
+            var restoredByName: [String: UUID] = [:]
+            for (k, v) in rawNameMap {
+                if let id = UUID(uuidString: v) { restoredByName[k] = id }
+            }
+            persistedWallpapersByScreenName = restoredByName
+        }
+        if let scaleMapData = defaults.data(forKey: "AuraWall.ActiveScreenScalingModesJSON"),
+           let rawScaleMap = try? JSONDecoder().decode([String: String].self, from: scaleMapData) {
+            var restoredScales: [String: WallpaperScalingMode] = [:]
+            for (k, v) in rawScaleMap {
+                if let mode = WallpaperScalingMode(rawValue: v) { restoredScales[k] = mode }
+            }
+            activeScreenScalingModes = restoredScales
+        }
+        if let scaleNameData = defaults.data(forKey: "AuraWall.ActiveScreenScalingByNameJSON"),
+           let rawScaleNameMap = try? JSONDecoder().decode([String: String].self, from: scaleNameData) {
+            var restoredScalesByName: [String: WallpaperScalingMode] = [:]
+            for (k, v) in rawScaleNameMap {
+                if let mode = WallpaperScalingMode(rawValue: v) { restoredScalesByName[k] = mode }
+            }
+            persistedScalingByScreenName = restoredScalesByName
+        }
         if let rawRotMode = defaults.string(forKey: "AuraWall.RotationSourceMode"),
            let rotMode = RotationSourceMode(rawValue: rawRotMode) {
             rotationSourceMode = rotMode
@@ -959,6 +1006,28 @@ public final class AppCoordinator {
             return wallpapers.first(where: { $0.id == anyId })
         }
         return wallpapers.first(where: { !$0.isGlobalBlocked })
+    }
+
+    /// 供右侧详情检视面板在未显式点选画廊卡片时回退展示的壁纸（多屏环境下优先匹配 AuraWall 主管理窗口当前所在显示器的壁纸，避免内外屏图片不一致）
+    public var inspectorFallbackWallpaper: WallpaperItem? {
+        if let app = NSApp {
+            let hostWindow = app.mainWindow
+                ?? app.keyWindow
+                ?? app.windows.first(where: { $0.isVisible && $0.canBecomeMain && $0.level == .normal })
+            if let winScreen = hostWindow?.screen {
+                let num = (winScreen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
+                let matchedInfo = environment.screens.first { info in
+                    if let n = num, info.id == "\(n)_\(winScreen.localizedName)" { return true }
+                    return info.localizedName == winScreen.localizedName
+                }
+                if let scInfo = matchedInfo,
+                   let wpId = activeScreenWallpapers[scInfo.id],
+                   let found = wallpapers.first(where: { $0.id == wpId && !$0.isGlobalBlocked }) {
+                    return found
+                }
+            }
+        }
+        return primaryActiveWallpaper
     }
 
     public var selectedWallpaper: WallpaperItem? {
@@ -2547,22 +2616,88 @@ public final class AppCoordinator {
         }
         contextMonitor.startMonitoring()
 
-        // 启动时自动认领当前屏幕正在展示的图库壁纸（便于重启后「桌面使用中」与跨空间同步立即可用）
+        // 1. 启动时恢复持久化的各屏幕壁纸映射，并对尚无记录的屏幕比对认领当前系统壁纸
         reconcileInitialDesktopWallpapers()
-        // 初始化读取当前屏幕状态并执行首次规则评估（不强行覆盖用户当前桌面，除非规则状态明确命中且未暂停）
+        // 2. 初始化读取当前环境并评估获胜规则快照
         evaluateCurrentWinningRuleOnly()
+        // 3. 启动第 0 秒即刻静默挂载原生桌面托底层（消除启动后首个轮播周期内裸露系统文件夹轮播壁纸的真空期）
+        mountInitialDesktopOverlaysIfNeeded()
         scheduleRotationTimer()
     }
 
-    /// 启动时比对当前显示器实际系统壁纸与本地图库记录，无感恢复 activeScreenWallpapers 映射
+    /// 从屏幕 ID（形如 "30_虚拟 199:139"）提取显示器可读名称，供 NSScreenNumber 漂移时无缝继承壁纸
+    internal static func extractScreenName(fromScreenId screenId: String) -> String {
+        if let idx = screenId.firstIndex(of: "_") {
+            let sub = String(screenId[screenId.index(after: idx)...])
+            if !sub.isEmpty { return sub }
+        }
+        return screenId
+    }
+
+    private func persistActiveScreenDesktopState() {
+        for (screenId, wpId) in activeScreenWallpapers {
+            let name = Self.extractScreenName(fromScreenId: screenId)
+            persistedWallpapersByScreenName[name] = wpId
+        }
+        for (screenId, mode) in activeScreenScalingModes {
+            let name = Self.extractScreenName(fromScreenId: screenId)
+            persistedScalingByScreenName[name] = mode
+        }
+
+        guard !isInMemoryOnly, !isLoadingPreferences else { return }
+        let defaults = UserDefaults.standard
+
+        let rawWpMap = activeScreenWallpapers.mapValues(\.uuidString)
+        if let data = try? JSONEncoder().encode(rawWpMap) {
+            defaults.set(data, forKey: "AuraWall.ActiveScreenWallpapersJSON")
+        }
+        let rawNameMap = persistedWallpapersByScreenName.mapValues(\.uuidString)
+        if let data = try? JSONEncoder().encode(rawNameMap) {
+            defaults.set(data, forKey: "AuraWall.ActiveScreenWallpapersByNameJSON")
+        }
+        let rawScaleMap = activeScreenScalingModes.mapValues(\.rawValue)
+        if let data = try? JSONEncoder().encode(rawScaleMap) {
+            defaults.set(data, forKey: "AuraWall.ActiveScreenScalingModesJSON")
+        }
+        let rawScaleNameMap = persistedScalingByScreenName.mapValues(\.rawValue)
+        if let data = try? JSONEncoder().encode(rawScaleNameMap) {
+            defaults.set(data, forKey: "AuraWall.ActiveScreenScalingByNameJSON")
+        }
+    }
+
+    /// 启动时恢复持久化的显示器壁纸映射（兼容 NSScreenNumber 漂移）或认领当前系统正在展示的图库壁纸
     private func reconcileInitialDesktopWallpapers() {
         guard !wallpapers.isEmpty else { return }
+        var validItemsById: [UUID: WallpaperItem] = [:]
         var pathIndex: [String: UUID] = [:]
         for wp in wallpapers where !wp.isGlobalBlocked {
+            validItemsById[wp.id] = wp
             let stdPath = wp.fileURL.resolvingSymlinksInPath().standardizedFileURL.path
             pathIndex[stdPath] = wp.id
         }
+
+        // 剔除已失效或被全局屏蔽的旧持久化记录
+        for (screenId, wpId) in activeScreenWallpapers {
+            if let item = validItemsById[wpId], FileManager.default.fileExists(atPath: item.filePath) {
+                continue
+            }
+            activeScreenWallpapers.removeValue(forKey: screenId)
+        }
+
         for sc in environment.screens where activeScreenWallpapers[sc.id] == nil {
+            // 优先按显示器名称继承上次持久化分配的图库壁纸（解决重启或虚拟屏重连后 NSScreenNumber 变动）
+            if let byNameId = persistedWallpapersByScreenName[sc.localizedName],
+               let item = validItemsById[byNameId],
+               FileManager.default.fileExists(atPath: item.filePath) {
+                activeScreenWallpapers[sc.id] = byNameId
+                if activeScreenScalingModes[sc.id] == nil,
+                   let savedScale = persistedScalingByScreenName[sc.localizedName] {
+                    activeScreenScalingModes[sc.id] = savedScale
+                }
+                continue
+            }
+
+            // 其次尝试比对当前系统壁纸原文件路径进行无感认领
             guard let nsScreen = WallpaperApplier.shared.findNSScreen(matching: sc),
                   let currentURL = NSWorkspace.shared.desktopImageURL(for: nsScreen) else {
                 continue
@@ -2574,13 +2709,146 @@ public final class AppCoordinator {
         }
     }
 
-    /// 当用户切换 macOS 桌面空间（Spaces）时，若新空间未开启「在所有空间中显示」导致仍停留在旧壁纸或残留系统轮播，
-    /// 自动将 AuraWall 当前为各显示器分配的壁纸后台静默同步补刷至当前激活空间（规避 WallpaperAgent 跨空间返回默认空间 URL 的误判）
+    /// 启动时立即为所有在线显示器挂载原生桌面托底层（并在未暂停时为尚无壁纸的屏幕派发首张壁纸）
+    private func mountInitialDesktopOverlaysIfNeeded() {
+        guard !isDesktopReleasedToSystem, !wallpapers.isEmpty else { return }
+        reconcileConnectedScreensAndRestoreOverlays(
+            allowDispatchForUncoveredScreens: !isEnginePaused && !isWallpaperLocked
+        )
+    }
+
+    /// 对齐所有当前在线显示器的壁纸映射与原生桌面托底层（全模式通用：覆盖启动、显示器热插拔、虚拟屏重连与合盖休眠唤醒）
+    @discardableResult
+    public func reconcileConnectedScreensAndRestoreOverlays(allowDispatchForUncoveredScreens: Bool) -> Int {
+        guard !isDesktopReleasedToSystem, activeTrialSession == nil else { return 0 }
+        let screens = environment.screens
+        guard !screens.isEmpty else { return 0 }
+
+        let liveIds = Set(screens.map(\.id))
+        let staleIds = activeScreenWallpapers.keys.filter { !liveIds.contains($0) }
+        for oldId in staleIds {
+            if let wpId = activeScreenWallpapers.removeValue(forKey: oldId) {
+                let oldName = Self.extractScreenName(fromScreenId: oldId)
+                persistedWallpapersByScreenName[oldName] = wpId
+            }
+            if let oldScale = activeScreenScalingModes.removeValue(forKey: oldId) {
+                let oldName = Self.extractScreenName(fromScreenId: oldId)
+                persistedScalingByScreenName[oldName] = oldScale
+            }
+        }
+
+        let preferDark = (environment.appearance == .dark)
+        var restoredOrDispatchedCount = 0
+        var usedIds = Set(activeScreenWallpapers.values)
+
+        for sc in screens {
+            if activeScreenWallpapers[sc.id] == nil,
+               let byNameId = persistedWallpapersByScreenName[sc.localizedName],
+               let item = wallpapers.first(where: { $0.id == byNameId && !$0.isGlobalBlocked }),
+               FileManager.default.fileExists(atPath: item.filePath) {
+                activeScreenWallpapers[sc.id] = byNameId
+                if activeScreenScalingModes[sc.id] == nil,
+                   let savedScale = persistedScalingByScreenName[sc.localizedName] {
+                    activeScreenScalingModes[sc.id] = savedScale
+                }
+                usedIds.insert(byNameId)
+            }
+
+            guard let nsScreen = WallpaperApplier.shared.findNSScreen(matching: sc) else { continue }
+
+            // 1. 该显示器已有目标壁纸：若尚未挂载可见桌面托底层（刚启动/刚唤醒/NSScreenNumber 变更），立即零动画补挂并同步通知系统
+            if let targetId = activeScreenWallpapers[sc.id],
+               let item = wallpapers.first(where: { $0.id == targetId && !$0.isGlobalBlocked }),
+               FileManager.default.fileExists(atPath: item.filePath) {
+                if !WallpaperApplier.shared.hasVisibleOverlay(for: nsScreen) {
+                    let scaling = activeScreenScalingModes[sc.id] ?? activeRule?.scalingMode ?? fallbackScalingMode
+                    if WallpaperApplier.shared.applyWallpaper(
+                        fileURL: item.fileURL,
+                        primaryHex: item.primaryHex,
+                        scalingMode: scaling,
+                        preferDarkBackdrop: preferDark,
+                        to: nsScreen,
+                        transition: WallpaperTransitionStyle.none,
+                        syncToSystem: true
+                    ) {
+                        restoredOrDispatchedCount += 1
+                    }
+                }
+                continue
+            }
+
+            // 2. 全新接入且尚无壁纸记录的显示器：若允许自动派发，按当前生效轮播模式为其抽取一张匹配壁纸
+            guard allowDispatchForUncoveredScreens else { continue }
+            let rule = activeRule
+            let scalingMode = (rotationSourceMode == .smartRules ? rule?.scalingMode : nil) ?? fallbackScalingMode
+            let shuffle = rotationSourceMode == .smartRules ? (rule?.shuffleOrder ?? true) : directRotationShuffle
+
+            var candidates: [WallpaperItem]
+            if rotationSourceMode == .smartRules {
+                candidates = RuleEngine.candidateWallpapers(
+                    for: rule,
+                    screen: sc,
+                    allWallpapers: wallpapers,
+                    albums: albums,
+                    fallbackFollowAppearance: fallbackFollowAppearance,
+                    currentAppearance: environment.appearance
+                )
+            } else {
+                candidates = RuleEngine.candidateWallpapersForDirectRotation(
+                    mode: rotationSourceMode,
+                    customPlaylist: customRotationPlaylist,
+                    screen: sc,
+                    allWallpapers: wallpapers,
+                    albums: albums,
+                    scalingMode: scalingMode,
+                    followAppearance: fallbackFollowAppearance,
+                    currentAppearance: environment.appearance
+                )
+            }
+            let nonDup = candidates.filter { !usedIds.contains($0.id) }
+            if !nonDup.isEmpty { candidates = nonDup }
+
+            guard let chosen = RuleEngine.pickNextWallpaper(
+                from: candidates,
+                currentWallpaperId: nil,
+                shuffle: shuffle,
+                sequentialCursor: &sequentialCursor
+            ) else { continue }
+
+            if WallpaperApplier.shared.applyWallpaper(
+                fileURL: chosen.fileURL,
+                primaryHex: chosen.primaryHex,
+                scalingMode: scalingMode,
+                preferDarkBackdrop: preferDark,
+                to: nsScreen,
+                transition: WallpaperTransitionStyle.none,
+                syncToSystem: true
+            ) {
+                activeScreenWallpapers[sc.id] = chosen.id
+                activeScreenScalingModes[sc.id] = scalingMode
+                usedIds.insert(chosen.id)
+                chosen.lastUsedAt = Date()
+                restoredOrDispatchedCount += 1
+            }
+        }
+
+        if restoredOrDispatchedCount > 0 {
+            try? modelContext.save()
+        }
+        return restoredOrDispatchedCount
+    }
+
+    /// 当用户切换 macOS 桌面空间（Spaces）时：
+    /// 1. 第 0ms 零闪烁守护原生桌面层可见性（不重新解码、不闪动桌面画面）；
+    /// 2. 后台防抖通知系统将当前新空间的系统壁纸配置也覆盖为当前壁纸（清除历史空间残留的系统文件夹轮播并同步调度中心缩略图）。
     @discardableResult
     public func synchronizeActiveWallpapersForCurrentSpaceIfNeeded() -> Int {
+        guard !isDesktopReleasedToSystem, activeTrialSession == nil else { return 0 }
+        WallpaperApplier.shared.ensureDesktopOverlaysVisible()
+
         guard syncWallpaperAcrossSpaces, !activeScreenWallpapers.isEmpty else { return 0 }
         let preferDark = (environment.appearance == .dark)
-        var syncedCount = 0
+        var targets: [(screen: NSScreen, fileURL: URL, primaryHex: String, scalingMode: WallpaperScalingMode)] = []
 
         for sc in environment.screens {
             guard let targetId = activeScreenWallpapers[sc.id],
@@ -2589,22 +2857,21 @@ public final class AppCoordinator {
                   let nsScreen = WallpaperApplier.shared.findNSScreen(matching: sc) else {
                 continue
             }
-            let alreadyMatching = WallpaperApplier.shared.isScreenDisplayingWallpaper(fileURL: item.fileURL, on: nsScreen)
             let scaling = activeScreenScalingModes[sc.id] ?? activeRule?.scalingMode ?? fallbackScalingMode
-            // 若系统明确报告当前空间 URL 不同，使用柔和渐变补刷；即使系统跨空间报告相同，也在后台零动画补发一次同步以确保当前激活空间真正落盘
-            let spaceTransition: WallpaperTransitionStyle? = alreadyMatching ? WallpaperTransitionStyle.none : nil
-            if WallpaperApplier.shared.applyWallpaper(
+            targets.append((
+                screen: nsScreen,
                 fileURL: item.fileURL,
                 primaryHex: item.primaryHex,
-                scalingMode: scaling,
-                preferDarkBackdrop: preferDark,
-                to: nsScreen,
-                transition: spaceTransition
-            ) {
-                syncedCount += 1
-            }
+                scalingMode: scaling
+            ))
         }
-        return syncedCount
+
+        guard !targets.isEmpty else { return 0 }
+        WallpaperApplier.shared.scheduleCurrentSpaceSystemSync(
+            targets: targets,
+            preferDarkBackdrop: preferDark
+        )
+        return targets.count
     }
 
     private func evaluateCurrentWinningRuleOnly() {
@@ -2622,7 +2889,15 @@ public final class AppCoordinator {
         activeTriggerReason = reason
         syncServerStatusSnapshot()
 
-        // 当用户主动选择直连列表轮播模式时，后台环境传感器仅刷新规则评估快照，不抢占用户的直连列表轮播
+        // 显示器热插拔 / 分辨率变化 / 系统休眠唤醒时：无论当前处于直连列表轮播、智能规则还是暂停状态，均自动恢复缺失显示器的桌面托底层
+        let isTopologyOrWakeEvent = reason.contains("显示器") || reason.contains("唤醒")
+        if isTopologyOrWakeEvent && !forceSwitch && !isDesktopReleasedToSystem {
+            _ = reconcileConnectedScreensAndRestoreOverlays(
+                allowDispatchForUncoveredScreens: !isEnginePaused && !isWallpaperLocked
+            )
+        }
+
+        // 当用户主动选择直连列表轮播模式时，后台环境传感器仅刷新规则评估快照与屏幕恢复，不抢占用户的直连列表轮播
         if rotationSourceMode != .smartRules && !forceSwitch {
             return
         }
@@ -2635,6 +2910,7 @@ public final class AppCoordinator {
 
         let ruleChanged = (previousRuleId != winner?.id)
         if forceSwitch || ruleChanged || activeScreenWallpapers.isEmpty {
+            isDesktopReleasedToSystem = false
             if rotationSourceMode == .smartRules {
                 dispatchWallpapers(for: winner)
             } else {
@@ -2646,6 +2922,7 @@ public final class AppCoordinator {
 
     /// 一键在当前生效轮播源（直连列表或智能规则）下立即换下一张壁纸
     public func switchNextWallpaper(reason: String = "手动切换下一张") {
+        isDesktopReleasedToSystem = false
         let winner = RuleEngine.evaluateWinningRule(rules: rules, snapshot: environment)
         activeRuleId = winner?.id
         activeTriggerReason = reason
@@ -2827,6 +3104,7 @@ public final class AppCoordinator {
 
     /// 一键开启壁纸自动轮播（自动解除暂停与壁纸锁定、确保有效定时间隔并按需立即应用首张壁纸）
     public func enableAutoRotationImmediately(applyNextNow: Bool = true) {
+        isDesktopReleasedToSystem = false
         if isWallpaperLocked {
             isIndefinitelyLocked = false
             lockUntilDate = nil
@@ -2846,6 +3124,7 @@ public final class AppCoordinator {
         if applyNextNow || activeScreenWallpapers.isEmpty {
             switchNextWallpaper(reason: "一键开启自动轮播")
         } else {
+            _ = reconcileConnectedScreensAndRestoreOverlays(allowDispatchForUncoveredScreens: true)
             scheduleRotationTimer()
         }
 
@@ -2862,6 +3141,7 @@ public final class AppCoordinator {
 
     /// 暂停自动轮播并释放 AuraWall 原生桌面接管层（恢复展示 macOS 系统设置中的原生动态视频壁纸）
     public func releaseDesktopOverlayToSystem() {
+        isDesktopReleasedToSystem = true
         if !isEnginePaused {
             isEnginePaused = true
         }
@@ -2967,6 +3247,7 @@ public final class AppCoordinator {
         toScreen targetScreenInfo: ConnectedScreenInfo? = nil,
         scalingMode overrideScaling: WallpaperScalingMode? = nil
     ) {
+        isDesktopReleasedToSystem = false
         let scaling = overrideScaling ?? activeRule?.scalingMode ?? fallbackScalingMode
         let preferDark = (environment.appearance == .dark)
 

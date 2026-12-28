@@ -266,10 +266,21 @@ public struct SettingsView: View {
                 Image(systemName: "sparkles.rectangle.stack")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
-                Text("原生桌面层位于桌面图标与小组件正下方且鼠标完全穿透，渐变后自动释放旧图并单层零闪烁托底（彻底免疫系统自带轮播冲突）。")
+                Text("原生桌面层永驻桌面图标下方零闪烁托底，并在后台防抖通知系统同步锁屏与空间缩略图。建议在系统墙纸设置中开启「在所有空间中显示」以停用系统残留的旧文件夹轮播。")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                 Spacer(minLength: 8)
+                Button {
+                    if let url = URL(string: "x-apple.systempreferences:com.apple.Wallpaper-Settings.extension") {
+                        NSWorkspace.shared.open(url)
+                    }
+                } label: {
+                    Text("系统墙纸设置")
+                        .font(.system(size: 11))
+                }
+                .controlSize(.mini)
+                .help("打开 macOS「系统设置 -> 墙纸」，可开启「在所有空间中显示」以彻底停用系统后台历史空间的文件夹轮播")
+
                 Button {
                     coordinator.releaseDesktopOverlayToSystem()
                 } label: {

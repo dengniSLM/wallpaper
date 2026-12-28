@@ -3905,5 +3905,84 @@ final class AuraWallCoreTests: XCTestCase {
             XCTAssertTrue(coord.galleryFilter.isEmpty, "当既有筛选条件遮挡目标图片时应自动清空筛选以确保可见")
         }
     }
+
+    // MARK: - 25. 显示器编号漂移恢复、直连轮播唤醒补刷与桌面释放状态守护验证
+
+    @MainActor
+    func testScreenNumberDriftRecoveryAndDirectModeWakeRestore() throws {
+        XCTAssertGreaterThanOrEqual(WallpaperApplier.systemSyncDebounceSeconds, 2.5)
+        XCTAssertGreaterThanOrEqual(WallpaperApplier.spaceSyncDebounceSeconds, 2.0)
+        XCTAssertEqual(AppCoordinator.extractScreenName(fromScreenId: "30_虚拟 199:139"), "虚拟 199:139")
+        XCTAssertEqual(AppCoordinator.extractScreenName(fromScreenId: "1_Built-in Retina Display"), "Built-in Retina Display")
+
+        let coord = AppCoordinator(inMemoryOnly: true)
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("aurawall_drift_wake_\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        var items: [WallpaperItem] = []
+        for i in 0..<3 {
+            let p = tmpDir.appendingPathComponent("drift_\(i).jpg")
+            try Data([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10]).write(to: p)
+            let wp = WallpaperItem(
+                title: "唤醒恢复壁纸_\(i)",
+                filePath: p.path,
+                fileHash: "drift_wake_hash_\(i)",
+                pixelWidth: 3840,
+                pixelHeight: 2160,
+                styleCategory: .anime,
+                isAnalyzed: true
+            )
+            coord.modelContext.insert(wp)
+            items.append(wp)
+        }
+        try? coord.modelContext.save()
+        coord.reloadAllDataFromStore()
+
+        guard let liveScreen = coord.environment.screens.first else { return }
+
+        // 1. 模拟虚拟屏或外接显示器重连前具有旧的 NSScreenNumber (如 "99999_<显示器名>")
+        let staleScreenId = "99999_\(liveScreen.localizedName)"
+        coord.activeScreenWallpapers = [staleScreenId: items[0].id]
+        coord.activeScreenScalingModes = [staleScreenId: .fitWithDominantColor]
+
+        // 切换为指定列表直连轮播模式（验证非 smartRules 模式下收到系统唤醒事件依然会恢复屏幕壁纸映射与托底层）
+        coord.rotationSourceMode = .customPlaylist
+        coord.customRotationPlaylist = CustomRotationPlaylist(title: "标准横屏", baseSource: .allWallpapers)
+        coord.isEnginePaused = false
+
+        coord.evaluateAndApplyRules(reason: "系统唤醒", forceSwitch: false)
+
+        XCTAssertNil(coord.activeScreenWallpapers[staleScreenId], "已离线的旧编号屏幕键应被清理迁移")
+        XCTAssertEqual(coord.activeScreenWallpapers[liveScreen.id], items[0].id, "重连或唤醒后同名称显示器应无缝继承原先分配的壁纸")
+        XCTAssertEqual(coord.activeScreenScalingModes[liveScreen.id], .fitWithDominantColor, "同名称显示器应无缝继承原先的缩放填充模式")
+
+        if let nsScreen = WallpaperApplier.shared.findNSScreen(matching: liveScreen) {
+            XCTAssertTrue(
+                WallpaperApplier.shared.isScreenDisplayingWallpaper(fileURL: items[0].fileURL, on: nsScreen),
+                "WallpaperApplier 内存权威状态应精确记录已恢复的目标原图路径"
+            )
+        }
+
+        // 2. 验证主动释放回系统原生壁纸后，唤醒事件严格尊重释放态，直至用户再次手动换图自动恢复接管
+        coord.releaseDesktopOverlayToSystem()
+        XCTAssertTrue(coord.isDesktopReleasedToSystem)
+        XCTAssertTrue(coord.isEnginePaused)
+        XCTAssertEqual(
+            coord.synchronizeActiveWallpapersForCurrentSpaceIfNeeded(),
+            0,
+            "用户主动交还系统原生壁纸期间，空间切换不应强行覆盖系统壁纸"
+        )
+
+        coord.activeScreenWallpapers.removeAll()
+        coord.evaluateAndApplyRules(reason: "系统唤醒", forceSwitch: false)
+        XCTAssertTrue(coord.activeScreenWallpapers.isEmpty, "处于释放回系统原生壁纸状态时，唤醒不应擅自重挂桌面层")
+
+        // 用户再次点击「换一张」或手动设壁纸后，自动解除释放态恢复原生桌面接管
+        coord.switchNextWallpaper(reason: "工具栏手动切换下一张")
+        XCTAssertFalse(coord.isDesktopReleasedToSystem)
+        XCTAssertFalse(coord.activeScreenWallpapers.isEmpty)
+        XCTAssertNotNil(coord.inspectorFallbackWallpaper)
+    }
 }
 

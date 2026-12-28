@@ -14,7 +14,7 @@ public struct WallpaperInspectorView: View {
 
     public var body: some View {
         Group {
-                if let item = coordinator.selectedWallpaper ?? coordinator.primaryActiveWallpaper {
+                if let item = coordinator.selectedWallpaper ?? coordinator.inspectorFallbackWallpaper {
                 ScrollView(.vertical, showsIndicators: false) {
                     VStack(alignment: .leading, spacing: 14) {
                         previewSection(for: item)
