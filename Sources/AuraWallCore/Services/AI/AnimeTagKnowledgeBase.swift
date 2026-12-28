@@ -240,6 +240,9 @@ public enum AnimeTagKnowledgeBase {
     /// 中文/Danbooru 英文标签 -> Pixiv 官方高命中日文主标签逆向索引（覆盖热门作品 IP、高频角色与高审美场景词）
     private static let reversePixivLookupTable: [String: String] = buildReversePixivLookupTable()
 
+    /// 跨语种（日文 Pixiv 标签 / 英文简称 / 中文别名）-> 权威配额对齐种子词表（确保同一标签在多图站推荐配额中 100% 合并计数）
+    private static let quotaBridgeAliasTable: [String: String] = buildQuotaBridgeAliasTable()
+
     /// 结构性泛化大词集合（在图库中极高频出现但缺乏审美区分度，推荐画像中需执行 TF-IDF 先验降权）
     private static let structuralGenericTags: Set<String> = [
         "1girl", "1boy", "2girls", "multiple_girls", "solo", "highres", "absurdres",
@@ -451,8 +454,7 @@ public enum AnimeTagKnowledgeBase {
         return nil
     }
 
-    private static func buildReversePixivLookupTable() -> [String: String] {
-        let entries: [(aliases: [String], pixivTag: String)] = [
+    private static let pixivBridgeEntries: [(aliases: [String], pixivTag: String)] = [
             // --- 核心二次元游戏与番剧作品 IP ---
             (["touhou", "touhou_project", "东方", "东方project", "東方project"], "東方Project"),
             (["vocaloid", "vocaloid家族"], "VOCALOID"),
@@ -640,11 +642,12 @@ public enum AnimeTagKnowledgeBase {
             (["gothic_lolita", "哥特萝莉"], "ゴスロリ"),
             (["wings", "angel_wings", "羽翼翅膀", "天使羽翼"], "翼"),
             (["watercolor_(medium)", "水彩手绘"], "透明水彩")
-        ]
+    ]
 
+    private static func buildReversePixivLookupTable() -> [String: String] {
         var map: [String: String] = [:]
-        map.reserveCapacity(entries.count * 4)
-        for item in entries {
+        map.reserveCapacity(pixivBridgeEntries.count * 4)
+        for item in pixivBridgeEntries {
             for alias in item.aliases {
                 let lower = alias.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 guard !lower.isEmpty else { continue }
@@ -653,6 +656,181 @@ public enum AnimeTagKnowledgeBase {
             }
         }
         return map
+    }
+
+    private static func buildQuotaBridgeAliasTable() -> [String: String] {
+        var map: [String: String] = [:]
+        map.reserveCapacity(pixivBridgeEntries.count * 5)
+
+        for item in pixivBridgeEntries {
+            // 优先在该组同义词中寻找已在 reverseBooruLookupTable 注册过的权威键（如 "frieren_(sousou_no_frieren)"），确保简写/日文/中文收敛一致
+            var canonicalTarget: String? = nil
+            for alias in item.aliases {
+                let lower = alias.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let snake = lower.replacingOccurrences(of: " ", with: "_")
+                if let hit = reverseBooruLookupTable[lower] ?? reverseBooruLookupTable[snake] {
+                    canonicalTarget = hit
+                    break
+                }
+            }
+            let resolvedTarget = canonicalTarget
+                ?? item.aliases.first?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().replacingOccurrences(of: " ", with: "_")
+                ?? item.pixivTag.lowercased()
+
+            let allTerms = item.aliases + [item.pixivTag]
+            for term in allTerms {
+                let lower = term.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                guard !lower.isEmpty else { continue }
+                if map[lower] == nil {
+                    map[lower] = resolvedTarget
+                }
+                let snake = lower.replacingOccurrences(of: " ", with: "_")
+                if map[snake] == nil {
+                    map[snake] = resolvedTarget
+                }
+            }
+        }
+        return map
+    }
+
+    /// 推荐配额统计中始终忽略的分辨率、画质与平台泛元标记
+    private static let nonQuotaMetaTokens: Set<String> = {
+        var set: Set<String> = [
+            "sd", "hd", "fhd", "qhd", "uhd", "720p", "1080p", "2k", "4k", "5k", "5k+", "8k",
+            "4k超清", "2k高清", "超清", "高清", "highres", "absurdres",
+            "wallpaper", "wallpapers", "壁纸", "图片", "插画", "illust", "illustration", "イラスト",
+            "original", "オリジナル", "每日精选", "同画风推荐", "喜爱画师", "破茧探索",
+            "pixiv", "wallhaven", "danbooru", "konachan", "safe", "general",
+            "女の子", "男の子", "女子", "男子", "背景", "創作", "版権", "落書き", "らくがき", "練習"
+        ]
+        for tier in ResolutionTier.allCases {
+            set.insert(tier.rawValue.lowercased())
+        }
+        return set
+    }()
+
+    /// 顶层宏观题材大类名与宽泛大词（非显式推荐锚点时豁免配额连坐，作为显式 anchorTag 时仍严格限流）
+    private static let macroStyleBroadTokens: Set<String> = {
+        var set: Set<String> = [
+            "landscape", "scenery", "風景", "风景", "自然", "anime", "nature", "动漫"
+        ]
+        for style in WallpaperStyleCategory.allCases {
+            set.insert(style.rawValue.lowercased())
+        }
+        return set
+    }()
+
+    /// 将候选壁纸的推荐锚点标签或内容标签（中/英/日）对齐为统一的「单次推荐配额键」（用于限制同一标签每次推荐最多 N 张）
+    /// - Parameters:
+    ///   - rawTag: 原始标签文本（如 `"芙莉莲"`、`"フリーレン"`、`"frieren"`、`"ブルーアーカイブ"`、`"璀璨星空"`）
+    ///   - isExplicitAnchor: 是否为推荐卡片显式声明的 `reason.anchorTag`
+    /// - Returns: 规范化配额键；若属于分辨率伪标签、结构泛词或非锚点次要外貌/大类泛词则返回 `nil`
+    public static func canonicalRecommendationQuotaTagKey(
+        for rawTag: String,
+        isExplicitAnchor: Bool = false
+    ) -> String? {
+        var cleaned = rawTag.trimmingCharacters(in: .whitespacesAndNewlines)
+        while cleaned.hasPrefix("#") {
+            cleaned.removeFirst()
+            cleaned = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard !cleaned.isEmpty else { return nil }
+
+        let isASCIIOnly = cleaned.unicodeScalars.allSatisfy(\.isASCII)
+        if isASCIIOnly && cleaned.count < 2 {
+            return nil
+        }
+
+        let lower = cleaned.lowercased()
+        let snake = lower.replacingOccurrences(of: " ", with: "_")
+
+        if nonQuotaMetaTokens.contains(lower) || nonQuotaMetaTokens.contains(snake) {
+            return nil
+        }
+        if lower.range(of: #"^\d+users入り$"#, options: .regularExpression) != nil {
+            return nil
+        }
+        if structuralGenericPenaltyFactor(for: cleaned) <= 0.25 {
+            return nil
+        }
+
+        if macroStyleBroadTokens.contains(lower) || macroStyleBroadTokens.contains(snake) {
+            guard isExplicitAnchor else { return nil }
+            let anchorKey = reverseCanonicalBooruTag(for: cleaned) ?? snake
+            return "anchor:\(anchorKey)"
+        }
+
+        // 1. 跨语种同义桥接（将 Pixiv 日文标签、英文简称与中文名对齐至同一种子词）
+        var lookupSeed = cleaned
+        if let bridged = quotaBridgeAliasTable[lower] ?? quotaBridgeAliasTable[snake] {
+            lookupSeed = bridged
+        } else if let asciiParen = lower.range(of: "(") {
+            let base = String(lower[..<asciiParen.lowerBound]).trimmingCharacters(in: .whitespaces)
+            if !base.isEmpty, let bridged = quotaBridgeAliasTable[base] {
+                lookupSeed = bridged
+            }
+        } else if let cjkParen = lower.range(of: "（") {
+            let base = String(lower[..<cjkParen.lowerBound]).trimmingCharacters(in: .whitespaces)
+            if !base.isEmpty, let bridged = quotaBridgeAliasTable[base] {
+                lookupSeed = bridged
+            }
+        }
+
+        // 2. 优先检查画风技法媒介词典
+        let seedLower = lookupSeed.lowercased()
+        let seedSnake = seedLower.replacingOccurrences(of: " ", with: "_")
+        if let styleHit = artStyleMediumAliasTable[seedLower] ?? artStyleMediumAliasTable[seedSnake] ?? artStyleMediumAliasTable[lower] ?? artStyleMediumAliasTable[snake] {
+            return "style:\(styleHit.booru)"
+        }
+
+        let booruCandidate = reverseCanonicalBooruTag(for: lookupSeed) ?? reverseCanonicalBooruTag(for: cleaned)
+
+        if let booru = booruCandidate {
+            if structuralGenericTags.contains(booru) || nonQuotaMetaTokens.contains(booru) {
+                return nil
+            }
+            if !isExplicitAnchor && macroStyleBroadTokens.contains(booru) {
+                return nil
+            }
+            if let styleHit = artStyleMediumAliasTable[booru] {
+                return "style:\(styleHit.booru)"
+            }
+
+            // (a) 游戏/番剧作品 IP 统一按首译名归一
+            let baseBooru = booru.range(of: "_(").map { String(booru[..<$0.lowerBound]) } ?? booru
+            if booru != "original",
+               let rawCopZh = AnimeTagCompressedLexicon.copyrights[booru] ?? AnimeTagCompressedLexicon.copyrights[baseBooru] {
+                let primaryIP = rawCopZh
+                    .split(separator: "|")
+                    .first
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() } ?? booru
+                return "ip:\(primaryIP)"
+            }
+
+            // (b) 精选通用视觉场景/特征标签（非显式锚点时豁免基础发色/瞳色/服饰零件与低权重背景陪衬词，避免不同 IP 角色无辜连坐）
+            if let spec = curatedGeneralTags[booru] {
+                if !isExplicitAnchor && (spec.category == nil || spec.weight < 1.0) {
+                    return nil
+                }
+                return "tag:\(booru)"
+            }
+
+            // (c) 二次元角色统一按标准中文首译名归一（消除带作品后缀与无后缀变体差异）
+            if AnimeTagCompressedLexicon.characters[booru] != nil
+                || characterTranslations[booru] != nil
+                || (baseBooru.count >= 3 && (AnimeTagCompressedLexicon.characters[baseBooru] != nil || characterTranslations[baseBooru] != nil)) {
+                let translated = translateCharacterTag(booru)
+                let primaryChar = translated
+                    .split(separator: "|")
+                    .first
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() } ?? baseBooru
+                return "char:\(primaryChar)"
+            }
+
+            return "tag:\(booru)"
+        }
+
+        return "tag:\(seedSnake)"
     }
 
     private static func buildReverseWallhavenLookupTable() -> [String: String] {

@@ -228,7 +228,7 @@ final class RecommendationTests: XCTestCase {
         let profile = UserTasteProfileBuilder.buildProfile(wallpapers: [])
         let reason = RecommendationReason(kind: .favoriteArtist, badgeText: "喜爱画师", detailText: "测试")
 
-        func makeCand(key: String, artId: String, upstreamPx: String? = nil, artist: String, isAI: Bool = false, width: Int = 3840, height: Int = 2160) -> RecommendationCandidate {
+        func makeCand(key: String, artId: String, upstreamPx: String? = nil, artist: String, tags: [String] = ["星空"], isAI: Bool = false, width: Int = 3840, height: Int = 2160) -> RecommendationCandidate {
             RecommendationCandidate(
                 uniqueKey: key,
                 platform: .pixiv,
@@ -238,7 +238,7 @@ final class RecommendationTests: XCTestCase {
                 title: "作品 \(artId)",
                 authorName: artist,
                 authorId: artist,
-                tags: ["星空"],
+                tags: tags,
                 previewImageUrl: "https://example.com/\(artId)_prev.jpg",
                 originalImageUrl: "https://example.com/\(artId)_orig.png",
                 sourcePageUrl: "https://example.com/\(artId)",
@@ -256,13 +256,13 @@ final class RecommendationTests: XCTestCase {
             makeCand(key: "danbooru:9001", artId: "9001", upstreamPx: "111111", artist: "ArtistA"),
             // 3. AI 量产图 -> 开启 filterAI 时应被过滤
             makeCand(key: "pixiv:222222", artId: "222222", artist: "ArtistB", isAI: true),
-            // 4~7. 同一个画师 ArtistC 连续 4 张图 -> maxPerArtist=2 应最多保留 2 张！
-            makeCand(key: "pixiv:3001", artId: "3001", artist: "ArtistC"),
-            makeCand(key: "pixiv:3002", artId: "3002", artist: "ArtistC"),
-            makeCand(key: "pixiv:3003", artId: "3003", artist: "ArtistC"),
-            makeCand(key: "pixiv:3004", artId: "3004", artist: "ArtistC"),
+            // 4~7. 同一个画师 ArtistC 连续 4 张不同主题的图 -> maxPerArtist=2 应最多保留 2 张！
+            makeCand(key: "pixiv:3001", artId: "3001", artist: "ArtistC", tags: ["星空"]),
+            makeCand(key: "pixiv:3002", artId: "3002", artist: "ArtistC", tags: ["桜"]),
+            makeCand(key: "pixiv:3003", artId: "3003", artist: "ArtistC", tags: ["海"]),
+            makeCand(key: "pixiv:3004", artId: "3004", artist: "ArtistC", tags: ["雪山"]),
             // 8. 另一位画师 ArtistD 的横屏佳作 -> 应顺利入选
-            makeCand(key: "pixiv:4001", artId: "4001", artist: "ArtistD")
+            makeCand(key: "pixiv:4001", artId: "4001", artist: "ArtistD", tags: ["オーロラ"])
         ]
 
         let ranked = RecommendationService.filterScoreAndDiversify(
@@ -1387,5 +1387,130 @@ final class RecommendationTests: XCTestCase {
         XCTAssertEqual(coord.toastMessage, "已无损存入本地图库")
         coord.dismissToast()
         XCTAssertNil(coord.toastMessage, "点击提示条后应立即收起消失")
+    }
+
+    // MARK: - 16. 同一标签单次推荐最多 2 张硬上限（跨中/英/日同义标签对齐 + 泛词/外貌辅助词零误杀）测试
+
+    func testMaxTwoRecommendationsPerTagAcrossLanguagesAndGenericExemption() {
+        // 1. 验证中 / 英 / 日同义角色、作品 IP 与场景主题词全部对齐到完全相同的配额键
+        let frierenZh = AnimeTagKnowledgeBase.canonicalRecommendationQuotaTagKey(for: "芙莉莲")
+        let frierenJp = AnimeTagKnowledgeBase.canonicalRecommendationQuotaTagKey(for: "フリーレン")
+        let frierenEnShort = AnimeTagKnowledgeBase.canonicalRecommendationQuotaTagKey(for: "frieren")
+        let frierenEnFull = AnimeTagKnowledgeBase.canonicalRecommendationQuotaTagKey(for: "frieren_(sousou_no_frieren)")
+        let frierenAnchor = AnimeTagKnowledgeBase.canonicalRecommendationQuotaTagKey(for: "#芙莉莲", isExplicitAnchor: true)
+        XCTAssertNotNil(frierenZh)
+        XCTAssertEqual(frierenZh, frierenJp)
+        XCTAssertEqual(frierenZh, frierenEnShort)
+        XCTAssertEqual(frierenZh, frierenEnFull)
+        XCTAssertEqual(frierenZh, frierenAnchor)
+
+        let baZh = AnimeTagKnowledgeBase.canonicalRecommendationQuotaTagKey(for: "蔚蓝档案")
+        let baJp = AnimeTagKnowledgeBase.canonicalRecommendationQuotaTagKey(for: "ブルーアーカイブ")
+        let baEn = AnimeTagKnowledgeBase.canonicalRecommendationQuotaTagKey(for: "blue_archive")
+        XCTAssertNotNil(baZh)
+        XCTAssertEqual(baZh, baJp)
+        XCTAssertEqual(baZh, baEn)
+
+        let starZh = AnimeTagKnowledgeBase.canonicalRecommendationQuotaTagKey(for: "璀璨星空")
+        let starJp = AnimeTagKnowledgeBase.canonicalRecommendationQuotaTagKey(for: "星空")
+        let starEn = AnimeTagKnowledgeBase.canonicalRecommendationQuotaTagKey(for: "starry_sky")
+        XCTAssertNotNil(starZh)
+        XCTAssertEqual(starZh, starJp)
+        XCTAssertEqual(starZh, starEn)
+
+        // 2. 验证分辨率伪标签、顶层题材分类大词、结构泛词与非锚点外貌修饰词自动豁免
+        XCTAssertNil(AnimeTagKnowledgeBase.canonicalRecommendationQuotaTagKey(for: "4K"))
+        XCTAssertNil(AnimeTagKnowledgeBase.canonicalRecommendationQuotaTagKey(for: "动漫插画", isExplicitAnchor: false))
+        XCTAssertNil(AnimeTagKnowledgeBase.canonicalRecommendationQuotaTagKey(for: "少女", isExplicitAnchor: false))
+        XCTAssertNil(AnimeTagKnowledgeBase.canonicalRecommendationQuotaTagKey(for: "女の子", isExplicitAnchor: false))
+        XCTAssertNil(AnimeTagKnowledgeBase.canonicalRecommendationQuotaTagKey(for: "白发", isExplicitAnchor: false))
+        // 当「白发」被显式作为推荐锚点标签（isExplicitAnchor == true）时，仍受配额管理
+        XCTAssertNotNil(AnimeTagKnowledgeBase.canonicalRecommendationQuotaTagKey(for: "白发", isExplicitAnchor: true))
+
+        // 3. 验证跨 5 位不同画师、不同图站的多语种「芙莉莲」候选在单次推荐中最多只保留最高分 2 张！
+        let profile = UserTasteProfileBuilder.buildProfile(wallpapers: [])
+        let ownership = LocalLibraryOwnershipIndex(wallpapers: [])
+        let feedback = RecommendationFeedbackStore()
+
+        let reasonFrieren = RecommendationReason(
+            kind: .characterOrIP,
+            badgeText: "挚爱角色/IP · #芙莉莲",
+            detailText: "测试",
+            anchorTag: "芙莉莲"
+        )
+        let reasonCollab = RecommendationReason(
+            kind: .collaborativeStyle,
+            badgeText: "同画风推荐",
+            detailText: "测试"
+        )
+
+        func makeCandidate(
+            id: String,
+            platform: WallpaperSourcePlatform,
+            badge: String,
+            artist: String,
+            tags: [String],
+            pop: Int,
+            reason: RecommendationReason
+        ) -> RecommendationCandidate {
+            RecommendationCandidate(
+                uniqueKey: "\(badge.lowercased()):\(id)",
+                platform: platform,
+                siteBadge: badge,
+                artworkId: id,
+                title: "Test_\(id)",
+                authorName: artist,
+                authorId: artist,
+                tags: tags,
+                previewImageUrl: "https://example.com/\(id)_p.jpg",
+                originalImageUrl: "https://example.com/\(id)_o.png",
+                sourcePageUrl: "https://example.com/\(id)",
+                pixelWidth: 3840,
+                pixelHeight: 2160,
+                popularityCount: pop,
+                reason: reason
+            )
+        }
+
+        let multiSiteSameTagPool: [RecommendationCandidate] = [
+            makeCandidate(id: "f1", platform: .pixiv, badge: "Pixiv", artist: "Artist_1", tags: ["フリーレン", "女の子"], pop: 30_000, reason: reasonCollab),
+            makeCandidate(id: "f2", platform: .web, badge: "Danbooru", artist: "Artist_2", tags: ["芙莉莲", "少女"], pop: 18_000, reason: reasonFrieren),
+            makeCandidate(id: "f3", platform: .konachan, badge: "Konachan", artist: "Artist_3", tags: ["frieren_(sousou_no_frieren)"], pop: 9_000, reason: reasonFrieren),
+            makeCandidate(id: "f4", platform: .pixiv, badge: "Pixiv", artist: "Artist_4", tags: ["フリーレン"], pop: 5_000, reason: reasonFrieren),
+            makeCandidate(id: "f5", platform: .wallhaven, badge: "Wallhaven", artist: "Artist_5", tags: ["动漫插画", "4K"], pop: 4_000, reason: reasonFrieren),
+            // 其他不同角色的候选（即使共享非锚点辅助外貌标签「白发」，也不应误杀不同作品角色）
+            makeCandidate(id: "s1", platform: .web, badge: "Danbooru", artist: "Artist_6", tags: ["砂狼白子", "白发", "少女"], pop: 12_000, reason: reasonCollab),
+            makeCandidate(id: "n1", platform: .web, badge: "Danbooru", artist: "Artist_7", tags: ["2B (尼尔)", "白发", "少女"], pop: 11_000, reason: reasonCollab),
+            // Wallhaven 破茧探索候选（共享大类词「动漫插画」与分辨率词「4K」，绝不应被误判限流）
+            makeCandidate(id: "w1", platform: .wallhaven, badge: "Wallhaven", artist: "WH_1", tags: ["动漫插画", "4K"], pop: 6_000, reason: reasonCollab),
+            makeCandidate(id: "w2", platform: .wallhaven, badge: "Wallhaven", artist: "WH_2", tags: ["动漫插画", "4K"], pop: 5_800, reason: reasonCollab),
+            makeCandidate(id: "w3", platform: .wallhaven, badge: "Wallhaven", artist: "WH_3", tags: ["动漫插画", "4K"], pop: 5_500, reason: reasonCollab)
+        ]
+
+        let diversified = RecommendationService.filterScoreAndDiversify(
+            candidates: multiSiteSameTagPool,
+            profile: profile,
+            ownership: ownership,
+            feedback: feedback,
+            filterAI: true,
+            strictScreenAspect: false,
+            excludeRecentDailyExposures: false,
+            maxPerArtist: 3,
+            maxPerTag: 2,
+            maxResults: 18
+        )
+
+        // 5 张跨站跨语种的芙莉莲作品严格只保留最高分的 2 张（f1 与 f2）
+        let frierenPicked = diversified.filter { $0.artworkId.hasPrefix("f") }
+        XCTAssertEqual(frierenPicked.count, 2)
+        XCTAssertEqual(Set(frierenPicked.map(\.artworkId)), Set(["f1", "f2"]))
+
+        // 即使算上已入选的芙莉莲，另外 2 位同样带「白发」辅助词的不同 IP 角色（砂狼白子、2B）及 3 张 Wallhaven 大类图全部正常保留
+        let pickedIds = Set(diversified.map(\.artworkId))
+        XCTAssertTrue(pickedIds.contains("s1"))
+        XCTAssertTrue(pickedIds.contains("n1"))
+        XCTAssertTrue(pickedIds.contains("w1"))
+        XCTAssertTrue(pickedIds.contains("w2"))
+        XCTAssertTrue(pickedIds.contains("w3"))
     }
 }
