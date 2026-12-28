@@ -89,6 +89,14 @@ struct AuraWallMainApp: App {
                 .keyboardShortcut("i", modifiers: .command)
             }
 
+            CommandGroup(after: .toolbar) {
+                Button("刷新当前页面") {
+                    bringMainWindowToFront()
+                    coordinator.refreshCurrentPage()
+                }
+                .keyboardShortcut("r", modifiers: .command)
+            }
+
             CommandGroup(replacing: .appSettings) {
                 Button("设置...") {
                     coordinator.openSettings()

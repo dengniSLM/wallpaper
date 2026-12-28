@@ -307,10 +307,15 @@ public struct MainWindowView: View {
                         }
                     }
 
-                    // 2. 本地实时监听目录（提权上移 + 非空时标题内联添加 + 子目录树独立折叠）
+                    // 2. 本地实时监听目录（提权上移 + 非空时标题内联刷新与添加 + 子目录树独立折叠）
                     VStack(alignment: .leading, spacing: 2) {
                         sidebarGroupHeader(
                             "本地目录",
+                            secondaryActionIcon: coordinator.watchedFolders.isEmpty ? nil : "arrow.clockwise",
+                            secondaryActionHelp: "立即扫描同步所有已启用的本地监听目录",
+                            secondaryAction: coordinator.watchedFolders.isEmpty ? nil : {
+                                coordinator.syncAllWatchedFolders(silent: false)
+                            },
                             actionIcon: coordinator.watchedFolders.isEmpty ? nil : "folder.badge.plus",
                             actionHelp: "绑定本地实时监听文件夹（原位引用不占双倍空间）",
                             action: coordinator.watchedFolders.isEmpty ? nil : { openBindFolderPanel() }
@@ -487,6 +492,10 @@ public struct MainWindowView: View {
                                     coordinator.applySourcePlatformFilter([.local])
                                 }
                             }
+                            Divider()
+                            Button("立即重新扫描同步目录") {
+                                coordinator.syncSingleWatchedFolder(folder, silent: false)
+                            }
                         }
                     }
                 }
@@ -630,6 +639,9 @@ public struct MainWindowView: View {
 
     private func sidebarGroupHeader(
         _ title: String,
+        secondaryActionIcon: String? = nil,
+        secondaryActionHelp: String? = nil,
+        secondaryAction: (() -> Void)? = nil,
         actionIcon: String? = nil,
         actionHelp: String? = nil,
         action: (() -> Void)? = nil
@@ -640,6 +652,14 @@ public struct MainWindowView: View {
                 .foregroundStyle(.secondary)
 
             Spacer(minLength: 4)
+
+            if let secondaryActionIcon, let secondaryAction {
+                SidebarHeaderIconButton(
+                    icon: secondaryActionIcon,
+                    helpText: secondaryActionHelp ?? title,
+                    action: secondaryAction
+                )
+            }
 
             if let actionIcon, let action {
                 SidebarHeaderIconButton(icon: actionIcon, helpText: actionHelp ?? title, action: action)

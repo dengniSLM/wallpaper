@@ -54,6 +54,20 @@ public struct WebCollectorView: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
+
+                Button {
+                    coordinator.refreshWebCollectorPage()
+                    if urlInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                       let clip = coordinator.detectedClipboardURL {
+                        urlInput = clip.absoluteString
+                    }
+                } label: {
+                    Label("刷新状态", systemImage: "arrow.clockwise")
+                        .font(.system(size: 12, weight: .medium))
+                }
+                .controlSize(.small)
+                .disabled(coordinator.isRefreshingLibraryView)
+                .help("重新检测剪贴板壁纸网址、校验本地接收服务状态并刷新平台作品统计 (⌘R)")
             }
 
             // Chromium 插件说明卡片

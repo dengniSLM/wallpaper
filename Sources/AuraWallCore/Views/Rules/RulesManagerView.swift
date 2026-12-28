@@ -185,6 +185,16 @@ public struct RulesManagerView: View {
                 .fixedSize()
 
                 Button {
+                    coordinator.refreshRulesEnvironmentState()
+                } label: {
+                    Label("刷新环境", systemImage: "arrow.clockwise")
+                        .font(.system(size: 11, weight: .medium))
+                }
+                .controlSize(.small)
+                .disabled(coordinator.isRefreshingLibraryView)
+                .help("立即刷新时间、屏幕、前台应用与实时天气传感器状态并重评命中规则，不强制切换当前壁纸 (⌘R)")
+
+                Button {
                     coordinator.contextMonitor.forceRefresh()
                     coordinator.evaluateAndApplyRules(reason: "手动重新评估并应用规则", forceSwitch: true)
                 } label: {

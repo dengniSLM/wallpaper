@@ -4844,5 +4844,80 @@ final class AuraWallCoreTests: XCTestCase {
         XCTAssertTrue(r18Landscape.isContentRatingLockedByUser)
         XCTAssertFalse(r18Landscape.applyDetectedContentRatingIfUnlocked(.r18), "用户手动解除 R-18 后应永久免疫后台自动误标")
     }
+
+    // MARK: - 28. 各页面上下文智能刷新（⌘R）与宽泛原站 R-18 标签视觉实测校准测试
+
+    @MainActor
+    func testPageContextualRefreshAndBroadR18TagVisualArbitration() {
+        // 1. 原站画师保守勾选宽泛 "R-18" 标签但端侧校准模型实测为纯浴衣/温泉擦边（无性器官暴露）时应判为 .safe
+        let yukataEcchiWD = WDTaggerPrediction(
+            generalScores: ["2girls": 0.96, "yukata": 0.91, "cleavage": 0.88],
+            characterHits: [],
+            ratingScores: ["general": 0.0, "sensitive": 0.01, "questionable": 0.79, "explicit": 0.09],
+            isAsymmetricUncalibratedModel: false
+        )
+        XCTAssertEqual(
+            ImageAnalyzer.evaluateStrictR18ContentRating(
+                wdPrediction: yukataEcchiWD,
+                hintTags: ["R-18", "和服", "浴衣"]
+            ),
+            .safe,
+            "仅带宽泛 R-18 标签但画面实测无任何性器官暴露的浴衣擦边图应保留为 safe"
+        )
+
+        // 若未运行视觉模型（wdPrediction == nil）则保守采信原站 R-18 标签
+        XCTAssertEqual(
+            ImageAnalyzer.evaluateStrictR18ContentRating(wdPrediction: nil, hintTags: ["R-18"]),
+            .r18
+        )
+
+        // 若位于用户自己命名的本地专属 R-18 文件夹，则无论视觉分如何均硬直判为 .r18
+        XCTAssertEqual(
+            ImageAnalyzer.evaluateStrictR18ContentRating(
+                wdPrediction: yukataEcchiWD,
+                hintTags: ["和服"],
+                filePath: "/Users/eve/Pictures/R-18/yukata.png"
+            ),
+            .r18
+        )
+
+        // 2. 验证各页面上下文刷新协调方法与修订号递增
+        let coord = AppCoordinator(inMemoryOnly: true)
+        for i in 0..<3 {
+            let wp = WallpaperItem(
+                title: "刷新测试壁纸_\(i)",
+                filePath: "/tmp/refresh_test_\(i).jpg",
+                fileHash: "refresh_hash_\(i)",
+                isAnalyzed: true
+            )
+            coord.modelContext.insert(wp)
+        }
+        try? coord.modelContext.save()
+        coord.reloadAllDataFromStore()
+
+        // 画廊常规与随机排序刷新
+        coord.selectedSection = .allWallpapers
+        coord.reshuffleRandomSort()
+        let prevRandomRev = coord.randomSortRevision
+        coord.refreshCurrentPage()
+        XCTAssertTrue(coord.isRefreshingLibraryView)
+        XCTAssertEqual(coord.randomSortRevision, prevRandomRev + 1, "随机排序模式下点击画廊刷新应同步重洗随机序列")
+
+        // 网页原图采集页刷新
+        coord.selectedSection = .webCollector
+        coord.refreshCurrentPage()
+        XCTAssertEqual(coord.toastMessage?.contains("采集"), true)
+
+        // 智能规则页环境刷新
+        coord.selectedSection = .rulesEngine
+        coord.refreshCurrentPage()
+        XCTAssertEqual(coord.toastMessage?.contains("实时环境感知"), true)
+
+        // 设置页刷新驱动 settingsRefreshRevision 递增
+        let prevSettingsRev = coord.settingsRefreshRevision
+        coord.selectedSection = .settings
+        coord.refreshCurrentPage()
+        XCTAssertEqual(coord.settingsRefreshRevision, prevSettingsRev + 1)
+    }
 }
 

@@ -71,6 +71,10 @@ public struct SettingsView: View {
                 weatherCityInput = newCity
             }
         }
+        .onChange(of: coordinator.settingsRefreshRevision) { _, _ in
+            launchAtLogin = coordinator.launchAtLoginEnabled
+            refreshCacheSize()
+        }
     }
 
     // MARK: - 顶部标题与四大分区胶囊导航栏
@@ -105,6 +109,16 @@ public struct SettingsView: View {
                     .padding(.horizontal, 10)
                     .padding(.vertical, 4)
                     .background(Capsule().fill((validCount > 0 ? Color.green : Color.primary).opacity(0.09)))
+
+                    Button {
+                        coordinator.refreshSettingsContext()
+                    } label: {
+                        Label("刷新", systemImage: "arrow.clockwise")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .controlSize(.small)
+                    .disabled(coordinator.isRefreshingLibraryView)
+                    .help("刷新当前设置分区的实时统计、目录对账或服务与缓存状态 (⌘R)")
                 }
             }
 
