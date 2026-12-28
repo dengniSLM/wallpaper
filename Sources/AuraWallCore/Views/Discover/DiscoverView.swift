@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import CoreImage
 
 // MARK: - 灵感推荐工作台主视图（每日特辑 · 二次元同画风探索 · 零污染桌面试映 · 直存指定相册）
 
@@ -367,7 +368,7 @@ public struct DiscoverView: View {
                         .font(.system(size: 10.5, weight: .medium, design: .monospaced))
                         .foregroundStyle(.secondary)
                 }
-                Text("临时缓存预览不污染本地图库，满意可一键存入图册或恢复原桌面")
+                Text("临时预览不占图库，满意可一键存入图册")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -406,9 +407,21 @@ public struct DiscoverView: View {
             }
 
             Button {
+                withAnimation(AuraWallAnimation.pillMicro) {
+                    coordinator.dislikeCurrentTrialAndSwitchNext()
+                }
+            } label: {
+                Label("不合适换图", systemImage: "hand.thumbsdown")
+                    .font(.system(size: 11.5, weight: .medium))
+            }
+            .controlSize(.small)
+            .buttonStyle(.bordered)
+            .help("标记当前试映壁纸为不喜欢（自动采集画风与影调负样本）并立即试映下一张")
+
+            Button {
                 coordinator.trialNextDiscoverCandidate()
             } label: {
-                Label("试映下一张", systemImage: "arrow.right.circle")
+                Label("下一张", systemImage: "arrow.right.circle")
                     .font(.system(size: 11.5, weight: .medium))
             }
             .controlSize(.small)
@@ -417,7 +430,7 @@ public struct DiscoverView: View {
             Button {
                 coordinator.restoreDesktopFromTrial()
             } label: {
-                Label("恢复原壁纸", systemImage: "arrow.uturn.backward")
+                Label("恢复桌面", systemImage: "arrow.uturn.backward")
                     .font(.system(size: 11.5, weight: .medium))
             }
             .controlSize(.small)
@@ -711,9 +724,13 @@ private struct DiscoverCandidateCardView: View {
         coordinator.isPreparingTrialKey == candidate.uniqueKey
     }
 
+    private var isSoftDisliked: Bool {
+        coordinator.isCandidateSoftDisliked(candidate)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            // 1. 严格锁定边界的远程硬件降采样预览框（严防超宽/超长竖图溢出容器）
+            // 1. 严格锁定边界的远程硬件降采样预览框（标记不喜欢时原位叠加局部缩略图高斯模糊暗化蒙版，防手抖可一键点回恢复）
             Color.clear
                 .frame(height: 172)
                 .overlay {
@@ -723,62 +740,105 @@ private struct DiscoverCandidateCardView: View {
                         referer: candidate.refererUrl,
                         primaryHex: candidate.primaryHexHint,
                         maxPixel: 720,
+                        isFrostedBlur: isSoftDisliked,
                         contentMode: .fill
                     )
                 }
                 .clipped()
-                .overlay(alignment: .topLeading) {
-                    HStack(spacing: 5) {
-                        if isCurrentlyTrialing {
-                            HStack(spacing: 4) {
-                                Circle().fill(.green).frame(width: 6, height: 6)
-                                Text("桌面试映中")
-                                    .font(.system(size: 10, weight: .bold))
+                .overlay {
+                    if isSoftDisliked {
+                        ZStack {
+                            Color.black.opacity(0.46)
+
+                            VStack(spacing: 7) {
+                                HStack(spacing: 5) {
+                                    Image(systemName: "hand.thumbsdown.fill")
+                                        .font(.system(size: 11, weight: .semibold))
+                                    Text("已标记不喜欢")
+                                        .font(.system(size: 12, weight: .bold))
+                                }
+                                .foregroundStyle(.white)
+
+                                Text("后续将自动减少相似画风与方向")
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(.white.opacity(0.82))
+
+                                HStack(spacing: 4) {
+                                    Image(systemName: "arrow.uturn.backward")
+                                        .font(.system(size: 9.5, weight: .bold))
+                                    Text("点击恢复")
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4)
+                                .background(Capsule().fill(Color.white.opacity(0.22)))
+                                .overlay(Capsule().strokeBorder(Color.white.opacity(0.35), lineWidth: 0.8))
+                                .foregroundStyle(.white)
+                                .padding(.top, 2)
                             }
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 3)
-                            .background(Capsule().fill(.black.opacity(0.68)))
-                            .foregroundStyle(.white)
-                        } else {
-                            Text(candidate.siteBadge)
-                                .font(.system(size: 10, weight: .semibold))
+                            .padding(.horizontal, 12)
+                        }
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            withAnimation(AuraWallAnimation.pillMicro) {
+                                coordinator.toggleSoftDislikeCandidate(candidate)
+                            }
+                        }
+                        .transition(.opacity)
+                    }
+                }
+                .overlay(alignment: .topLeading) {
+                    if !isSoftDisliked {
+                        HStack(spacing: 5) {
+                            if isCurrentlyTrialing {
+                                HStack(spacing: 4) {
+                                    Circle().fill(.green).frame(width: 6, height: 6)
+                                    Text("桌面试映中")
+                                        .font(.system(size: 10, weight: .bold))
+                                }
                                 .padding(.horizontal, 7)
                                 .padding(.vertical, 3)
-                                .background(Capsule().fill(.black.opacity(0.58)))
+                                .background(Capsule().fill(.black.opacity(0.68)))
                                 .foregroundStyle(.white)
-                        }
+                            } else {
+                                Text(candidate.siteBadge)
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 3)
+                                    .background(Capsule().fill(.black.opacity(0.58)))
+                                    .foregroundStyle(.white)
+                            }
 
-                        Text(candidate.resolutionTier.rawValue)
-                            .font(.system(size: 9.5, weight: .bold, design: .rounded))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2.5)
-                            .background(Capsule().fill(.black.opacity(0.48)))
-                            .foregroundStyle(.white.opacity(0.92))
+                            Text(candidate.resolutionTier.rawValue)
+                                .font(.system(size: 9.5, weight: .bold, design: .rounded))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2.5)
+                                .background(Capsule().fill(.black.opacity(0.48)))
+                                .foregroundStyle(.white.opacity(0.92))
+                        }
+                        .padding(8)
                     }
-                    .padding(8)
                 }
                 .overlay(alignment: .topTrailing) {
-                    // 右上角负反馈不感兴趣下拉菜单（显式附加 .fixedSize()）
+                    // 右上角保留进阶更多菜单（显式附加 .fixedSize()）
                     Menu {
+                        Button {
+                            withAnimation(AuraWallAnimation.pillMicro) {
+                                coordinator.toggleSoftDislikeCandidate(candidate)
+                            }
+                        } label: {
+                            Label(
+                                isSoftDisliked ? "取消「不喜欢」标记" : "标记为不喜欢（自动调优画风方向）",
+                                systemImage: isSoftDisliked ? "arrow.uturn.backward" : "hand.thumbsdown"
+                            )
+                        }
+
                         Button {
                             withAnimation(AuraWallAnimation.pillMicro) {
                                 coordinator.dismissRecommendationCandidate(candidate)
                             }
                         } label: {
-                            Label("隐藏此推荐壁纸", systemImage: "eye.slash")
-                        }
-
-                        if !candidate.tags.isEmpty {
-                            Divider()
-                            ForEach(Array(candidate.tags.prefix(3)), id: \.self) { tag in
-                                Button {
-                                    withAnimation(AuraWallAnimation.pillMicro) {
-                                        coordinator.dislikeRecommendationTag(tag, from: candidate)
-                                    }
-                                } label: {
-                                    Label("减少「#\(tag)」相关推荐", systemImage: "tag.slash")
-                                }
-                            }
+                            Label("从当前列表直接移除", systemImage: "eye.slash")
                         }
 
                         if let author = candidate.authorName, !author.isEmpty {
@@ -788,27 +848,29 @@ private struct DiscoverCandidateCardView: View {
                                     coordinator.blockRecommendationArtist(from: candidate)
                                 }
                             } label: {
-                                Label("不再推荐画师「\(author)」", systemImage: "person.crop.circle.badge.xmark")
+                                Label("永久屏蔽画师「\(author)」", systemImage: "person.crop.circle.badge.xmark")
                             }
                         }
                     } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 9.5, weight: .bold))
+                        Image(systemName: "ellipsis")
+                            .font(.system(size: 10, weight: .bold))
                             .foregroundStyle(.white)
                             .frame(width: 22, height: 22)
                     }
                     .menuIndicator(.hidden)
                     .buttonStyle(.plain)
                     .fixedSize()
-                    .background(Circle().fill(.black.opacity(isHovering ? 0.68 : 0.48)))
+                    .background(Circle().fill(.black.opacity(isHovering ? 0.68 : 0.45)))
                     .padding(8)
-                    .help("不感兴趣或调整此类标签/画师推荐偏好")
+                    .help("更多反馈与画师屏蔽选项")
                 }
                 .contentShape(Rectangle())
                 .onTapGesture(count: 2) {
-                    coordinator.inspectingDiscoverCandidate = candidate
+                    if !isSoftDisliked {
+                        coordinator.inspectingDiscoverCandidate = candidate
+                    }
                 }
-                .help("双击可查看高清预览大图、完整标签与原站出处")
+                .help(isSoftDisliked ? "单击可取消「不喜欢」并恢复原图" : "双击可查看高清预览大图、完整标签与原站出处")
 
             // 2. 卡片底部信息与操作底座
             VStack(alignment: .leading, spacing: 8) {
@@ -850,7 +912,7 @@ private struct DiscoverCandidateCardView: View {
                     }
                 }
 
-                // 底部快捷动作栏：左侧「桌面试映」 + 右侧「入库 | ▾ 直存相册」
+                // 底部快捷动作栏：左侧「桌面试映」 + 右侧「👎 不喜欢切换 + 入库 | ▾ 直存相册」
                 HStack(spacing: 6) {
                     Button {
                         if isCurrentlyTrialing {
@@ -881,10 +943,37 @@ private struct DiscoverCandidateCardView: View {
                         .foregroundStyle(isCurrentlyTrialing ? Color.orange : Color.primary)
                     }
                     .buttonStyle(.plain)
-                    .disabled(isPreparingTrial)
+                    .disabled(isPreparingTrial || isSoftDisliked)
+                    .opacity(isSoftDisliked ? 0.45 : 1.0)
                     .help("不污染本地图库，先临时铺上桌面预览真实视觉效果")
 
                     Spacer(minLength: 4)
+
+                    // 一键「👎 不喜欢 / 点回恢复」开关按钮
+                    Button {
+                        withAnimation(AuraWallAnimation.pillMicro) {
+                            coordinator.toggleSoftDislikeCandidate(candidate)
+                        }
+                    } label: {
+                        HStack(spacing: 3.5) {
+                            Image(systemName: isSoftDisliked ? "hand.thumbsdown.fill" : "hand.thumbsdown")
+                                .font(.system(size: 10.5, weight: .semibold))
+                            if isSoftDisliked {
+                                Text("恢复")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .lineLimit(1)
+                            }
+                        }
+                        .padding(.horizontal, isSoftDisliked ? 8 : 7.5)
+                        .frame(height: 24)
+                        .background(
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .fill(isSoftDisliked ? Color.orange.opacity(0.18) : Color.primary.opacity(0.055))
+                        )
+                        .foregroundStyle(isSoftDisliked ? Color.orange : Color.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help(isSoftDisliked ? "点击恢复此推荐卡片并撤销刚记录的负向权重" : "不喜欢此画风或内容（原位添加模糊蒙版，自动调优后续推荐方向，可随时点回）")
 
                     // 主归档按钮 + 指定相册下拉菜单
                     HStack(spacing: 3) {
@@ -1013,14 +1102,22 @@ private struct DiscoverCandidateCardView: View {
     }
 }
 
-// MARK: - 远程防盗链缩略图异步硬件降采样组件（一级 NSCache 零闪烁直出 + 二级磁盘缓存）
+// MARK: - 远程防盗链缩略图异步硬件降采样组件（一级 NSCache 零闪烁直出 + CoreImage 预光栅化柔焦高斯毛玻璃缓存）
 
 public struct RemoteDiscoverThumbnailView: View {
+    private nonisolated(unsafe) static let frostedBlurCache: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.countLimit = 96
+        return cache
+    }()
+    private static let sharedCIContext = CIContext(options: [.useSoftwareRenderer: false])
+
     public let primaryURL: String
     public let fallbackURL: String?
     public let referer: String?
     public let primaryHex: String
     public var maxPixel: Int = 720
+    public var isFrostedBlur: Bool = false
     public var contentMode: ContentMode = .fill
 
     @State private var loadedKey: String = ""
@@ -1032,6 +1129,7 @@ public struct RemoteDiscoverThumbnailView: View {
         referer: String? = nil,
         primaryHex: String = "#273147",
         maxPixel: Int = 720,
+        isFrostedBlur: Bool = false,
         contentMode: ContentMode = .fill
     ) {
         self.primaryURL = primaryURL
@@ -1039,16 +1137,18 @@ public struct RemoteDiscoverThumbnailView: View {
         self.referer = referer
         self.primaryHex = primaryHex
         self.maxPixel = maxPixel
+        self.isFrostedBlur = isFrostedBlur
         self.contentMode = contentMode
     }
 
     public var body: some View {
         let taskKey = "\(maxPixel)_\(primaryURL)"
         let stateHit = (loadedKey == taskKey) ? loadedImage : nil
-        let memHit = stateHit ?? ThumbnailCache.shared.cachedRemotePreview(url: primaryURL, maxPixel: maxPixel)
+        let baseImg = stateHit ?? ThumbnailCache.shared.cachedRemotePreview(url: primaryURL, maxPixel: maxPixel)
+        let displayImg = baseImg.map { isFrostedBlur ? Self.frostedImage(from: $0, cacheKey: taskKey) : $0 }
 
         Group {
-            if let img = memHit {
+            if let img = displayImg {
                 Image(nsImage: img)
                     .resizable()
                     .interpolation(maxPixel <= 800 ? .medium : .high)
@@ -1085,6 +1185,30 @@ public struct RemoteDiscoverThumbnailView: View {
                 loadedImage = fetched
             }
         }
+    }
+
+    /// 采用 CIAffineClamp 边缘延展 + CIGaussianBlur 生成零黑边预光栅化高斯柔焦图像（滚动期间零实时 Shader 开销）
+    private static func frostedImage(from source: NSImage, cacheKey: String) -> NSImage {
+        let nsKey = "frosted_\(cacheKey)" as NSString
+        if let cached = frostedBlurCache.object(forKey: nsKey) {
+            return cached
+        }
+        guard let cgImg = source.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+            return source
+        }
+        let extent = CGRect(x: 0, y: 0, width: cgImg.width, height: cgImg.height)
+        let ciInput = CIImage(cgImage: cgImg)
+        let blurredCI = ciInput
+            .clampedToExtent()
+            .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: 16.0])
+            .cropped(to: extent)
+
+        guard let outCG = sharedCIContext.createCGImage(blurredCI, from: extent) else {
+            return source
+        }
+        let outImg = NSImage(cgImage: outCG, size: source.size)
+        frostedBlurCache.setObject(outImg, forKey: nsKey)
+        return outImg
     }
 }
 
@@ -1183,49 +1307,98 @@ private struct TasteDNAPopoverView: View {
                         .foregroundStyle(.secondary)
                 }
 
-                // 3. 已降权标签与已屏蔽画师恢复管理
+                // 3. 画风与搜索方向负反馈自学习状态摘要 + 已屏蔽项恢复管理
+                let hasSoftLearning = coordinator.recommendationFeedback.hasActiveSoftDislikeLearning
+                let steeredList: [SoftDislikeConceptEntry] = {
+                    guard let profile = coordinator.discoverTasteProfile else { return [] }
+                    return DislikeSteeringEngine.activeSteeredConcepts(
+                        profile: profile,
+                        feedback: coordinator.recommendationFeedback
+                    )
+                    .prefix(6)
+                    .map(\.entry)
+                }()
                 let disliked = Array(coordinator.recommendationFeedback.dislikedTags).sorted()
                 let blocked = Array(coordinator.recommendationFeedback.blockedArtists).sorted()
-                if !disliked.isEmpty || !blocked.isEmpty {
+
+                if hasSoftLearning || !disliked.isEmpty || !blocked.isEmpty {
                     Divider()
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("已过滤的偏好项（点击可恢复）")
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .foregroundStyle(.secondary)
-
-                        FlowTagLayout(spacing: 5) {
-                            ForEach(disliked, id: \.self) { tag in
-                                Button {
-                                    coordinator.removeDislikedRecommendationTag(tag)
-                                } label: {
-                                    HStack(spacing: 3) {
-                                        Text("#\(tag)")
-                                        Image(systemName: "arrow.uturn.backward")
-                                    }
-                                    .font(.system(size: 10))
-                                    .padding(.horizontal, 7)
-                                    .padding(.vertical, 3)
-                                    .background(Capsule().fill(Color.orange.opacity(0.14)))
-                                    .foregroundStyle(.orange)
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text("画风与搜索方向动态调优")
+                                .font(.system(size: 11.5, weight: .semibold))
+                            Spacer()
+                            if hasSoftLearning {
+                                Button("重置学习记忆") {
+                                    coordinator.resetDiscoverSoftDislikeLearning()
                                 }
-                                .buttonStyle(.plain)
+                                .controlSize(.mini)
+                                .buttonStyle(.bordered)
                             }
+                        }
 
-                            ForEach(blocked, id: \.self) { artist in
-                                Button {
-                                    coordinator.unblockRecommendationArtist(artist)
-                                } label: {
-                                    HStack(spacing: 3) {
-                                        Text("画师:\(artist)")
-                                        Image(systemName: "arrow.uturn.backward")
+                        if hasSoftLearning {
+                            let protoCount = coordinator.recommendationFeedback.negativeVisualPrototypes.count
+                            let seedTunedCount = coordinator.recommendationFeedback.seedBanditStats.values.filter { $0.betaDislike > 0 }.count
+                            Text("已融合 \(protoCount) 组视觉画风排斥特征与 \(seedTunedCount) 项协同种子信誉调优，自动在后台引导后续搜索方向（21 天自然衰减自愈）。")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+
+                        if !steeredList.isEmpty || !disliked.isEmpty || !blocked.isEmpty {
+                            FlowTagLayout(spacing: 5) {
+                                ForEach(steeredList) { entry in
+                                    Button {
+                                        coordinator.removeSoftDislikedConcept(entry.conceptKey)
+                                    } label: {
+                                        HStack(spacing: 3) {
+                                            Text("绕行:\(entry.displayName)")
+                                            Image(systemName: "arrow.uturn.backward")
+                                        }
+                                        .font(.system(size: 10))
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 3)
+                                        .background(Capsule().fill(Color.orange.opacity(0.14)))
+                                        .foregroundStyle(.orange)
                                     }
-                                    .font(.system(size: 10))
-                                    .padding(.horizontal, 7)
-                                    .padding(.vertical, 3)
-                                    .background(Capsule().fill(Color.red.opacity(0.13)))
-                                    .foregroundStyle(.red)
+                                    .buttonStyle(.plain)
+                                    .help("点击可移除对该方向的主动搜索绕行")
                                 }
-                                .buttonStyle(.plain)
+
+                                ForEach(disliked, id: \.self) { tag in
+                                    Button {
+                                        coordinator.removeDislikedRecommendationTag(tag)
+                                    } label: {
+                                        HStack(spacing: 3) {
+                                            Text("#\(tag)")
+                                            Image(systemName: "arrow.uturn.backward")
+                                        }
+                                        .font(.system(size: 10))
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 3)
+                                        .background(Capsule().fill(Color.orange.opacity(0.14)))
+                                        .foregroundStyle(.orange)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+
+                                ForEach(blocked, id: \.self) { artist in
+                                    Button {
+                                        coordinator.unblockRecommendationArtist(artist)
+                                    } label: {
+                                        HStack(spacing: 3) {
+                                            Text("画师:\(artist)")
+                                            Image(systemName: "arrow.uturn.backward")
+                                        }
+                                        .font(.system(size: 10))
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 3)
+                                        .background(Capsule().fill(Color.red.opacity(0.13)))
+                                        .foregroundStyle(.red)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
                             }
                         }
                     }

@@ -632,14 +632,41 @@ extension AppCoordinator {
 
     /// 在当前可见推荐列表中顺次试映下一张候选壁纸
     public func trialNextDiscoverCandidate() {
-        let visible = activeDiscoverCandidates
-        guard !visible.isEmpty else { return }
+        let visible = activeDiscoverCandidates.filter { !isCandidateSoftDisliked($0) }
+        let pool = visible.isEmpty ? activeDiscoverCandidates : visible
+        guard !pool.isEmpty else { return }
         if let currentKey = activeTrialSession?.candidate.uniqueKey,
-           let idx = visible.firstIndex(where: { $0.uniqueKey == currentKey }) {
-            let nextIdx = (idx + 1) % visible.count
-            startDesktopTrial(for: visible[nextIdx])
-        } else if let first = visible.first {
+           let idx = pool.firstIndex(where: { $0.uniqueKey == currentKey }) {
+            let nextIdx = (idx + 1) % pool.count
+            startDesktopTrial(for: pool[nextIdx])
+        } else if let first = pool.first {
             startDesktopTrial(for: first)
+        }
+    }
+
+    /// 桌面试映横幅快捷动作：标记当前试映壁纸为「不喜欢」（原卡片覆上高斯模糊蒙版并采集画风/影调负样本），同时无缝切至下一张健康候选继续试映
+    public func dislikeCurrentTrialAndSwitchNext() {
+        guard let current = activeTrialSession?.candidate else { return }
+        if !isCandidateSoftDisliked(current) {
+            toggleSoftDislikeCandidate(current, silentToast: true)
+        }
+        let healthyRemaining = activeDiscoverCandidates.filter {
+            !isCandidateSoftDisliked($0) && $0.uniqueKey != current.uniqueKey
+        }
+        if let next = healthyRemaining.first {
+            // 按原列表顺序寻找排在当前试映图之后的下一张健康候选
+            let allList = activeDiscoverCandidates
+            if let curIdx = allList.firstIndex(where: { $0.uniqueKey == current.uniqueKey }) {
+                let orderedAfter = (Array(allList.dropFirst(curIdx + 1)) + Array(allList.prefix(curIdx)))
+                    .first(where: { !isCandidateSoftDisliked($0) })
+                startDesktopTrial(for: orderedAfter ?? next)
+            } else {
+                startDesktopTrial(for: next)
+            }
+            showToast("已记录画风偏好并切换试映下一张（下方原卡片可随时点击恢复）")
+        } else {
+            restoreDesktopFromTrial()
+            showToast("当前页已无更多未标记壁纸，已恢复原桌面")
         }
     }
 
@@ -915,6 +942,12 @@ extension AppCoordinator {
                 self.memorizeWallpaperMetadata(wp)
                 self.collectedWallpaperIdByCandidateKey[candidate.uniqueKey] = wp.id
                 self.updateDownloadTask(id: taskId, status: .completed, resultingWallpaperId: wp.id)
+                DislikeSteeringEngine.recordPositiveSaveAndSelfHeal(
+                    in: &self.recommendationFeedback,
+                    candidate: enriched,
+                    isFavorite: markFavorite
+                )
+                self.saveRecommendationFeedbackToDisk()
                 self.rebuildDiscoverTasteProfile()
 
                 if shouldApply {
@@ -961,6 +994,15 @@ extension AppCoordinator {
             memorizeWallpaperMetadata(wp)
         }
         collectedWallpaperIdByCandidateKey[candidateKey] = wp.id
+        if let matchedCand = activeDiscoverCandidates.first(where: { $0.uniqueKey == candidateKey }) {
+            DislikeSteeringEngine.recordPositiveSaveAndSelfHeal(
+                in: &recommendationFeedback,
+                candidate: matchedCand,
+                isFavorite: markFavorite
+            )
+            saveRecommendationFeedbackToDisk()
+            rebuildDiscoverTasteProfile()
+        }
 
         if applyToDesktop {
             let wasPaused = activeTrialSession?.wasEnginePausedBeforeTrial ?? isEnginePaused
@@ -980,7 +1022,122 @@ extension AppCoordinator {
         }
     }
 
-    // MARK: - 负反馈调节与审美基因黑名单恢复
+    // MARK: - 「不喜欢」原位高斯模糊蒙版切换、三维画风异步指纹采样与无损点回撤销
+
+    /// 判断候选卡片当前是否处于「已标记不喜欢（覆盖高斯模糊蒙版，保留原位防手抖可点回）」状态
+    public func isCandidateSoftDisliked(_ candidate: RecommendationCandidate) -> Bool {
+        recommendationFeedback.softDislikedCandidateKeys.contains(candidate.uniqueKey)
+    }
+
+    /// 一键切换候选壁纸的「不喜欢」状态：
+    /// - 首次点击：原卡片保留在网格原位并叠加高斯模糊蒙版，第 0ms 同步记入贝叶斯数量护盾分流权重，后台异步提取缩略图 Vision 画风特征向量；
+    /// - 再次点击（点回来）：揭开高斯模糊蒙版，按事务快照 100% 逆向零误差扣回本次产生的全部负权重与画风原型！
+    public func toggleSoftDislikeCandidate(
+        _ candidate: RecommendationCandidate,
+        silentToast: Bool = false
+    ) {
+        if isCandidateSoftDisliked(candidate) {
+            _ = DislikeSteeringEngine.revertDislike(
+                in: &recommendationFeedback,
+                candidateKey: candidate.uniqueKey
+            )
+            saveRecommendationFeedbackToDisk()
+            rebuildDiscoverTasteProfile()
+            if !silentToast {
+                showToast("已恢复《\(candidate.title)》，刚记录的负向权重已无损撤销")
+            }
+            return
+        }
+
+        if discoverTasteProfile == nil {
+            rebuildDiscoverTasteProfile()
+        }
+        guard let profile = discoverTasteProfile else { return }
+
+        // 第 0ms 先同步完成轻量元数据贝叶斯归因与老虎机种子降权，确保 UI 蒙版零延迟响应且立即支持点回撤销
+        let tx = DislikeSteeringEngine.recordDislike(
+            into: &recommendationFeedback,
+            candidate: candidate,
+            profile: profile,
+            thumbnailCGImage: nil
+        )
+        saveRecommendationFeedbackToDisk()
+        rebuildDiscoverTasteProfile()
+
+        if !silentToast {
+            showToast("已标记不喜欢，后续推荐将自动调整画风与搜索方向（再次点击可恢复）")
+        }
+
+        // 后台异步提取已缓存缩略图的 macOS Vision 神经视觉 FeaturePrint 画风原型（零阻塞主线程 120Hz 动画）
+        let candKey = candidate.uniqueKey
+        let previewURL = candidate.previewImageUrl
+        let fallbackURL = candidate.fallbackPreviewUrl
+        let referer = candidate.refererUrl
+        let hexHint = candidate.primaryHexHint
+        let styleAmp = recommendationFeedback.negativeVisualPrototypes
+            .last(where: { $0.candidateKey == candKey })?.styleAmplification ?? 1.0
+        let initialProtoId = tx?.visualPrototypeId
+
+        Task.detached(priority: .utility) { [weak self] in
+            let cachedNSImg = ThumbnailCache.shared.cachedRemotePreview(url: previewURL, maxPixel: 720)
+            let resolvedNSImg: NSImage?
+            if let cachedNSImg {
+                resolvedNSImg = cachedNSImg
+            } else {
+                resolvedNSImg = await ThumbnailCache.shared.remotePreviewImage(
+                    primaryURL: previewURL,
+                    fallbackURL: fallbackURL,
+                    referer: referer,
+                    maxPixel: 720
+                )
+            }
+            guard let cgImg = resolvedNSImg?.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+                return
+            }
+            let enrichedProto = DislikeSteeringEngine.extractVisualStylePrototype(
+                candidateKey: candKey,
+                cgImage: cgImg,
+                fallbackHex: hexHint,
+                styleAmplification: styleAmp
+            )
+
+            await MainActor.run { [weak self] in
+                guard let self = self else { return }
+                // 若用户在后台提取的十几毫秒内已经点击恢复取消了不喜欢，则安全丢弃，绝不残留！
+                guard self.recommendationFeedback.softDislikedCandidateKeys.contains(candKey) else {
+                    return
+                }
+                if let oldId = initialProtoId {
+                    self.recommendationFeedback.negativeVisualPrototypes.removeAll { $0.id == oldId }
+                }
+                self.recommendationFeedback.negativeVisualPrototypes.removeAll { $0.candidateKey == candKey }
+                self.recommendationFeedback.negativeVisualPrototypes.append(enrichedProto)
+                if self.recommendationFeedback.negativeVisualPrototypes.count > 32 {
+                    self.recommendationFeedback.negativeVisualPrototypes = Array(
+                        self.recommendationFeedback.negativeVisualPrototypes.suffix(32)
+                    )
+                }
+                self.recommendationFeedback.reversalTransactions[candKey]?.visualPrototypeId = enrichedProto.id
+                self.saveRecommendationFeedbackToDisk()
+            }
+        }
+    }
+
+    /// 一键清空所有通过「不喜欢」累积的软负反馈、种子降权与排斥画风视觉原型记忆
+    public func resetDiscoverSoftDislikeLearning() {
+        recommendationFeedback.resetSoftDislikeLearning()
+        saveRecommendationFeedbackToDisk()
+        rebuildDiscoverTasteProfile()
+        showToast("已重置「不喜欢」画风与搜索方向学习记录")
+    }
+
+    public func removeSoftDislikedConcept(_ conceptKey: String) {
+        recommendationFeedback.softDislikedConcepts.removeValue(forKey: conceptKey)
+        saveRecommendationFeedbackToDisk()
+        rebuildDiscoverTasteProfile()
+    }
+
+    // MARK: - 显式隐藏单图与审美基因黑名单恢复
 
     public func dismissRecommendationCandidate(_ candidate: RecommendationCandidate) {
         recommendationFeedback.dismissedCandidateKeys.insert(candidate.uniqueKey)

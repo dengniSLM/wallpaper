@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import Vision
 
 // MARK: - 本地图库已拥有壁纸 O(1) 去重指纹快照
 
@@ -369,6 +370,8 @@ public actor RecommendationService {
                 let dan = await fetchDanbooruByTag(
                     booruTag: pair.booru,
                     displayTag: pair.display,
+                    profile: profile,
+                    feedback: feedback,
                     reason: reason,
                     primaryHexHint: seed.primaryHex,
                     clusterId: nil,
@@ -380,6 +383,8 @@ public actor RecommendationService {
                 let kona = await fetchKonachanByTag(
                     booruTag: pair.booru,
                     displayTag: pair.display,
+                    profile: profile,
+                    feedback: feedback,
                     reason: reason,
                     primaryHexHint: seed.primaryHex,
                     clusterId: nil,
@@ -392,7 +397,9 @@ public actor RecommendationService {
 
         // 4. Wallhaven 同题材 + 同主色调氛围检索保底（确保纯本地无出处风景/插画也一定能召回丰富相似图）
         let whKeyword = sortedSeedTags.compactMap { AnimeTagKnowledgeBase.reverseWallhavenQueryTerm(for: $0.name) }.first
-        let whColor = Self.closestWallhavenColorHex(to: seed.standardColor)
+        let whColor = DislikeSteeringEngine.isColorSoftPenalized(seed.standardColor, in: feedback)
+            ? nil
+            : Self.closestWallhavenColorHex(to: seed.standardColor)
         let whFallbackReason = RecommendationReason(
             kind: .similarToSeed,
             badgeText: "同氛围色调 · \(seed.styleCategory.rawValue)",
@@ -404,6 +411,8 @@ public actor RecommendationService {
             style: seed.styleCategory,
             colorHexParam: whColor,
             targetAspects: profile.targetAspectCategories,
+            profile: profile,
+            feedback: feedback,
             reason: whFallbackReason,
             clusterId: nil,
             page: page,
@@ -527,6 +536,8 @@ public actor RecommendationService {
                                 await self.fetchDanbooruByTag(
                                     booruTag: booruArtist,
                                     displayTag: artist.authorName,
+                                    profile: profile,
+                                    feedback: feedback,
                                     reason: reason,
                                     primaryHexHint: "#313D5A",
                                     clusterId: "fav_artists",
@@ -539,16 +550,14 @@ public actor RecommendationService {
                 }
             }
 
-            // 通道 C & D：按独立审美兴趣子簇分发（随 pageOffset 翻页并轮换簇内次席核心标签）
+            // 通道 C & D：按独立审美兴趣子簇分发（融合负反馈锚点智能轮换 + 上游 -tag 负向制导）
             for cluster in activeClusters {
-                let chosenTag: TagAffinity? = {
-                    guard !cluster.coreTags.isEmpty else { return nil }
-                    // 首屏优先簇榜首核心标签，多次「换一批」时交替激活簇内其他高权重标签拓宽新鲜度
-                    if pageOffset == 0 || cluster.coreTags.count == 1 {
-                        return cluster.coreTags[0]
-                    }
-                    return cluster.coreTags[pageOffset % min(3, cluster.coreTags.count)]
-                }()
+                let chosenTag = DislikeSteeringEngine.selectSteeredPositiveTag(
+                    for: cluster,
+                    profile: profile,
+                    feedback: feedback,
+                    pageOffset: pageOffset
+                )
                 let tagPage = (cluster.coreTags.count > 1 && pageOffset > 0)
                     ? ((pageOffset / min(3, cluster.coreTags.count)) + 1)
                     : page
@@ -570,6 +579,8 @@ public actor RecommendationService {
                             await self.fetchDanbooruByTag(
                                 booruTag: bt,
                                 displayTag: tagLabel,
+                                profile: profile,
+                                feedback: feedback,
                                 reason: clusterReason,
                                 primaryHexHint: cluster.dominantHex,
                                 clusterId: cluster.id,
@@ -581,6 +592,8 @@ public actor RecommendationService {
                             await self.fetchKonachanByTag(
                                 booruTag: bt,
                                 displayTag: tagLabel,
+                                profile: profile,
+                                feedback: feedback,
                                 reason: clusterReason,
                                 primaryHexHint: cluster.dominantHex,
                                 clusterId: cluster.id,
@@ -591,14 +604,18 @@ public actor RecommendationService {
                     }
                 }
 
-                // Wallhaven 高清宽屏检索（同时覆盖二次元 categories=010 与自然风景/星空/赛博 categories=100）
-                let colorParam = Self.closestWallhavenColorHex(to: cluster.dominantColor)
+                // Wallhaven 高清宽屏检索（若该簇主色近期已被软排斥则自动放开色系锁定，允许色彩自由转向）
+                let colorParam = (pageOffset % 2 == 0 && !DislikeSteeringEngine.isColorSoftPenalized(cluster.dominantColor, in: feedback))
+                    ? Self.closestWallhavenColorHex(to: cluster.dominantColor)
+                    : nil
                 group.addTask {
                     await self.fetchWallhavenByQuery(
                         keyword: whTerm,
                         style: cluster.styleCategory,
-                        colorHexParam: pageOffset % 2 == 0 ? colorParam : nil,
+                        colorHexParam: colorParam,
                         targetAspects: profile.targetAspectCategories,
+                        profile: profile,
+                        feedback: feedback,
                         reason: clusterReason,
                         clusterId: cluster.id,
                         page: tagPage,
@@ -670,6 +687,8 @@ public actor RecommendationService {
             detailText: "基于你在图库中喜爱的《\(seedTitle)》经协同审美图谱发现的同画风佳作"
         )
 
+        let seedKey = "pixiv:\(cleanId)"
+
         // 当处于深翻页（pageOffset > 0）时，从 nextIds 后续协同相似池中按偏移拉取全新批次
         if pageOffset > 0,
            let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -696,7 +715,8 @@ public actor RecommendationService {
                         fromRecommendJSON: moreData,
                         reason: reason,
                         primaryHexHint: seedHex,
-                        clusterId: "collab_style"
+                        clusterId: "collab_style",
+                        sourceSeedId: seedKey
                     )
                     if !deepParsed.isEmpty {
                         return deepParsed
@@ -709,7 +729,8 @@ public actor RecommendationService {
             fromRecommendJSON: data,
             reason: reason,
             primaryHexHint: seedHex,
-            clusterId: "collab_style"
+            clusterId: "collab_style",
+            sourceSeedId: seedKey
         )
     }
 
@@ -752,6 +773,7 @@ public actor RecommendationService {
                 if ownership.ownedPixivIds.contains(id) { return false }
                 if feedback.recentDailyExposedAt["pixiv:\(id)"] != nil { return false }
                 if feedback.dismissedCandidateKeys.contains("pixiv:\(id)") { return false }
+                if feedback.softDislikedCandidateKeys.contains("pixiv:\(id)") { return false }
                 return true
             }
             .sorted { (Int64($0) ?? 0) > (Int64($1) ?? 0) }
@@ -798,10 +820,12 @@ public actor RecommendationService {
         )
     }
 
-    /// 2. Danbooru 角色 / 作品 IP / 视觉标签高赞直搜 (严格遵守匿名 2-tag 限制)
+    /// 2. Danbooru 角色 / 作品 IP / 视觉标签高赞直搜 (匿名严守 2-tag 上限，鉴权态自动注入 -tag 负向制导并带防搜空熔断)
     private func fetchDanbooruByTag(
         booruTag: String,
         displayTag: String,
+        profile: UserTasteProfile,
+        feedback: RecommendationFeedbackStore,
         reason: RecommendationReason,
         primaryHexHint: String,
         clusterId: String?,
@@ -811,8 +835,47 @@ public actor RecommendationService {
         let cleanTag = booruTag.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanTag.isEmpty, !cleanTag.contains(" ") else { return [] }
 
-        // 匿名限制最多 2 个 tag：使用 "<tag> order:favcount"，在客户端执行 rating=="g"/"s" 与横竖比例过滤
-        let rawTags = "\(cleanTag) order:favcount"
+        let negTokens = DislikeSteeringEngine.buildDanbooruNegativeTokens(
+            positiveBooruTag: cleanTag,
+            profile: profile,
+            feedback: feedback,
+            auth: auth,
+            maxTokensWhenAuthenticated: 2
+        )
+
+        let primaryResults = await executeDanbooruPostsQuery(
+            rawTags: ([cleanTag, "order:favcount"] + negTokens).joined(separator: " "),
+            displayTag: displayTag,
+            reason: reason,
+            primaryHexHint: primaryHexHint,
+            clusterId: clusterId,
+            page: page,
+            auth: auth
+        )
+        // 防搜空自动降级熔断：若携带负向排除词后结果过窄 (< 3 条)，剥离软负词重试一次并在本地重排降权
+        if primaryResults.count < 3 && !negTokens.isEmpty {
+            return await executeDanbooruPostsQuery(
+                rawTags: "\(cleanTag) order:favcount",
+                displayTag: displayTag,
+                reason: reason,
+                primaryHexHint: primaryHexHint,
+                clusterId: clusterId,
+                page: page,
+                auth: auth
+            )
+        }
+        return primaryResults
+    }
+
+    private func executeDanbooruPostsQuery(
+        rawTags: String,
+        displayTag: String,
+        reason: RecommendationReason,
+        primaryHexHint: String,
+        clusterId: String?,
+        page: Int,
+        auth: SiteAuthBundle
+    ) async -> [RecommendationCandidate] {
         var comps = URLComponents(string: "https://danbooru.donmai.us/posts.json")
         comps?.queryItems = [
             URLQueryItem(name: "tags", value: rawTags),
@@ -957,10 +1020,12 @@ public actor RecommendationService {
         return results
     }
 
-    /// 3. Konachan 宽屏二次元桌面壁纸直搜 (原生专注 16:9 / 21:9 高清桌面横图)
+    /// 3. Konachan 宽屏二次元桌面壁纸直搜 (自动在 Moebooru 6 词元预算内注入 Top 2 负向 -tag 排除词并带防搜空熔断)
     private func fetchKonachanByTag(
         booruTag: String,
         displayTag: String,
+        profile: UserTasteProfile,
+        feedback: RecommendationFeedbackStore,
         reason: RecommendationReason,
         primaryHexHint: String,
         clusterId: String?,
@@ -970,11 +1035,50 @@ public actor RecommendationService {
         let cleanTag = booruTag.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanTag.isEmpty else { return [] }
 
+        let negTokens = DislikeSteeringEngine.buildKonachanNegativeTokens(
+            positiveBooruTag: cleanTag,
+            profile: profile,
+            feedback: feedback,
+            maxTokens: 2
+        )
+        let steeredQuery = (["order:score", "rating:safe", cleanTag] + negTokens).joined(separator: " ")
+        let primaryResults = await executeKonachanPostsQuery(
+            tagsQuery: steeredQuery,
+            displayTag: displayTag,
+            reason: reason,
+            primaryHexHint: primaryHexHint,
+            clusterId: clusterId,
+            page: page,
+            auth: auth
+        )
+        if primaryResults.count < 3 && !negTokens.isEmpty {
+            return await executeKonachanPostsQuery(
+                tagsQuery: "order:score rating:safe \(cleanTag)",
+                displayTag: displayTag,
+                reason: reason,
+                primaryHexHint: primaryHexHint,
+                clusterId: clusterId,
+                page: page,
+                auth: auth
+            )
+        }
+        return primaryResults
+    }
+
+    private func executeKonachanPostsQuery(
+        tagsQuery: String,
+        displayTag: String,
+        reason: RecommendationReason,
+        primaryHexHint: String,
+        clusterId: String?,
+        page: Int,
+        auth: SiteAuthBundle
+    ) async -> [RecommendationCandidate] {
         var comps = URLComponents(string: "https://konachan.com/post.json")
         comps?.queryItems = [
             URLQueryItem(name: "limit", value: "24"),
             URLQueryItem(name: "page", value: String(max(1, page))),
-            URLQueryItem(name: "tags", value: "order:score rating:safe \(cleanTag)")
+            URLQueryItem(name: "tags", value: tagsQuery)
         ]
         guard let url = comps?.url else { return [] }
 
@@ -1107,21 +1211,29 @@ public actor RecommendationService {
             badgeText: "相似视觉风格 · 源自《\(shortSeed)》",
             detailText: "基于《\(seedTitle)》的构图与色彩特征检索的同风格高清壁纸"
         )
-        return await executeWallhavenSearch(url: url, styleHint: styleHint, reason: reason, clusterId: "collab_style", auth: auth)
+        return await executeWallhavenSearch(
+            url: url,
+            styleHint: styleHint,
+            reason: reason,
+            clusterId: "collab_style",
+            sourceSeedId: "wallhaven:\(wallhavenId.lowercased())",
+            auth: auth
+        )
     }
 
-    /// 4B. Wallhaven 主题 + 色调 + 屏幕比例精准检索
+    /// 4B. Wallhaven 主题 + 色调 + 屏幕比例精准检索（支持双引号安全封装的负向 -tag 注入与防搜空熔断）
     private func fetchWallhavenByQuery(
         keyword: String?,
         style: WallpaperStyleCategory,
         colorHexParam: String?,
         targetAspects: Set<AspectCategory>,
+        profile: UserTasteProfile,
+        feedback: RecommendationFeedbackStore,
         reason: RecommendationReason,
         clusterId: String?,
         page: Int,
         auth: SiteAuthBundle
     ) async -> [RecommendationCandidate] {
-        var comps = URLComponents(string: "https://wallhaven.cc/api/v1/search")
         let categoryBits = (style == .anime) ? "010" : "100"
         let ratioParam: String = {
             if targetAspects == [.ultrawide] { return "21x9,32x9" }
@@ -1130,24 +1242,59 @@ public actor RecommendationService {
             return "16x9,16x10"
         }()
 
-        var items: [URLQueryItem] = [
-            URLQueryItem(name: "categories", value: categoryBits),
-            URLQueryItem(name: "purity", value: "100"),
-            URLQueryItem(name: "ratios", value: ratioParam),
-            URLQueryItem(name: "atleast", value: "1920x1080"),
-            URLQueryItem(name: "sorting", value: "favorites"),
-            URLQueryItem(name: "page", value: String(max(1, page)))
-        ]
-        if let kw = keyword?.trimmingCharacters(in: .whitespacesAndNewlines), !kw.isEmpty {
-            items.append(URLQueryItem(name: "q", value: kw))
-        }
-        if let c = colorHexParam, !c.isEmpty {
-            items.append(URLQueryItem(name: "colors", value: c))
-        }
-        comps?.queryItems = items
-        guard let url = comps?.url else { return [] }
+        let negTokens = DislikeSteeringEngine.buildWallhavenNegativeTokens(
+            positiveKeyword: keyword,
+            profile: profile,
+            feedback: feedback,
+            maxTokens: 3
+        )
 
-        return await executeWallhavenSearch(url: url, styleHint: style, reason: reason, clusterId: clusterId, auth: auth)
+        func buildURL(includeNegatives: Bool) -> URL? {
+            var comps = URLComponents(string: "https://wallhaven.cc/api/v1/search")
+            var items: [URLQueryItem] = [
+                URLQueryItem(name: "categories", value: categoryBits),
+                URLQueryItem(name: "purity", value: "100"),
+                URLQueryItem(name: "ratios", value: ratioParam),
+                URLQueryItem(name: "atleast", value: "1920x1080"),
+                URLQueryItem(name: "sorting", value: "favorites"),
+                URLQueryItem(name: "page", value: String(max(1, page)))
+            ]
+            var qParts: [String] = []
+            if let kw = keyword?.trimmingCharacters(in: .whitespacesAndNewlines), !kw.isEmpty {
+                qParts.append(kw)
+            }
+            if includeNegatives && !negTokens.isEmpty {
+                qParts.append(contentsOf: negTokens)
+            }
+            if !qParts.isEmpty {
+                items.append(URLQueryItem(name: "q", value: qParts.joined(separator: " ")))
+            }
+            if let c = colorHexParam, !c.isEmpty {
+                items.append(URLQueryItem(name: "colors", value: c))
+            }
+            comps?.queryItems = items
+            return comps?.url
+        }
+
+        guard let primaryURL = buildURL(includeNegatives: true) else { return [] }
+        let primaryResults = await executeWallhavenSearch(
+            url: primaryURL,
+            styleHint: style,
+            reason: reason,
+            clusterId: clusterId,
+            auth: auth
+        )
+        if primaryResults.count < 3 && !negTokens.isEmpty,
+           let fallbackURL = buildURL(includeNegatives: false) {
+            return await executeWallhavenSearch(
+                url: fallbackURL,
+                styleHint: style,
+                reason: reason,
+                clusterId: clusterId,
+                auth: auth
+            )
+        }
+        return primaryResults
     }
 
     /// 5A. 破茧奇遇高赞 4K 视野通道
@@ -1190,6 +1337,7 @@ public actor RecommendationService {
         styleHint: WallpaperStyleCategory,
         reason: RecommendationReason,
         clusterId: String?,
+        sourceSeedId: String? = nil,
         auth: SiteAuthBundle
     ) async -> [RecommendationCandidate] {
         await waitPoliteSlot(forDomain: "wallhaven.cc")
@@ -1255,7 +1403,8 @@ public actor RecommendationService {
                     popularityCount: (item.favorites ?? 0) * 12,
                     isAIGenerated: false,
                     reason: reason,
-                    matchedClusterId: clusterId
+                    matchedClusterId: clusterId,
+                    sourceSeedId: sourceSeedId
                 )
             )
         }
@@ -1365,7 +1514,8 @@ public actor RecommendationService {
         fromRecommendJSON data: Data,
         reason: RecommendationReason,
         primaryHexHint: String,
-        clusterId: String?
+        clusterId: String?,
+        sourceSeedId: String? = nil
     ) -> [RecommendationCandidate] {
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               (root["error"] as? Bool) == false,
@@ -1380,7 +1530,8 @@ public actor RecommendationService {
             fallbackAuthorId: nil,
             reason: reason,
             primaryHexHint: primaryHexHint,
-            clusterId: clusterId
+            clusterId: clusterId,
+            sourceSeedId: sourceSeedId
         )
     }
 
@@ -1417,7 +1568,8 @@ public actor RecommendationService {
         fallbackAuthorId: String?,
         reason: RecommendationReason,
         primaryHexHint: String,
-        clusterId: String?
+        clusterId: String?,
+        sourceSeedId: String? = nil
     ) -> [RecommendationCandidate] {
         var output: [RecommendationCandidate] = []
         let rejectedTagSubstrings = ["漫画", "4コマ", "ログ", "講座", "メイキング"]
@@ -1502,7 +1654,8 @@ public actor RecommendationService {
                     popularityCount: 1500,
                     isAIGenerated: isAI,
                     reason: reason,
-                    matchedClusterId: clusterId
+                    matchedClusterId: clusterId,
+                    sourceSeedId: sourceSeedId
                 )
             )
         }
@@ -1606,8 +1759,9 @@ public actor RecommendationService {
                 continue
             }
 
-            // 5. 负反馈与历史已推荐曝光硬屏蔽（确保点击「换一批」绝不出现上一批已推过的壁纸）
-            if feedback.dismissedCandidateKeys.contains(item.uniqueKey) {
+            // 5. 负反馈与历史已推荐曝光硬屏蔽（确保点击「换一批」绝不出现上一批已推过或已点不喜欢的壁纸）
+            if feedback.dismissedCandidateKeys.contains(item.uniqueKey) ||
+               feedback.softDislikedCandidateKeys.contains(item.uniqueKey) {
                 continue
             }
             if excludeRecentDailyExposures && feedback.hasRecentlyExposed(item) {
@@ -1620,14 +1774,10 @@ public actor RecommendationService {
                 continue
             }
 
-            // 6. 多维融合打分 (0...100)
+            // 6. 多维融合打分 (0...100) + Rocchio 贝叶斯数量惯性负向惩罚
             var matchedTagWeightSum: Double = 0
-            var dislikedHitCount = 0
             for rawTag in item.tags {
                 let lower = rawTag.lowercased()
-                if feedback.dislikedTags.contains(lower) {
-                    dislikedHitCount += 1
-                }
                 if let w = preferredTagWeights[lower] {
                     matchedTagWeightSum += w
                 } else if let booru = AnimeTagKnowledgeBase.reverseCanonicalBooruTag(for: lower),
@@ -1635,7 +1785,6 @@ public actor RecommendationService {
                     matchedTagWeightSum += w * 0.9
                 }
             }
-            if dislikedHitCount >= 2 { continue }
 
             let semanticBase: Double = (item.reason.kind == .collaborativeStyle || item.reason.kind == .similarToSeed) ? 24.0 : 14.0
             let semanticScore = min(35.0, semanticBase + (matchedTagWeightSum / maxTagRefWeight) * 21.0)
@@ -1676,7 +1825,15 @@ public actor RecommendationService {
 
             let popScore = min(12.0, log10(Double(max(10, item.popularityCount))) * 3.2)
             let styleMatchBonus: Double = (profile.prefersAnimeFocus && item.styleHint == .anime) ? 7.0 : 4.5
-            let dislikePenalty: Double = Double(dislikedHitCount) * 18.0
+            let dislikePenalty = DislikeSteeringEngine.computeMetadataRocchioDislikePenalty(
+                for: item,
+                profile: profile,
+                feedback: feedback
+            )
+            // 若单张候选累积负向斥力已超过重度雷区阈值 (>= 48)，直接从召回池淘汰
+            if dislikePenalty >= 48.0 {
+                continue
+            }
 
             item.score = max(1.0, min(99.5, semanticScore + artistCollabScore + screenFitScore + popScore + styleMatchBonus - dislikePenalty))
 
@@ -1780,14 +1937,22 @@ public actor RecommendationService {
         )
         let exposedAnchors = feedback.recentExposedVisualRecords.map(\.anchor)
 
-        // 2. 并发拉取候选缩略图（一举预热 ThumbnailCache 内存+磁盘缓存）并计算 128-bit PerceptualImageSignature
+        // 2. 并发拉取候选缩略图（一举预热 ThumbnailCache 内存+磁盘缓存），同时计算 128-bit 感知去重签名与 Vision 纯视觉画风排斥距离！
+        let now = Date()
+        let activeVisualPrototypes = feedback.negativeVisualPrototypes.compactMap { proto -> (proto: NegativeVisualStylePrototype, print: VNFeaturePrintObservation?, strength: Double)? in
+            let strength = proto.effectiveStrength(at: now)
+            guard strength >= 0.08 else { return nil }
+            let printObs = proto.featurePrintArchive.flatMap { DislikeSteeringEngine.unarchiveFeaturePrint(from: $0) }
+            return (proto, printObs, strength)
+        }
+
         let inspectSlice = Array(rankedCandidates.prefix(max(targetCount * 2 + 2, 36)))
-        let computedVisuals: [(String, DuplicateDetectionService.VisualDedupAnchor?)] = await withTaskGroup(
-            of: (String, DuplicateDetectionService.VisualDedupAnchor?).self
+        let computedVisuals: [(String, DuplicateDetectionService.VisualDedupAnchor?, Double)] = await withTaskGroup(
+            of: (String, DuplicateDetectionService.VisualDedupAnchor?, Double).self
         ) { group in
             for cand in inspectSlice {
                 group.addTask {
-                    guard prewarmThumbnails else { return (cand.uniqueKey, nil) }
+                    guard prewarmThumbnails else { return (cand.uniqueKey, nil, 0.0) }
                     guard let nsImg = await ThumbnailCache.shared.remotePreviewImage(
                         primaryURL: cand.previewImageUrl,
                         fallbackURL: cand.fallbackPreviewUrl,
@@ -1795,33 +1960,58 @@ public actor RecommendationService {
                         maxPixel: 720
                     ), let cgImg = nsImg.cgImage(forProposedRect: nil, context: nil, hints: nil),
                        let sig = DuplicateDetectionService.computePerceptualSignature(from: cgImg) else {
-                        return (cand.uniqueKey, nil)
+                        return (cand.uniqueKey, nil, 0.0)
                     }
-                    // 采用真实解码出的预览图长宽比（规避万一缩略图被原站裁成 1:1 方形时与完整横图的比例偏差）
                     let decodedRatio = Double(cgImg.width) / Double(max(1, cgImg.height))
-                    return (cand.uniqueKey, DuplicateDetectionService.VisualDedupAnchor(signature: sig, aspectRatio: decodedRatio))
+                    let visualPenalty = activeVisualPrototypes.isEmpty
+                        ? 0.0
+                        : DislikeSteeringEngine.computeVisualStylePrototypePenalty(
+                            for: cgImg,
+                            deserializedPrototypes: activeVisualPrototypes
+                        )
+                    return (cand.uniqueKey, DuplicateDetectionService.VisualDedupAnchor(signature: sig, aspectRatio: decodedRatio), visualPenalty)
                 }
             }
-            var dictList: [(String, DuplicateDetectionService.VisualDedupAnchor?)] = []
+            var dictList: [(String, DuplicateDetectionService.VisualDedupAnchor?, Double)] = []
             dictList.reserveCapacity(inspectSlice.count)
-            for await pair in group {
-                dictList.append(pair)
+            for await triple in group {
+                dictList.append(triple)
             }
             return dictList
         }
 
         var anchorByKey: [String: DuplicateDetectionService.VisualDedupAnchor] = [:]
-        for (k, maybeAnchor) in computedVisuals {
+        var visualPenaltyByKey: [String: Double] = [:]
+        for (k, maybeAnchor, vPen) in computedVisuals {
             if let anchor = maybeAnchor {
                 anchorByKey[k] = anchor
             }
+            if vPen > 0.05 {
+                visualPenaltyByKey[k] = vPen
+            }
+        }
+
+        // 若存在活跃排斥画风原型，按扣减纯视觉画风惩罚后的净得分对候选二次重排（使同款讨厌画风自动退至队尾淘汰）
+        let refinedSlice: [RecommendationCandidate]
+        if visualPenaltyByKey.isEmpty {
+            refinedSlice = inspectSlice
+        } else {
+            refinedSlice = inspectSlice
+                .map { item -> RecommendationCandidate in
+                    var copy = item
+                    if let pen = visualPenaltyByKey[item.uniqueKey] {
+                        copy.score = max(1.0, copy.score - pen)
+                    }
+                    return copy
+                }
+                .sorted { $0.score > $1.score }
         }
 
         // 3. 顺序执行视觉级三重查重（对比本地图库 -> 对比已推荐历史 -> 对比本批已入选同图择优替换）
         var accepted: [RecommendationCandidate] = []
         var acceptedAnchors: [DuplicateDetectionService.VisualDedupAnchor?] = []
 
-        for cand in inspectSlice {
+        for cand in refinedSlice {
             if let anchor = anchorByKey[cand.uniqueKey] {
                 // (a) 与本地图库任意存量壁纸视觉相同 -> 本地已拥有，直接过滤
                 let matchesOwnedLocal = libraryAnchors.contains { lib in

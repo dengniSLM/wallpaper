@@ -45,7 +45,7 @@ description: AuraWall (macOS 原生桌面壁纸管理与智能调度工具) AI A
       - `PlatformMetadataFetcher.swift`：拉取 Pixiv（`?lang=zh` 官方中文标签翻译 + 原始命名）、Wallhaven、Konachan/Yande.re 元数据。
       - `OriginalImageSearcher.swift`：全网逆向「搜原图」双层服务（内置 IQDB / Danbooru / Moebooru / SauceNAO / Trace.moe 穿透与五大外部视觉引擎直达）。
     - `Recommendation/`（端侧审美画像与多源同画风推荐发现）：
-      - `UserTasteProfileBuilder.swift`、`RecommendationService.swift`：端侧喜爱权重 + 60 天半衰期衰减 + TF-IDF 泛词抑制分簇画像引擎，以及 Pixiv 协同相似 / 喜爱画师 / Danbooru / Konachan / Wallhaven 多图站礼貌召回、本地去重与 MMR 多样性重排服务。
+      - `UserTasteProfileBuilder.swift`、`DislikeSteeringEngine.swift`、`RecommendationService.swift`：端侧喜爱权重 + 60 天半衰期衰减 + TF-IDF 泛词抑制分簇画像引擎、基于本地壁纸数量的连续贝叶斯惯性护盾与 `Vision` 三维画风排斥转向引擎，以及 Pixiv 协同相似 / 喜爱画师 / Danbooru / Konachan / Wallhaven 多图站礼貌召回、四重视觉去重与 MMR 多样性重排服务。
     - `Scheduling/`（环境感知、规则裁决与多屏渲染）：
       - `ContextMonitor.swift`、`RuleEngine.swift`、`WallpaperApplier.swift`：多维系统环境实时监听、纯函数优先级规则裁决与 `NSWorkspace` 多屏原生渲染。
     - `Sync/`（图片元数据中心与跨设备同步）：
