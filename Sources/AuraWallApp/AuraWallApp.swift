@@ -26,6 +26,7 @@ final class AuraWallAppDelegate: NSObject, NSApplicationDelegate {
                 if !hasVisibleMainWin {
                     QuickLookPreviewCoordinator.shared.closePreviewPanelIfVisible()
                     NSApp.setActivationPolicy(.accessory)
+                    WallpaperApplier.shared.ensureDesktopOverlaysVisible()
                 }
             }
         }
@@ -53,6 +54,7 @@ final class AuraWallAppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
+        WallpaperApplier.shared.ensureDesktopOverlaysVisible()
         return true
     }
 }
