@@ -331,35 +331,53 @@ public struct PulseDotView: View {
     }
 }
 
-// MARK: - 全局悬浮轻提示 Toast 胶囊
+// MARK: - 全局悬浮轻提示 Toast 胶囊（支持单击即刻关闭与紧凑低遮挡布局）
 
 public struct ToastBannerView: View {
     public let message: String
+    public var onDismiss: (() -> Void)? = nil
 
-    public init(message: String) {
+    @State private var isHovering = false
+
+    public init(message: String, onDismiss: (() -> Void)? = nil) {
         self.message = message
+        self.onDismiss = onDismiss
     }
 
     public var body: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 7) {
             Image(systemName: "sparkles")
-                .font(.system(size: 13, weight: .semibold))
+                .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(Color.accentColor)
             Text(message)
-                .font(.system(size: 13, weight: .medium))
+                .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(.primary)
+                .lineLimit(1)
+            if onDismiss != nil {
+                Image(systemName: "xmark")
+                    .font(.system(size: 9.5, weight: .bold))
+                    .foregroundStyle(isHovering ? .primary : .tertiary)
+                    .padding(.leading, 2)
+            }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
+        .padding(.horizontal, 13)
+        .padding(.vertical, 7.5)
         .background(
             Capsule()
                 .fill(AuraWallSurfaceColors.elevatedCardBackground)
-                .shadow(color: .black.opacity(0.16), radius: 10, x: 0, y: 4)
+                .shadow(color: .black.opacity(isHovering ? 0.20 : 0.14), radius: 8, x: 0, y: 3)
         )
         .overlay(
             Capsule()
-                .strokeBorder(Color.primary.opacity(0.12), lineWidth: 1)
+                .strokeBorder(Color.primary.opacity(isHovering ? 0.20 : 0.11), lineWidth: 1)
         )
+        .padding(.horizontal, 32)
+        .contentShape(Capsule())
+        .onHover { isHovering = $0 }
+        .onTapGesture {
+            onDismiss?()
+        }
+        .help(onDismiss != nil ? "点击立即关闭提示" : "")
     }
 }
 

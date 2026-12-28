@@ -1232,6 +1232,7 @@ final class AuraWallCoreTests: XCTestCase {
         let sampleWallpapers = Array(coord.wallpapers.prefix(6))
         if !sampleWallpapers.isEmpty {
             coord.createAlbum(name: "二次元精选")
+            coord.dismissToast()
             var mockDiscoverList: [RecommendationCandidate] = []
             let demoSpecs: [(String, String, String, RecommendationReasonKind, String, String)] = [
                 ("pixiv:11920451", "Pixiv", "星降る夜の約束 · 苍穹回响", .collaborativeStyle, "同画风推荐 · 源自《夏空》", "ASK"),
@@ -1242,14 +1243,32 @@ final class AuraWallCoreTests: XCTestCase {
                 ("bing:20261228", "4K 每日视野", "冰岛极光下的黑沙滩", .serendipity4K, "每日视野 · 4K 超清摄影", "NordicLens")
             ]
 
+            let mockPopSpecs: [(favs: Int?, views: Int?, badge: String?)] = [
+                (10_000, nil, "★ 1w+ 收藏"),
+                (5_000, nil, "★ 5000+ 收藏"),
+                (847, nil, nil),
+                (2_406, nil, nil),
+                (344, 22_885, nil),
+                (nil, nil, "4K 精选")
+            ]
+
             for (idx, spec) in demoSpecs.enumerated() {
                 let refWP = sampleWallpapers[idx % sampleWallpapers.count]
                 let localFileStr = refWP.fileURL.absoluteString
+                let popSpec = mockPopSpecs[idx % mockPopSpecs.count]
+                let resolvedPlatform: WallpaperSourcePlatform = {
+                    switch spec.1 {
+                    case "Pixiv": return .pixiv
+                    case "Konachan": return .konachan
+                    case "Wallhaven": return .wallhaven
+                    default: return .web
+                    }
+                }()
                 _ = await ThumbnailCache.shared.remotePreviewImage(primaryURL: localFileStr, maxPixel: 720)
                 mockDiscoverList.append(
                     RecommendationCandidate(
                         uniqueKey: spec.0,
-                        platform: spec.1 == "Pixiv" ? .pixiv : (spec.1 == "Konachan" ? .konachan : .wallhaven),
+                        platform: resolvedPlatform,
                         siteBadge: spec.1,
                         artworkId: "\(10000 + idx)",
                         title: spec.2,
@@ -1264,6 +1283,9 @@ final class AuraWallCoreTests: XCTestCase {
                         primaryHexHint: refWP.primaryHex,
                         styleHint: .anime,
                         popularityCount: 5200,
+                        rawFavoritesCount: popSpec.favs,
+                        rawViewsCount: popSpec.views,
+                        popularityBadgeLabel: popSpec.badge,
                         isAIGenerated: false,
                         reason: RecommendationReason(
                             kind: spec.3,
@@ -1303,11 +1325,16 @@ final class AuraWallCoreTests: XCTestCase {
             coord.selectedSection = .discover
             try snapshotView(MainWindowView(coordinator: coord), width: 1200, height: 760, filename: "19b_discover_daily_and_trial_1200.png")
 
-            // 18b. 点击第 2 张推荐卡片「👎 不喜欢」后的原位局部高斯模糊暗化蒙版 +「点击恢复」防手抖交互态快照 (1200x760)
+            // 18b. 点击第 2 张推荐卡片「👎 不喜欢」后的原位局部高斯模糊暗化蒙版（验证默认零底部重复 Toast 遮挡）
             if mockDiscoverList.count >= 2 {
-                coord.toggleSoftDislikeCandidate(mockDiscoverList[1], silentToast: true)
+                coord.toggleSoftDislikeCandidate(mockDiscoverList[1])
                 try snapshotView(MainWindowView(coordinator: coord), width: 1200, height: 760, filename: "19c_discover_frosted_dislike_mask_1200.png")
             }
+
+            // 18c. 验证新版紧凑可点击关闭的底部 Toast 胶囊样式快照
+            coord.showToast("已无损存入相册「二次元精选」：星降る夜の約束")
+            try snapshotView(MainWindowView(coordinator: coord), width: 1200, height: 760, filename: "19d_discover_compact_dismissible_toast_1200.png")
+            coord.dismissToast()
         }
 
         // 19. 0 图新用户冷启动审美破冰引导页快照

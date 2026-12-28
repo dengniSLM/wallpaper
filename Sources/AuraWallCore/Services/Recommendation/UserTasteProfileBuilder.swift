@@ -240,6 +240,7 @@ public enum UserTasteProfileBuilder {
 
             let booruTag = AnimeTagKnowledgeBase.reverseCanonicalBooruTag(for: acc.displayName)
             let wallhavenTerm = AnimeTagKnowledgeBase.reverseWallhavenQueryTerm(for: acc.displayName)
+            let pixivTag = AnimeTagKnowledgeBase.reversePixivQueryTag(for: acc.displayName, booruTag: booruTag)
             let conceptLookupKey = (booruTag ?? acc.displayName).lowercased()
 
             // 融合软负向账本与贝叶斯数量惯性护盾：陌生或少量图标签被点不喜欢后权重显著收缩，大量收藏的本命词稳固抗抖动
@@ -255,6 +256,7 @@ public enum UserTasteProfileBuilder {
                 displayName: acc.displayName,
                 booruQueryTag: booruTag,
                 wallhavenQueryTerm: wallhavenTerm,
+                pixivQueryTag: pixivTag,
                 dominantSource: acc.bestSource,
                 weight: finalWeight,
                 wallpaperCount: acc.docCount
@@ -328,9 +330,9 @@ public enum UserTasteProfileBuilder {
         let dominantColorFallback = preferredColors.first ?? .blue
 
         // 优先为排名前 2 的高频角色/作品 IP 建立专属二次元子簇
-        for charTag in topCharactersAndIPs.prefix(2) where charTag.booruQueryTag != nil {
+        for charTag in topCharactersAndIPs.prefix(2) where (charTag.booruQueryTag != nil || charTag.pixivQueryTag != nil) {
             let companionTags = topAestheticTags
-                .filter { $0.booruQueryTag != nil }
+                .filter { $0.booruQueryTag != nil || $0.pixivQueryTag != nil }
                 .prefix(2)
             let clusterId = "char_\(charTag.displayName.lowercased())"
             clusters.append(
@@ -350,7 +352,7 @@ public enum UserTasteProfileBuilder {
         // 为排名前 3 的主导题材大类生成主题簇（保留占比 >= 4% 的真实兴趣题材，方便用户随时跨流派探索）
         for entry in styleShares.prefix(3) where entry.share >= 0.04 {
             let styleTags = allAffinities
-                .filter { $0.primaryStyle == entry.style && ($0.affinity.booruQueryTag != nil || $0.affinity.wallhavenQueryTerm != nil) }
+                .filter { $0.primaryStyle == entry.style && ($0.affinity.booruQueryTag != nil || $0.affinity.wallhavenQueryTerm != nil || $0.affinity.pixivQueryTag != nil) }
                 .map(\.affinity)
                 .prefix(4)
                 .map { $0 }
@@ -560,19 +562,19 @@ public enum UserTasteProfileBuilder {
             let defaultTag: TagAffinity = {
                 switch style {
                 case .anime:
-                    return TagAffinity(displayName: "璀璨星空", booruQueryTag: "starry_sky", wallhavenQueryTerm: "anime scenery", dominantSource: .vision, weight: 5.0, wallpaperCount: 0)
+                    return TagAffinity(displayName: "璀璨星空", booruQueryTag: "starry_sky", wallhavenQueryTerm: "anime scenery", pixivQueryTag: "星空", dominantSource: .vision, weight: 5.0, wallpaperCount: 0)
                 case .nightSky:
-                    return TagAffinity(displayName: "银河星云", booruQueryTag: "milky_way", wallhavenQueryTerm: "milky way", dominantSource: .vision, weight: 4.5, wallpaperCount: 0)
+                    return TagAffinity(displayName: "银河星云", booruQueryTag: "milky_way", wallhavenQueryTerm: "milky way", pixivQueryTag: "天の川", dominantSource: .vision, weight: 4.5, wallpaperCount: 0)
                 case .sciFi:
-                    return TagAffinity(displayName: "赛博朋克", booruQueryTag: "cyberpunk", wallhavenQueryTerm: "cyberpunk", dominantSource: .vision, weight: 4.5, wallpaperCount: 0)
+                    return TagAffinity(displayName: "赛博朋克", booruQueryTag: "cyberpunk", wallhavenQueryTerm: "cyberpunk", pixivQueryTag: "サイバーパンク", dominantSource: .vision, weight: 4.5, wallpaperCount: 0)
                 case .nature:
-                    return TagAffinity(displayName: "远山天际", booruQueryTag: "landscape", wallhavenQueryTerm: "landscape", dominantSource: .vision, weight: 4.5, wallpaperCount: 0)
+                    return TagAffinity(displayName: "远山天际", booruQueryTag: "landscape", wallhavenQueryTerm: "landscape", pixivQueryTag: "風景", dominantSource: .vision, weight: 4.5, wallpaperCount: 0)
                 case .architecture:
-                    return TagAffinity(displayName: "都市天际", booruQueryTag: "cityscape", wallhavenQueryTerm: "cityscape", dominantSource: .vision, weight: 4.0, wallpaperCount: 0)
+                    return TagAffinity(displayName: "都市天际", booruQueryTag: "cityscape", wallhavenQueryTerm: "cityscape", pixivQueryTag: "街並み", dominantSource: .vision, weight: 4.0, wallpaperCount: 0)
                 case .minimalist:
-                    return TagAffinity(displayName: "极简几何", booruQueryTag: "minimalism", wallhavenQueryTerm: "minimalism", dominantSource: .vision, weight: 4.0, wallpaperCount: 0)
+                    return TagAffinity(displayName: "极简几何", booruQueryTag: "minimalism", wallhavenQueryTerm: "minimalism", pixivQueryTag: nil, dominantSource: .vision, weight: 4.0, wallpaperCount: 0)
                 default:
-                    return TagAffinity(displayName: style.rawValue, booruQueryTag: "scenery", wallhavenQueryTerm: "scenery", dominantSource: .vision, weight: 3.5, wallpaperCount: 0)
+                    return TagAffinity(displayName: style.rawValue, booruQueryTag: "scenery", wallhavenQueryTerm: "scenery", pixivQueryTag: "風景", dominantSource: .vision, weight: 3.5, wallpaperCount: 0)
                 }
             }()
             defaultClusters.append(

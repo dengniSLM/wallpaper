@@ -65,8 +65,8 @@ public struct DiscoverView: View {
 
     private var topHeaderBar: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 10) {
-                // 左侧模式分段切换器
+            HStack(spacing: 8) {
+                // 左侧模式分段切换器（锁定单行水平测量，严防最小窗口宽度下文字折行）
                 HStack(spacing: 4) {
                     let modes: [DiscoverFeedMode] = coordinator.similarSeedDescriptor != nil
                         ? [.dailyDigest, .forYou, .similarSeed]
@@ -84,8 +84,9 @@ public struct DiscoverView: View {
                                     .font(.system(size: 11, weight: .semibold))
                                 Text(mode.displayName)
                                     .font(.system(size: 12.5, weight: isSelected ? .semibold : .medium))
+                                    .lineLimit(1)
                             }
-                            .padding(.horizontal, 11)
+                            .padding(.horizontal, 10.5)
                             .padding(.vertical, 5.5)
                             .background(
                                 RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -94,6 +95,7 @@ public struct DiscoverView: View {
                             .foregroundStyle(isSelected ? .white : .primary)
                         }
                         .buttonStyle(.plain)
+                        .fixedSize()
                     }
                 }
                 .padding(3)
@@ -101,16 +103,18 @@ public struct DiscoverView: View {
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
                         .fill(Color.primary.opacity(0.055))
                 )
+                .fixedSize()
 
                 if coordinator.discoverFeedMode == .dailyDigest,
-                   let snap = coordinator.dailyDigestSnapshot {
-                    Text("\(snap.dateKey) · 精选 \(visibleCandidates.count) 张")
+                   coordinator.dailyDigestSnapshot != nil {
+                    Text("今日 \(visibleCandidates.count) 张")
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
+                        .fixedSize()
                 }
 
-                Spacer(minLength: 8)
+                Spacer(minLength: 6)
 
                 // 右侧筛选与审美画像工具栏
                 FilterPillButton(
@@ -125,7 +129,7 @@ public struct DiscoverView: View {
                 .help("开启后优先推荐符合当前显示器长宽比（如 16:9 横屏或 21:9 带鱼屏）的桌面壁纸")
 
                 FilterPillButton(
-                    title: "过滤 AI 图",
+                    title: "过滤 AI",
                     icon: "sparkles.rectangle.stack",
                     isSelected: coordinator.discoverFilterAI
                 ) {
@@ -134,6 +138,8 @@ public struct DiscoverView: View {
                     }
                 }
                 .help("自动识别并过滤标记为 AI 量产的作品，优先呈现画师手绘佳作")
+
+                popularityStrategyMenu
 
                 Button {
                     showingSchedulePopover.toggle()
@@ -144,6 +150,7 @@ public struct DiscoverView: View {
                             .foregroundStyle(coordinator.discoverAutoRefreshEnabled ? Color.accentColor : .secondary)
                         Text(coordinator.discoverAutoRefreshEnabled ? "每日 \(coordinator.formattedDiscoverAutoRefreshTime)" : "定时已关")
                             .font(.system(size: 11.5, weight: .medium, design: .rounded))
+                            .lineLimit(1)
                     }
                     .padding(.horizontal, 9.5)
                     .padding(.vertical, 5)
@@ -151,6 +158,7 @@ public struct DiscoverView: View {
                     .overlay(Capsule().strokeBorder(Color.primary.opacity(0.1), lineWidth: 1))
                 }
                 .buttonStyle(.plain)
+                .fixedSize()
                 .popover(isPresented: $showingSchedulePopover, arrowEdge: .bottom) {
                     DiscoverSchedulePopoverView(coordinator: coordinator)
                 }
@@ -165,6 +173,7 @@ public struct DiscoverView: View {
                             .font(.system(size: 11, weight: .semibold))
                         Text("审美基因")
                             .font(.system(size: 12, weight: .medium))
+                            .lineLimit(1)
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 5)
@@ -172,6 +181,7 @@ public struct DiscoverView: View {
                     .overlay(Capsule().strokeBorder(Color.primary.opacity(0.1), lineWidth: 1))
                 }
                 .buttonStyle(.plain)
+                .fixedSize()
                 .popover(isPresented: $showingTasteDNAPopover, arrowEdge: .bottom) {
                     TasteDNAPopoverView(coordinator: coordinator)
                 }
@@ -192,13 +202,15 @@ public struct DiscoverView: View {
                         }
                         Text("换一批")
                             .font(.system(size: 12, weight: .semibold))
+                            .lineLimit(1)
                     }
-                    .padding(.horizontal, 11)
+                    .padding(.horizontal, 10.5)
                     .padding(.vertical, 5)
                     .background(Capsule().fill(Color.accentColor.opacity(0.15)))
                     .foregroundStyle(Color.accentColor)
                 }
                 .buttonStyle(.plain)
+                .fixedSize()
                 .disabled(coordinator.isDiscoverLoading)
             }
 
@@ -310,13 +322,53 @@ public struct DiscoverView: View {
         }
     }
 
+    private var popularityStrategyMenu: some View {
+        Menu {
+            Section("推荐热度与品质偏好") {
+                ForEach(DiscoverPopularityStrategy.allCases) { strategy in
+                    Button {
+                        withAnimation(AuraWallAnimation.pillMicro) {
+                            coordinator.discoverPopularityStrategy = strategy
+                        }
+                    } label: {
+                        Label(
+                            coordinator.discoverPopularityStrategy == strategy
+                                ? "✓ \(strategy.displayName) — \(strategy.subtitle)"
+                                : "\(strategy.displayName) — \(strategy.subtitle)",
+                            systemImage: strategy.iconName
+                        )
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: coordinator.discoverPopularityStrategy.iconName)
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(coordinator.discoverPopularityStrategy == .hallOfFame ? Color.orange : Color.accentColor)
+                Text(coordinator.discoverPopularityStrategy.displayName)
+                    .font(.system(size: 11.5, weight: .medium))
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 8.5, weight: .bold))
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 9.5)
+            .padding(.vertical, 5)
+            .background(Capsule().fill(Color.primary.opacity(0.055)))
+            .overlay(Capsule().strokeBorder(Color.primary.opacity(0.1), lineWidth: 1))
+        }
+        .menuIndicator(.hidden)
+        .buttonStyle(.plain)
+        .fixedSize()
+        .help("切换原站高收藏/高浏览筛选倾向：\(coordinator.discoverPopularityStrategy.subtitle)")
+    }
+
     private var pixivAuthUnlockHintBar: some View {
         HStack(spacing: 8) {
             Image(systemName: "paintbrush.pointed.fill")
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(Color(hex: "#0096FA"))
 
-            Text("提示：配置 Pixiv 登录 Cookie 后，可额外激活官方亿级收藏「同画风协同推荐」与喜爱画师新作直连（当前已通过免凭证图站为你推荐）")
+            Text("提示：当前已启用 Pixiv 高收藏标签直搜；配置 Pixiv 登录 Cookie 后可进一步解锁无损原图直拉、单图协同推荐与喜爱画师新作直连")
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
@@ -924,19 +976,35 @@ private struct DiscoverCandidateCardView: View {
 
             // 2. 卡片底部信息与操作底座
             VStack(alignment: .leading, spacing: 8) {
-                // 可解释推荐理由徽章
-                HStack(spacing: 4.5) {
-                    Image(systemName: candidate.reason.iconName)
-                        .font(.system(size: 10, weight: .semibold))
-                    Text(candidate.reason.badgeText)
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .lineLimit(1)
+                // 可解释推荐理由徽章 + 右侧原站高收藏/高浏览热度简标
+                HStack(spacing: 6) {
+                    HStack(spacing: 4.5) {
+                        Image(systemName: candidate.reason.iconName)
+                            .font(.system(size: 10, weight: .semibold))
+                        Text(candidate.reason.badgeText)
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 7.5)
+                    .padding(.vertical, 3)
+                    .background(Capsule().fill(Color.accentColor.opacity(0.12)))
+                    .foregroundStyle(Color.accentColor)
+                    .help(candidate.reason.detailText)
+
+                    Spacer(minLength: 4)
+
+                    if let popLabel = candidate.compactPopularityLabel {
+                        Text(popLabel)
+                            .font(.system(size: 10, weight: .semibold, design: .rounded))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2.5)
+                            .background(Capsule().fill(Color.orange.opacity(0.13)))
+                            .foregroundStyle(Color.orange)
+                            .help(candidate.detailedPopularityLabel ?? popLabel)
+                    }
                 }
-                .padding(.horizontal, 7.5)
-                .padding(.vertical, 3)
-                .background(Capsule().fill(Color.accentColor.opacity(0.12)))
-                .foregroundStyle(Color.accentColor)
-                .help(candidate.reason.detailText)
 
                 // 作品标题与画师/尺寸副标题
                 VStack(alignment: .leading, spacing: 2.5) {
@@ -1537,6 +1605,14 @@ private struct DiscoverCandidateDetailSheet: View {
                         Text("\(candidate.siteBadge) · \(candidate.formattedDimensions) (\(candidate.resolutionTier.rawValue))")
                             .font(.system(size: 11.5))
                             .foregroundStyle(.secondary)
+                        if let detailPop = candidate.detailedPopularityLabel {
+                            Text(detailPop)
+                                .font(.system(size: 11, weight: .semibold, design: .rounded))
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 1.5)
+                                .background(Capsule().fill(Color.orange.opacity(0.13)))
+                                .foregroundStyle(Color.orange)
+                        }
                         if let author = candidate.authorName, !author.isEmpty {
                             Text("画师: @\(author)")
                                 .font(.system(size: 11.5, weight: .medium))

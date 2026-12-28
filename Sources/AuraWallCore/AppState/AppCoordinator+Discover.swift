@@ -199,6 +199,7 @@ extension AppCoordinator {
         let authSnap = currentSiteAuthBundle
         let filterAI = discoverFilterAI
         let strictAspect = discoverMatchScreenAspect
+        let popStrategy = discoverPopularityStrategy
         let prewarm = discoverPrewarmThumbnails
         let targetCount = discoverDailyTargetCount
         let pageCursor = dailyRefreshPageCursor
@@ -212,6 +213,7 @@ extension AppCoordinator {
                 auth: authSnap,
                 filterAI: filterAI,
                 strictScreenAspect: strictAspect,
+                popularityStrategy: popStrategy,
                 prewarmThumbnails: prewarm,
                 targetCount: targetCount,
                 pageOffset: pageCursor
@@ -382,6 +384,7 @@ extension AppCoordinator {
         let authSnap = currentSiteAuthBundle
         let filterAI = discoverFilterAI
         let strictAspect = discoverMatchScreenAspect
+        let popStrategy = discoverPopularityStrategy
         let prewarm = discoverPrewarmThumbnails
         let dailyTarget = discoverDailyTargetCount
         let focusCluster = discoverFocusedClusterId
@@ -412,6 +415,7 @@ extension AppCoordinator {
                 auth: authSnap,
                 filterAI: filterAI,
                 strictAspect: strictAspect,
+                popularityStrategy: popStrategy,
                 prewarm: prewarm,
                 dailyTarget: dailyTarget,
                 focusCluster: focusCluster,
@@ -445,6 +449,7 @@ extension AppCoordinator {
                     auth: authSnap,
                     filterAI: filterAI,
                     strictAspect: strictAspect,
+                    popularityStrategy: popStrategy,
                     prewarm: prewarm,
                     dailyTarget: dailyTarget,
                     focusCluster: focusCluster,
@@ -502,6 +507,7 @@ extension AppCoordinator {
         auth: SiteAuthBundle,
         filterAI: Bool,
         strictAspect: Bool,
+        popularityStrategy: DiscoverPopularityStrategy,
         prewarm: Bool,
         dailyTarget: Int,
         focusCluster: String?,
@@ -519,6 +525,7 @@ extension AppCoordinator {
                 auth: auth,
                 filterAI: filterAI,
                 strictScreenAspect: strictAspect,
+                popularityStrategy: popularityStrategy,
                 prewarmThumbnails: prewarm,
                 targetCount: dailyTarget,
                 pageOffset: dailyPage
@@ -532,6 +539,7 @@ extension AppCoordinator {
                 focusedClusterId: focusCluster,
                 filterAI: filterAI,
                 strictScreenAspect: strictAspect,
+                popularityStrategy: popularityStrategy,
                 prewarmThumbnails: prewarm,
                 page: fyPage,
                 targetCount: 24
@@ -548,12 +556,15 @@ extension AppCoordinator {
                 auth: auth,
                 filterAI: filterAI,
                 strictScreenAspect: strictAspect,
+                popularityStrategy: popularityStrategy,
                 pageOffset: simPage,
                 prewarmThumbnails: prewarm,
-                targetCount: 24
+                targetCount: targetCountFallback(24)
             )
         }
     }
+
+    private static func targetCountFallback(_ value: Int) -> Int { value }
 
     // MARK: - 0 图冷启动审美破冰配置
 
@@ -1071,11 +1082,11 @@ extension AppCoordinator {
     }
 
     /// 一键切换候选壁纸的「不喜欢」状态：
-    /// - 首次点击：原卡片保留在网格原位并叠加高斯模糊蒙版，第 0ms 同步记入贝叶斯数量护盾分流权重，后台异步提取缩略图 Vision 画风特征向量；
+    /// - 首次点击：原卡片保留在网格原位并叠加高斯模糊蒙版（原位自带清晰状态文案，默认不重复弹底部 Toast 遮挡连点），第 0ms 同步记入贝叶斯数量护盾分流权重，后台异步提取缩略图 Vision 画风特征向量；
     /// - 再次点击（点回来）：揭开高斯模糊蒙版，按事务快照 100% 逆向零误差扣回本次产生的全部负权重与画风原型！
     public func toggleSoftDislikeCandidate(
         _ candidate: RecommendationCandidate,
-        silentToast: Bool = false
+        silentToast: Bool = true
     ) {
         if isCandidateSoftDisliked(candidate) {
             _ = DislikeSteeringEngine.revertDislike(

@@ -500,6 +500,14 @@ public final class AppCoordinator {
             }
         }
     }
+    public var discoverPopularityStrategy: DiscoverPopularityStrategy = .hallOfFame {
+        didSet {
+            savePreference(discoverPopularityStrategy.rawValue, forKey: "AuraWall.DiscoverPopularityStrategy")
+            if !isLoadingPreferences && selectedSection == .discover && !isInMemoryOnly {
+                refreshCurrentDiscoverFeed(forceNextBatch: false)
+            }
+        }
+    }
     public var isDismissedPixivRecommendTip: Bool = false {
         didSet { savePreference(isDismissedPixivRecommendTip, forKey: "AuraWall.DismissedPixivRecommendTip") }
     }
@@ -768,6 +776,10 @@ public final class AppCoordinator {
         }
         if defaults.object(forKey: "AuraWall.DiscoverMatchScreenAspect") != nil {
             discoverMatchScreenAspect = defaults.bool(forKey: "AuraWall.DiscoverMatchScreenAspect")
+        }
+        if let savedPopRaw = defaults.string(forKey: "AuraWall.DiscoverPopularityStrategy"),
+           let parsedStrategy = DiscoverPopularityStrategy(rawValue: savedPopRaw) {
+            discoverPopularityStrategy = parsedStrategy
         }
         if defaults.object(forKey: "AuraWall.DismissedPixivRecommendTip") != nil {
             isDismissedPixivRecommendTip = defaults.bool(forKey: "AuraWall.DismissedPixivRecommendTip")
@@ -5789,17 +5801,35 @@ public final class AppCoordinator {
         manualMergeSheetGroup = group
     }
 
-    // MARK: - 全局丝滑轻提示 Toast
+    // MARK: - 全局丝滑轻提示 Toast（分级短停留 + 单击即刻收起）
 
-    public func showToast(_ message: String) {
+    public func dismissToast() {
         toastDismissTask?.cancel()
-        withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
+        toastDismissTask = nil
+        withAnimation(.easeOut(duration: 0.15)) {
+            toastMessage = nil
+        }
+    }
+
+    public func showToast(_ message: String, duration: TimeInterval? = nil) {
+        toastDismissTask?.cancel()
+        withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) {
             toastMessage = message
         }
+        let resolvedSeconds: TimeInterval = {
+            if let duration { return max(0.4, duration) }
+            let isWarningOrError = message.contains("失败")
+                || message.contains("错误")
+                || message.contains("无法")
+                || message.contains("不可用")
+                || message.contains("不存在")
+            return isWarningOrError ? 2.20 : 1.35
+        }()
+        let sleepNs = UInt64(resolvedSeconds * 1_000_000_000)
         toastDismissTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 2_600_000_000)
+            try? await Task.sleep(nanoseconds: sleepNs)
             guard !Task.isCancelled else { return }
-            withAnimation(.easeOut(duration: 0.25)) {
+            withAnimation(.easeOut(duration: 0.18)) {
                 self?.toastMessage = nil
             }
         }
