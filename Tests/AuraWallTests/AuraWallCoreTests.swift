@@ -4624,6 +4624,68 @@ final class AuraWallCoreTests: XCTestCase {
         )
         XCTAssertTrue(ImageAnalyzer.containsExplicitR18TagOrFolderSignal(tags: ["R-18", "少女"]))
         XCTAssertFalse(ImageAnalyzer.containsExplicitR18TagOrFolderSignal(tags: ["泳装", "比基尼"], filePath: "/tmp/ddr1800_model/ar18.jpg"))
+
+        // 5. Camie-Tagger-v2（Asymmetric Loss 未校准模型）真实 OOD 场景防误报回归：
+        // 5a. 无人 3D 教室（rating_general=0.711 高，但 penis=0.473, sex=0.461 为 Asymmetric 底噪）必须判为 .safe
+        let camieEmptyClassroomOOD = WDTaggerPrediction(
+            generalScores: [
+                "1girl": 0.678, "indoors": 0.912, "classroom": 0.660, "window": 0.830,
+                "penis": 0.473, "sex": 0.461, "fellatio": 0.419, "pussy": 0.208
+            ],
+            characterHits: [],
+            ratingScores: [
+                "rating_general": 0.711, "rating_sensitive": 0.525,
+                "rating_questionable": 0.549, "rating_explicit": 0.643
+            ],
+            isAsymmetricUncalibratedModel: true
+        )
+        XCTAssertEqual(
+            ImageAnalyzer.evaluateStrictR18ContentRating(
+                wdPrediction: camieEmptyClassroomOOD,
+                hintTags: ["background", "classroom", "3DCG"]
+            ),
+            .safe,
+            "无人 3D 教室在 Camie-v2 下的 Asymmetric 底噪绝不能误判为 R-18"
+        )
+
+        // 5b. 纯黑线条极简图 OOD 先验坍缩（pussy 与 penis 同时 ~0.48 虚高且 rating_general=0.621）必须判为 .safe
+        let camieDarkAbstractOOD = WDTaggerPrediction(
+            generalScores: [
+                "1girl": 0.640, "pussy": 0.490, "penis": 0.435, "sex": 0.495, "vaginal": 0.497
+            ],
+            characterHits: [],
+            ratingScores: [
+                "general": 0.621, "sensitive": 0.579, "questionable": 0.559, "explicit": 0.600
+            ],
+            isAsymmetricUncalibratedModel: true
+        )
+        XCTAssertEqual(ImageAnalyzer.evaluateStrictR18ContentRating(wdPrediction: camieDarkAbstractOOD), .safe)
+
+        // 5c. 淋雨湿衣全年龄角色（水花导致 female_ejaculation=0.35，但 rating_sensitive=0.802, rating_explicit=0.105）必须判为 .safe
+        let camieRainyMiku = WDTaggerPrediction(
+            generalScores: [
+                "1girl": 0.999, "rain": 0.976, "wet_clothes": 0.898, "female_ejaculation": 0.355
+            ],
+            characterHits: [],
+            ratingScores: [
+                "general": 0.493, "sensitive": 0.802, "questionable": 0.335, "explicit": 0.105
+            ],
+            isAsymmetricUncalibratedModel: true
+        )
+        XCTAssertEqual(ImageAnalyzer.evaluateStrictR18ContentRating(wdPrediction: camieRainyMiku), .safe)
+
+        // 5d. Camie-v2 下的真实无遮挡性器官暴露（rating_general=0.103 极低，1girl=0.9995, pussy=0.634, uncensored=0.520）必须精准判为 .r18
+        let camieTrueGenitalR18 = WDTaggerPrediction(
+            generalScores: [
+                "1girl": 0.9995, "pussy": 0.634, "uncensored": 0.520, "no_panties": 0.863, "bottomless": 0.667
+            ],
+            characterHits: [],
+            ratingScores: [
+                "general": 0.103, "sensitive": 0.338, "questionable": 0.891, "explicit": 0.395
+            ],
+            isAsymmetricUncalibratedModel: true
+        )
+        XCTAssertEqual(ImageAnalyzer.evaluateStrictR18ContentRating(wdPrediction: camieTrueGenitalR18), .r18)
     }
 
     @MainActor

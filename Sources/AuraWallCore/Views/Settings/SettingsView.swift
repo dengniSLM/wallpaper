@@ -330,15 +330,34 @@ public struct SettingsView: View {
 
                 Spacer()
 
-                if pendingRatingCount > 0 {
+                if coordinator.ratingCalibrationRemainingCount > 0 {
+                    HStack(spacing: 5) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text("正在校准分级 (剩余 \(coordinator.ratingCalibrationRemainingCount))")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.secondary)
+                    }
+                } else {
+                    if pendingRatingCount > 0 {
+                        Button {
+                            coordinator.scanUnevaluatedContentRatings()
+                        } label: {
+                            Label("补检未分级 (\(pendingRatingCount))", systemImage: "sparkle.magnifyingglass")
+                        }
+                        .controlSize(.small)
+                        .disabled(coordinator.analyzingCount > 0)
+                        .help("调用端侧 AI 模型对尚未检测过内容分级的存量本地壁纸执行后台极速分级检测")
+                    }
+
                     Button {
-                        coordinator.scanUnevaluatedContentRatings()
+                        coordinator.recalibrateAllLibraryContentRatings()
                     } label: {
-                        Label("补检未分级 (\(pendingRatingCount))", systemImage: "sparkle.magnifyingglass")
+                        Label("重新校准分级", systemImage: "arrow.triangle.2.circlepath")
                     }
                     .controlSize(.small)
-                    .disabled(coordinator.analyzingCount > 0)
-                    .help("调用端侧 AI 模型对尚未检测过内容分级的存量本地壁纸执行后台静默分级扫描")
+                    .disabled(coordinator.analyzingCount > 0 || coordinator.wallpapers.isEmpty)
+                    .help("使用校准后的精准标准重新扫描全库壁纸的 R-18 分级（保留您手动标记或解除过的锁定结果，不改动既有标签）")
                 }
             }
 

@@ -583,6 +583,8 @@ public actor CamieTaggerService {
                     }
                 }
             case .rating:
+                let normalizedKey = slot.name.hasPrefix("rating_") ? String(slot.name.dropFirst(7)) : slot.name
+                ratingScores[normalizedKey] = prob
                 ratingScores[slot.name] = prob
             case .meta:
                 metaScores[slot.name] = prob
@@ -607,7 +609,8 @@ public actor CamieTaggerService {
             characterHits: Array(sortedChars.prefix(4)),
             copyrightHits: Array(sortedCops.prefix(2)),
             ratingScores: ratingScores,
-            camieCraftSignals: craftSignals
+            camieCraftSignals: craftSignals,
+            isAsymmetricUncalibratedModel: true
         )
     }
 
