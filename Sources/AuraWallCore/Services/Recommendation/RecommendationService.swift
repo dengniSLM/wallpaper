@@ -1,4 +1,5 @@
 import Foundation
+import AppKit
 
 // MARK: - 本地图库已拥有壁纸 O(1) 去重指纹快照
 
@@ -7,38 +8,82 @@ public struct LocalLibraryOwnershipIndex: Sendable {
     public let ownedPixivIds: Set<String>
     public let ownedWallhavenIds: Set<String>
     public let ownedOriginalURLs: Set<String>
+    public let ownedMD5Set: Set<String>
+    public let ownedCanonicalSources: Set<String>
+    public let localFileRefsForVisualCheck: [(fileURL: URL, fileHash: String, aspectRatio: Double)]
 
     public init(wallpapers: [WallpaperItem]) {
         var platformKeys = Set<String>()
         var pixivIds = Set<String>()
         var wallhavenIds = Set<String>()
         var urls = Set<String>()
+        var md5s = Set<String>()
+        var canonicalSources = Set<String>()
+        var visualRefs: [(fileURL: URL, fileHash: String, aspectRatio: Double)] = []
+        visualRefs.reserveCapacity(wallpapers.count)
+
+        func registerPlatformId(platform: WallpaperSourcePlatform, rawId: String, hintURL: String? = nil) {
+            let cleanId = rawId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !cleanId.isEmpty else { return }
+            if cleanId.hasPrefix("md5:"), cleanId.count == 36 {
+                md5s.insert(String(cleanId.dropFirst(4)))
+                return
+            }
+            platformKeys.insert("\(platform.rawValue):\(cleanId)")
+            let lowerHint = (hintURL ?? "").lowercased()
+            if platform == .pixiv || lowerHint.contains("pixiv.net") || lowerHint.contains("pximg.net") {
+                pixivIds.insert(cleanId)
+                platformKeys.insert("pixiv:\(cleanId)")
+                canonicalSources.insert("pixiv:\(cleanId)")
+            }
+            if platform == .wallhaven || lowerHint.contains("wallhaven.cc") {
+                wallhavenIds.insert(cleanId)
+                platformKeys.insert("wallhaven:\(cleanId)")
+            }
+            if platform == .konachan || lowerHint.contains("konachan.") {
+                platformKeys.insert("konachan:\(cleanId)")
+            }
+            if lowerHint.contains("donmai.us") || (platform == .web && cleanId.allSatisfy(\.isNumber)) {
+                platformKeys.insert("danbooru:\(cleanId)")
+                platformKeys.insert("web:\(cleanId)")
+            }
+        }
 
         for wp in wallpapers {
-            if let artId = wp.artworkId?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-               !artId.isEmpty {
-                platformKeys.insert("\(wp.sourcePlatform.rawValue):\(artId)")
-                if wp.sourcePlatform == .pixiv || artId.allSatisfy(\.isNumber) {
-                    if wp.sourcePlatform == .pixiv {
-                        pixivIds.insert(artId)
-                    }
+            visualRefs.append((wp.fileURL, wp.fileHash, wp.aspectRatioValue))
+
+            if let artId = wp.artworkId {
+                registerPlatformId(platform: wp.sourcePlatform, rawId: artId, hintURL: wp.sourcePageUrl ?? wp.originalImageUrl)
+            }
+
+            // 从本地原始文件名与标题中纯内存全平台推断（覆盖未同步过元数据的本地 Pixiv / Konachan / Wallhaven / Danbooru 图片）
+            let stem = wp.fileURL.deletingPathExtension().lastPathComponent
+            for nameCandidate in [stem, wp.title] {
+                if let inferred = StorageService.inferPlatformMetadataFromFilename(nameCandidate) {
+                    registerPlatformId(platform: inferred.platform, rawId: inferred.artworkId, hintURL: inferred.pageUrl)
                 }
-                if wp.sourcePlatform == .wallhaven {
-                    wallhavenIds.insert(artId)
+                if let fileMD5 = RecommendationService.extract32HexMD5(from: nameCandidate) {
+                    md5s.insert(fileMD5)
                 }
             }
-            if let page = wp.sourcePageUrl,
-               let pxId = PlatformMetadataFetcher.extractPixivIdFromSourceURL(page) {
-                pixivIds.insert(pxId)
-                platformKeys.insert("pixiv:\(pxId)")
-            }
-            if let inferredPx = StorageService.inferPixivMetadataFromFilename(wp.localFileName) {
-                pixivIds.insert(inferredPx.artworkId)
-                platformKeys.insert("pixiv:\(inferredPx.artworkId)")
-            }
-            if let origURL = wp.originalImageUrl?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-               !origURL.isEmpty {
-                urls.insert(origURL)
+
+            for urlText in [wp.sourcePageUrl, wp.originalImageUrl].compactMap({ $0 }) {
+                let lowerURL = urlText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                guard !lowerURL.isEmpty else { continue }
+                urls.insert(lowerURL)
+                if let pxId = PlatformMetadataFetcher.extractPixivIdFromSourceURL(urlText) {
+                    registerPlatformId(platform: .pixiv, rawId: pxId, hintURL: urlText)
+                }
+                if let urlObj = URL(string: urlText),
+                   let byURL = StorageService.inferPlatformMetadata(fromURL: urlObj) {
+                    registerPlatformId(platform: byURL.platform, rawId: byURL.artworkId, hintURL: byURL.pageUrl)
+                }
+                if let urlMD5 = RecommendationService.extract32HexMD5(from: urlText) {
+                    md5s.insert(urlMD5)
+                }
+                if let srcKey = RecommendationService.normalizeCanonicalSourceKey(urlText) {
+                    canonicalSources.insert(srcKey)
+                }
             }
         }
 
@@ -46,6 +91,9 @@ public struct LocalLibraryOwnershipIndex: Sendable {
         self.ownedPixivIds = pixivIds
         self.ownedWallhavenIds = wallhavenIds
         self.ownedOriginalURLs = urls
+        self.ownedMD5Set = md5s
+        self.ownedCanonicalSources = canonicalSources
+        self.localFileRefsForVisualCheck = visualRefs
     }
 
     public func alreadyOwns(_ candidate: RecommendationCandidate) -> Bool {
@@ -63,6 +111,12 @@ public struct LocalLibraryOwnershipIndex: Sendable {
         if let upPx = candidate.upstreamPixivId?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
            !upPx.isEmpty,
            ownedPixivIds.contains(upPx) {
+            return true
+        }
+        if let md5 = candidate.remoteMD5?.lowercased(), !md5.isEmpty, ownedMD5Set.contains(md5) {
+            return true
+        }
+        if let src = candidate.canonicalSourceKey?.lowercased(), !src.isEmpty, ownedCanonicalSources.contains(src) {
             return true
         }
         let origLower = candidate.originalImageUrl.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -140,6 +194,11 @@ public actor RecommendationService {
 
     // MARK: - 1. 生成「每日灵感特辑」（60% 核心审美 + 25% 同画风/喜爱画师 + 15% 破茧奇遇）
 
+    public struct FinalizedRecommendationBatch: Sendable {
+        public let candidates: [RecommendationCandidate]
+        public let visualAnchorsByKey: [String: DuplicateDetectionService.VisualDedupAnchor]
+    }
+
     public func generateDailyDigest(
         profile: UserTasteProfile,
         ownership: LocalLibraryOwnershipIndex,
@@ -147,26 +206,38 @@ public actor RecommendationService {
         auth: SiteAuthBundle,
         filterAI: Bool,
         strictScreenAspect: Bool,
+        prewarmThumbnails: Bool = true,
         targetCount: Int = 18,
         pageOffset: Int = 0
-    ) async -> [RecommendationCandidate] {
+    ) async -> FinalizedRecommendationBatch {
         let rawPool = await recallMultiChannelCandidates(
             profile: profile,
+            ownership: ownership,
+            feedback: feedback,
             auth: auth,
             pageOffset: pageOffset,
             includeSerendipity: true
         )
 
-        return Self.filterScoreAndDiversify(
+        // 先保留约 2.2 倍高分打散余量，再执行 128-bit 视觉感知哈希跨帖去重（同图择优留高分辨率版）并递补填满 targetCount
+        let overfetched = Self.filterScoreAndDiversify(
             candidates: rawPool,
             profile: profile,
             ownership: ownership,
             feedback: feedback,
             filterAI: filterAI,
             strictScreenAspect: strictScreenAspect,
-            excludeRecentDailyExposures: pageOffset == 0,
+            excludeRecentDailyExposures: true,
             maxPerArtist: 2,
-            maxResults: targetCount
+            maxResults: max(targetCount * 2 + 4, 36)
+        )
+
+        return await finalizeWithVisualDedupAndPrewarm(
+            rankedCandidates: overfetched,
+            ownership: ownership,
+            feedback: feedback,
+            prewarmThumbnails: prewarmThumbnails,
+            targetCount: targetCount
         )
     }
 
@@ -180,27 +251,38 @@ public actor RecommendationService {
         focusedClusterId: String? = nil,
         filterAI: Bool,
         strictScreenAspect: Bool,
+        prewarmThumbnails: Bool = true,
         page: Int = 1,
-        targetCount: Int = 28
-    ) async -> [RecommendationCandidate] {
+        targetCount: Int = 24
+    ) async -> FinalizedRecommendationBatch {
         let rawPool = await recallMultiChannelCandidates(
             profile: profile,
+            ownership: ownership,
+            feedback: feedback,
             auth: auth,
             focusedClusterId: focusedClusterId,
             pageOffset: max(0, page - 1),
             includeSerendipity: focusedClusterId == nil
         )
 
-        return Self.filterScoreAndDiversify(
+        let overfetched = Self.filterScoreAndDiversify(
             candidates: rawPool,
             profile: profile,
             ownership: ownership,
             feedback: feedback,
             filterAI: filterAI,
             strictScreenAspect: strictScreenAspect,
-            excludeRecentDailyExposures: false,
+            excludeRecentDailyExposures: page > 1,
             maxPerArtist: 3,
-            maxResults: targetCount
+            maxResults: max(targetCount * 2, 42)
+        )
+
+        return await finalizeWithVisualDedupAndPrewarm(
+            rankedCandidates: overfetched,
+            ownership: ownership,
+            feedback: feedback,
+            prewarmThumbnails: prewarmThumbnails,
+            targetCount: targetCount
         )
     }
 
@@ -214,9 +296,12 @@ public actor RecommendationService {
         auth: SiteAuthBundle,
         filterAI: Bool,
         strictScreenAspect: Bool,
+        pageOffset: Int = 0,
+        prewarmThumbnails: Bool = true,
         targetCount: Int = 24
-    ) async -> [RecommendationCandidate] {
+    ) async -> FinalizedRecommendationBatch {
         var gathered: [RecommendationCandidate] = []
+        let page = pageOffset + 1
 
         // 1. 若有 Pixiv 作品 ID 且已配置 Pixiv Cookie -> 优先调用官方协同相似推荐 + 同画师其他佳作
         if let pxId = seed.resolvedPixivId, auth.pixivCookieHeader != nil {
@@ -226,6 +311,7 @@ public actor RecommendationService {
                 seedHex: seed.primaryHex,
                 auth: auth,
                 limit: 20,
+                pageOffset: pageOffset,
                 isDirectSeedMode: true
             )
             gathered.append(contentsOf: pxCollab)
@@ -234,6 +320,9 @@ public actor RecommendationService {
                 let artistWorks = await fetchPixivArtistWorks(
                     authorId: uid,
                     authorName: seed.authorName ?? "同画师",
+                    ownership: ownership,
+                    feedback: feedback,
+                    pageOffset: pageOffset,
                     auth: auth,
                     limit: 8
                 )
@@ -241,7 +330,7 @@ public actor RecommendationService {
             }
         }
 
-        // 2. 若是 Wallhaven 作品 -> 调用官方 like:<id> 视觉风格相似搜索
+        // 2. 若是 Wallhaven 作品 -> 调用官方 like:<id> 视觉风格相似搜索（支持翻页）
         if seed.platform == .wallhaven,
            let whId = seed.artworkId?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
            !whId.isEmpty {
@@ -249,6 +338,7 @@ public actor RecommendationService {
                 wallhavenId: whId,
                 seedTitle: seed.title,
                 styleHint: seed.styleCategory,
+                page: page,
                 auth: auth
             )
             gathered.append(contentsOf: whSimilar)
@@ -282,7 +372,7 @@ public actor RecommendationService {
                     reason: reason,
                     primaryHexHint: seed.primaryHex,
                     clusterId: nil,
-                    page: 1,
+                    page: page,
                     auth: auth
                 )
                 gathered.append(contentsOf: dan)
@@ -293,7 +383,7 @@ public actor RecommendationService {
                     reason: reason,
                     primaryHexHint: seed.primaryHex,
                     clusterId: nil,
-                    page: 1,
+                    page: page,
                     auth: auth
                 )
                 gathered.append(contentsOf: kona)
@@ -316,21 +406,29 @@ public actor RecommendationService {
             targetAspects: profile.targetAspectCategories,
             reason: whFallbackReason,
             clusterId: nil,
-            page: 1,
+            page: page,
             auth: auth
         )
         gathered.append(contentsOf: whMood)
 
-        return Self.filterScoreAndDiversify(
+        let overfetched = Self.filterScoreAndDiversify(
             candidates: gathered,
             profile: profile,
             ownership: ownership,
             feedback: feedback,
             filterAI: filterAI,
             strictScreenAspect: strictScreenAspect,
-            excludeRecentDailyExposures: false,
+            excludeRecentDailyExposures: pageOffset > 0,
             maxPerArtist: 4,
-            maxResults: targetCount
+            maxResults: max(targetCount * 2, 40)
+        )
+
+        return await finalizeWithVisualDedupAndPrewarm(
+            rankedCandidates: overfetched,
+            ownership: ownership,
+            feedback: feedback,
+            prewarmThumbnails: prewarmThumbnails,
+            targetCount: targetCount
         )
     }
 
@@ -338,6 +436,8 @@ public actor RecommendationService {
 
     private func recallMultiChannelCandidates(
         profile: UserTasteProfile,
+        ownership: LocalLibraryOwnershipIndex,
+        feedback: RecommendationFeedbackStore,
         auth: SiteAuthBundle,
         focusedClusterId: String? = nil,
         pageOffset: Int = 0,
@@ -355,11 +455,13 @@ public actor RecommendationService {
         let page = pageOffset + 1
 
         return await withTaskGroup(of: [RecommendationCandidate].self) { group in
-            // 通道 A：单图协同过滤同画风裂变（Pixiv Recommend / Wallhaven like:）
+            // 通道 A：单图协同过滤同画风裂变（Pixiv Recommend 支持 nextIds 深层切片 / Wallhaven like:）
             if focusedClusterId == nil || focusedClusterId == "collab_style" {
                 let pixivSeeds = profile.seedAnchors.filter { $0.platform == .pixiv }
                 if hasPixivAuth, !pixivSeeds.isEmpty {
-                    let startIdx = (pageOffset * 2) % max(1, pixivSeeds.count)
+                    let seedCycle = max(1, pixivSeeds.count)
+                    let startIdx = (pageOffset * 2) % seedCycle
+                    let deepBatchIndex = (pageOffset * 2) / seedCycle
                     let rotatedSeeds = Array((pixivSeeds + pixivSeeds).dropFirst(startIdx).prefix(2))
                     for seed in rotatedSeeds {
                         group.addTask {
@@ -368,7 +470,8 @@ public actor RecommendationService {
                                 seedTitle: seed.title,
                                 seedHex: seed.primaryHex,
                                 auth: auth,
-                                limit: 16,
+                                limit: 20,
+                                pageOffset: deepBatchIndex,
                                 isDirectSeedMode: false
                             )
                         }
@@ -376,66 +479,89 @@ public actor RecommendationService {
                 }
 
                 let whSeeds = profile.seedAnchors.filter { $0.platform == .wallhaven }
-                if let whSeed = whSeeds.dropFirst(pageOffset % max(1, whSeeds.count)).first {
+                if !whSeeds.isEmpty {
+                    let whIdx = pageOffset % whSeeds.count
+                    let whPage = (pageOffset / whSeeds.count) + 1
+                    let whSeed = whSeeds[whIdx]
                     group.addTask {
                         await self.fetchWallhavenSimilar(
                             wallhavenId: whSeed.artworkId,
                             seedTitle: whSeed.title,
                             styleHint: whSeed.styleCategory,
+                            page: whPage,
                             auth: auth
                         )
                     }
                 }
             }
 
-            // 通道 B：喜爱画师未入库新作追踪（Pixiv 画师主页 / Danbooru 画师 Tag）
+            // 通道 B：喜爱画师未入库新作追踪（自动跳过已入库与已曝光 ID，随「换一批」向画师作品集深处轮换）
             if focusedClusterId == nil || focusedClusterId == "fav_artists" {
-                for artist in profile.topArtists.prefix(2) {
-                    if hasPixivAuth, artist.platform == .pixiv,
-                       let uid = artist.authorId, uid.allSatisfy(\.isNumber), !uid.isEmpty {
-                        group.addTask {
-                            await self.fetchPixivArtistWorks(
-                                authorId: uid,
-                                authorName: artist.authorName,
-                                auth: auth,
-                                limit: 8
+                let allArtists = profile.topArtists
+                if !allArtists.isEmpty {
+                    let artistStart = (pageOffset * 2) % allArtists.count
+                    let artistDeepOffset = (pageOffset * 2) / allArtists.count
+                    let rotatedArtists = Array((allArtists + allArtists).dropFirst(artistStart).prefix(min(2, allArtists.count)))
+                    for artist in rotatedArtists {
+                        if hasPixivAuth, artist.platform == .pixiv,
+                           let uid = artist.authorId, uid.allSatisfy(\.isNumber), !uid.isEmpty {
+                            group.addTask {
+                                await self.fetchPixivArtistWorks(
+                                    authorId: uid,
+                                    authorName: artist.authorName,
+                                    ownership: ownership,
+                                    feedback: feedback,
+                                    pageOffset: artistDeepOffset,
+                                    auth: auth,
+                                    limit: 10
+                                )
+                            }
+                        } else if let booruArtist = AnimeTagKnowledgeBase.reverseCanonicalBooruTag(for: artist.authorId ?? artist.authorName) {
+                            let reason = RecommendationReason(
+                                kind: .favoriteArtist,
+                                badgeText: "喜爱画师 · @\(artist.authorName)",
+                                detailText: "你在本地图库收藏或收录了 \(artist.wallpaperCount) 张 @\(artist.authorName) 的作品",
+                                anchorArtist: artist.authorName
                             )
-                        }
-                    } else if let booruArtist = AnimeTagKnowledgeBase.reverseCanonicalBooruTag(for: artist.authorId ?? artist.authorName) {
-                        let reason = RecommendationReason(
-                            kind: .favoriteArtist,
-                            badgeText: "喜爱画师 · @\(artist.authorName)",
-                            detailText: "你在本地图库收藏或收录了 \(artist.wallpaperCount) 张 @\(artist.authorName) 的作品",
-                            anchorArtist: artist.authorName
-                        )
-                        group.addTask {
-                            await self.fetchDanbooruByTag(
-                                booruTag: booruArtist,
-                                displayTag: artist.authorName,
-                                reason: reason,
-                                primaryHexHint: "#313D5A",
-                                clusterId: "fav_artists",
-                                page: page,
-                                auth: auth
-                            )
+                            group.addTask {
+                                await self.fetchDanbooruByTag(
+                                    booruTag: booruArtist,
+                                    displayTag: artist.authorName,
+                                    reason: reason,
+                                    primaryHexHint: "#313D5A",
+                                    clusterId: "fav_artists",
+                                    page: artistDeepOffset + 1,
+                                    auth: auth
+                                )
+                            }
                         }
                     }
                 }
             }
 
-            // 通道 C & D：按独立审美兴趣子簇分发（二次元走 Danbooru + Konachan + Wallhaven Anime；通用题材走 Wallhaven 4K）
+            // 通道 C & D：按独立审美兴趣子簇分发（随 pageOffset 翻页并轮换簇内次席核心标签）
             for cluster in activeClusters {
-                let firstTag = cluster.coreTags.first
-                let booruTag = firstTag?.booruQueryTag
-                let whTerm = firstTag?.wallhavenQueryTerm
-                let tagLabel = firstTag?.displayName ?? cluster.styleCategory.rawValue
+                let chosenTag: TagAffinity? = {
+                    guard !cluster.coreTags.isEmpty else { return nil }
+                    // 首屏优先簇榜首核心标签，多次「换一批」时交替激活簇内其他高权重标签拓宽新鲜度
+                    if pageOffset == 0 || cluster.coreTags.count == 1 {
+                        return cluster.coreTags[0]
+                    }
+                    return cluster.coreTags[pageOffset % min(3, cluster.coreTags.count)]
+                }()
+                let tagPage = (cluster.coreTags.count > 1 && pageOffset > 0)
+                    ? ((pageOffset / min(3, cluster.coreTags.count)) + 1)
+                    : page
+                let booruTag = chosenTag?.booruQueryTag
+                let whTerm = chosenTag?.wallhavenQueryTerm
+                let tagLabel = chosenTag?.displayName ?? cluster.styleCategory.rawValue
 
-                let isCharacterOrIP = (firstTag?.dominantSource == .character || firstTag?.dominantSource == .copyright)
+                let isCharacterOrIP = (chosenTag?.dominantSource == .character || chosenTag?.dominantSource == .copyright)
                 let clusterReason = RecommendationReason(
                     kind: isCharacterOrIP ? .characterOrIP : .aestheticCluster,
                     badgeText: isCharacterOrIP ? "挚爱角色/IP · #\(tagLabel)" : "同频审美 · \(cluster.title)",
                     detailText: "契合你偏好的「\(cluster.title)」与\(cluster.dominantColor.displayName)调特征",
-                    anchorTag: firstTag?.displayName
+                    anchorTag: chosenTag?.displayName
                 )
 
                 if cluster.styleCategory == .anime || isCharacterOrIP {
@@ -447,7 +573,7 @@ public actor RecommendationService {
                                 reason: clusterReason,
                                 primaryHexHint: cluster.dominantHex,
                                 clusterId: cluster.id,
-                                page: page,
+                                page: tagPage,
                                 auth: auth
                             )
                         }
@@ -458,7 +584,7 @@ public actor RecommendationService {
                                 reason: clusterReason,
                                 primaryHexHint: cluster.dominantHex,
                                 clusterId: cluster.id,
-                                page: page,
+                                page: tagPage,
                                 auth: auth
                             )
                         }
@@ -475,7 +601,7 @@ public actor RecommendationService {
                         targetAspects: profile.targetAspectCategories,
                         reason: clusterReason,
                         clusterId: cluster.id,
-                        page: page,
+                        page: tagPage,
                         auth: auth
                     )
                 }
@@ -507,13 +633,14 @@ public actor RecommendationService {
 
     // MARK: - 各站点具体协议实现
 
-    /// 1A. Pixiv 官方单图协同相似推荐接口 (/ajax/illust/{id}/recommend/init)
+    /// 1A. Pixiv 官方单图协同相似推荐接口 (/ajax/illust/{id}/recommend/init + nextIds 深翻页支持)
     private func fetchPixivCollaborativeSimilar(
         seedIllustId: String,
         seedTitle: String,
         seedHex: String,
         auth: SiteAuthBundle,
         limit: Int,
+        pageOffset: Int = 0,
         isDirectSeedMode: Bool
     ) async -> [RecommendationCandidate] {
         let cleanId = seedIllustId.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -543,6 +670,41 @@ public actor RecommendationService {
             detailText: "基于你在图库中喜爱的《\(seedTitle)》经协同审美图谱发现的同画风佳作"
         )
 
+        // 当处于深翻页（pageOffset > 0）时，从 nextIds 后续协同相似池中按偏移拉取全新批次
+        if pageOffset > 0,
+           let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let body = root["body"] as? [String: Any],
+           let nextIds = (body["nextIds"] as? [Any])?.compactMap({ Self.flexibleString($0) }),
+           !nextIds.isEmpty {
+            let chunk = max(12, min(20, limit))
+            let start = ((pageOffset - 1) * chunk) % nextIds.count
+            let selectedIds = Array((nextIds + nextIds).dropFirst(start).prefix(chunk))
+            var comps = URLComponents(string: "https://www.pixiv.net/ajax/illust/recommend/illusts")
+            var qItems = selectedIds.map { URLQueryItem(name: "illustIds[]", value: $0) }
+            qItems.append(URLQueryItem(name: "lang", value: "zh"))
+            comps?.queryItems = qItems
+            if let moreURL = comps?.url {
+                await waitPoliteSlot(forDomain: "pixiv.net")
+                var moreReq = URLRequest(url: moreURL)
+                moreReq.timeoutInterval = 12.0
+                auth.applyPixivHeaders(to: &moreReq, referer: "https://www.pixiv.net/artworks/\(cleanId)")
+                moreReq.setValue("application/json", forHTTPHeaderField: "Accept")
+                if let (moreData, moreResp) = try? await URLSession.shared.data(for: moreReq),
+                   let moreHttp = moreResp as? HTTPURLResponse,
+                   (200...299).contains(moreHttp.statusCode) {
+                    let deepParsed = Self.parsePixivIllustSummaries(
+                        fromRecommendJSON: moreData,
+                        reason: reason,
+                        primaryHexHint: seedHex,
+                        clusterId: "collab_style"
+                    )
+                    if !deepParsed.isEmpty {
+                        return deepParsed
+                    }
+                }
+            }
+        }
+
         return Self.parsePixivIllustSummaries(
             fromRecommendJSON: data,
             reason: reason,
@@ -551,10 +713,13 @@ public actor RecommendationService {
         )
     }
 
-    /// 1B. Pixiv 喜爱画师未入库作品直拉 (/ajax/user/{uid}/profile/all + /profile/illusts)
+    /// 1B. Pixiv 喜爱画师未入库作品直拉（自动排除本地已拥有与近期已曝光 ID，随翻页深入挖掘画师作品集）
     private func fetchPixivArtistWorks(
         authorId: String,
         authorName: String,
+        ownership: LocalLibraryOwnershipIndex,
+        feedback: RecommendationFeedbackStore,
+        pageOffset: Int = 0,
         auth: SiteAuthBundle,
         limit: Int
     ) async -> [RecommendationCandidate] {
@@ -580,11 +745,21 @@ public actor RecommendationService {
             return []
         }
 
-        // 按数字 ID 降序取该画师最新发布的插画 ID
-        let sortedIds = illustDict.keys
-            .filter { $0.allSatisfy(\.isNumber) }
+        // 先剔除本地已拥有及之前批次已推荐展示过的 Pixiv ID，确保每次「换一批」都拉取全新作品
+        let unownedUnseenIds = illustDict.keys
+            .filter { id in
+                guard id.allSatisfy(\.isNumber) else { return false }
+                if ownership.ownedPixivIds.contains(id) { return false }
+                if feedback.recentDailyExposedAt["pixiv:\(id)"] != nil { return false }
+                if feedback.dismissedCandidateKeys.contains("pixiv:\(id)") { return false }
+                return true
+            }
             .sorted { (Int64($0) ?? 0) > (Int64($1) ?? 0) }
-            .prefix(max(4, min(14, limit)))
+
+        guard !unownedUnseenIds.isEmpty else { return [] }
+        let chunk = max(4, min(14, limit))
+        let sliceStart = (pageOffset * chunk) % unownedUnseenIds.count
+        let sortedIds = Array((unownedUnseenIds + unownedUnseenIds).dropFirst(sliceStart).prefix(min(chunk, unownedUnseenIds.count)))
 
         guard !sortedIds.isEmpty else { return [] }
 
@@ -653,6 +828,7 @@ public actor RecommendationService {
 
         struct DanPost: Decodable {
             let id: Int
+            let md5: String?
             let image_width: Int?
             let image_height: Int?
             let file_url: String?
@@ -688,7 +864,9 @@ public actor RecommendationService {
             if let ext = post.file_ext?.lowercased(), !allowedExts.contains(ext) {
                 continue
             }
-            guard let w = post.image_width, let h = post.image_height, w >= 1400, h >= 900 else {
+            // 桌面高清门槛：长边 >= 1800 且短边 >= 1000（剔除低清 SD 糊图）
+            guard let w = post.image_width, let h = post.image_height,
+                  max(w, h) >= 1800, min(w, h) >= 1000 else {
                 continue
             }
             guard let origURL = post.file_url ?? post.large_file_url,
@@ -742,6 +920,9 @@ public actor RecommendationService {
 
             let upstreamPx = post.pixiv_id.map(String.init)
                 ?? post.source.flatMap { PlatformMetadataFetcher.extractPixivIdFromSourceURL($0) }
+            let resolvedMD5 = post.md5 ?? Self.extract32HexMD5(from: origURL)
+            let canonicalSrc = upstreamPx.map { "pixiv:\($0)" }
+                ?? post.source.flatMap { Self.normalizeCanonicalSourceKey($0) }
 
             let postIdStr = String(post.id)
             results.append(
@@ -751,6 +932,8 @@ public actor RecommendationService {
                     siteBadge: "Danbooru",
                     artworkId: postIdStr,
                     upstreamPixivId: upstreamPx,
+                    remoteMD5: resolvedMD5,
+                    canonicalSourceKey: canonicalSrc,
                     title: readableTitle,
                     authorName: cleanArtist,
                     authorId: rawArtist,
@@ -789,7 +972,7 @@ public actor RecommendationService {
 
         var comps = URLComponents(string: "https://konachan.com/post.json")
         comps?.queryItems = [
-            URLQueryItem(name: "limit", value: "22"),
+            URLQueryItem(name: "limit", value: "24"),
             URLQueryItem(name: "page", value: String(max(1, page))),
             URLQueryItem(name: "tags", value: "order:score rating:safe \(cleanTag)")
         ]
@@ -802,6 +985,7 @@ public actor RecommendationService {
 
         struct KonaPost: Decodable {
             let id: Int
+            let md5: String?
             let author: String?
             let source: String?
             let file_url: String?
@@ -824,7 +1008,8 @@ public actor RecommendationService {
         var results: [RecommendationCandidate] = []
         for post in posts {
             guard (post.rating ?? "s").lowercased() == "s" else { continue }
-            guard let w = post.width, let h = post.height, w >= 1600, h >= 900 else { continue }
+            guard let w = post.width, let h = post.height,
+                  max(w, h) >= 1800, min(w, h) >= 1000 else { continue }
             guard let origURL = post.file_url,
                   let prevURL = post.sample_url ?? post.preview_url ?? post.file_url else {
                 continue
@@ -835,24 +1020,37 @@ public actor RecommendationService {
             let isAI = lowerSet.contains("ai-generated") || lowerSet.contains("ai_generated")
 
             var friendlyTags: [String] = []
+            // 优先从 Konachan 标签中识别具体角色与作品名，避免不同壁纸标题全部撞车为泛词组合
+            for tok in rawTokens {
+                let lower = tok.lowercased()
+                if let cop = AnimeTagKnowledgeBase.CompressedCopyrightTranslationIfExact(lower),
+                   !friendlyTags.contains(cop) {
+                    friendlyTags.append(cop)
+                } else if let charZh = AnimeTagKnowledgeBase.CompressedCharacterTranslationIfExact(lower),
+                          !friendlyTags.contains(charZh) {
+                    friendlyTags.append(charZh)
+                }
+                if friendlyTags.count >= 2 { break }
+            }
             for tok in rawTokens {
                 let lower = tok.lowercased()
                 if let spec = AnimeTagKnowledgeBase.curatedGeneralTags[lower],
                    !friendlyTags.contains(spec.chineseName) {
                     friendlyTags.append(spec.chineseName)
-                } else if let cop = AnimeTagKnowledgeBase.CompressedCopyrightTranslationIfExact(lower),
-                          !friendlyTags.contains(cop) {
-                    friendlyTags.append(cop)
                 }
-                if friendlyTags.count >= 6 { break }
+                if friendlyTags.count >= 7 { break }
             }
             if friendlyTags.isEmpty {
                 friendlyTags = rawTokens.prefix(5).map { $0.replacingOccurrences(of: "_", with: " ") }
             }
 
-            let titleText = friendlyTags.prefix(2).joined(separator: " · ")
-            let upstreamPx = post.source.flatMap { PlatformMetadataFetcher.extractPixivIdFromSourceURL($0) }
             let postIdStr = String(post.id)
+            let baseTitle = friendlyTags.prefix(2).joined(separator: " · ")
+            let readableTitle = baseTitle.isEmpty ? "\(displayTag) (#\(postIdStr))" : "\(baseTitle) (#\(postIdStr))"
+            let upstreamPx = post.source.flatMap { PlatformMetadataFetcher.extractPixivIdFromSourceURL($0) }
+            let resolvedMD5 = post.md5 ?? Self.extract32HexMD5(from: origURL)
+            let canonicalSrc = upstreamPx.map { "pixiv:\($0)" }
+                ?? post.source.flatMap { Self.normalizeCanonicalSourceKey($0) }
 
             results.append(
                 RecommendationCandidate(
@@ -861,7 +1059,9 @@ public actor RecommendationService {
                     siteBadge: "Konachan",
                     artworkId: postIdStr,
                     upstreamPixivId: upstreamPx,
-                    title: titleText.isEmpty ? "\(displayTag) (#\(postIdStr))" : titleText,
+                    remoteMD5: resolvedMD5,
+                    canonicalSourceKey: canonicalSrc,
+                    title: readableTitle,
                     authorName: post.author,
                     authorId: post.author,
                     tags: friendlyTags,
@@ -889,13 +1089,15 @@ public actor RecommendationService {
         wallhavenId: String,
         seedTitle: String,
         styleHint: WallpaperStyleCategory,
+        page: Int = 1,
         auth: SiteAuthBundle
     ) async -> [RecommendationCandidate] {
         var comps = URLComponents(string: "https://wallhaven.cc/api/v1/search")
         comps?.queryItems = [
             URLQueryItem(name: "q", value: "like:\(wallhavenId)"),
             URLQueryItem(name: "purity", value: "100"),
-            URLQueryItem(name: "page", value: "1")
+            URLQueryItem(name: "atleast", value: "1920x1080"),
+            URLQueryItem(name: "page", value: String(max(1, page)))
         ]
         guard let url = comps?.url else { return [] }
 
@@ -1167,10 +1369,11 @@ public actor RecommendationService {
     ) -> [RecommendationCandidate] {
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               (root["error"] as? Bool) == false,
-              let body = root["body"] as? [String: Any],
-              let illusts = body["illusts"] as? [[String: Any]] else {
+              let body = root["body"] as? [String: Any] else {
             return []
         }
+        let illusts = (body["illusts"] as? [[String: Any]]) ?? (root["body"] as? [[String: Any]]) ?? []
+        guard !illusts.isEmpty else { return [] }
         return extractPixivCandidatesFromDicts(
             illusts,
             fallbackAuthorName: nil,
@@ -1230,16 +1433,17 @@ public actor RecommendationService {
             let xRestrict = flexibleInt(dict["xRestrict"]) ?? 0
             guard illustType == 0, xRestrict == 0 else { continue }
 
+            // 桌面高清门槛：长边 >= 1800 且短边 >= 1000（剔除 1200x834 等低清 SD 糊图）
             guard let w = flexibleInt(dict["width"]),
                   let h = flexibleInt(dict["height"]),
-                  w >= 1200, h >= 800 else { continue }
+                  max(w, h) >= 1800, min(w, h) >= 1000 else { continue }
 
-            let title = (dict["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "Pixiv #\(illustId)"
+            let rawTitle = (dict["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "Pixiv #\(illustId)"
             let rawTags = (dict["tags"] as? [String]) ?? []
 
             // 过滤漫画、四格及多图涂鸦合集（ログ）
             let hasNoiseMarker = rejectedTagSubstrings.contains { marker in
-                title.contains(marker) || rawTags.contains(where: { $0.contains(marker) })
+                rawTitle.contains(marker) || rawTags.contains(where: { $0.contains(marker) })
             }
             if hasNoiseMarker { continue }
 
@@ -1257,6 +1461,21 @@ public actor RecommendationService {
                 .prefix(8)
                 .map { $0 }
 
+            // 美化无意义扩展名占位标题（如画师随便填写的 "png" / "jpg" / "無題"）
+            let meaninglessTitles: Set<String> = ["png", "jpg", "jpeg", "illust", "untitled", "無題", "无题"]
+            let title: String
+            if meaninglessTitles.contains(rawTitle.lowercased()) {
+                if let firstTag = cleanTags.first, let author = authorName {
+                    title = "\(firstTag) · \(author)"
+                } else if let author = authorName {
+                    title = "无题插画 (\(author))"
+                } else {
+                    title = "Pixiv #\(illustId)"
+                }
+            } else {
+                title = rawTitle
+            }
+
             let pageUrl = "https://www.pixiv.net/artworks/\(illustId)"
             output.append(
                 RecommendationCandidate(
@@ -1265,6 +1484,7 @@ public actor RecommendationService {
                     siteBadge: "Pixiv",
                     artworkId: illustId,
                     upstreamPixivId: illustId,
+                    canonicalSourceKey: "pixiv:\(illustId)",
                     title: title,
                     authorName: authorName,
                     authorId: authorId,
@@ -1335,9 +1555,9 @@ public actor RecommendationService {
         maxPerArtist: Int = 2,
         maxResults: Int = 18
     ) -> [RecommendationCandidate] {
-        var seenUniqueKeys = Set<String>()
-        var seenUpstreamPixivIds = Set<String>()
-        var scoredPool: [RecommendationCandidate] = []
+        var seenIdentityKeys = Set<String>()
+        var dedupedPool: [RecommendationCandidate] = []
+        var poolIndexByIdentityKey: [String: Int] = [:]
 
         let preferredTagWeights: [String: Double] = {
             var dict: [String: Double] = [:]
@@ -1358,9 +1578,12 @@ public actor RecommendationService {
                 continue
             }
 
-            // 2. 极端异常长宽比硬剔除（杜绝长条漫或横幅广告条）
+            // 2. 极端异常长宽比与 SD 低清门控
             let ratio = item.aspectRatioValue
             if ratio < 0.48 || ratio > 3.80 {
+                continue
+            }
+            if item.resolutionTier == .sd {
                 continue
             }
 
@@ -1370,7 +1593,6 @@ public actor RecommendationService {
                     if profile.targetAspectCategories.contains(item.aspectCategory) {
                         return true
                     }
-                    // 超宽屏与标准横屏之间在非单一竖屏下允许柔和兼容，但开启严格开关时排除竖图上横屏
                     if !profile.targetAspectCategories.contains(.portrait) && item.aspectCategory == .portrait {
                         return false
                     }
@@ -1379,25 +1601,16 @@ public actor RecommendationService {
                 if !matchesTarget { continue }
             }
 
-            // 4. 本地图库已拥有壁纸 & 跨站同源 Pixiv ID 去重
+            // 4. 本地图库已拥有壁纸去重（涵盖 uniqueKey / Pixiv ID / MD5 / 规范化 Source）
             if ownership.alreadyOwns(item) {
                 continue
             }
-            let normKey = item.uniqueKey.lowercased()
-            if !seenUniqueKeys.insert(normKey).inserted {
-                continue
-            }
-            if let upPx = item.upstreamPixivId?.lowercased(), !upPx.isEmpty {
-                if !seenUpstreamPixivIds.insert(upPx).inserted {
-                    continue
-                }
-            }
 
-            // 5. 负反馈硬屏蔽（已点不感兴趣的单图、已屏蔽的画师）
+            // 5. 负反馈与历史已推荐曝光硬屏蔽（确保点击「换一批」绝不出现上一批已推过的壁纸）
             if feedback.dismissedCandidateKeys.contains(item.uniqueKey) {
                 continue
             }
-            if excludeRecentDailyExposures && feedback.recentDailyExposedAt[item.uniqueKey] != nil {
+            if excludeRecentDailyExposures && feedback.hasRecentlyExposed(item) {
                 continue
             }
             if let ak = item.normalizedArtistKey, feedback.blockedArtists.contains(ak) {
@@ -1408,7 +1621,6 @@ public actor RecommendationService {
             }
 
             // 6. 多维融合打分 (0...100)
-            // (a) 语义标签契合分 (0...35)
             var matchedTagWeightSum: Double = 0
             var dislikedHitCount = 0
             for rawTag in item.tags {
@@ -1428,7 +1640,6 @@ public actor RecommendationService {
             let semanticBase: Double = (item.reason.kind == .collaborativeStyle || item.reason.kind == .similarToSeed) ? 24.0 : 14.0
             let semanticScore = min(35.0, semanticBase + (matchedTagWeightSum / maxTagRefWeight) * 21.0)
 
-            // (b) 画师与协同通道置信分 (0...24)
             var artistCollabScore: Double = 0
             if item.reason.kind == .collaborativeStyle || item.reason.kind == .similarToSeed {
                 artistCollabScore += 19.0
@@ -1447,12 +1658,11 @@ public actor RecommendationService {
                 artistCollabScore = min(24.0, artistCollabScore + 5.0)
             }
 
-            // (c) 显示器比例与超高清画质契合分 (0...22)
             var screenFitScore: Double = 0
             if profile.targetAspectCategories.contains(item.aspectCategory) {
                 screenFitScore += 13.0
             } else if item.aspectCategory == .standardLandscape || item.aspectCategory == .ultrawide {
-                screenFitScore += 8.5 // 桌面横屏友好加权
+                screenFitScore += 8.5
             } else {
                 screenFitScore += 2.0
             }
@@ -1461,22 +1671,42 @@ public actor RecommendationService {
             case .uhd4K: screenFitScore += 8.0
             case .qhd: screenFitScore += 6.5
             case .fhd: screenFitScore += 4.5
-            case .sd: screenFitScore += 1.0
+            case .sd: screenFitScore += 0.0
             }
 
-            // (d) 社区口碑热度分 (0...12)
             let popScore = min(12.0, log10(Double(max(10, item.popularityCount))) * 3.2)
-
-            // (e) 题材匹配与负反馈惩罚 (0...7)
             let styleMatchBonus: Double = (profile.prefersAnimeFocus && item.styleHint == .anime) ? 7.0 : 4.5
             let dislikePenalty: Double = Double(dislikedHitCount) * 18.0
 
             item.score = max(1.0, min(99.5, semanticScore + artistCollabScore + screenFitScore + popScore + styleMatchBonus - dislikePenalty))
-            scoredPool.append(item)
+
+            // 同批次同源元数据合并择优（若两个通道返回了相同 Pixiv ID / MD5 / Source 的作品，保留分辨率更高者）
+            let itemIdentityKeys = item.allDeduplicationIdentityKeys
+            if let existingKey = itemIdentityKeys.first(where: { seenIdentityKeys.contains($0) }) {
+                if let existingIdx = poolIndexByIdentityKey[existingKey] {
+                    let oldPixels = dedupedPool[existingIdx].pixelWidth * dedupedPool[existingIdx].pixelHeight
+                    let newPixels = item.pixelWidth * item.pixelHeight
+                    if newPixels > oldPixels {
+                        dedupedPool[existingIdx] = item
+                        for k in itemIdentityKeys {
+                            seenIdentityKeys.insert(k)
+                            poolIndexByIdentityKey[k] = existingIdx
+                        }
+                    }
+                }
+                continue
+            }
+
+            let insertedIdx = dedupedPool.count
+            dedupedPool.append(item)
+            for k in itemIdentityKeys {
+                seenIdentityKeys.insert(k)
+                poolIndexByIdentityKey[k] = insertedIdx
+            }
         }
 
+        let scoredPool = dedupedPool.sorted { $0.score > $1.score }
         guard !scoredPool.isEmpty else { return [] }
-        scoredPool.sort { $0.score > $1.score }
 
         // 7. MMR (Maximal Marginal Relevance) 贪心多样性打散重排
         let lambda = 0.74
@@ -1530,6 +1760,171 @@ public actor RecommendationService {
 
         return selected
     }
+
+    // MARK: - 5. 128-bit 双向梯度视觉感知哈希终极去重（同图跨帖择优留最高清）与缩略图静默预热
+
+    private func finalizeWithVisualDedupAndPrewarm(
+        rankedCandidates: [RecommendationCandidate],
+        ownership: LocalLibraryOwnershipIndex,
+        feedback: RecommendationFeedbackStore,
+        prewarmThumbnails: Bool,
+        targetCount: Int
+    ) async -> FinalizedRecommendationBatch {
+        guard !rankedCandidates.isEmpty else {
+            return FinalizedRecommendationBatch(candidates: [], visualAnchorsByKey: [:])
+        }
+
+        // 1. 加载本地图库已拥有壁纸的视觉感知签名集合 + 近期已推荐曝光壁纸的视觉签名
+        let libraryAnchors = await DuplicateDetectionService.shared.collectLibraryVisualAnchors(
+            for: ownership.localFileRefsForVisualCheck
+        )
+        let exposedAnchors = feedback.recentExposedVisualRecords.map(\.anchor)
+
+        // 2. 并发拉取候选缩略图（一举预热 ThumbnailCache 内存+磁盘缓存）并计算 128-bit PerceptualImageSignature
+        let inspectSlice = Array(rankedCandidates.prefix(max(targetCount * 2 + 2, 36)))
+        let computedVisuals: [(String, DuplicateDetectionService.VisualDedupAnchor?)] = await withTaskGroup(
+            of: (String, DuplicateDetectionService.VisualDedupAnchor?).self
+        ) { group in
+            for cand in inspectSlice {
+                group.addTask {
+                    guard prewarmThumbnails else { return (cand.uniqueKey, nil) }
+                    guard let nsImg = await ThumbnailCache.shared.remotePreviewImage(
+                        primaryURL: cand.previewImageUrl,
+                        fallbackURL: cand.fallbackPreviewUrl,
+                        referer: cand.refererUrl,
+                        maxPixel: 720
+                    ), let cgImg = nsImg.cgImage(forProposedRect: nil, context: nil, hints: nil),
+                       let sig = DuplicateDetectionService.computePerceptualSignature(from: cgImg) else {
+                        return (cand.uniqueKey, nil)
+                    }
+                    // 采用真实解码出的预览图长宽比（规避万一缩略图被原站裁成 1:1 方形时与完整横图的比例偏差）
+                    let decodedRatio = Double(cgImg.width) / Double(max(1, cgImg.height))
+                    return (cand.uniqueKey, DuplicateDetectionService.VisualDedupAnchor(signature: sig, aspectRatio: decodedRatio))
+                }
+            }
+            var dictList: [(String, DuplicateDetectionService.VisualDedupAnchor?)] = []
+            dictList.reserveCapacity(inspectSlice.count)
+            for await pair in group {
+                dictList.append(pair)
+            }
+            return dictList
+        }
+
+        var anchorByKey: [String: DuplicateDetectionService.VisualDedupAnchor] = [:]
+        for (k, maybeAnchor) in computedVisuals {
+            if let anchor = maybeAnchor {
+                anchorByKey[k] = anchor
+            }
+        }
+
+        // 3. 顺序执行视觉级三重查重（对比本地图库 -> 对比已推荐历史 -> 对比本批已入选同图择优替换）
+        var accepted: [RecommendationCandidate] = []
+        var acceptedAnchors: [DuplicateDetectionService.VisualDedupAnchor?] = []
+
+        for cand in inspectSlice {
+            if let anchor = anchorByKey[cand.uniqueKey] {
+                // (a) 与本地图库任意存量壁纸视觉相同 -> 本地已拥有，直接过滤
+                let matchesOwnedLocal = libraryAnchors.contains { lib in
+                    DuplicateDetectionService.isVisuallyDuplicateImage(
+                        anchor.signature, aspectRatioA: anchor.aspectRatio,
+                        lib.signature, aspectRatioB: lib.aspectRatio
+                    )
+                }
+                if matchesOwnedLocal { continue }
+
+                // (b) 与之前批次已推荐展示过的壁纸视觉相同 -> 跨站重发副本，直接过滤
+                let matchesExposedHistory = exposedAnchors.contains { hist in
+                    DuplicateDetectionService.isVisuallyDuplicateImage(
+                        anchor.signature, aspectRatioA: anchor.aspectRatio,
+                        hist.signature, aspectRatioB: hist.aspectRatio
+                    )
+                }
+                if matchesExposedHistory { continue }
+
+                // (c) 与本批次已入选的某张候选壁纸视觉相同（如 Konachan 不同人上传的 4K vs 5K+ 双胞胎帖）-> 原地保留分辨率更高者！
+                if let dupIdx = acceptedAnchors.firstIndex(where: { existing in
+                    guard let existing else { return false }
+                    return DuplicateDetectionService.isVisuallyDuplicateImage(
+                        anchor.signature, aspectRatioA: anchor.aspectRatio,
+                        existing.signature, aspectRatioB: existing.aspectRatio
+                    )
+                }) {
+                    let oldPixels = accepted[dupIdx].pixelWidth * accepted[dupIdx].pixelHeight
+                    let newPixels = cand.pixelWidth * cand.pixelHeight
+                    if newPixels > oldPixels {
+                        accepted[dupIdx] = cand
+                        acceptedAnchors[dupIdx] = anchor
+                    }
+                    continue
+                }
+
+                if accepted.count < targetCount {
+                    accepted.append(cand)
+                    acceptedAnchors.append(anchor)
+                }
+            } else {
+                // 离线或缩略图暂不可达时保留已通过元数据去重的候选
+                if accepted.count < targetCount {
+                    accepted.append(cand)
+                    acceptedAnchors.append(nil)
+                }
+            }
+        }
+
+        var finalAnchorsMap: [String: DuplicateDetectionService.VisualDedupAnchor] = [:]
+        for item in accepted {
+            if let a = anchorByKey[item.uniqueKey] {
+                finalAnchorsMap[item.uniqueKey] = a
+            }
+        }
+        return FinalizedRecommendationBatch(candidates: accepted, visualAnchorsByKey: finalAnchorsMap)
+    }
+
+    // MARK: - 同源 URL 与 MD5 规范化提取纯函数
+
+    public static func extract32HexMD5(from rawText: String) -> String? {
+        let pattern = #"(?:^|[^0-9a-fA-F])([0-9a-fA-F]{32})(?:[^0-9a-fA-F]|$)"#
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: rawText, range: NSRange(rawText.startIndex..., in: rawText)),
+              let range = Range(match.range(at: 1), in: rawText) else {
+            return nil
+        }
+        return String(rawText[range]).lowercased()
+    }
+
+    public static func normalizeCanonicalSourceKey(_ rawSource: String) -> String? {
+        let trimmed = rawSource.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        if let pxId = PlatformMetadataFetcher.extractPixivIdFromSourceURL(trimmed) {
+            return "pixiv:\(pxId)"
+        }
+        // X / Twitter 推文 ID 归一
+        if (trimmed.contains("twitter.com") || trimmed.contains("x.com")),
+           let regex = try? NSRegularExpression(pattern: #"status/(\d{8,24})"#, options: .caseInsensitive),
+           let m = regex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed)),
+           let r = Range(m.range(at: 1), in: trimmed) {
+            return "twitter_status:\(trimmed[r])"
+        }
+        // Nico Seiga 静画 ID 归一
+        if trimmed.contains("nicovideo.jp"),
+           let regex = try? NSRegularExpression(pattern: #"(im\d{5,14})"#, options: .caseInsensitive),
+           let m = regex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed)),
+           let r = Range(m.range(at: 1), in: trimmed) {
+            return "seiga:\(trimmed[r].lowercased())"
+        }
+        if var comps = URLComponents(string: trimmed),
+           let host = comps.host?.lowercased() {
+            comps.scheme = "https"
+            comps.query = nil
+            comps.fragment = nil
+            let cleanPath = comps.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
+            if !cleanPath.isEmpty {
+                return "\(host)/\(cleanPath)"
+            }
+        }
+        return nil
+    }
 }
 
 // MARK: - 辅助扩展
@@ -1543,5 +1938,9 @@ private extension String {
 private extension AnimeTagKnowledgeBase {
     static func CompressedCopyrightTranslationIfExact(_ normalizedKey: String) -> String? {
         AnimeTagCompressedLexicon.copyrights[normalizedKey]
+    }
+
+    static func CompressedCharacterTranslationIfExact(_ normalizedKey: String) -> String? {
+        AnimeTagCompressedLexicon.characters[normalizedKey]
     }
 }

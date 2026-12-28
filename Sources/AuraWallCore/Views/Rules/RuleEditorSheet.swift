@@ -97,6 +97,7 @@ public struct RuleEditorSheet: View {
         }
         .frame(width: 660, height: 680)
         .onAppear(perform: loadExistingValues)
+        .dismissSheetOnOutsideClick()
     }
 
     // MARK: - 触发条件配置卡片

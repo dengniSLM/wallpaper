@@ -7,6 +7,7 @@ public struct DiscoverView: View {
     @Bindable var coordinator: AppCoordinator
 
     @State private var showingTasteDNAPopover: Bool = false
+    @State private var showingSchedulePopover: Bool = false
     @State private var pendingAlbumSaveCandidate: RecommendationCandidate? = nil
     @State private var newAlbumNameForSave: String = ""
     @State private var coldStartSelectedStyles: Set<WallpaperStyleCategory> = [.anime, .nightSky]
@@ -132,6 +133,27 @@ public struct DiscoverView: View {
                     }
                 }
                 .help("自动识别并过滤标记为 AI 量产的作品，优先呈现画师手绘佳作")
+
+                Button {
+                    showingSchedulePopover.toggle()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: coordinator.discoverAutoRefreshEnabled ? "clock.badge.checkmark" : "clock")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(coordinator.discoverAutoRefreshEnabled ? Color.accentColor : .secondary)
+                        Text(coordinator.discoverAutoRefreshEnabled ? "每日 \(coordinator.formattedDiscoverAutoRefreshTime)" : "定时已关")
+                            .font(.system(size: 11.5, weight: .medium, design: .rounded))
+                    }
+                    .padding(.horizontal, 9.5)
+                    .padding(.vertical, 5)
+                    .background(Capsule().fill(Color.primary.opacity(0.055)))
+                    .overlay(Capsule().strokeBorder(Color.primary.opacity(0.1), lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                .popover(isPresented: $showingSchedulePopover, arrowEdge: .bottom) {
+                    DiscoverSchedulePopoverView(coordinator: coordinator)
+                }
+                .help("配置每天几点在后台自动跑一批新推荐并预缓存缩略图")
 
                 Button {
                     coordinator.rebuildDiscoverTasteProfile()
@@ -658,6 +680,9 @@ public struct DiscoverView: View {
         }
         .padding(20)
         .frame(width: 380)
+        .dismissSheetOnOutsideClick {
+            pendingAlbumSaveCandidate = nil
+        }
     }
 }
 
@@ -1352,5 +1377,92 @@ private struct DiscoverCandidateDetailSheet: View {
             .background(AuraWallSurfaceColors.toolbarBackground)
         }
         .frame(width: 820, height: 640)
+        .dismissSheetOnOutsideClick()
+    }
+}
+
+// MARK: - 灵感推荐顶栏「每日后台自动更新时间」快捷设置浮窗
+
+private struct DiscoverSchedulePopoverView: View {
+    @Bindable var coordinator: AppCoordinator
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("每日后台自动预热设置", systemImage: "clock.badge.checkmark")
+                    .font(.system(size: 13.5, weight: .bold))
+                Spacer()
+                Button("更多设置") {
+                    coordinator.openSettings(tab: .general)
+                }
+                .controlSize(.mini)
+            }
+
+            Text("每天到点在后台自动为你跑好一批无重复新推荐并预缓存缩略图（若合盖睡眠则唤醒后自动补跑），点开即刻秒出。")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Toggle("启用每日定时后台自动更新", isOn: $coordinator.discoverAutoRefreshEnabled)
+                .font(.system(size: 12.5, weight: .medium))
+
+            HStack {
+                Text("每天执行时间")
+                    .font(.system(size: 12))
+                Spacer()
+                DatePicker(
+                    "",
+                    selection: Binding(
+                        get: { coordinator.discoverAutoRefreshTimeBindingDate },
+                        set: { coordinator.discoverAutoRefreshTimeBindingDate = $0 }
+                    ),
+                    displayedComponents: .hourAndMinute
+                )
+                .labelsHidden()
+                .controlSize(.small)
+                .disabled(!coordinator.discoverAutoRefreshEnabled)
+            }
+
+            HStack(spacing: 6) {
+                ForEach([(480, "08:00"), (540, "09:00"), (750, "12:30"), (1200, "20:00")], id: \.0) { mins, label in
+                    let active = coordinator.discoverAutoRefreshEnabled && coordinator.discoverAutoRefreshMinuteOfDay == mins
+                    Button {
+                        coordinator.discoverAutoRefreshEnabled = true
+                        coordinator.discoverAutoRefreshMinuteOfDay = mins
+                    } label: {
+                        Text(label)
+                            .font(.system(size: 11, weight: active ? .semibold : .regular, design: .rounded))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 4)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(active ? Color.accentColor : Color.primary.opacity(0.06))
+                            )
+                            .foregroundStyle(active ? .white : .primary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            HStack {
+                Text("每期推荐数量")
+                    .font(.system(size: 12))
+                Spacer()
+                Picker("", selection: $coordinator.discoverDailyTargetCount) {
+                    Text("12 张").tag(12)
+                    Text("18 张").tag(18)
+                    Text("24 张").tag(24)
+                    Text("30 张").tag(30)
+                }
+                .labelsHidden()
+                .frame(width: 92)
+                .controlSize(.small)
+            }
+
+            Toggle("同步预缓存缩略图（点开零等待）", isOn: $coordinator.discoverPrewarmThumbnails)
+                .font(.system(size: 12))
+        }
+        .padding(16)
+        .frame(width: 316)
     }
 }

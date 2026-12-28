@@ -360,4 +360,356 @@ final class RecommendationTests: XCTestCase {
         XCTAssertEqual(coord.discoverFeedMode, .similarSeed)
         XCTAssertEqual(coord.similarSeedDescriptor?.resolvedPixivId, "87654321")
     }
+
+    // MARK: - 6. 本地全平台文件名/Danbooru 穿透去重、同批跨帖择优合并与「换一批」跨批次防重测试
+
+    func testFullPlatformOwnershipCrossPostDedupAndNextBatchExclusion() {
+        // 1. 本地未同步元数据的 Konachan 文件名、Wallhaven 文件名与 Danbooru (.web) 条目均应被 100% 识别为本地已有
+        let localKona = WallpaperItem(
+            title: "Konachan.com - 368912 miku",
+            filePath: "/tmp/Konachan.com - 368912 miku.jpg",
+            fileHash: "h_kona",
+            sourcePlatform: .local
+        )
+        let localWH = WallpaperItem(
+            title: "未命名",
+            filePath: "/tmp/wallhaven-jerok5.png",
+            fileHash: "h_wh",
+            sourcePlatform: .local
+        )
+        let localDan = WallpaperItem(
+            title: "Danbooru 收录",
+            filePath: "/tmp/dan.png",
+            fileHash: "h_dan",
+            sourcePlatform: .web,
+            sourcePageUrl: "https://danbooru.donmai.us/posts/7845120",
+            artworkId: "7845120"
+        )
+
+        let ownership = LocalLibraryOwnershipIndex(wallpapers: [localKona, localWH, localDan])
+        let reason = RecommendationReason(kind: .characterOrIP, badgeText: "测试", detailText: "测试")
+
+        let candKonaOwned = RecommendationCandidate(
+            uniqueKey: "konachan:368912",
+            platform: .konachan,
+            siteBadge: "Konachan",
+            artworkId: "368912",
+            title: "Kona",
+            previewImageUrl: "https://example.com/1.jpg",
+            originalImageUrl: "https://example.com/1.png",
+            sourcePageUrl: "https://konachan.com/post/show/368912",
+            pixelWidth: 3840,
+            pixelHeight: 2160,
+            reason: reason
+        )
+        let candWHOwned = RecommendationCandidate(
+            uniqueKey: "wallhaven:jerok5",
+            platform: .wallhaven,
+            siteBadge: "Wallhaven",
+            artworkId: "jerok5",
+            title: "WH",
+            previewImageUrl: "https://example.com/2.jpg",
+            originalImageUrl: "https://example.com/2.png",
+            sourcePageUrl: "https://wallhaven.cc/w/jerok5",
+            pixelWidth: 3840,
+            pixelHeight: 2160,
+            reason: reason
+        )
+        let candDanOwned = RecommendationCandidate(
+            uniqueKey: "danbooru:7845120",
+            platform: .web,
+            siteBadge: "Danbooru",
+            artworkId: "7845120",
+            title: "Dan",
+            previewImageUrl: "https://example.com/3.jpg",
+            originalImageUrl: "https://example.com/3.png",
+            sourcePageUrl: "https://danbooru.donmai.us/posts/7845120",
+            pixelWidth: 3840,
+            pixelHeight: 2160,
+            reason: reason
+        )
+
+        XCTAssertTrue(ownership.alreadyOwns(candKonaOwned))
+        XCTAssertTrue(ownership.alreadyOwns(candWHOwned))
+        XCTAssertTrue(ownership.alreadyOwns(candDanOwned))
+
+        // 2. 同一批次内不同上传者重发同一张图（共享规范化 Source / MD5，3447x2398 4K vs 4054x2819 5K+）应自动合并保留 5K+，且剔除 1200x834 SD 糊图
+        let twin4K = RecommendationCandidate(
+            uniqueKey: "konachan:5001",
+            platform: .konachan,
+            siteBadge: "Konachan",
+            artworkId: "5001",
+            canonicalSourceKey: "twitter_status:179888999000",
+            title: "阳光海滩 · 4K版",
+            authorName: "Wiresetc",
+            previewImageUrl: "https://example.com/t4k.jpg",
+            originalImageUrl: "https://example.com/t4k.png",
+            sourcePageUrl: "https://konachan.com/post/show/5001",
+            pixelWidth: 3447,
+            pixelHeight: 2398,
+            reason: reason
+        )
+        let twin5K = RecommendationCandidate(
+            uniqueKey: "konachan:5002",
+            platform: .konachan,
+            siteBadge: "Konachan",
+            artworkId: "5002",
+            canonicalSourceKey: "twitter_status:179888999000",
+            title: "阳光海滩 · 5K+超清版",
+            authorName: "BattlequeenYume",
+            previewImageUrl: "https://example.com/t5k.jpg",
+            originalImageUrl: "https://example.com/t5k.png",
+            sourcePageUrl: "https://konachan.com/post/show/5002",
+            pixelWidth: 4054,
+            pixelHeight: 2819,
+            reason: reason
+        )
+        let blurrySD = RecommendationCandidate(
+            uniqueKey: "pixiv:6001",
+            platform: .pixiv,
+            siteBadge: "Pixiv",
+            artworkId: "6001",
+            title: "淚雨 (低清 SD)",
+            previewImageUrl: "https://example.com/sd.jpg",
+            originalImageUrl: "https://example.com/sd.jpg",
+            sourcePageUrl: "https://www.pixiv.net/artworks/6001",
+            pixelWidth: 1200,
+            pixelHeight: 834,
+            reason: reason
+        )
+
+        let profile = UserTasteProfileBuilder.buildProfile(wallpapers: [])
+        var feedback = RecommendationFeedbackStore()
+
+        let firstBatch = RecommendationService.filterScoreAndDiversify(
+            candidates: [candKonaOwned, candWHOwned, candDanOwned, twin4K, twin5K, blurrySD],
+            profile: profile,
+            ownership: ownership,
+            feedback: feedback,
+            filterAI: true,
+            strictScreenAspect: false,
+            excludeRecentDailyExposures: true,
+            maxPerArtist: 3,
+            maxResults: 18
+        )
+
+        // 本地已有 3 张 + SD 1 张 + 双胞胎淘汰低清 1 张 -> 仅保留唯一 5K+ 优胜版本！
+        XCTAssertEqual(firstBatch.count, 1)
+        XCTAssertEqual(firstBatch.first?.uniqueKey, "konachan:5002")
+
+        // 3. 记录第一批曝光后，点击「换一批」（包括另一图站携带相同同源指纹的副本）必须 100% 不再出现！
+        feedback.recordExposedBatch(firstBatch)
+        let crossSiteRepostOfFirstBatch = RecommendationCandidate(
+            uniqueKey: "danbooru:999123",
+            platform: .web,
+            siteBadge: "Danbooru",
+            artworkId: "999123",
+            canonicalSourceKey: "twitter_status:179888999000",
+            title: "跨站同源搬运帖",
+            previewImageUrl: "https://example.com/repost.jpg",
+            originalImageUrl: "https://example.com/repost.png",
+            sourcePageUrl: "https://danbooru.donmai.us/posts/999123",
+            pixelWidth: 4054,
+            pixelHeight: 2819,
+            reason: reason
+        )
+        let brandNewWork = RecommendationCandidate(
+            uniqueKey: "pixiv:880099",
+            platform: .pixiv,
+            siteBadge: "Pixiv",
+            artworkId: "880099",
+            upstreamPixivId: "880099",
+            title: "全新未曝光插画",
+            previewImageUrl: "https://example.com/new.jpg",
+            originalImageUrl: "https://example.com/new.png",
+            sourcePageUrl: "https://www.pixiv.net/artworks/880099",
+            pixelWidth: 3840,
+            pixelHeight: 2160,
+            reason: reason
+        )
+
+        let secondBatch = RecommendationService.filterScoreAndDiversify(
+            candidates: [twin5K, crossSiteRepostOfFirstBatch, brandNewWork],
+            profile: profile,
+            ownership: ownership,
+            feedback: feedback,
+            filterAI: true,
+            strictScreenAspect: false,
+            excludeRecentDailyExposures: true,
+            maxPerArtist: 3,
+            maxResults: 18
+        )
+        XCTAssertEqual(secondBatch.map(\.uniqueKey), ["pixiv:880099"])
+    }
+
+    // MARK: - 7. 128-bit 视觉感知签名轻度桌面裁边同图判定测试
+
+    func testVisualDuplicateSignatureWithMildCropTolerance() {
+        let sigA = PerceptualImageSignature(
+            dHashH: 0xF0F0_AAAA_5555_0F0F,
+            dHashV: 0x1234_5678_9ABC_DEF0,
+            avgR: 120, avgG: 145, avgB: 190,
+            lumaStdDev: 42
+        )
+        // 仅翻转 4 个 bit（汉明距离 = 4），模拟原画 3:2 (1.50) 与本地 16:9 (1.777) 轻度裁边重压缩版
+        let sigB = PerceptualImageSignature(
+            dHashH: 0xF0F0_AAAA_5555_0F00,
+            dHashV: 0x1234_5678_9ABC_DEF0,
+            avgR: 123, avgG: 142, avgB: 188,
+            lumaStdDev: 40
+        )
+
+        XCTAssertTrue(
+            DuplicateDetectionService.isVisuallyDuplicateImage(
+                sigA, aspectRatioA: 1.50,
+                sigB, aspectRatioB: 1.777
+            )
+        )
+
+        // 完全不同的画面（汉明距离大）绝不误判
+        let sigDifferent = PerceptualImageSignature(
+            dHashH: ~sigA.dHashH,
+            dHashV: sigA.dHashV,
+            avgR: 120, avgG: 145, avgB: 190,
+            lumaStdDev: 42
+        )
+        XCTAssertFalse(
+            DuplicateDetectionService.isVisuallyDuplicateImage(
+                sigA, aspectRatioA: 1.777,
+                sigDifferent, aspectRatioB: 1.777
+            )
+        )
+    }
+
+    // MARK: - 8. 每日定时后台预热时间推算与睡眠唤醒补跑（Catch-up）测试
+
+    func testDailyScheduledRefreshTimingAndSleepWakeCatchUp() {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(secondsFromGMT: 8 * 3600)!
+
+        // 基准时间：2026-12-28 08:00，设定每天 08:30 (510) 执行 -> 下次应在今日 08:30
+        let morning8 = cal.date(from: DateComponents(year: 2026, month: 12, day: 28, hour: 8, minute: 0, second: 0))!
+        let nextFrom8 = AppCoordinator.nextScheduledDiscoverRefreshDate(minuteOfDay: 510, after: morning8, calendar: cal)
+        let comps1 = cal.dateComponents([.day, .hour, .minute], from: nextFrom8)
+        XCTAssertEqual(comps1.day, 28)
+        XCTAssertEqual(comps1.hour, 8)
+        XCTAssertEqual(comps1.minute, 30)
+
+        // 基准时间：2026-12-28 09:20（已过今日 08:30） -> 下次定时应顺延至明日 (29日) 08:30
+        let morning920 = cal.date(from: DateComponents(year: 2026, month: 12, day: 28, hour: 9, minute: 20, second: 0))!
+        let nextFrom920 = AppCoordinator.nextScheduledDiscoverRefreshDate(minuteOfDay: 510, after: morning920, calendar: cal)
+        let comps2 = cal.dateComponents([.day, .hour, .minute], from: nextFrom920)
+        XCTAssertEqual(comps2.day, 29)
+        XCTAssertEqual(comps2.hour, 8)
+        XCTAssertEqual(comps2.minute, 30)
+
+        // 睡眠唤醒补跑判定：09:20 唤醒时若本地仅存有昨天的快照 -> 立即补跑 (true)
+        let dummyCand = RecommendationCandidate(
+            uniqueKey: "pixiv:101",
+            platform: .pixiv,
+            siteBadge: "Pixiv",
+            artworkId: "101",
+            title: "Test",
+            previewImageUrl: "file:///tmp/a.jpg",
+            originalImageUrl: "file:///tmp/a.png",
+            sourcePageUrl: "https://www.pixiv.net/artworks/101",
+            pixelWidth: 3840,
+            pixelHeight: 2160,
+            reason: RecommendationReason(kind: .collaborativeStyle, badgeText: "测试", detailText: "测试")
+        )
+        let yesterdaySnap = DailyDigestSnapshot(
+            dateKey: "2026-12-27",
+            generatedAt: morning8.addingTimeInterval(-86400),
+            isRead: true,
+            candidates: [dummyCand]
+        )
+        XCTAssertTrue(
+            AppCoordinator.shouldCatchUpScheduledDailyDigest(
+                autoRefreshEnabled: true,
+                scheduledMinuteOfDay: 510,
+                existingSnapshot: yesterdaySnap,
+                isColdStart: false,
+                now: morning920,
+                calendar: cal
+            )
+        )
+
+        // 若今日 08:35 已生成过快照，09:20 再次唤醒则无需重复请求 (false)
+        let todayFreshSnap = DailyDigestSnapshot(
+            dateKey: "2026-12-28",
+            generatedAt: cal.date(from: DateComponents(year: 2026, month: 12, day: 28, hour: 8, minute: 35, second: 0))!,
+            isRead: false,
+            candidates: [dummyCand]
+        )
+        XCTAssertFalse(
+            AppCoordinator.shouldCatchUpScheduledDailyDigest(
+                autoRefreshEnabled: true,
+                scheduledMinuteOfDay: 510,
+                existingSnapshot: todayFreshSnap,
+                isColdStart: false,
+                now: morning920,
+                calendar: cal
+            )
+        )
+    }
+
+    // MARK: - 9. 全局 Sheet 弹窗点击外部空白遮罩收起裁决测试
+
+    func testSheetOutsideClickDismissEvaluation() {
+        let parentContentRect = CGRect(x: 100, y: 100, width: 1200, height: 700)
+        let sheetRect = CGRect(x: 290, y: 160, width: 820, height: 580)
+
+        // 1. 点击父窗口左侧/右侧灰白遮罩空白处 -> 自动收起 (true)
+        XCTAssertTrue(
+            SheetOutsideClickEvaluator.isOutsideClickEligibleForDismiss(
+                mouseScreenLocation: CGPoint(x: 180, y: 450),
+                sheetFrame: sheetRect,
+                rootParentContentScreenRect: parentContentRect,
+                hasAttachedChildSheet: false,
+                hasHigherLevelFloatingPopup: false
+            )
+        )
+
+        // 2. 点击弹窗内部按钮或图片区 -> 绝不误关 (false)
+        XCTAssertFalse(
+            SheetOutsideClickEvaluator.isOutsideClickEligibleForDismiss(
+                mouseScreenLocation: CGPoint(x: 600, y: 450),
+                sheetFrame: sheetRect,
+                rootParentContentScreenRect: parentContentRect,
+                hasAttachedChildSheet: false,
+                hasHigherLevelFloatingPopup: false
+            )
+        )
+
+        // 3. 点击父窗口顶部系统标题栏拖拽区 (y = 815 > content maxY 800) -> 绝不误关 (false)
+        XCTAssertFalse(
+            SheetOutsideClickEvaluator.isOutsideClickEligibleForDismiss(
+                mouseScreenLocation: CGPoint(x: 500, y: 815),
+                sheetFrame: sheetRect,
+                rootParentContentScreenRect: parentContentRect,
+                hasAttachedChildSheet: false,
+                hasHigherLevelFloatingPopup: false
+            )
+        )
+
+        // 4. 当前展开着下拉菜单或挂载着二级子弹窗 -> 绝不误关父弹窗 (false)
+        XCTAssertFalse(
+            SheetOutsideClickEvaluator.isOutsideClickEligibleForDismiss(
+                mouseScreenLocation: CGPoint(x: 180, y: 450),
+                sheetFrame: sheetRect,
+                rootParentContentScreenRect: parentContentRect,
+                hasAttachedChildSheet: true,
+                hasHigherLevelFloatingPopup: false
+            )
+        )
+        XCTAssertFalse(
+            SheetOutsideClickEvaluator.isOutsideClickEligibleForDismiss(
+                mouseScreenLocation: CGPoint(x: 180, y: 450),
+                sheetFrame: sheetRect,
+                rootParentContentScreenRect: parentContentRect,
+                hasAttachedChildSheet: false,
+                hasHigherLevelFloatingPopup: true
+            )
+        )
+    }
 }

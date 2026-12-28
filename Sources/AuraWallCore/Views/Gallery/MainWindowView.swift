@@ -693,6 +693,9 @@ public struct MainWindowView: View {
         }
         .padding(20)
         .frame(width: 360)
+        .dismissSheetOnOutsideClick {
+            showingNewAlbumSheet = false
+        }
     }
 
     public func openImportImagesPanel() {

@@ -1279,6 +1279,7 @@ public struct ManualDuplicateMergeSheet: View {
             .background(AuraWallSurfaceColors.toolbarBackground)
         }
         .frame(width: 880, height: 570)
+        .dismissSheetOnOutsideClick()
         .sheet(
             isPresented: Binding(
                 get: { comparingTargetId != nil },
@@ -1583,6 +1584,7 @@ public struct DuplicateMultiZoomComparisonSheet: View {
             width: initialGroup.members.count >= 3 ? 1100 : 940,
             height: initialGroup.members.count >= 4 ? 680 : (initialGroup.members.count == 3 ? 640 : 590)
         )
+        .dismissSheetOnOutsideClick()
         .onChange(of: liveGroupFromCoordinator == nil) { _, isNowRemoved in
             if wasTrackedInCoordinator && isNowRemoved {
                 dismiss()

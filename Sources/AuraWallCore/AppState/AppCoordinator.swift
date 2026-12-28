@@ -489,6 +489,45 @@ public final class AppCoordinator {
     public var isDismissedPixivRecommendTip: Bool = false {
         didSet { savePreference(isDismissedPixivRecommendTip, forKey: "AuraWall.DismissedPixivRecommendTip") }
     }
+    /// 是否启用每日定时在后台静默生成新一期「灵感推荐」并预缓存缩略图（点开即有完整数据）
+    public var discoverAutoRefreshEnabled: Bool = true {
+        didSet {
+            savePreference(discoverAutoRefreshEnabled, forKey: "AuraWall.DiscoverAutoRefreshEnabled")
+            if !isLoadingPreferences && !isInMemoryOnly {
+                scheduleDiscoverAutoRefreshTimer()
+            }
+        }
+    }
+    /// 每日定时后台更新时刻（一天内的分钟数 0...1439，默认 08:30 = 510）
+    public var discoverAutoRefreshMinuteOfDay: Int = 510 {
+        didSet {
+            let clamped = max(0, min(1439, discoverAutoRefreshMinuteOfDay))
+            if discoverAutoRefreshMinuteOfDay != clamped {
+                discoverAutoRefreshMinuteOfDay = clamped
+                return
+            }
+            savePreference(clamped, forKey: "AuraWall.DiscoverAutoRefreshMinuteOfDay")
+            if !isLoadingPreferences && !isInMemoryOnly {
+                scheduleDiscoverAutoRefreshTimer()
+            }
+        }
+    }
+    /// 每日特辑每期生成张数（支持 12 / 18 / 24 / 30 张）
+    public var discoverDailyTargetCount: Int = 18 {
+        didSet {
+            let clamped = max(8, min(36, discoverDailyTargetCount))
+            if discoverDailyTargetCount != clamped {
+                discoverDailyTargetCount = clamped
+                return
+            }
+            savePreference(clamped, forKey: "AuraWall.DiscoverDailyTargetCount")
+        }
+    }
+    /// 后台生成推荐时是否同步静默预缓存网格缩略图（默认开启，实现打开瞬间零骨架屏秒出图）
+    public var discoverPrewarmThumbnails: Bool = true {
+        didSet { savePreference(discoverPrewarmThumbnails, forKey: "AuraWall.DiscoverPrewarmThumbnails") }
+    }
+    public internal(set) var discoverNextScheduledDate: Date? = nil
     public var discoverFocusedClusterId: String? = nil
     public internal(set) var dailyDigestSnapshot: DailyDigestSnapshot? = nil
     public internal(set) var forYouCandidates: [RecommendationCandidate] = []
@@ -504,8 +543,11 @@ public final class AppCoordinator {
     public internal(set) var isPreparingTrialKey: String? = nil
     public var inspectingDiscoverCandidate: RecommendationCandidate? = nil
     @ObservationIgnored internal var discoverFetchTask: Task<Void, Never>? = nil
+    @ObservationIgnored internal var discoverAutoRefreshTimer: Timer? = nil
+    @ObservationIgnored internal var discoverWakeObserver: NSObjectProtocol? = nil
     @ObservationIgnored internal var dailyRefreshPageCursor: Int = 0
     @ObservationIgnored internal var forYouPageCursor: Int = 1
+    @ObservationIgnored internal var similarSeedPageCursor: Int = 0
 
     // 画廊过滤、排序与侧边栏聚合统计的高速内存缓存（消除主线程近两千张壁纸的重复过滤重排）
     private var libraryContentRevision: UInt64 = 0
@@ -713,6 +755,18 @@ public final class AppCoordinator {
         }
         if defaults.object(forKey: "AuraWall.DismissedPixivRecommendTip") != nil {
             isDismissedPixivRecommendTip = defaults.bool(forKey: "AuraWall.DismissedPixivRecommendTip")
+        }
+        if defaults.object(forKey: "AuraWall.DiscoverAutoRefreshEnabled") != nil {
+            discoverAutoRefreshEnabled = defaults.bool(forKey: "AuraWall.DiscoverAutoRefreshEnabled")
+        }
+        if let savedMinute = defaults.object(forKey: "AuraWall.DiscoverAutoRefreshMinuteOfDay") as? Int {
+            discoverAutoRefreshMinuteOfDay = max(0, min(1439, savedMinute))
+        }
+        if let savedDailyCount = defaults.object(forKey: "AuraWall.DiscoverDailyTargetCount") as? Int {
+            discoverDailyTargetCount = max(8, min(36, savedDailyCount))
+        }
+        if defaults.object(forKey: "AuraWall.DiscoverPrewarmThumbnails") != nil {
+            discoverPrewarmThumbnails = defaults.bool(forKey: "AuraWall.DiscoverPrewarmThumbnails")
         }
 
         isEnginePaused = defaults.bool(forKey: "AuraWall.EnginePaused")
