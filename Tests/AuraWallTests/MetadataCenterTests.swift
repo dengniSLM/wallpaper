@@ -537,4 +537,44 @@ final class MetadataCenterTests: XCTestCase {
         XCTAssertEqual(itemOnB.authorName, "星穹画师")
         XCTAssertTrue(itemOnB.tags.contains(where: { $0.name == "流萤" && $0.source == .character }))
     }
+
+    @MainActor
+    func testContentRatingAndManualOverridePreservedAcrossMergeAndApply() {
+        let hash = String(repeating: "e5f6", count: 16)
+
+        // 设备 A 用户手动将某张被误判的泳装图解除 R-18（锁定为 safe + manualOverride）
+        let manualSafeRec = WallpaperMetadataRecord(
+            contentHash: hash,
+            isAnalyzed: true,
+            contentRating: WallpaperContentRating.safe.rawValue,
+            isRatingManuallyOverridden: true,
+            clientUpdatedAt: 1_000,
+            originDeviceId: "mac-a"
+        )
+
+        // 设备 B 稍后自动跑完 AI 误推送了非手动的 r18 记录（时间戳更新 2_000，但非手动锁定）
+        let autoR18Rec = WallpaperMetadataRecord(
+            contentHash: hash,
+            isAnalyzed: true,
+            contentRating: WallpaperContentRating.r18.rawValue,
+            isRatingManuallyOverridden: nil,
+            clientUpdatedAt: 2_000,
+            originDeviceId: "mac-b"
+        )
+
+        let merged = WallpaperMetadataRecord.merge(existing: manualSafeRec, incoming: autoR18Rec)
+        XCTAssertEqual(merged.contentRating, WallpaperContentRating.safe.rawValue, "用户手动覆盖的分级应优先于其他设备的自动推理结果")
+        XCTAssertEqual(merged.isRatingManuallyOverridden, true)
+
+        let targetItem = WallpaperItem(
+            title: "test_apply_rating",
+            filePath: "/tmp/test_apply_rating.png",
+            fileHash: hash,
+            contentHash: hash,
+            contentRating: .r18
+        )
+        merged.apply(to: targetItem, additiveMergeWithLocal: false)
+        XCTAssertFalse(targetItem.isR18)
+        XCTAssertTrue(targetItem.isContentRatingLockedByUser)
+    }
 }

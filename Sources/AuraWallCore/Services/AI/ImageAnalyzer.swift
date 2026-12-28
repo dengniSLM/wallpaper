@@ -18,6 +18,36 @@ public struct ImageAnalysisResult: Sendable, Equatable {
     public let warmth: WarmthLevel
     public let styleCategory: WallpaperStyleCategory
     public let visionTags: [WallpaperTagEntry]
+    /// 端侧 AI（Camie-v2 / WD-SwinV2）或显式标签/目录信号评估出的内容分级；仅走原生 Vision 且无显式外部 R-18 信号时为 nil
+    public let detectedContentRating: WallpaperContentRating?
+
+    public init(
+        pixelWidth: Int,
+        pixelHeight: Int,
+        aspectCategory: AspectCategory,
+        resolutionTier: ResolutionTier,
+        primaryHex: String,
+        paletteHexList: [String],
+        standardColor: StandardColorCategory,
+        brightness: BrightnessLevel,
+        warmth: WarmthLevel,
+        styleCategory: WallpaperStyleCategory,
+        visionTags: [WallpaperTagEntry],
+        detectedContentRating: WallpaperContentRating? = nil
+    ) {
+        self.pixelWidth = pixelWidth
+        self.pixelHeight = pixelHeight
+        self.aspectCategory = aspectCategory
+        self.resolutionTier = resolutionTier
+        self.primaryHex = primaryHex
+        self.paletteHexList = paletteHexList
+        self.standardColor = standardColor
+        self.brightness = brightness
+        self.warmth = warmth
+        self.styleCategory = styleCategory
+        self.visionTags = visionTags
+        self.detectedContentRating = detectedContentRating
+    }
 }
 
 // MARK: - 离线图像色彩聚类与 Vision 题材识别服务
@@ -114,6 +144,12 @@ public actor ImageAnalyzer {
             hintTags: hintTags
         )
 
+        let detectedRating = Self.evaluateStrictR18ContentRating(
+            wdPrediction: aiPred,
+            hintTags: hintTags,
+            filePath: url.path
+        )
+
         return ImageAnalysisResult(
             pixelWidth: prep.width,
             pixelHeight: prep.height,
@@ -125,7 +161,8 @@ public actor ImageAnalyzer {
             brightness: prep.colorMetrics.brightness,
             warmth: prep.colorMetrics.warmth,
             styleCategory: outcome.style,
-            visionTags: outcome.tags
+            visionTags: outcome.tags,
+            detectedContentRating: detectedRating
         )
     }
 
@@ -196,6 +233,12 @@ public actor ImageAnalyzer {
             hintTags: hintTags
         )
 
+        let detectedRating = evaluateStrictR18ContentRating(
+            wdPrediction: nil,
+            hintTags: hintTags,
+            filePath: url.path
+        )
+
         return ImageAnalysisResult(
             pixelWidth: prep.width,
             pixelHeight: prep.height,
@@ -207,7 +250,8 @@ public actor ImageAnalyzer {
             brightness: prep.colorMetrics.brightness,
             warmth: prep.colorMetrics.warmth,
             styleCategory: outcome.style,
-            visionTags: outcome.tags
+            visionTags: outcome.tags,
+            detectedContentRating: detectedRating
         )
     }
 
@@ -939,6 +983,185 @@ public actor ImageAnalyzer {
         }
 
         return currentStyle
+    }
+
+    // MARK: - 严格 R-18（暴露性器官）判定引擎（泳装、内衣及常规大尺度擦边均保留为 safe）
+
+    /// 明确指向性器官暴露或露骨性行为的 Booru / 英文解剖标签集合（排除泳衣、内衣、乳沟、背影裸露及普通擦边）
+    public static let strictGenitalAndSexActTokens: Set<String> = [
+        "pussy", "spread_pussy", "clitoris", "clitoral_hood", "labia", "pussy_juice",
+        "female_ejaculation", "penis", "erection", "testicles", "glans", "foreskin",
+        "ejaculation", "cum_in_pussy", "cum_in_mouth", "cum_in_ass", "bukkake",
+        "sex", "vaginal", "vaginal_insertion", "vaginal_object_insertion",
+        "anal", "anal_insertion", "anal_object_insertion", "spread_anus", "anus_focus",
+        "fellatio", "irrumatio", "cunnilingus", "paizuri", "handjob", "footjob",
+        "masturbation", "female_masturbation", "male_masturbation",
+        "tentacle_sex", "group_sex", "threesome", "orgy", "futanari"
+    ]
+
+    /// 日系 R-18 法定生殖器打码特征标签（不包含 convenient_censoring / steam_censor 等全年龄遮挡擦边）
+    private static let genitalCensorTokens: [String] = [
+        "mosaic_censoring", "bar_censoring", "censored", "censorship",
+        "pointillism_censoring", "blank_censor", "novelty_censoring", "heart_censor"
+    ]
+
+    /// 显式声明 R-18 分级的独立标记词（用于匹配原站标签、手动标签或专属 R18 子目录名称）
+    private static let explicitR18MarkerTokens: Set<String> = [
+        "r-18", "r18", "r-18g", "r18g",
+        "露阴", "性交", "口交", "中出", "肉棒"
+    ]
+
+    /// 判断一组 Booru / 原站标签是否明确包含性器官暴露、露骨性交或生殖器打码特征
+    public static func containsStrictGenitalOrSexBooruTokens(_ rawTags: [String]) -> Bool {
+        var normalizedSet = Set<String>()
+        for raw in rawTags {
+            let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !clean.isEmpty else { continue }
+            let snake = clean.replacingOccurrences(of: " ", with: "_")
+            if explicitR18MarkerTokens.contains(clean) || explicitR18MarkerTokens.contains(snake) {
+                return true
+            }
+            if strictGenitalAndSexActTokens.contains(clean) || strictGenitalAndSexActTokens.contains(snake) {
+                return true
+            }
+            normalizedSet.insert(snake)
+        }
+        // Booru Explicit 帖子若同时携带法定打码标签 + 下体无遮挡/裸体标签，亦属于日系打码生殖器暴露
+        let hasHardCensor = genitalCensorTokens.contains { normalizedSet.contains($0) }
+        if hasHardCensor && !normalizedSet.isDisjoint(with: ["nude", "bottomless", "no_panties", "uncensored", "spread_legs"]) {
+            let hasSwimOrUnderwear = !normalizedSet.isDisjoint(with: [
+                "swimsuit", "bikini", "micro_bikini", "school_swimsuit", "one-piece_swimsuit",
+                "panties", "underwear", "lingerie"
+            ])
+            if !hasSwimOrUnderwear {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// 检查已有标签或本地目录层级中是否存在明确的 R-18 / 性器官暴露标记（不扫描随机哈希文件名，防止误碰 16 进制子串）
+    public static func containsExplicitR18TagOrFolderSignal(
+        tags: [String],
+        filePath: String? = nil
+    ) -> Bool {
+        if containsStrictGenitalOrSexBooruTokens(tags) {
+            return true
+        }
+        for raw in tags {
+            if matchesStandaloneR18Marker(in: raw) {
+                return true
+            }
+        }
+        if let path = filePath, !path.isEmpty {
+            let url = URL(fileURLWithPath: path)
+            let parentComponents = url.deletingLastPathComponent().pathComponents
+            for comp in parentComponents.suffix(4) {
+                if matchesStandaloneR18Marker(in: comp) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private static func matchesStandaloneR18Marker(in text: String) -> Bool {
+        let lower = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty else { return false }
+        if explicitR18MarkerTokens.contains(lower) {
+            return true
+        }
+        // 仅当 R-18 / R18 作为独立词边界出现（例如 "[R-18]"、"R18精选"、"同人_R-18"）而非英文字母数字粘连型号（如 "ar18"、"ddr1800"）时命中
+        let pattern = #"(?:^|[^a-z0-9])r-?18g?(?:$|[^a-z0-9])"#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive) else {
+            return false
+        }
+        return regex.firstMatch(in: lower, range: NSRange(lower.startIndex..., in: lower)) != nil
+    }
+
+    /// 融合端侧 AI（Camie-Tagger-v2 / WD-SwinV2）解剖标签、分级概率与目录/标签信号，严格判定是否属于暴露性器官的 R-18 壁纸
+    public static func evaluateStrictR18ContentRating(
+        wdPrediction: WDTaggerPrediction?,
+        hintTags: [String] = [],
+        filePath: String? = nil
+    ) -> WallpaperContentRating? {
+        if containsExplicitR18TagOrFolderSignal(tags: hintTags, filePath: filePath) {
+            return .r18
+        }
+
+        guard let wd = wdPrediction else {
+            // 未运行 Camie-v2 / WD-SwinV2（例如仅运行原生 Vision）且无显式外部 R-18 标签时，暂留 nil 以便后续安装 AI 模型后可增量补检
+            return nil
+        }
+
+        let g = wd.generalScores
+        let explicitProb = wd.ratingScores["explicit"] ?? 0
+
+        // 1. 直接性器官解剖暴露得分（男女生殖器及肛门生殖特写）
+        let genitalKeys = [
+            "pussy", "spread_pussy", "clitoris", "clitoral_hood", "labia", "pussy_juice",
+            "female_ejaculation", "penis", "erection", "testicles", "glans", "foreskin",
+            "spread_anus", "anus_focus"
+        ]
+        let maxGenitalProb = genitalKeys.compactMap { g[$0] }.max() ?? 0
+        if maxGenitalProb >= 0.34 {
+            return .r18
+        }
+        if (g["anus"] ?? 0) >= 0.48 && explicitProb >= 0.40 {
+            return .r18
+        }
+
+        // 2. 露骨性交与性器官交互得分
+        let sexActKeys = [
+            "sex", "vaginal", "vaginal_insertion", "vaginal_object_insertion",
+            "anal", "anal_insertion", "anal_object_insertion",
+            "fellatio", "irrumatio", "cunnilingus", "paizuri", "handjob", "footjob",
+            "masturbation", "female_masturbation", "male_masturbation",
+            "cum_in_pussy", "cum_in_mouth", "cum_in_ass", "bukkake",
+            "tentacle_sex", "group_sex", "threesome", "orgy", "futanari"
+        ]
+        let maxSexActProb = sexActKeys.compactMap { g[$0] }.max() ?? 0
+        if maxSexActProb >= 0.38 || (maxSexActProb >= 0.28 && explicitProb >= 0.45) {
+            return .r18
+        }
+
+        let maxSexToyProb = ["dildo", "vibrator", "sex_toy"].compactMap { g[$0] }.max() ?? 0
+        if maxSexToyProb >= 0.45 && explicitProb >= 0.35 {
+            return .r18
+        }
+
+        // 泳装与内衣遮挡保护信号（确保比基尼、死库水、微泳装、内衣等大尺度擦边绝不误判为 R-18）
+        let swimwearOrUnderwearProb = [
+            "swimsuit", "bikini", "micro_bikini", "school_swimsuit", "one-piece_swimsuit",
+            "slingshot_swimsuit", "competition_swimsuit", "panties", "underwear", "lingerie"
+        ].compactMap { g[$0] }.max() ?? 0
+
+        // 3. 日系法定马赛克 / 黑条生殖器打码联合识别（打码生殖器有时降低单项 pussy/penis 置信度，但打码 + explicit + 下体无遮挡极高）
+        let maxCensorProb = genitalCensorTokens.compactMap { g[$0] }.max() ?? 0
+        let convenientCoverProb = max(g["convenient_censoring"] ?? 0, g["steam_censor"] ?? 0)
+        if maxCensorProb >= 0.42 &&
+           explicitProb >= 0.52 &&
+           convenientCoverProb < 0.45 &&
+           (maxGenitalProb >= 0.10 ||
+            maxSexActProb >= 0.10 ||
+            ((g["bottomless"] ?? 0) >= 0.26 && swimwearOrUnderwearProb < 0.25) ||
+            ((g["no_panties"] ?? 0) >= 0.32 && swimwearOrUnderwearProb < 0.25) ||
+            ((g["nude"] ?? 0) >= 0.35 && swimwearOrUnderwearProb < 0.22)) {
+            return .r18
+        }
+
+        // 4. 极高 Explicit 成人级 + 无码下体裸露兜底（排除背影/遮胸等无性器官暴露的艺术裸背）
+        let uncensoredProb = g["uncensored"] ?? 0
+        let bottomlessProb = g["bottomless"] ?? 0
+        if explicitProb >= 0.72 && swimwearOrUnderwearProb < 0.20 {
+            if uncensoredProb >= 0.32 ||
+               (bottomlessProb >= 0.45 && (g["spread_legs"] ?? 0) >= 0.25) ||
+               (maxGenitalProb >= 0.18 && (g["nude"] ?? 0) >= 0.48) {
+                return .r18
+            }
+        }
+
+        return .safe
     }
 
     private static func extractNativeAnimalSummary(from signals: NativeVisionSignals) -> (score: Double, tag: String?) {

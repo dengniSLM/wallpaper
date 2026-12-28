@@ -14,6 +14,8 @@ public struct FetchedPlatformMetadata: Sendable {
     public let previewImageUrl: String?
     public let pixelWidth: Int?
     public let pixelHeight: Int?
+    /// 原站权威判定是否属于暴露性器官的严格 R-18 作品（nil 表示原站未给出明确结论，交由本地 AI 裁决）
+    public let isStrictR18: Bool?
 
     public init(
         platform: WallpaperSourcePlatform,
@@ -26,7 +28,8 @@ public struct FetchedPlatformMetadata: Sendable {
         originalImageUrl: String?,
         previewImageUrl: String? = nil,
         pixelWidth: Int?,
-        pixelHeight: Int?
+        pixelHeight: Int?,
+        isStrictR18: Bool? = nil
     ) {
         self.platform = platform
         self.artworkId = artworkId
@@ -39,6 +42,7 @@ public struct FetchedPlatformMetadata: Sendable {
         self.previewImageUrl = previewImageUrl
         self.pixelWidth = pixelWidth
         self.pixelHeight = pixelHeight
+        self.isStrictR18 = isStrictR18
     }
 }
 
@@ -105,6 +109,7 @@ public actor PlatformMetadataFetcher {
         let trimmed = identifier.trimmingCharacters(in: .whitespacesAndNewlines)
         struct DanbooruPost: Decodable {
             let id: Int
+            let rating: String?
             let image_width: Int?
             let image_height: Int?
             let file_url: String?
@@ -156,6 +161,19 @@ public actor PlatformMetadataFetcher {
             }
         }
 
+        let allGeneralTokens = (post.tag_string_general ?? "").split(separator: " ").map(String.init)
+        let danbooruStrictR18: Bool? = {
+            let r = (post.rating ?? "").lowercased()
+            if r == "g" || r == "s" || r == "q" {
+                // 全年龄与泳装/擦边 (Questionable) 明确不属于严格 R-18
+                return ImageAnalyzer.containsStrictGenitalOrSexBooruTokens(allGeneralTokens) ? true : false
+            }
+            if r == "e" {
+                return ImageAnalyzer.containsStrictGenitalOrSexBooruTokens(allGeneralTokens) ? true : nil
+            }
+            return ImageAnalyzer.containsStrictGenitalOrSexBooruTokens(allGeneralTokens) ? true : nil
+        }()
+
         // 若记录了上游 Pixiv 作品 ID，优先追回 Pixiv 原始标题与官方中文标签
         let pxIdCandidate = post.pixiv_id.map(String.init) ?? post.source.flatMap { Self.extractPixivIdFromSourceURL($0) }
         if let pxId = pxIdCandidate,
@@ -175,7 +193,8 @@ public actor PlatformMetadataFetcher {
                 originalImageUrl: post.file_url ?? pxMeta.originalImageUrl,
                 previewImageUrl: post.large_file_url ?? pxMeta.previewImageUrl,
                 pixelWidth: post.image_width ?? pxMeta.pixelWidth,
-                pixelHeight: post.image_height ?? pxMeta.pixelHeight
+                pixelHeight: post.image_height ?? pxMeta.pixelHeight,
+                isStrictR18: (pxMeta.isStrictR18 == true || danbooruStrictR18 == true) ? true : pxMeta.isStrictR18
             )
         }
 
@@ -195,7 +214,8 @@ public actor PlatformMetadataFetcher {
             originalImageUrl: post.file_url ?? post.large_file_url,
             previewImageUrl: post.large_file_url ?? post.preview_file_url,
             pixelWidth: post.image_width,
-            pixelHeight: post.image_height
+            pixelHeight: post.image_height,
+            isStrictR18: danbooruStrictR18
         )
     }
 
@@ -299,6 +319,7 @@ public actor PlatformMetadataFetcher {
                 let userName: String?
                 let width: Int?
                 let height: Int?
+                let xRestrict: Int?
                 let urls: Urls?
                 let tags: TagsWrap?
             }
@@ -316,9 +337,14 @@ public actor PlatformMetadataFetcher {
         // 提取高质量标签：优先采用官方中文翻译（?lang=zh 时存放在 translation["en"]），过滤纯收藏数统计后缀如 "10000users入り"
         var extractedTags: [String] = []
         var seenLower = Set<String>()
+        var hasPixivR18Tag = false
 
         for node in (body.tags?.tags ?? []) {
             let rawTag = node.tag.trimmingCharacters(in: .whitespacesAndNewlines)
+            let lowerRaw = rawTag.lowercased()
+            if lowerRaw == "r-18" || lowerRaw == "r-18g" || lowerRaw == "r18" {
+                hasPixivR18Tag = true
+            }
             if rawTag.range(of: #"\d+users入り$"#, options: .regularExpression) != nil {
                 continue
             }
@@ -335,6 +361,7 @@ public actor PlatformMetadataFetcher {
             if extractedTags.count >= 14 { break }
         }
 
+        let isPixivR18 = ((body.xRestrict ?? 0) >= 1) || hasPixivR18Tag
         let resolvedUserId = body.userId?.value.trimmingCharacters(in: .whitespacesAndNewlines)
         return FetchedPlatformMetadata(
             platform: .pixiv,
@@ -347,7 +374,8 @@ public actor PlatformMetadataFetcher {
             originalImageUrl: body.urls?.original ?? body.urls?.regular,
             previewImageUrl: body.urls?.regular ?? body.urls?.small ?? body.urls?.thumb_mini ?? body.urls?.original,
             pixelWidth: body.width,
-            pixelHeight: body.height
+            pixelHeight: body.height,
+            isStrictR18: isPixivR18
         )
     }
 
@@ -434,6 +462,7 @@ public actor PlatformMetadataFetcher {
                     let small: String?
                 }
                 let id: String
+                let purity: String?
                 let path: String?
                 let url: String?
                 let dimension_x: Int?
@@ -446,7 +475,18 @@ public actor PlatformMetadataFetcher {
         }
 
         let decoded = try JSONDecoder().decode(WHResp.self, from: data)
-        let tagList = (decoded.data.tags ?? []).map(\.name).filter { !$0.isEmpty }.prefix(12).map { String($0) }
+        let fullRawTags = (decoded.data.tags ?? []).map(\.name).filter { !$0.isEmpty }
+        let tagList = fullRawTags.prefix(12).map { String($0) }
+        let whStrictR18: Bool? = {
+            let purity = (decoded.data.purity ?? "").lowercased()
+            if purity == "sfw" || purity == "sketchy" {
+                return ImageAnalyzer.containsStrictGenitalOrSexBooruTokens(fullRawTags) ? true : false
+            }
+            if purity == "nsfw" {
+                return ImageAnalyzer.containsStrictGenitalOrSexBooruTokens(fullRawTags) ? true : nil
+            }
+            return ImageAnalyzer.containsStrictGenitalOrSexBooruTokens(fullRawTags) ? true : nil
+        }()
 
         // Wallhaven 本身无独立作品标题，以前 3 个核心主题标签优雅生成可读命名
         let readableTitle: String?
@@ -469,7 +509,8 @@ public actor PlatformMetadataFetcher {
             originalImageUrl: decoded.data.path,
             previewImageUrl: decoded.data.thumbs?.large ?? decoded.data.thumbs?.original ?? decoded.data.thumbs?.small ?? decoded.data.path,
             pixelWidth: decoded.data.dimension_x,
-            pixelHeight: decoded.data.dimension_y
+            pixelHeight: decoded.data.dimension_y,
+            isStrictR18: whStrictR18
         )
     }
 
@@ -565,6 +606,7 @@ public actor PlatformMetadataFetcher {
 
         struct MoePost: Decodable {
             let id: Int
+            let rating: String?
             let author: String?
             let source: String?
             let file_url: String?
@@ -579,6 +621,18 @@ public actor PlatformMetadataFetcher {
         guard let post = posts.first else {
             throw URLError(.resourceUnavailable)
         }
+
+        let rawMoeTokens = (post.tags ?? "").split(separator: " ").map(String.init)
+        let moeStrictR18: Bool? = {
+            let r = (post.rating ?? "").lowercased()
+            if r == "s" || r == "q" {
+                return ImageAnalyzer.containsStrictGenitalOrSexBooruTokens(rawMoeTokens) ? true : false
+            }
+            if r == "e" {
+                return ImageAnalyzer.containsStrictGenitalOrSexBooruTokens(rawMoeTokens) ? true : nil
+            }
+            return ImageAnalyzer.containsStrictGenitalOrSexBooruTokens(rawMoeTokens) ? true : nil
+        }()
 
         // 若该图站帖子的 source 记录了上游 Pixiv 作品 ID，尝试直接向上游追回 Pixiv 原始画师命名与中文标签！
         if let src = post.source,
@@ -603,7 +657,8 @@ public actor PlatformMetadataFetcher {
                 originalImageUrl: post.file_url ?? pxMeta.originalImageUrl,
                 previewImageUrl: post.sample_url ?? post.preview_url ?? pxMeta.previewImageUrl ?? post.file_url,
                 pixelWidth: post.width ?? pxMeta.pixelWidth,
-                pixelHeight: post.height ?? pxMeta.pixelHeight
+                pixelHeight: post.height ?? pxMeta.pixelHeight,
+                isStrictR18: (pxMeta.isStrictR18 == true || moeStrictR18 == true) ? true : pxMeta.isStrictR18
             )
         }
 
@@ -625,7 +680,8 @@ public actor PlatformMetadataFetcher {
             originalImageUrl: post.file_url,
             previewImageUrl: post.sample_url ?? post.preview_url ?? post.file_url,
             pixelWidth: post.width,
-            pixelHeight: post.height
+            pixelHeight: post.height,
+            isStrictR18: moeStrictR18
         )
     }
 

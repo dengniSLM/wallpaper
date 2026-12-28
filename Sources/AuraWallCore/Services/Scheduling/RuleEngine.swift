@@ -125,15 +125,19 @@ public enum RuleEngine {
         albums: [AlbumItem],
         fallbackFollowAppearance: Bool = true,
         currentAppearance: SystemAppearanceMode = .dark,
+        allowR18: Bool = false,
         checkFileExistence: Bool = true
     ) -> [WallpaperItem] {
         let excludedIds = Set(rule?.excludedWallpaperIds ?? [])
 
-        // 1. 过滤全局黑名单、规则级黑名单、小尺寸社交头像以及已丢失的原文件
+        // 1. 过滤全局黑名单、规则级黑名单、默认禁入轮播的 R-18 壁纸、小尺寸社交头像以及已丢失的原文件
         let isExplicitSingleTarget = (rule?.targetType == .singleWallpaper)
         let available = allWallpapers.filter { item in
             guard !item.isGlobalBlocked else { return false }
             guard !excludedIds.contains(item.id) else { return false }
+            if !allowR18 && item.isR18 {
+                return false
+            }
             if !isExplicitSingleTarget {
                 // 自动壁纸轮换默认跳过小尺寸头像（如 "头像" 子目录或长边 < 1000px 的正方形小头像），防止糊满 4K 桌面
                 let maxEdge = max(item.pixelWidth, item.pixelHeight)
@@ -248,11 +252,15 @@ public enum RuleEngine {
         scalingMode: WallpaperScalingMode = .fill,
         followAppearance: Bool = false,
         currentAppearance: SystemAppearanceMode = .dark,
+        allowR18: Bool = false,
         checkFileExistence: Bool = true
     ) -> [WallpaperItem] {
-        // 1. 过滤全局黑名单、小尺寸社交头像与丢失原文件
+        // 1. 过滤全局黑名单、默认禁入轮播的 R-18 壁纸、小尺寸社交头像与丢失原文件
         let available = allWallpapers.filter { item in
             guard !item.isGlobalBlocked else { return false }
+            if !allowR18 && item.isR18 {
+                return false
+            }
             let maxEdge = max(item.pixelWidth, item.pixelHeight)
             if maxEdge < 960 && item.aspectCategory == .square {
                 return false

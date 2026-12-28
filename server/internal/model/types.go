@@ -36,10 +36,12 @@ type WallpaperMetadataRecord struct {
 	Warmth           string     `json:"warmth"`
 	StyleCategory    string     `json:"styleCategory"`
 	Tags             []TagEntry `json:"tags"`
-	IsAnalyzed       bool       `json:"isAnalyzed"`
-	IsFavorite       bool       `json:"isFavorite"`
-	IsGlobalBlocked  bool       `json:"isGlobalBlocked"`
-	SourcePlatform   string     `json:"sourcePlatform"`
+	IsAnalyzed                 bool       `json:"isAnalyzed"`
+	IsFavorite                 bool       `json:"isFavorite"`
+	IsGlobalBlocked            bool       `json:"isGlobalBlocked"`
+	ContentRating              *string    `json:"contentRating,omitempty"`
+	IsRatingManuallyOverridden *bool      `json:"isRatingManuallyOverridden,omitempty"`
+	SourcePlatform             string     `json:"sourcePlatform"`
 	SourcePageURL    *string    `json:"sourcePageUrl,omitempty"`
 	OriginalImageURL *string    `json:"originalImageUrl,omitempty"`
 	OriginalTitle    *string    `json:"originalTitle,omitempty"`
@@ -132,6 +134,13 @@ func MergeRecords(existing, incoming WallpaperMetadataRecord) (WallpaperMetadata
 			}
 			merged.Tags = mergeMissingTags(merged.Tags, existing.Tags)
 		}
+		// 内容分级保护：若新推记录非手动覆盖而存量记录为用户手动覆盖，保留手动覆盖结论；若新推尚未评估分级则保留存量分级
+		if !isTruePtr(merged.IsRatingManuallyOverridden) && isTruePtr(existing.IsRatingManuallyOverridden) {
+			merged.IsRatingManuallyOverridden = existing.IsRatingManuallyOverridden
+			merged.ContentRating = existing.ContentRating
+		} else if (merged.ContentRating == nil || *merged.ContentRating == "") && existing.ContentRating != nil && *existing.ContentRating != "" {
+			merged.ContentRating = existing.ContentRating
+		}
 		return merged, true
 	}
 
@@ -179,8 +188,22 @@ func MergeRecords(existing, incoming WallpaperMetadataRecord) (WallpaperMetadata
 		enriched.Tags = mergeMissingTags(enriched.Tags, incoming.Tags)
 		supplemented = true
 	}
+	if !isTruePtr(existing.IsRatingManuallyOverridden) {
+		if isTruePtr(incoming.IsRatingManuallyOverridden) && incoming.ContentRating != nil && *incoming.ContentRating != "" {
+			enriched.IsRatingManuallyOverridden = incoming.IsRatingManuallyOverridden
+			enriched.ContentRating = incoming.ContentRating
+			supplemented = true
+		} else if (existing.ContentRating == nil || *existing.ContentRating == "") && incoming.ContentRating != nil && *incoming.ContentRating != "" {
+			enriched.ContentRating = incoming.ContentRating
+			supplemented = true
+		}
+	}
 
 	return enriched, supplemented
+}
+
+func isTruePtr(p *bool) bool {
+	return p != nil && *p
 }
 
 func mergeMissingTags(primary, secondary []TagEntry) []TagEntry {

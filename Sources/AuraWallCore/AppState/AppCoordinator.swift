@@ -2,6 +2,7 @@ import Foundation
 import SwiftUI
 import SwiftData
 import AppKit
+import LocalAuthentication
 import ServiceManagement
 import UniformTypeIdentifiers
 
@@ -579,6 +580,26 @@ public final class AppCoordinator {
             }
         }
     }
+
+    // MARK: - 本地图库 R-18 隐私隐藏、关窗自锁、Touch ID 保护与轮播独立门禁
+
+    /// 当前会话是否在本地图库中临时显示 R-18 壁纸（纯内存会话态：冷启动与关闭主管理窗口退回菜单栏后台时自动恢复 false，防止忘关）
+    public private(set) var showLocalR18InGallery: Bool = false
+    /// 是否允许本地 R-18 壁纸参与桌面自动轮播（默认 false，与图库临时显示彻底解耦）
+    public private(set) var allowLocalR18InRotation: Bool = false {
+        didSet {
+            savePreference(allowLocalR18InRotation, forKey: "AuraWall.AllowLocalR18InRotationV1")
+        }
+    }
+    /// 解锁本地 R-18 显示、开启 R-18 轮播或关闭保护锁本身时是否要求 macOS Touch ID / 系统密码验证（默认 false）
+    public private(set) var requireAuthForLocalR18: Bool = false {
+        didSet {
+            savePreference(requireAuthForLocalR18, forKey: "AuraWall.RequireAuthForLocalR18V1")
+        }
+    }
+    /// 可注入的系统身份鉴权器（默认调用 macOS LocalAuthentication Touch ID / 系统密码；供离线单元测试确定性模拟鉴权通过或拒绝）
+    @ObservationIgnored public var biometricAuthenticator: (@Sendable (String) async -> Bool)? = nil
+    @ObservationIgnored private var privacyWindowCloseObserver: NSObjectProtocol? = nil
     public var discoverPopularityStrategy: DiscoverPopularityStrategy = .hallOfFame {
         didSet {
             savePreference(discoverPopularityStrategy.rawValue, forKey: "AuraWall.DiscoverPopularityStrategy")
@@ -672,6 +693,7 @@ public final class AppCoordinator {
         let randomRevision: UInt64
         let activeDesktopIds: Set<UUID>
         let albumEntryCount: Int
+        let showLocalR18: Bool
     }
 
     /// 当前画廊上下文下的采集/溯源来源分布统计快照（供顶部「来源」筛选菜单实时展示张数）
@@ -690,10 +712,11 @@ public final class AppCoordinator {
         let filterWithoutSource: SmartFilterCriteria
         let activeDesktopIds: Set<UUID>
         let albumEntryCount: Int
+        let showLocalR18: Bool
     }
 
     private struct LibraryStatsSnapshot {
-        let key: (UInt64, UInt64, Int)
+        let key: (UInt64, UInt64, Int, Bool)
         let availableCount: Int
         let favoritesCount: Int
         let recentWebCount: Int
@@ -783,10 +806,12 @@ public final class AppCoordinator {
         if !inMemoryOnly {
             self.bootstrapFirstLaunchExperienceIfNeeded()
             self.upgradeExistingLibraryPlatformInferences()
+            self.upgradeExistingLibraryContentRatings()
             self.bootstrapMetadataCenterIntegration()
             self.bootstrapDiscoverRecommendations()
             self.setupAIModelsStatusSubscription()
             self.setupFolderMonitoring()
+            self.setupPrivacyWindowLifecycleObserver()
             self.setupEnvironmentAndRuleEngine()
             self.setupLocalCollectorServer()
             self.resumePendingImageAnalyses()
@@ -889,6 +914,12 @@ public final class AppCoordinator {
         }
         if defaults.object(forKey: "AuraWall.DiscoverAllowNSFWV1") != nil {
             discoverAllowNSFW = defaults.bool(forKey: "AuraWall.DiscoverAllowNSFWV1")
+        }
+        if defaults.object(forKey: "AuraWall.AllowLocalR18InRotationV1") != nil {
+            allowLocalR18InRotation = defaults.bool(forKey: "AuraWall.AllowLocalR18InRotationV1")
+        }
+        if defaults.object(forKey: "AuraWall.RequireAuthForLocalR18V1") != nil {
+            requireAuthForLocalR18 = defaults.bool(forKey: "AuraWall.RequireAuthForLocalR18V1")
         }
         if let savedPopRaw = defaults.string(forKey: "AuraWall.DiscoverPopularityStrategy"),
            let parsedStrategy = DiscoverPopularityStrategy(rawValue: savedPopRaw) {
@@ -1143,17 +1174,20 @@ public final class AppCoordinator {
         Set(activeScreenWallpapers.values)
     }
 
-    /// 当前正在主屏幕或第一块屏幕上使用的壁纸对象
+    /// 当前正在主屏幕或第一块屏幕上使用的壁纸对象（未解锁显示本地 R-18 且未允许轮播 R-18 时自动回避受限壁纸）
     public var primaryActiveWallpaper: WallpaperItem? {
         if let firstScreen = environment.screens.first,
            let wpId = activeScreenWallpapers[firstScreen.id],
-           let found = wallpapers.first(where: { $0.id == wpId }) {
+           let found = wallpapers.first(where: { $0.id == wpId }),
+           (isWallpaperVisibleInLocalLibrary(found) || allowLocalR18InRotation) {
             return found
         }
-        if let anyId = activeScreenWallpapers.values.first {
-            return wallpapers.first(where: { $0.id == anyId })
+        if let anyId = activeScreenWallpapers.values.first,
+           let found = wallpapers.first(where: { $0.id == anyId }),
+           (isWallpaperVisibleInLocalLibrary(found) || allowLocalR18InRotation) {
+            return found
         }
-        return wallpapers.first(where: { !$0.isGlobalBlocked })
+        return wallpapers.first(where: { !$0.isGlobalBlocked && isWallpaperVisibleInLocalLibrary($0) })
     }
 
     /// 供右侧详情检视面板在未显式点选画廊卡片时回退展示的壁纸（多屏环境下优先匹配 AuraWall 主管理窗口当前所在显示器的壁纸，避免内外屏图片不一致）
@@ -1170,17 +1204,21 @@ public final class AppCoordinator {
                 }
                 if let scInfo = matchedInfo,
                    let wpId = activeScreenWallpapers[scInfo.id],
-                   let found = wallpapers.first(where: { $0.id == wpId && !$0.isGlobalBlocked }) {
+                   let found = wallpapers.first(where: { $0.id == wpId && !$0.isGlobalBlocked && isWallpaperVisibleInLocalLibrary($0) }) {
                     return found
                 }
             }
         }
-        return primaryActiveWallpaper
+        if let primary = primaryActiveWallpaper, isWallpaperVisibleInLocalLibrary(primary) {
+            return primary
+        }
+        return wallpapers.first(where: { !$0.isGlobalBlocked && isWallpaperVisibleInLocalLibrary($0) })
     }
 
     public var selectedWallpaper: WallpaperItem? {
         guard let id = selectedWallpaperId else { return nil }
-        return wallpapers.first(where: { $0.id == id })
+        guard let found = wallpapers.first(where: { $0.id == id }) else { return nil }
+        return isWallpaperVisibleInLocalLibrary(found) ? found : nil
     }
 
     /// 当前左侧导航是否处于画廊网格浏览分区（排除灵感推荐、智能规则、网页采集、重复图片合并与设置中心）
@@ -1296,7 +1334,8 @@ public final class AppCoordinator {
             sortOrder: order,
             randomRevision: randRev,
             activeDesktopIds: relevantActiveIds,
-            albumEntryCount: albumCount
+            albumEntryCount: albumCount,
+            showLocalR18: showLocalR18InGallery
         )
         if let existingKey = cachedFilteredKey, existingKey == cacheKey {
             return cachedFilteredResult
@@ -1349,7 +1388,8 @@ public final class AppCoordinator {
     private var currentStatsSnapshot: LibraryStatsSnapshot {
         let rev = libraryContentRevision
         let allItems = wallpapers
-        let key = (rev, WallpaperItem.globalMutationSequence, allItems.count)
+        let showR18 = showLocalR18InGallery
+        let key = (rev, WallpaperItem.globalMutationSequence, allItems.count, showR18)
         if let cached = cachedStatsSnapshot, cached.key == key {
             return cached
         }
@@ -1363,6 +1403,9 @@ public final class AppCoordinator {
         var folderSubRaw: [UUID: [String: Int]] = [:]
 
         for wp in allItems {
+            if !showR18 && wp.isR18 {
+                continue
+            }
             if wp.isGlobalBlocked {
                 blocked += 1
                 continue
@@ -1411,36 +1454,47 @@ public final class AppCoordinator {
     public var blockedWallpaperCount: Int { currentStatsSnapshot.blockedCount }
     public var platformWallpaperCounts: [WallpaperSourcePlatform: Int] { currentStatsSnapshot.sourceCounts }
 
+    /// 判断指定壁纸在当前本地图库隐私设置下是否允许展示
+    public func isWallpaperVisibleInLocalLibrary(_ item: WallpaperItem) -> Bool {
+        showLocalR18InGallery || !item.isR18
+    }
+
     private func baseWallpapers(
         for section: SidebarSection,
         from allItems: [WallpaperItem],
         activeDesktopIds: Set<UUID>
     ) -> [WallpaperItem] {
+        let showR18 = showLocalR18InGallery
+        func visible(_ wp: WallpaperItem) -> Bool {
+            showR18 || !wp.isR18
+        }
+
         switch section {
         case .discover, .allWallpapers, .rulesEngine, .webCollector, .duplicateMerger, .settings:
-            return allItems.filter { !$0.isGlobalBlocked }
+            return allItems.filter { !$0.isGlobalBlocked && visible($0) }
         case .favorites:
-            return allItems.filter { $0.isFavorite && !$0.isGlobalBlocked }
+            return allItems.filter { $0.isFavorite && !$0.isGlobalBlocked && visible($0) }
         case .recentWeb:
-            return allItems.filter { $0.sourcePlatform != .local && !$0.isGlobalBlocked }
+            return allItems.filter { $0.sourcePlatform != .local && !$0.isGlobalBlocked && visible($0) }
         case .activeOnDesktop:
-            return allItems.filter { activeDesktopIds.contains($0.id) }
+            return allItems.filter { activeDesktopIds.contains($0.id) && visible($0) }
         case .blocked:
-            return allItems.filter { $0.isGlobalBlocked }
+            return allItems.filter { $0.isGlobalBlocked && visible($0) }
         case .style(let styleCat):
-            return allItems.filter { $0.styleCategory == styleCat && !$0.isGlobalBlocked }
+            return allItems.filter { $0.styleCategory == styleCat && !$0.isGlobalBlocked && visible($0) }
         case .album(let albumId):
             if let album = albums.first(where: { $0.id == albumId }) {
                 let set = Set(album.wallpaperIds)
-                return allItems.filter { set.contains($0.id) && !$0.isGlobalBlocked }
+                return allItems.filter { set.contains($0.id) && !$0.isGlobalBlocked && visible($0) }
             }
             return []
         case .folder(let folderId):
-            return allItems.filter { $0.sourceFolderId == folderId && !$0.isGlobalBlocked }
+            return allItems.filter { $0.sourceFolderId == folderId && !$0.isGlobalBlocked && visible($0) }
         case .folderSubgroup(let folderId, let subName):
             return allItems.filter { wp in
                 wp.sourceFolderId == folderId &&
                 !wp.isGlobalBlocked &&
+                visible(wp) &&
                 wp.tags.contains(where: { $0.source == .folder && $0.name == subName })
             }
         }
@@ -1478,7 +1532,8 @@ public final class AppCoordinator {
             section: section,
             filterWithoutSource: filterWithoutSource,
             activeDesktopIds: relevantActiveIds,
-            albumEntryCount: albumCount
+            albumEntryCount: albumCount,
+            showLocalR18: showLocalR18InGallery
         )
         if let existingKey = cachedSourceContextKey,
            existingKey == cacheKey,
@@ -1508,6 +1563,7 @@ public final class AppCoordinator {
             } else {
                 localCount = allItems.filter {
                     !$0.isGlobalBlocked &&
+                    isWallpaperVisibleInLocalLibrary($0) &&
                     $0.sourcePlatform == .local &&
                     $0.matches(criteria: filterWithoutSource)
                 }.count
@@ -1657,6 +1713,10 @@ public final class AppCoordinator {
                     initialTags.append(contentsOf: inlineTags.map { WallpaperTagEntry(name: $0, source: .web) })
                 }
                 let cleanArtworkId = (inferred?.artworkId.isEmpty == false) ? inferred?.artworkId : nil
+                let initialRating: WallpaperContentRating? = ImageAnalyzer.containsExplicitR18TagOrFolderSignal(
+                    tags: initialTags.map(\.name),
+                    filePath: srcURL.path
+                ) ? .r18 : nil
 
                 let item = WallpaperItem(
                     title: title,
@@ -1670,6 +1730,7 @@ public final class AppCoordinator {
                     styleCategory: (inferred?.platform == .pixiv || inferred?.platform == .konachan) ? .anime : .other,
                     tags: initialTags,
                     isAnalyzed: false,
+                    contentRating: initialRating,
                     sourcePlatform: inferred?.platform ?? .local,
                     sourcePageUrl: inferred?.pageUrl,
                     originalTitle: inferred?.extractedOriginalTitle,
@@ -1715,7 +1776,16 @@ public final class AppCoordinator {
     }
 
     private func resumePendingImageAnalyses() {
-        let pending = wallpapers.filter { !$0.isAnalyzed }
+        let hasCapableR18Model = (preferredAIModelTier != .nativeVisionOnly) &&
+            (CamieTaggerService.isModelInstalledOnDisk || WDTaggerService.isModelInstalledOnDisk)
+        let pending = wallpapers.filter { wp in
+            if !wp.isAnalyzed { return true }
+            // 对历史存量中尚未评估过 R-18 分级且已安装端侧多标签模型的本地壁纸后台静默补齐分级
+            if hasCapableR18Model && !wp.hasEvaluatedContentRating && !wp.isGlobalBlocked {
+                return true
+            }
+            return false
+        }
         if !pending.isEmpty {
             enqueueAnalysis(for: pending)
         }
@@ -1806,12 +1876,17 @@ public final class AppCoordinator {
                     let lookup = Dictionary(self.wallpapers.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
 
                     var analyzedItems: [WallpaperItem] = []
+                    var newlyFlaggedR18 = false
                     for (itemId, maybeRes) in finalBatch {
                         self.inFlightAnalysisIds.remove(itemId)
                         self.analyzingCount = max(0, self.analyzingCount - 1)
                         guard let res = maybeRes, let target = lookup[itemId] else { continue }
 
+                        let wasR18 = target.isR18
                         Self.applyAnalysisResult(res, to: target)
+                        if !wasR18 && target.isR18 {
+                            newlyFlaggedR18 = true
+                        }
                         analyzedItems.append(target)
                     }
                     if self.analyzingCount == 0 {
@@ -1821,6 +1896,9 @@ public final class AppCoordinator {
                     try? self.modelContext.save()
                     if !analyzedItems.isEmpty {
                         self.memorizeWallpapersMetadata(analyzedItems)
+                    }
+                    if newlyFlaggedR18 {
+                        self.sanitizeSelectionAndDesktopForHiddenR18()
                     }
                 }
             }
@@ -1854,6 +1932,16 @@ public final class AppCoordinator {
         let webOnly = preservedUserAndWeb.filter { $0.source == .web }
 
         target.tags = manualAndFolder + newCharacters + newCopyrights + webOnly + newVisions
+        if let rating = res.detectedContentRating {
+            // 若原站已明确标记为 R-18，防止因局部打码等降低视觉分而回退为 safe
+            let protectUpstreamR18 = target.isR18 && target.isMetadataFetched
+            target.applyDetectedContentRatingIfUnlocked(rating, onlyPromoteToR18: protectUpstreamR18)
+        } else if ImageAnalyzer.containsExplicitR18TagOrFolderSignal(
+            tags: target.tags.map(\.name),
+            filePath: target.filePath
+        ) {
+            target.applyDetectedContentRatingIfUnlocked(.r18)
+        }
         target.isAnalyzed = true
     }
 
@@ -2137,6 +2225,12 @@ public final class AppCoordinator {
                         let manualOnly = portableTags.filter { $0.source == .manual }
                         let restPortable = portableTags.filter { $0.source != .manual }
                         claimed.tags = manualOnly + newFolderTags + restPortable
+                        if ImageAnalyzer.containsExplicitR18TagOrFolderSignal(
+                            tags: claimed.tags.map(\.name),
+                            filePath: meta.stdPath
+                        ) {
+                            claimed.applyDetectedContentRatingIfUnlocked(.r18)
+                        }
 
                         currentPaths.insert(meta.stdPath)
                         currentHashes.insert(meta.hash)
@@ -2145,6 +2239,10 @@ public final class AppCoordinator {
                     }
 
                     // 2b. 新目录导入或跨设备导入：创建条目并按 contentHash 从元数据中心秒级恢复附属信息
+                    let initialFolderRating: WallpaperContentRating? = ImageAnalyzer.containsExplicitR18TagOrFolderSignal(
+                        tags: meta.tags.map(\.name),
+                        filePath: meta.stdPath
+                    ) ? .r18 : nil
                     let wp = WallpaperItem(
                         title: meta.title,
                         filePath: meta.stdPath,
@@ -2157,6 +2255,7 @@ public final class AppCoordinator {
                         styleCategory: meta.initialStyle,
                         tags: meta.tags,
                         isAnalyzed: false,
+                        contentRating: initialFolderRating,
                         sourcePlatform: meta.platform,
                         sourcePageUrl: meta.pageUrl,
                         originalTitle: meta.extractedOriginalTitle,
@@ -2897,7 +2996,7 @@ public final class AppCoordinator {
         for sc in screens {
             if activeScreenWallpapers[sc.id] == nil,
                let byNameId = persistedWallpapersByScreenName[sc.localizedName],
-               let item = wallpapers.first(where: { $0.id == byNameId && !$0.isGlobalBlocked }),
+               let item = wallpapers.first(where: { $0.id == byNameId && !$0.isGlobalBlocked && (allowLocalR18InRotation || !$0.isR18) }),
                FileManager.default.fileExists(atPath: item.filePath) {
                 activeScreenWallpapers[sc.id] = byNameId
                 if activeScreenScalingModes[sc.id] == nil,
@@ -2909,25 +3008,29 @@ public final class AppCoordinator {
 
             guard let nsScreen = WallpaperApplier.shared.findNSScreen(matching: sc) else { continue }
 
-            // 1. 该显示器已有目标壁纸：若尚未挂载可见桌面托底层（刚启动/刚唤醒/NSScreenNumber 变更），立即零动画补挂并同步通知系统
+            // 1. 该显示器已有目标壁纸：若已被禁止轮播 R-18 且该图属于 R-18，清除残留映射以便下方安全重抽；否则零动画补挂
             if let targetId = activeScreenWallpapers[sc.id],
-               let item = wallpapers.first(where: { $0.id == targetId && !$0.isGlobalBlocked }),
-               FileManager.default.fileExists(atPath: item.filePath) {
-                if !WallpaperApplier.shared.hasVisibleOverlay(for: nsScreen) {
-                    let scaling = activeScreenScalingModes[sc.id] ?? activeRule?.scalingMode ?? fallbackScalingMode
-                    if WallpaperApplier.shared.applyWallpaper(
-                        fileURL: item.fileURL,
-                        primaryHex: item.primaryHex,
-                        scalingMode: scaling,
-                        preferDarkBackdrop: preferDark,
-                        to: nsScreen,
-                        transition: WallpaperTransitionStyle.none,
-                        syncToSystem: true
-                    ) {
-                        restoredOrDispatchedCount += 1
+               let item = wallpapers.first(where: { $0.id == targetId && !$0.isGlobalBlocked }) {
+                if item.isR18 && !allowLocalR18InRotation && !showLocalR18InGallery {
+                    activeScreenWallpapers.removeValue(forKey: sc.id)
+                    usedIds.remove(targetId)
+                } else if FileManager.default.fileExists(atPath: item.filePath) {
+                    if !WallpaperApplier.shared.hasVisibleOverlay(for: nsScreen) {
+                        let scaling = activeScreenScalingModes[sc.id] ?? activeRule?.scalingMode ?? fallbackScalingMode
+                        if WallpaperApplier.shared.applyWallpaper(
+                            fileURL: item.fileURL,
+                            primaryHex: item.primaryHex,
+                            scalingMode: scaling,
+                            preferDarkBackdrop: preferDark,
+                            to: nsScreen,
+                            transition: WallpaperTransitionStyle.none,
+                            syncToSystem: true
+                        ) {
+                            restoredOrDispatchedCount += 1
+                        }
                     }
+                    continue
                 }
-                continue
             }
 
             // 2. 全新接入且尚无壁纸记录的显示器：若允许自动派发，按当前生效轮播模式为其抽取一张匹配壁纸
@@ -2944,7 +3047,8 @@ public final class AppCoordinator {
                     allWallpapers: wallpapers,
                     albums: albums,
                     fallbackFollowAppearance: fallbackFollowAppearance,
-                    currentAppearance: environment.appearance
+                    currentAppearance: environment.appearance,
+                    allowR18: allowLocalR18InRotation
                 )
             } else {
                 candidates = RuleEngine.candidateWallpapersForDirectRotation(
@@ -2955,7 +3059,8 @@ public final class AppCoordinator {
                     albums: albums,
                     scalingMode: scalingMode,
                     followAppearance: fallbackFollowAppearance,
-                    currentAppearance: environment.appearance
+                    currentAppearance: environment.appearance,
+                    allowR18: allowLocalR18InRotation
                 )
             }
             let nonDup = candidates.filter { !usedIds.contains($0.id) }
@@ -3152,6 +3257,7 @@ public final class AppCoordinator {
                 albums: albums,
                 fallbackFollowAppearance: fallbackFollowAppearance,
                 currentAppearance: environment.appearance,
+                allowR18: allowLocalR18InRotation,
                 checkFileExistence: false
             ).count
         case .allWallpapers, .favoritesOnly, .customPlaylist:
@@ -3164,6 +3270,7 @@ public final class AppCoordinator {
                 scalingMode: fallbackScalingMode,
                 followAppearance: fallbackFollowAppearance,
                 currentAppearance: environment.appearance,
+                allowR18: allowLocalR18InRotation,
                 checkFileExistence: false
             ).count
         }
@@ -3458,7 +3565,8 @@ public final class AppCoordinator {
                 allWallpapers: wallpapers,
                 albums: albums,
                 fallbackFollowAppearance: fallbackFollowAppearance,
-                currentAppearance: environment.appearance
+                currentAppearance: environment.appearance,
+                allowR18: allowLocalR18InRotation
             )
             let currentId = primaryScreen.flatMap { activeScreenWallpapers[$0.id] }
             guard let chosen = RuleEngine.pickNextWallpaper(
@@ -3499,7 +3607,8 @@ public final class AppCoordinator {
                     allWallpapers: wallpapers,
                     albums: albums,
                     fallbackFollowAppearance: fallbackFollowAppearance,
-                    currentAppearance: environment.appearance
+                    currentAppearance: environment.appearance,
+                    allowR18: allowLocalR18InRotation
                 )
                 // 多屏同时独立抽图时，若候选充足，尽量让左右两块屏幕抽到不同壁纸更具层次感
                 let nonDuplicate = candidates.filter { !usedInThisRound.contains($0.id) }
@@ -3553,7 +3662,8 @@ public final class AppCoordinator {
                 albums: albums,
                 scalingMode: scalingMode,
                 followAppearance: fallbackFollowAppearance,
-                currentAppearance: environment.appearance
+                currentAppearance: environment.appearance,
+                allowR18: allowLocalR18InRotation
             )
             let nonDuplicate = candidates.filter { !usedInThisRound.contains($0.id) }
             if !nonDuplicate.isEmpty {
@@ -3855,6 +3965,11 @@ public final class AppCoordinator {
                     let combinedTags = charAndCopTags + webTags + visTags
 
                     let dims = (analysis?.pixelWidth ?? 1920, analysis?.pixelHeight ?? 1080)
+                    let detectedRating: WallpaperContentRating? = {
+                        if analysis?.detectedContentRating == .r18 { return .r18 }
+                        if ImageAnalyzer.containsExplicitR18TagOrFolderSignal(tags: webTagNames) { return .r18 }
+                        return analysis?.detectedContentRating
+                    }()
                     let wp = WallpaperItem(
                         title: displayTitle,
                         filePath: savedURL.path,
@@ -3871,6 +3986,7 @@ public final class AppCoordinator {
                         styleCategory: analysis?.styleCategory ?? (platform == .pixiv ? .anime : .other),
                         tags: combinedTags,
                         isAnalyzed: true,
+                        contentRating: detectedRating,
                         sourcePlatform: platform,
                         sourcePageUrl: payload.pageUrl,
                         originalImageUrl: payload.imageUrl,
@@ -4163,8 +4279,20 @@ public final class AppCoordinator {
         }
 
         target.tags = manualAndFolder + characterEntries + copyrightEntries + webEntries + visionOnly
+        let wasR18 = target.isR18
+        if meta.isStrictR18 == true || ImageAnalyzer.containsExplicitR18TagOrFolderSignal(
+            tags: target.tags.map(\.name),
+            filePath: target.filePath
+        ) {
+            target.applyDetectedContentRatingIfUnlocked(.r18)
+        } else if meta.isStrictR18 == false && !target.hasEvaluatedContentRating {
+            target.applyDetectedContentRatingIfUnlocked(.safe)
+        }
         target.isMetadataFetched = true
         target.rebuildSearchableText()
+        if !wasR18 && target.isR18 {
+            sanitizeSelectionAndDesktopForHiddenR18()
+        }
     }
 
     /// 将「全网搜原图」匹配到的原始标题、画师、平台与原站标签一键写入当前本地图片（自动记录前态，支持一键撤回）
@@ -4219,6 +4347,9 @@ public final class AppCoordinator {
                 existingTags: item.tags,
                 sourcePlatform: item.sourcePlatform
             )
+            if ImageAnalyzer.containsExplicitR18TagOrFolderSignal(tags: match.tags, filePath: item.filePath) {
+                item.applyDetectedContentRatingIfUnlocked(.r18)
+            }
         }
         item.isMetadataFetched = true
         item.rebuildSearchableText()
@@ -4739,6 +4870,11 @@ public final class AppCoordinator {
         let webEntries = match.tags.map { WallpaperTagEntry(name: $0, source: .web) }
         let visionEntries = analysis?.visionTags ?? currentTarget.tags.filter { $0.source == .vision }
         currentTarget.tags = manualAndFolder + webEntries + visionEntries
+        if let rating = analysis?.detectedContentRating {
+            currentTarget.applyDetectedContentRatingIfUnlocked(rating)
+        } else if ImageAnalyzer.containsExplicitR18TagOrFolderSignal(tags: match.tags, filePath: currentTarget.filePath) {
+            currentTarget.applyDetectedContentRatingIfUnlocked(.r18)
+        }
         currentTarget.isAnalyzed = true
         currentTarget.isMetadataFetched = true
         currentTarget.rebuildSearchableText()
@@ -5540,7 +5676,12 @@ public final class AppCoordinator {
             }
 
             Self.applyAnalysisResult(res, to: target)
+            self.bumpLibraryContentRevision()
             self.saveStore()
+            self.memorizeWallpaperMetadata(target)
+            if target.isR18 {
+                self.sanitizeSelectionAndDesktopForHiddenR18()
+            }
 
             let roles = res.visionTags.filter { $0.source == .character }.map(\.name)
             let ips = res.visionTags.filter { $0.source == .copyright }.map(\.name)
@@ -5752,7 +5893,7 @@ public final class AppCoordinator {
         strictnessOverride: DuplicateScanStrictness? = nil
     ) async -> [DuplicateGroup] {
         let candidates = wallpapers
-            .filter { !$0.isGlobalBlocked }
+            .filter { !$0.isGlobalBlocked && isWallpaperVisibleInLocalLibrary($0) }
             .map { DuplicateCandidateSnapshot.from($0) }
 
         isScanningDuplicates = true
@@ -6509,5 +6650,384 @@ public final class AppCoordinator {
                 self?.toastAction = nil
             }
         }
+    }
+
+    // MARK: - 本地图库 R-18 隐私保护、关窗自锁、Touch ID 验证与手动纠偏
+
+    /// 当前未屏蔽图库中已识别为严格 R-18 的壁纸总数
+    public var localR18WallpaperCount: Int {
+        wallpapers.filter { !$0.isGlobalBlocked && $0.isR18 }.count
+    }
+
+    /// 当前未屏蔽图库中尚未执行过 R-18 内容分级评估的存量壁纸数
+    public var unevaluatedContentRatingCount: Int {
+        wallpapers.filter { !$0.isGlobalBlocked && !$0.hasEvaluatedContentRating }.count
+    }
+
+    /// 启动时基于既有标签与子目录命名毫秒级同步标记显式 R-18 存量壁纸
+    public func upgradeExistingLibraryContentRatings() {
+        var mutatedItems: [WallpaperItem] = []
+        for wp in wallpapers where !wp.isContentRatingLockedByUser && !wp.isR18 {
+            if ImageAnalyzer.containsExplicitR18TagOrFolderSignal(
+                tags: wp.tags.map(\.name),
+                filePath: wp.filePath
+            ) {
+                if wp.applyDetectedContentRatingIfUnlocked(.r18) {
+                    mutatedItems.append(wp)
+                }
+            }
+        }
+        if !mutatedItems.isEmpty {
+            bumpLibraryContentRevision()
+            saveStore()
+            memorizeWallpapersMetadata(mutatedItems)
+            sanitizeSelectionAndDesktopForHiddenR18()
+        }
+    }
+
+    /// 监听主管理窗口关闭事件：当所有普通管理窗口关闭退回菜单栏后台时自动恢复隐藏本地 R-18 壁纸（防忘关）
+    private func setupPrivacyWindowLifecycleObserver() {
+        privacyWindowCloseObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.willCloseNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) {
+                Task { @MainActor [weak self] in
+                    guard let self = self else { return }
+                    let hasVisibleMainWin = NSApp?.windows.contains { win in
+                        win.isVisible && win.canBecomeMain && win.level == .normal
+                    } ?? false
+                    if !hasVisibleMainWin {
+                        self.autoLockLocalR18OnMainWindowClosed()
+                    }
+                }
+            }
+        }
+    }
+
+    /// 当主管理窗口关闭退回菜单栏后台时自动重置会话级 R-18 显示状态并执行桌面避险检查
+    public func autoLockLocalR18OnMainWindowClosed() {
+        if showLocalR18InGallery {
+            setShowLocalR18InGallery(false, silentToast: true)
+        } else if !allowLocalR18InRotation {
+            evictDisallowedR18FromActiveDesktopIfNeeded(silentToast: true)
+        }
+    }
+
+    /// 直接设置本地图库是否临时显示 R-18 壁纸（内部状态切换与清理）
+    public func setShowLocalR18InGallery(_ enabled: Bool, silentToast: Bool = false) {
+        guard showLocalR18InGallery != enabled else { return }
+        withAnimation(AuraWallAnimation.galleryFilter) {
+            showLocalR18InGallery = enabled
+            if !enabled && galleryFilter.onlyR18 {
+                galleryFilter.onlyR18 = false
+            }
+        }
+        if !enabled {
+            sanitizeSelectionAndDesktopForHiddenR18()
+            QuickLookPreviewCoordinator.shared.syncWithCoordinatorState()
+            if !silentToast {
+                showToast("已恢复隐藏本地 R-18 壁纸")
+            }
+        } else if !silentToast {
+            showToast("已临时显示本地 R-18 壁纸（关闭主窗口或退出后自动恢复隐藏）")
+        }
+    }
+
+    /// 直接设置是否允许本地 R-18 壁纸参与桌面自动轮播
+    public func setAllowLocalR18InRotation(_ enabled: Bool, silentToast: Bool = false) {
+        guard allowLocalR18InRotation != enabled else { return }
+        allowLocalR18InRotation = enabled
+        syncServerStatusSnapshot()
+        if !enabled {
+            evictDisallowedR18FromActiveDesktopIfNeeded(silentToast: silentToast)
+            if !silentToast {
+                showToast("已禁止 R-18 壁纸进入桌面轮播")
+            }
+        } else if !silentToast {
+            showToast("已允许 R-18 壁纸参与桌面自动轮播")
+        }
+    }
+
+    /// 直接设置是否开启 Touch ID / 系统密码隐私锁（供测试与鉴权通过后落库）
+    public func setRequireAuthForLocalR18(_ enabled: Bool, silentToast: Bool = false) {
+        guard requireAuthForLocalR18 != enabled else { return }
+        requireAuthForLocalR18 = enabled
+        if !silentToast {
+            showToast(enabled ? "已开启 Touch ID / 系统密码分级解锁保护" : "已关闭分级解锁密码验证")
+        }
+    }
+
+    /// 请求切换「在本地图库中临时显示 R-18 壁纸」（开启时若已启用 Touch ID 锁则先执行系统鉴权）
+    public func requestSetShowLocalR18InGallery(_ enabled: Bool) {
+        if !enabled {
+            setShowLocalR18InGallery(false)
+            return
+        }
+        guard requireAuthForLocalR18 else {
+            setShowLocalR18InGallery(true)
+            return
+        }
+        Task { @MainActor [weak self] in
+            guard let self = self else { return }
+            let passed = await self.authenticateOwnerForR18Privacy(reason: "验证身份以在本地图库中临时显示 R-18 壁纸")
+            if passed {
+                self.setShowLocalR18InGallery(true)
+            } else {
+                self.showToast("身份验证未通过，保持隐藏本地 R-18 壁纸")
+            }
+        }
+    }
+
+    /// 请求切换「允许 R-18 壁纸参与桌面自动轮播」（开启时若已启用 Touch ID 锁则先执行系统鉴权）
+    public func requestSetAllowLocalR18InRotation(_ enabled: Bool) {
+        if !enabled {
+            setAllowLocalR18InRotation(false)
+            return
+        }
+        guard requireAuthForLocalR18 else {
+            setAllowLocalR18InRotation(true)
+            return
+        }
+        Task { @MainActor [weak self] in
+            guard let self = self else { return }
+            let passed = await self.authenticateOwnerForR18Privacy(reason: "验证身份以允许 R-18 壁纸参与桌面自动轮播")
+            if passed {
+                self.setAllowLocalR18InRotation(true)
+            } else {
+                self.showToast("身份验证未通过，保持禁止 R-18 桌面轮播")
+            }
+        }
+    }
+
+    /// 请求切换「需要 Touch ID / 系统密码验证」（关闭该保护锁时必须先通过一次系统鉴权，防止旁人直接关锁）
+    public func requestSetRequireAuthForLocalR18(_ enabled: Bool) {
+        if enabled {
+            if biometricAuthenticator == nil {
+                let context = LAContext()
+                var authError: NSError?
+                if !context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &authError) {
+                    showToast("当前 Mac 未配置系统登录密码或 Touch ID，无法开启验证保护")
+                    return
+                }
+            }
+            setRequireAuthForLocalR18(true)
+            return
+        }
+
+        Task { @MainActor [weak self] in
+            guard let self = self else { return }
+            let passed = await self.authenticateOwnerForR18Privacy(reason: "验证身份以关闭本地 R-18 分级保护锁")
+            if passed {
+                self.setRequireAuthForLocalR18(false)
+            } else {
+                self.showToast("身份验证未通过，分级保护锁保持开启")
+            }
+        }
+    }
+
+    /// 调用 macOS LocalAuthentication（优先 Touch ID / Apple Watch，自动回退系统登录密码）完成机主鉴权
+    public func authenticateOwnerForR18Privacy(reason: String) async -> Bool {
+        if let customAuth = biometricAuthenticator {
+            return await customAuth(reason)
+        }
+        return await Task.detached(priority: .userInitiated) {
+            let context = LAContext()
+            var error: NSError?
+            guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &error) else {
+                return false
+            }
+            return await withCheckedContinuation { continuation in
+                context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason) { success, _ in
+                    continuation.resume(returning: success)
+                }
+            }
+        }.value
+    }
+
+    /// 手动指定单张壁纸的内容分级（标记为 R-18 或解除 R-18 恢复常规），永久锁定免疫后续 AI 覆盖并支持一键撤回
+    public func setManualContentRating(_ rating: WallpaperContentRating, for item: WallpaperItem) {
+        let targetId = item.id
+        let previousRaw = item.contentRatingRaw
+        let previousLocked = item.isRatingManuallyOverridden
+
+        item.contentRating = rating
+        item.isContentRatingLockedByUser = true
+        metadataMutationRevision &+= 1
+        bumpLibraryContentRevision()
+        saveStore()
+        memorizeWallpaperMetadata(item)
+
+        if rating == .r18 {
+            sanitizeSelectionAndDesktopForHiddenR18(forceEvictDesktopIfRotationDisallowed: true)
+            QuickLookPreviewCoordinator.shared.syncWithCoordinatorState()
+        }
+
+        let msg = (rating == .r18)
+            ? (showLocalR18InGallery ? "已标记为 R-18（不参与桌面自动轮播）" : "已标记为 R-18（已隐藏并移出桌面轮播）")
+            : "已解除 R-18 标记，恢复常规展示与轮播"
+
+        showToast(
+            msg,
+            action: ToastAction(title: "撤回") { [weak self] in
+                guard let self = self,
+                      let target = self.wallpapers.first(where: { $0.id == targetId }) else { return }
+                target.contentRatingRaw = previousRaw
+                target.isRatingManuallyOverridden = previousLocked
+                WallpaperItem.globalMutationSequence &+= 1
+                self.metadataMutationRevision &+= 1
+                self.bumpLibraryContentRevision()
+                self.saveStore()
+                self.memorizeWallpaperMetadata(target)
+                self.showToast("已撤回分级变更")
+            }
+        )
+    }
+
+    /// 一键在「标记为 R-18」与「解除 R-18（恢复常规）」之间切换
+    public func toggleManualR18Rating(for item: WallpaperItem) {
+        setManualContentRating(item.isR18 ? .safe : .r18, for: item)
+    }
+
+    /// 一键扫描并补齐存量图库中尚未评估过内容分级（`contentRatingRaw == nil`）的壁纸
+    public func scanUnevaluatedContentRatings() {
+        // 先基于现有标签和目录做一次零耗时即时筛查
+        upgradeExistingLibraryContentRatings()
+
+        let pending = wallpapers.filter { !$0.isGlobalBlocked && !$0.hasEvaluatedContentRating }
+        guard !pending.isEmpty else {
+            showToast("当前图库所有壁纸均已完成内容分级检测")
+            return
+        }
+
+        let hasTaggerModel = CamieTaggerService.isModelInstalledOnDisk || WDTaggerService.isModelInstalledOnDisk
+        if !hasTaggerModel {
+            showToast("请先在下方「本地端侧 AI 引擎」下载 Camie-v2 或 WD-SwinV2 模型以启用离线解剖级 R-18 检测")
+            return
+        }
+        if preferredAIModelTier == .nativeVisionOnly {
+            preferredAIModelTier = CamieTaggerService.isModelInstalledOnDisk ? .camieV2 : .wdSwinV2
+        }
+
+        enqueueAnalysis(for: pending, isFullLibraryReanalyze: false)
+        showToast("已启动 \(pending.count) 张未分级壁纸后台智能补检")
+    }
+
+    /// 当本地 R-18 处于隐藏态或某张图刚被标为 R-18 时，清理选中状态、多选篮、搜原图弹窗、重复组与受限桌面壁纸
+    internal func sanitizeSelectionAndDesktopForHiddenR18(forceEvictDesktopIfRotationDisallowed: Bool = false) {
+        if !showLocalR18InGallery {
+            let r18Ids = Set(wallpapers.filter(\.isR18).map(\.id))
+            if !r18Ids.isEmpty {
+                if let sel = selectedWallpaperId, r18Ids.contains(sel) {
+                    selectedWallpaperId = nil
+                }
+                if !multiSelectedWallpaperIds.isDisjoint(with: r18Ids) {
+                    multiSelectedWallpaperIds.subtract(r18Ids)
+                }
+                if let searching = searchingOriginalWallpaper, r18Ids.contains(searching.id) {
+                    searchingOriginalWallpaper = nil
+                }
+                if !duplicateGroups.isEmpty {
+                    var prunedGroups: [DuplicateGroup] = []
+                    for group in duplicateGroups {
+                        let safeMembers = group.members.filter { !r18Ids.contains($0.wallpaperId) }
+                        if safeMembers.count >= 2 {
+                            let newMaster = safeMembers.contains(where: { $0.wallpaperId == group.recommendedMasterId })
+                                ? group.recommendedMasterId
+                                : safeMembers[0].wallpaperId
+                            prunedGroups.append(DuplicateGroup(
+                                id: group.id,
+                                matchKind: group.matchKind,
+                                similarityPercent: group.similarityPercent,
+                                members: safeMembers,
+                                recommendedMasterId: newMaster
+                            ))
+                        }
+                    }
+                    if prunedGroups.count != duplicateGroups.count {
+                        duplicateGroups = prunedGroups
+                    }
+                }
+            }
+        }
+
+        if !allowLocalR18InRotation && (!showLocalR18InGallery || forceEvictDesktopIfRotationDisallowed) {
+            evictDisallowedR18FromActiveDesktopIfNeeded(silentToast: true)
+        }
+    }
+
+    /// 若当前不允许 R-18 壁纸进入桌面轮播，且任一屏幕正在展示 R-18 壁纸，立即将其替换为常规安全壁纸
+    @discardableResult
+    public func evictDisallowedR18FromActiveDesktopIfNeeded(silentToast: Bool = true) -> Bool {
+        guard !allowLocalR18InRotation else { return false }
+        let lookup = Dictionary(wallpapers.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+
+        let affectedScreenIds = activeScreenWallpapers.compactMap { screenId, wpId -> String? in
+            guard let wp = lookup[wpId], wp.isR18 else { return nil }
+            return screenId
+        }
+        for (name, wpId) in persistedWallpapersByScreenName {
+            if lookup[wpId]?.isR18 == true {
+                persistedWallpapersByScreenName.removeValue(forKey: name)
+            }
+        }
+
+        guard !affectedScreenIds.isEmpty else { return false }
+
+        for screenId in affectedScreenIds {
+            activeScreenWallpapers.removeValue(forKey: screenId)
+        }
+
+        // 在内存测试或未连接物理 NSScreen 映射时，直接从安全候选池为受影响屏幕重抽替补壁纸
+        let screensById = Dictionary(environment.screens.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        if isInMemoryOnly || environment.screens.isEmpty {
+            for screenId in affectedScreenIds {
+                let scInfo = screensById[screenId]
+                let safePool: [WallpaperItem]
+                if rotationSourceMode == .smartRules {
+                    safePool = RuleEngine.candidateWallpapers(
+                        for: activeRule,
+                        screen: scInfo,
+                        allWallpapers: wallpapers,
+                        albums: albums,
+                        fallbackFollowAppearance: fallbackFollowAppearance,
+                        currentAppearance: environment.appearance,
+                        allowR18: false,
+                        checkFileExistence: false
+                    )
+                } else {
+                    safePool = RuleEngine.candidateWallpapersForDirectRotation(
+                        mode: rotationSourceMode,
+                        customPlaylist: customRotationPlaylist,
+                        screen: scInfo,
+                        allWallpapers: wallpapers,
+                        albums: albums,
+                        scalingMode: fallbackScalingMode,
+                        followAppearance: fallbackFollowAppearance,
+                        currentAppearance: environment.appearance,
+                        allowR18: false,
+                        checkFileExistence: false
+                    )
+                }
+                if let replacement = RuleEngine.pickNextWallpaper(
+                    from: safePool,
+                    currentWallpaperId: nil,
+                    shuffle: true,
+                    sequentialCursor: &sequentialCursor
+                ) {
+                    activeScreenWallpapers[screenId] = replacement.id
+                }
+            }
+            return true
+        }
+
+        if !isDesktopReleasedToSystem {
+            switchNextWallpaper(reason: "隐私保护：自动替换受限 R-18 桌面壁纸")
+            if !silentToast {
+                showToast("已将桌面切换为常规安全壁纸")
+            }
+        }
+        return true
     }
 }

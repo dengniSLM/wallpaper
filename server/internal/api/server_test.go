@@ -198,6 +198,61 @@ func TestPushPullFolderStripAndLWWMerge(t *testing.T) {
 	}
 }
 
+func TestContentRatingManualOverrideProtection(t *testing.T) {
+	ts := newTestServer()
+	defer ts.Close()
+
+	hash := "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+	safeStr := "safe"
+	r18Str := "r18"
+	manualTrue := true
+
+	// 1. 设备 A 用户手动锁定为 safe
+	res1 := doPush(t, ts.URL, model.PushRequest{
+		DeviceID: "mac-a",
+		Items: []model.WallpaperMetadataRecord{
+			{
+				ContentHash:                hash,
+				IsAnalyzed:                 true,
+				ContentRating:              &safeStr,
+				IsRatingManuallyOverridden: &manualTrue,
+				ClientUpdatedAt:            1000,
+			},
+		},
+	})
+	if res1.Accepted != 1 {
+		t.Fatalf("expected push 1 accepted, got %+v", res1)
+	}
+
+	// 2. 设备 B 推送较新时间戳的自动识别 r18（未带 manualOverride），服务端应保护用户的手动 safe 结论
+	res2 := doPush(t, ts.URL, model.PushRequest{
+		DeviceID: "mac-b",
+		Items: []model.WallpaperMetadataRecord{
+			{
+				ContentHash:     hash,
+				IsAnalyzed:      true,
+				ContentRating:   &r18Str,
+				ClientUpdatedAt: 2000,
+			},
+		},
+	})
+	if res2.Accepted != 1 {
+		t.Fatalf("expected push 2 accepted, got %+v", res2)
+	}
+
+	pulled := doPull(t, ts.URL, 0, 10)
+	if len(pulled.Items) != 1 {
+		t.Fatalf("expected 1 pulled item, got %d", len(pulled.Items))
+	}
+	got := pulled.Items[0]
+	if got.ContentRating == nil || *got.ContentRating != "safe" {
+		t.Fatalf("expected manual safe rating preserved, got %v", got.ContentRating)
+	}
+	if got.IsRatingManuallyOverridden == nil || !*got.IsRatingManuallyOverridden {
+		t.Fatalf("expected isRatingManuallyOverridden=true preserved, got %v", got.IsRatingManuallyOverridden)
+	}
+}
+
 func TestConcurrentPushPullSafety(t *testing.T) {
 	ts := newTestServer()
 	defer ts.Close()

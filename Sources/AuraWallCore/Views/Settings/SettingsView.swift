@@ -33,6 +33,7 @@ public struct SettingsView: View {
                     case .general:
                         generalAndPowerSection
                         defaultScheduleAndFallbackSection
+                        privacyAndContentRatingSection
                         discoverAutoScheduleSection
                     case .aiEngine:
                         aiModelEngineCard
@@ -301,10 +302,93 @@ public struct SettingsView: View {
         .glassCard(cornerRadius: 14)
     }
 
+    private var privacyAndContentRatingSection: some View {
+        let r18Count = coordinator.localR18WallpaperCount
+        let pendingRatingCount = coordinator.unevaluatedContentRatingCount
+
+        return VStack(alignment: .leading, spacing: 13) {
+            HStack(spacing: 10) {
+                Label("隐私与内容分级", systemImage: "lock.shield.fill")
+                    .font(.system(size: 14, weight: .semibold))
+
+                HStack(spacing: 4) {
+                    Image(systemName: coordinator.showLocalR18InGallery ? "eye.fill" : "eye.slash.fill")
+                        .font(.system(size: 10, weight: .semibold))
+                    Text(coordinator.showLocalR18InGallery ? "本地 R-18 临时显示中 (\(r18Count))" : "本地 R-18 已无痕隐藏")
+                        .font(.system(size: 10.5, weight: .semibold))
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(
+                    Capsule().fill(
+                        coordinator.showLocalR18InGallery
+                        ? Color(hex: "#E11D48").opacity(0.15)
+                        : Color.green.opacity(0.13)
+                    )
+                )
+                .foregroundStyle(coordinator.showLocalR18InGallery ? Color(hex: "#E11D48") : .green)
+
+                Spacer()
+
+                if pendingRatingCount > 0 {
+                    Button {
+                        coordinator.scanUnevaluatedContentRatings()
+                    } label: {
+                        Label("补检未分级 (\(pendingRatingCount))", systemImage: "sparkle.magnifyingglass")
+                    }
+                    .controlSize(.small)
+                    .disabled(coordinator.analyzingCount > 0)
+                    .help("调用端侧 AI 模型对尚未检测过内容分级的存量本地壁纸执行后台静默分级扫描")
+                }
+            }
+
+            Text("本地图库默认无痕隐藏严格 R-18（暴露性器官）壁纸并禁止进入桌面自动轮播；唯美泳装、礼服与常规大尺度擦边均视为常规可见，也可在画廊右键一键手动纠偏。")
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
+
+            Toggle(
+                "在本地图库中临时显示 R-18 壁纸（关闭主窗口退回后台或退出应用后自动恢复隐藏）",
+                isOn: Binding(
+                    get: { coordinator.showLocalR18InGallery },
+                    set: { coordinator.requestSetShowLocalR18InGallery($0) }
+                )
+            )
+            .font(.system(size: 13))
+
+            Toggle(
+                "允许本地 R-18 壁纸参与桌面自动轮播（默认关闭；与图库临时查看相互独立）",
+                isOn: Binding(
+                    get: { coordinator.allowLocalR18InRotation },
+                    set: { coordinator.requestSetAllowLocalR18InRotation($0) }
+                )
+            )
+            .font(.system(size: 13))
+
+            Toggle(
+                "启用 Touch ID / 系统密码保护（开启本地 R-18 显示、R-18 轮播或关闭此锁时需验证身份）",
+                isOn: Binding(
+                    get: { coordinator.requireAuthForLocalR18 },
+                    set: { coordinator.requestSetRequireAuthForLocalR18($0) }
+                )
+            )
+            .font(.system(size: 13))
+
+            Divider().opacity(0.45)
+
+            Toggle(
+                "「灵感推荐」允许召回性感擦边与 R-18 分级作品（独立控制；永久拦截猎奇重口与夸张畸形比例）",
+                isOn: $coordinator.discoverAllowNSFW
+            )
+            .font(.system(size: 13))
+        }
+        .padding(16)
+        .glassCard(cornerRadius: 14)
+    }
+
     private var discoverAutoScheduleSection: some View {
         VStack(alignment: .leading, spacing: 13) {
             HStack {
-                Label("「灵感推荐」内容分级与每日后台自动准备", systemImage: "sparkles")
+                Label("「灵感推荐」每日后台自动准备", systemImage: "sparkles")
                     .font(.system(size: 14, weight: .semibold))
                 Spacer()
                 Button {
@@ -315,12 +399,9 @@ public struct SettingsView: View {
                 .controlSize(.small)
             }
 
-            Text("统一配置灵感推荐的内容分级范围与每日后台静默预热计划（若设定时刻 Mac 处于合盖睡眠，唤醒后将自动补跑），让你任何时候点开都零等待秒出新图。")
+            Text("配置灵感推荐的每日后台静默预热计划（若设定时刻 Mac 处于合盖睡眠，唤醒后将自动补跑），让你任何时候点开都零等待秒出新图。")
                 .font(.system(size: 11.5))
                 .foregroundStyle(.secondary)
-
-            Toggle("允许召回性感擦边与 R-18 分级作品（永久拦截猎奇重口与夸张畸形比例；关闭后即时隐藏受限卡片）", isOn: $coordinator.discoverAllowNSFW)
-                .font(.system(size: 13))
 
             Toggle("启用每日定时后台自动生成「每日特辑」推荐列表", isOn: $coordinator.discoverAutoRefreshEnabled)
                 .font(.system(size: 13))

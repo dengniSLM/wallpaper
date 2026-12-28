@@ -96,9 +96,24 @@ public struct SmartFilterCriteria: Codable, Equatable, Sendable {
     public var aspectCategories: Set<AspectCategory>
     public var minimumResolution: ResolutionTier?
     public var onlyFavorites: Bool
+    public var onlyR18: Bool
     public var requiredTags: [String]
     public var sourcePlatforms: Set<WallpaperSourcePlatform>
     public var searchKeyword: String
+
+    private enum CodingKeys: String, CodingKey {
+        case colorCategories
+        case brightnessLevels
+        case warmthLevels
+        case styleCategories
+        case aspectCategories
+        case minimumResolution
+        case onlyFavorites
+        case onlyR18
+        case requiredTags
+        case sourcePlatforms
+        case searchKeyword
+    }
 
     public init(
         colorCategories: Set<StandardColorCategory> = [],
@@ -108,6 +123,7 @@ public struct SmartFilterCriteria: Codable, Equatable, Sendable {
         aspectCategories: Set<AspectCategory> = [],
         minimumResolution: ResolutionTier? = nil,
         onlyFavorites: Bool = false,
+        onlyR18: Bool = false,
         requiredTags: [String] = [],
         sourcePlatforms: Set<WallpaperSourcePlatform> = [],
         searchKeyword: String = ""
@@ -119,9 +135,25 @@ public struct SmartFilterCriteria: Codable, Equatable, Sendable {
         self.aspectCategories = aspectCategories
         self.minimumResolution = minimumResolution
         self.onlyFavorites = onlyFavorites
+        self.onlyR18 = onlyR18
         self.requiredTags = requiredTags
         self.sourcePlatforms = sourcePlatforms
         self.searchKeyword = searchKeyword
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.colorCategories = try container.decodeIfPresent(Set<StandardColorCategory>.self, forKey: .colorCategories) ?? []
+        self.brightnessLevels = try container.decodeIfPresent(Set<BrightnessLevel>.self, forKey: .brightnessLevels) ?? []
+        self.warmthLevels = try container.decodeIfPresent(Set<WarmthLevel>.self, forKey: .warmthLevels) ?? []
+        self.styleCategories = try container.decodeIfPresent(Set<WallpaperStyleCategory>.self, forKey: .styleCategories) ?? []
+        self.aspectCategories = try container.decodeIfPresent(Set<AspectCategory>.self, forKey: .aspectCategories) ?? []
+        self.minimumResolution = try container.decodeIfPresent(ResolutionTier.self, forKey: .minimumResolution)
+        self.onlyFavorites = try container.decodeIfPresent(Bool.self, forKey: .onlyFavorites) ?? false
+        self.onlyR18 = try container.decodeIfPresent(Bool.self, forKey: .onlyR18) ?? false
+        self.requiredTags = try container.decodeIfPresent([String].self, forKey: .requiredTags) ?? []
+        self.sourcePlatforms = try container.decodeIfPresent(Set<WallpaperSourcePlatform>.self, forKey: .sourcePlatforms) ?? []
+        self.searchKeyword = try container.decodeIfPresent(String.self, forKey: .searchKeyword) ?? ""
     }
 
     /// 是否没有任何过滤约束
@@ -133,6 +165,7 @@ public struct SmartFilterCriteria: Codable, Equatable, Sendable {
         aspectCategories.isEmpty &&
         minimumResolution == nil &&
         !onlyFavorites &&
+        !onlyR18 &&
         requiredTags.isEmpty &&
         sourcePlatforms.isEmpty &&
         searchKeyword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -160,6 +193,7 @@ public struct SmartFilterCriteria: Codable, Equatable, Sendable {
     public var summaryDescription: String {
         var parts: [String] = []
         if onlyFavorites { parts.append("仅收藏") }
+        if onlyR18 { parts.append("仅 R-18") }
         if let sourceLabel = sourceFilterSummaryLabel {
             parts.append(sourceLabel)
         }

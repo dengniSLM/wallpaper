@@ -348,7 +348,9 @@ struct WallpaperCardView: View, Equatable {
         lhs.item.styleCategoryRaw == rhs.item.styleCategoryRaw &&
         lhs.item.sourcePlatformRaw == rhs.item.sourcePlatformRaw &&
         lhs.item.aspectCategoryRaw == rhs.item.aspectCategoryRaw &&
-        lhs.item.resolutionTierRaw == rhs.item.resolutionTierRaw
+        lhs.item.resolutionTierRaw == rhs.item.resolutionTierRaw &&
+        lhs.item.contentRatingRaw == rhs.item.contentRatingRaw &&
+        lhs.item.isRatingManuallyOverridden == rhs.item.isRatingManuallyOverridden
     }
 
     private var effectiveHovering: Bool {
@@ -508,6 +510,17 @@ struct WallpaperCardView: View, Equatable {
                         .padding(.vertical, 3)
                         .fixedSize(horizontal: true, vertical: false)
                         .background(Capsule().fill(.black.opacity(0.55)))
+                        .foregroundStyle(.white)
+                }
+
+                if item.isR18 {
+                    Text("R-18")
+                        .font(.system(size: 9.5, weight: .bold, design: .rounded))
+                        .lineLimit(1)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2.5)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .background(Capsule().fill(Color(hex: "#E11D48").opacity(0.90)))
                         .foregroundStyle(.white)
                 }
 
@@ -844,6 +857,15 @@ struct WallpaperCardView: View, Equatable {
         }
 
         Divider()
+
+        Button {
+            coordinator.toggleManualR18Rating(for: item)
+        } label: {
+            Label(
+                item.isR18 ? "解除 R-18 标记（恢复常规展示与轮播）" : "标记为 R-18（默认隐藏且禁入轮播）",
+                systemImage: item.isR18 ? "checkmark.shield" : "eye.slash.circle"
+            )
+        }
 
         Button {
             coordinator.toggleGlobalBlock(item)

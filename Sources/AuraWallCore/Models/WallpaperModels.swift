@@ -39,10 +39,12 @@ public final class WallpaperItem {
     /// 全局轻量修订序列号（任意壁纸计算属性写入时 O(1) 递增，供画廊过滤缓存瞬时感知失效）
     public nonisolated(unsafe) static var globalMutationSequence: UInt64 = 0
 
-    // 用户偏好反馈
+    // 用户偏好反馈与内容分级（nil 表示尚未完成分级评估，默认按 safe 展示；手动覆盖后永久锁定）
     public var isFavorite: Bool
     public var isGlobalBlocked: Bool
     public var isAnalyzed: Bool
+    public var contentRatingRaw: String?
+    public var isRatingManuallyOverridden: Bool?
 
     // 网页采集与原站原始元数据
     public var sourcePlatformRaw: String
@@ -80,6 +82,8 @@ public final class WallpaperItem {
         isFavorite: Bool = false,
         isGlobalBlocked: Bool = false,
         isAnalyzed: Bool = false,
+        contentRating: WallpaperContentRating? = nil,
+        isRatingManuallyOverridden: Bool = false,
         sourcePlatform: WallpaperSourcePlatform = .local,
         sourcePageUrl: String? = nil,
         originalImageUrl: String? = nil,
@@ -123,6 +127,8 @@ public final class WallpaperItem {
         self.isFavorite = isFavorite
         self.isGlobalBlocked = isGlobalBlocked
         self.isAnalyzed = isAnalyzed
+        self.contentRatingRaw = contentRating?.rawValue
+        self.isRatingManuallyOverridden = isRatingManuallyOverridden ? true : nil
         self.sourcePlatformRaw = sourcePlatform.rawValue
         self.sourcePageUrl = sourcePageUrl
         self.originalImageUrl = originalImageUrl
@@ -290,6 +296,51 @@ public final class WallpaperItem {
         set { metadataFetched = newValue }
     }
 
+    /// 壁纸内容分级（未评估时安全回退至 `.safe`）
+    public var contentRating: WallpaperContentRating {
+        get {
+            guard let raw = contentRatingRaw else { return .safe }
+            return WallpaperContentRating(rawValue: raw) ?? .safe
+        }
+        set {
+            contentRatingRaw = newValue.rawValue
+            Self.globalMutationSequence &+= 1
+        }
+    }
+
+    /// 是否属于严格 R-18（暴露性器官）壁纸
+    public var isR18: Bool {
+        contentRating == .r18
+    }
+
+    /// 是否已完成过 R-18 内容分级评估
+    public var hasEvaluatedContentRating: Bool {
+        contentRatingRaw != nil
+    }
+
+    /// 是否已由用户手动锁定分级（锁定后后台重跑 AI 或刷新原站标签绝不覆盖用户判断）
+    public var isContentRatingLockedByUser: Bool {
+        get { isRatingManuallyOverridden ?? false }
+        set {
+            isRatingManuallyOverridden = newValue ? true : nil
+            Self.globalMutationSequence &+= 1
+        }
+    }
+
+    /// 在未被用户手动锁定分级的前提下写入自动检测到的内容分级（返回是否发生了变更）
+    @discardableResult
+    public func applyDetectedContentRatingIfUnlocked(_ rating: WallpaperContentRating, onlyPromoteToR18: Bool = false) -> Bool {
+        guard !isContentRatingLockedByUser else { return false }
+        if onlyPromoteToR18 && rating != .r18 {
+            return false
+        }
+        if contentRatingRaw != rating.rawValue {
+            contentRating = rating
+            return true
+        }
+        return false
+    }
+
     public func rebuildSearchableText(tags customTags: [WallpaperTagEntry]? = nil) {
         let activeTags = customTags ?? self.tags
         let tagNames = activeTags.map(\.name).joined(separator: " ")
@@ -310,6 +361,9 @@ public final class WallpaperItem {
     /// 判断当前壁纸是否满足给定的动态筛选池条件
     public func matches(criteria: SmartFilterCriteria) -> Bool {
         if criteria.onlyFavorites && !isFavorite {
+            return false
+        }
+        if criteria.onlyR18 && !isR18 {
             return false
         }
         if !criteria.colorCategories.isEmpty && !criteria.colorCategories.contains(standardColor) {
