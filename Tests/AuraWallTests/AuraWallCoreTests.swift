@@ -1118,6 +1118,35 @@ final class AuraWallCoreTests: XCTestCase {
                         _ = await ThumbnailCache.shared.thumbnail(for: lowJPGURL, fileHash: lowHash, tier: .preview)
                     }
                 }
+
+                // 再生成第 3 个外部低码率搬运副本，构造贴合真实场景的 3 图重复组（核验三栏卡片、同样保留态与 3 图同屏放大对比弹窗）
+                let thirdJPGURL = dupTmpDir.appendingPathComponent("gamersky_repost_70695030.jpg")
+                if let thirdData = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.48]) {
+                    try? thirdData.write(to: thirdJPGURL)
+                    if let (thirdHash, thirdSize) = try? StorageService.shared.computeFastFileHash(for: thirdJPGURL) {
+                        let thirdItem = WallpaperItem(
+                            title: "gamersky_repost_70695030",
+                            filePath: thirdJPGURL.path,
+                            fileHash: thirdHash,
+                            fileSizeBytes: thirdSize,
+                            storageType: .external,
+                            pixelWidth: downCG.width,
+                            pixelHeight: downCG.height,
+                            primaryHex: baseSecond.primaryHex,
+                            paletteHexList: baseSecond.paletteHexList,
+                            standardColor: baseSecond.standardColor,
+                            brightness: baseSecond.brightnessLevel,
+                            warmth: baseSecond.warmthLevel,
+                            styleCategory: .anime,
+                            tags: [WallpaperTagEntry(name: "搬运补标", source: .folder)],
+                            isFavorite: false,
+                            isAnalyzed: true
+                        )
+                        coord.modelContext.insert(thirdItem)
+                        _ = await ThumbnailCache.shared.thumbnail(for: thirdJPGURL, fileHash: thirdHash, tier: .grid)
+                        _ = await ThumbnailCache.shared.thumbnail(for: thirdJPGURL, fileHash: thirdHash, tier: .preview)
+                    }
+                }
             }
             try? coord.modelContext.save()
             coord.reloadAllDataFromStore()
@@ -1126,6 +1155,31 @@ final class AuraWallCoreTests: XCTestCase {
         _ = await coord.performDuplicateScan()
         coord.selectedSection = .duplicateMerger
         try snapshotView(MainWindowView(coordinator: coord), width: 1200, height: 840, filename: "16_duplicate_merger_workbench.png")
+
+        // 16b & 16c. 3 图重复组「保留 2 张淘汰 1 张」卡片态快照 + 3 图同屏并排放大对比弹窗快照
+        if let threeMemberGroup = coord.duplicateGroups.first(where: { $0.members.count >= 3 }) {
+            let masterId = coord.effectiveMasterId(for: threeMemberGroup)
+            if let secondKeepMember = threeMemberGroup.members.first(where: { $0.wallpaperId != masterId }) {
+                coord.toggleAdditionallyKept(secondKeepMember.wallpaperId, forGroup: threeMemberGroup)
+                try snapshotView(
+                    MainWindowView(coordinator: coord),
+                    width: 1200,
+                    height: 840,
+                    filename: "16b_duplicate_merger_three_items_partial_keep.png"
+                )
+                try snapshotView(
+                    DuplicateMultiZoomComparisonSheet(
+                        coordinator: coord,
+                        initialGroup: threeMemberGroup,
+                        initialFocusId: secondKeepMember.wallpaperId
+                    ),
+                    width: 1100,
+                    height: 640,
+                    filename: "16c_duplicate_multizoom_three_panes.png"
+                )
+                coord.toggleAdditionallyKept(secondKeepMember.wallpaperId, forGroup: threeMemberGroup)
+            }
+        }
 
         // 17. 画廊多选待合并态与底部悬浮合并操作条 + 手动合并对比弹窗快照
         coord.selectedSection = .allWallpapers
@@ -3592,6 +3646,249 @@ final class AuraWallCoreTests: XCTestCase {
         XCTAssertEqual(coord.selectedSection, .allWallpapers)
         XCTAssertEqual(coord.galleryFilter, SmartFilterCriteria(sourcePlatforms: [.local]))
         XCTAssertEqual(coord.filteredWallpapers.count, 2)
+    }
+
+    // MARK: - 23. 重复组图片右键单张处置、保留多张（留二删一）与白名单防复发测试
+
+    @MainActor
+    func testDuplicateMultiKeepAndSingleMemberContextActions() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("AuraWallMultiKeepDupTests_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        func makeTestPNG(url: URL, width: Int, height: Int, seed: Int) throws -> (hash: String, fileSize: Int64) {
+            let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+            let ctx = CGContext(
+                data: nil,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: width * 4,
+                space: cs,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            )!
+            for band in 0..<8 {
+                let r = CGFloat((seed * 37 + band * 29) % 220 + 20) / 255.0
+                let g = CGFloat((seed * 53 + band * 19) % 220 + 20) / 255.0
+                let b = CGFloat((seed * 71 + band * 31) % 220 + 20) / 255.0
+                ctx.setFillColor(red: r, green: g, blue: b, alpha: 1.0)
+                ctx.fill(CGRect(x: 0, y: (height / 8) * band, width: width, height: (height / 8) + 2))
+            }
+            let cg = ctx.makeImage()!
+            let rep = NSBitmapImageRep(cgImage: cg)
+            let data = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+            try data.write(to: url)
+            return try StorageService.shared.computeFastFileHash(for: url)
+        }
+
+        func makeCompressedJPEG(from srcURL: URL, to dstURL: URL, factor: CGFloat) throws -> (hash: String, fileSize: Int64) {
+            let src = try XCTUnwrap(CGImageSourceCreateWithURL(srcURL as CFURL, nil))
+            let cg = try XCTUnwrap(CGImageSourceCreateImageAtIndex(src, 0, nil))
+            let rep = NSBitmapImageRep(cgImage: cg)
+            let data = try XCTUnwrap(rep.representation(using: .jpeg, properties: [.compressionFactor: factor]))
+            try data.write(to: dstURL)
+            return try StorageService.shared.computeFastFileHash(for: dstURL)
+        }
+
+        let coord = AppCoordinator(inMemoryOnly: true)
+        coord.duplicateDisposalPolicy = .keepExternalFiles
+
+        // -------------------------------------------------------------------------
+        // 场景 1：3 图重复组（p2 主图 + p3 差分副图 + gamersky 低清搬运图）-> 标记 p3「同样保留」后合并此组（留 2 删 1）
+        // -------------------------------------------------------------------------
+        let g1MasterURL = tempDir.appendingPathComponent("33386247_p2.png")
+        let g1VariantURL = tempDir.appendingPathComponent("33386247_p3_variant.jpg")
+        let g1RepostURL = tempDir.appendingPathComponent("gamersky_repost.jpg")
+
+        let (h1M, s1M) = try makeTestPNG(url: g1MasterURL, width: 1280, height: 720, seed: 11)
+        let (h1V, s1V) = try makeCompressedJPEG(from: g1MasterURL, to: g1VariantURL, factor: 0.92)
+        let (h1R, s1R) = try makeCompressedJPEG(from: g1MasterURL, to: g1RepostURL, factor: 0.45)
+
+        let wp1Master = WallpaperItem(
+            title: "ルカ姉さん_p2",
+            filePath: g1MasterURL.path,
+            fileHash: h1M,
+            fileSizeBytes: s1M,
+            storageType: .managed,
+            pixelWidth: 1280,
+            pixelHeight: 720,
+            tags: [WallpaperTagEntry(name: "主图原生标", source: .web)],
+            isAnalyzed: true
+        )
+        let wp1Variant = WallpaperItem(
+            title: "ルカ姉さん_p3",
+            filePath: g1VariantURL.path,
+            fileHash: h1V,
+            fileSizeBytes: s1V,
+            storageType: .managed,
+            pixelWidth: 1280,
+            pixelHeight: 720,
+            tags: [WallpaperTagEntry(name: "差分保留标", source: .manual)],
+            isAnalyzed: true
+        )
+        let wp1Repost = WallpaperItem(
+            title: "gamersky_035origin",
+            filePath: g1RepostURL.path,
+            fileHash: h1R,
+            fileSizeBytes: s1R,
+            storageType: .external,
+            pixelWidth: 1280,
+            pixelHeight: 720,
+            tags: [WallpaperTagEntry(name: "搬运互补标", source: .folder)],
+            isFavorite: true,
+            isAnalyzed: true
+        )
+
+        // -------------------------------------------------------------------------
+        // 场景 2：3 图重复组 -> 在第 3 张上直接右键「仅淘汰此图，其余 2 张全部保留」一键闭环
+        // -------------------------------------------------------------------------
+        let g2AURL = tempDir.appendingPathComponent("sky_origin_a.png")
+        let g2BURL = tempDir.appendingPathComponent("sky_variant_b.jpg")
+        let g2TrashURL = tempDir.appendingPathComponent("sky_low_c.jpg")
+
+        let (h2A, s2A) = try makeTestPNG(url: g2AURL, width: 1280, height: 720, seed: 77)
+        let (h2B, s2B) = try makeCompressedJPEG(from: g2AURL, to: g2BURL, factor: 0.90)
+        let (h2C, s2C) = try makeCompressedJPEG(from: g2AURL, to: g2TrashURL, factor: 0.42)
+
+        let wp2A = WallpaperItem(
+            title: "夏空原画_A",
+            filePath: g2AURL.path,
+            fileHash: h2A,
+            fileSizeBytes: s2A,
+            storageType: .external,
+            pixelWidth: 1280,
+            pixelHeight: 720,
+            tags: [WallpaperTagEntry(name: "夏空", source: .web)],
+            isAnalyzed: true
+        )
+        let wp2B = WallpaperItem(
+            title: "夏空微调_B",
+            filePath: g2BURL.path,
+            fileHash: h2B,
+            fileSizeBytes: s2B,
+            storageType: .external,
+            pixelWidth: 1280,
+            pixelHeight: 720,
+            tags: [WallpaperTagEntry(name: "云海", source: .web)],
+            isAnalyzed: true
+        )
+        let wp2Trash = WallpaperItem(
+            title: "夏空劣质副本_C",
+            filePath: g2TrashURL.path,
+            fileHash: h2C,
+            fileSizeBytes: s2C,
+            storageType: .external,
+            pixelWidth: 1280,
+            pixelHeight: 720,
+            tags: [WallpaperTagEntry(name: "被淘汰副本独有标", source: .manual)],
+            isAnalyzed: true
+        )
+
+        for item in [wp1Master, wp1Variant, wp1Repost, wp2A, wp2B, wp2Trash] {
+            coord.modelContext.insert(item)
+        }
+        try coord.modelContext.save()
+        coord.reloadAllDataFromStore()
+
+        let initialGroups = await coord.performDuplicateScan()
+        XCTAssertEqual(initialGroups.count, 2)
+
+        // 验证场景 1：标记 wp1Variant 为「同样保留」，核对待淘汰数、空间估算与合并结果
+        let group1 = try XCTUnwrap(coord.duplicateGroups.first(where: {
+            $0.members.contains(where: { m in m.wallpaperId == wp1Master.id })
+        }))
+        XCTAssertEqual(group1.members.count, 3)
+        XCTAssertEqual(coord.effectiveMasterId(for: group1), wp1Master.id)
+
+        coord.toggleAdditionallyKept(wp1Variant.id, forGroup: group1)
+        let extraKept1 = coord.additionallyKeptIds(for: group1)
+        XCTAssertEqual(extraKept1, Set([wp1Variant.id]))
+        XCTAssertEqual(group1.effectiveVictimCount(masterId: wp1Master.id, additionallyKeptIds: extraKept1), 1)
+
+        let preview1 = DuplicateDetectionService.previewMergeGain(
+            group: group1,
+            selectedMasterId: wp1Master.id,
+            additionallyKeptIds: extraKept1,
+            wallpapersById: Dictionary(uniqueKeysWithValues: coord.wallpapers.map { ($0.id, $0) }),
+            albums: coord.albums,
+            disposalPolicy: .moveToTrash
+        )
+        XCTAssertEqual(preview1.reclaimableBytes, s1R, "预计释放空间必须仅统计未被保留的 wp1Repost，不得计入额外保留的 wp1Variant")
+        XCTAssertEqual(preview1.addedTagNames, ["搬运互补标"], "收益预览仅吸纳待淘汰项的互补标签")
+
+        let outcome1 = try XCTUnwrap(coord.mergeDuplicateGroup(group1))
+        XCTAssertEqual(outcome1.removedCopyCount, 1, "只应淘汰移除 1 张冗余副本")
+        let remainingIdsAfter1 = Set(coord.wallpapers.map(\.id))
+        XCTAssertTrue(remainingIdsAfter1.contains(wp1Master.id), "主图必须保留")
+        XCTAssertTrue(remainingIdsAfter1.contains(wp1Variant.id), "标记为同样保留的第 2 张差分图必须完整保留")
+        XCTAssertFalse(remainingIdsAfter1.contains(wp1Repost.id), "未标记保留的第 3 张搬运图必须被淘汰移除")
+        XCTAssertTrue(wp1Master.isFavorite, "主图必须继承被淘汰项的收藏状态")
+        XCTAssertTrue(wp1Master.tags.contains(where: { $0.name == "搬运互补标" }), "主图必须继承被淘汰项的标签")
+
+        // 验证场景 2：先测试右键「移出本组单独保留」或直接测试「仅淘汰此图，其余 2 张全部保留」
+        // 这里我们同时验证：即使右键淘汰的是当前推荐主图 wp2A（假设用户嫌某张主图不好），也能自动将属性转交次优保留图 wp2B 并保留其余两张！
+        let group2 = try XCTUnwrap(coord.duplicateGroups.first(where: {
+            $0.members.contains(where: { m in m.wallpaperId == wp2A.id })
+        }))
+        XCTAssertEqual(group2.members.count, 3)
+
+        // 右键第 3 张 wp2Trash 执行「仅淘汰此图，其余 2 张全部保留」
+        let outcome2 = try XCTUnwrap(
+            coord.eliminateSingleDuplicateMember(
+                wp2Trash.id,
+                in: group2,
+                keepAllRemainingAndFinishGroup: true
+            )
+        )
+        XCTAssertEqual(outcome2.removedCopyCount, 1)
+        XCTAssertTrue(coord.duplicateGroups.isEmpty, "一键淘汰 1 张并保留其余 2 张后，本组应直接处理完毕移出待处理列表")
+        let finalIds = Set(coord.wallpapers.map(\.id))
+        XCTAssertEqual(finalIds, Set([wp1Master.id, wp1Variant.id, wp2A.id, wp2B.id]), "两组各自留下的 2 张图片（共 4 张）应全部安然无恙")
+        XCTAssertTrue(wp2A.tags.contains(where: { $0.name == "被淘汰副本独有标" }), "保留主图应无损吸收单张被淘汰副本的标签")
+
+        // 重新扫描全库：两组保留下来的 {wp1Master, wp1Variant} 与 {wp2A, wp2B} 均已自动记入白名单，必须 0 复发！
+        let rescanAfterPartialKeep = await coord.performDuplicateScan()
+        XCTAssertTrue(rescanAfterPartialKeep.isEmpty, "保留下来的多张图片对已自动写入白名单，重新扫描绝不应重复报警")
+
+        // 额外验证：重置白名单重扫后，测试「移出本组单独保留」与「直接右键淘汰当前主图」及「跳转画廊定位」
+        coord.resetIgnoredDuplicatePairs()
+        let rescannedPairs = await coord.performDuplicateScan()
+        XCTAssertEqual(rescannedPairs.count, 2)
+
+        // 构造一个 3 图手动对比组验证 excludeMemberFromDuplicateGroup 与主图自身被单张淘汰
+        coord.presentManualMerge(for: [wp1Master, wp1Variant, wp2A])
+        let manual3 = try XCTUnwrap(coord.manualMergeSheetGroup)
+        XCTAssertEqual(manual3.members.count, 3)
+
+        coord.excludeMemberFromDuplicateGroup(wp2A.id, in: manual3)
+        let manualAfterExclude = try XCTUnwrap(coord.manualMergeSheetGroup)
+        XCTAssertEqual(manualAfterExclude.members.count, 2, "移出 1 张单独保留后，3 图组应平滑缩减为 2 图组")
+        XCTAssertFalse(manualAfterExclude.members.contains(where: { $0.wallpaperId == wp2A.id }))
+
+        // 右键淘汰当前主图自身：应自动把属性转交给另一张保留图
+        let currentManualMasterId = coord.effectiveMasterId(for: manualAfterExclude)
+        let survivingOtherId = try XCTUnwrap(manualAfterExclude.members.first(where: { $0.wallpaperId != currentManualMasterId })?.wallpaperId)
+        _ = try XCTUnwrap(
+            coord.eliminateSingleDuplicateMember(
+                currentManualMasterId,
+                in: manualAfterExclude,
+                keepAllRemainingAndFinishGroup: false
+            )
+        )
+        XCTAssertNil(coord.manualMergeSheetGroup, "剩余不足 2 张时手动合并组自动完结关闭")
+        XCTAssertTrue(coord.wallpapers.contains(where: { $0.id == survivingOtherId }))
+        XCTAssertFalse(coord.wallpapers.contains(where: { $0.id == currentManualMasterId }))
+
+        // 验证 revealWallpaperInGallery 自动解除冲突筛选条件并精准选中
+        coord.selectedSection = .duplicateMerger
+        coord.galleryFilter.minimumResolution = .uhd4K
+        if let targetReveal = coord.wallpapers.first(where: { $0.id == survivingOtherId }) {
+            coord.revealWallpaperInGallery(targetReveal)
+            XCTAssertEqual(coord.selectedSection, .allWallpapers)
+            XCTAssertEqual(coord.selectedWallpaperId, targetReveal.id)
+            XCTAssertTrue(coord.galleryFilter.isEmpty, "当既有筛选条件遮挡目标图片时应自动清空筛选以确保可见")
+        }
     }
 }
 
