@@ -653,20 +653,30 @@ final class RecommendationTests: XCTestCase {
         )
     }
 
-    // MARK: - 9. 全局 Sheet 弹窗点击外部空白遮罩收起裁决测试
+    // MARK: - 9. 全局 Sheet 弹窗点击外部空白遮罩收起裁决与 AppKit 遮罩子窗口家族树测试
 
+    @MainActor
     func testSheetOutsideClickDismissEvaluation() {
-        let parentContentRect = CGRect(x: 100, y: 100, width: 1200, height: 700)
+        let parentWindowRect = CGRect(x: 100, y: 100, width: 1200, height: 740)
         let sheetRect = CGRect(x: 290, y: 160, width: 820, height: 580)
 
-        // 1. 点击父窗口左侧/右侧灰白遮罩空白处 -> 自动收起 (true)
+        // 1. 点击父窗口左侧/右侧/顶部工具栏灰白遮罩空白处 -> 自动收起 (true)
         XCTAssertTrue(
             SheetOutsideClickEvaluator.isOutsideClickEligibleForDismiss(
                 mouseScreenLocation: CGPoint(x: 180, y: 450),
                 sheetFrame: sheetRect,
-                rootParentContentScreenRect: parentContentRect,
+                rootParentWindowFrame: parentWindowRect,
                 hasAttachedChildSheet: false,
-                hasHigherLevelFloatingPopup: false
+                hasAttachedChildPopover: false
+            )
+        )
+        XCTAssertTrue(
+            SheetOutsideClickEvaluator.isOutsideClickEligibleForDismiss(
+                mouseScreenLocation: CGPoint(x: 600, y: 820),
+                sheetFrame: sheetRect,
+                rootParentWindowFrame: parentWindowRect,
+                hasAttachedChildSheet: false,
+                hasAttachedChildPopover: false
             )
         )
 
@@ -675,41 +685,54 @@ final class RecommendationTests: XCTestCase {
             SheetOutsideClickEvaluator.isOutsideClickEligibleForDismiss(
                 mouseScreenLocation: CGPoint(x: 600, y: 450),
                 sheetFrame: sheetRect,
-                rootParentContentScreenRect: parentContentRect,
+                rootParentWindowFrame: parentWindowRect,
                 hasAttachedChildSheet: false,
-                hasHigherLevelFloatingPopup: false
+                hasAttachedChildPopover: false
             )
         )
 
-        // 3. 点击父窗口顶部系统标题栏拖拽区 (y = 815 > content maxY 800) -> 绝不误关 (false)
+        // 3. 点击父窗口左上角系统红黄绿窗口按钮区 -> 绝不误关 (false)
         XCTAssertFalse(
             SheetOutsideClickEvaluator.isOutsideClickEligibleForDismiss(
-                mouseScreenLocation: CGPoint(x: 500, y: 815),
+                mouseScreenLocation: CGPoint(x: 120, y: 825),
                 sheetFrame: sheetRect,
-                rootParentContentScreenRect: parentContentRect,
+                rootParentWindowFrame: parentWindowRect,
                 hasAttachedChildSheet: false,
-                hasHigherLevelFloatingPopup: false
+                hasAttachedChildPopover: false
             )
         )
 
-        // 4. 当前展开着下拉菜单或挂载着二级子弹窗 -> 绝不误关父弹窗 (false)
+        // 4. 当前挂载着二级子弹窗或展开了 Popover 子窗口 -> 绝不误关父弹窗 (false)
         XCTAssertFalse(
             SheetOutsideClickEvaluator.isOutsideClickEligibleForDismiss(
                 mouseScreenLocation: CGPoint(x: 180, y: 450),
                 sheetFrame: sheetRect,
-                rootParentContentScreenRect: parentContentRect,
+                rootParentWindowFrame: parentWindowRect,
                 hasAttachedChildSheet: true,
-                hasHigherLevelFloatingPopup: false
+                hasAttachedChildPopover: false
             )
         )
         XCTAssertFalse(
             SheetOutsideClickEvaluator.isOutsideClickEligibleForDismiss(
                 mouseScreenLocation: CGPoint(x: 180, y: 450),
                 sheetFrame: sheetRect,
-                rootParentContentScreenRect: parentContentRect,
+                rootParentWindowFrame: parentWindowRect,
                 hasAttachedChildSheet: false,
-                hasHigherLevelFloatingPopup: true
+                hasAttachedChildPopover: true
             )
         )
+
+        // 5. 验证 AppKit 真实窗口树归属：主窗口挂载的 _NSSheetDimmingWindow 子窗口属于家族树，而顶部状态栏常驻窗口不属于家族树
+        let rootWin = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 600), styleMask: [.titled], backing: .buffered, defer: true)
+        let dimmingChildWin = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 600), styleMask: [.borderless], backing: .buffered, defer: true)
+        let menuBarExtraWin = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 32, height: 24), styleMask: [.borderless], backing: .buffered, defer: true)
+        menuBarExtraWin.level = .statusBar
+        rootWin.addChildWindow(dimmingChildWin, ordered: .above)
+
+        XCTAssertTrue(SheetOutsideClickEvaluator.belongsToWindowFamily(target: rootWin, rootParent: rootWin))
+        XCTAssertTrue(SheetOutsideClickEvaluator.belongsToWindowFamily(target: dimmingChildWin, rootParent: rootWin))
+        XCTAssertFalse(SheetOutsideClickEvaluator.belongsToWindowFamily(target: menuBarExtraWin, rootParent: rootWin))
+
+        rootWin.removeChildWindow(dimmingChildWin)
     }
 }

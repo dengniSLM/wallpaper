@@ -387,7 +387,7 @@ public struct DiscoverView: View {
                     HStack(spacing: 4) {
                         Image(systemName: isSaved ? "checkmark.circle.fill" : "arrow.down.circle.fill")
                             .font(.system(size: 11))
-                        Text(isSaved ? "已正式入库" : (isSaving ? "下载原图中..." : "喜欢并入库"))
+                        Text(isSaved ? "已正式入库" : (isSaving ? "下载原图中..." : "存入图库"))
                             .font(.system(size: 11.5, weight: .semibold))
                             .lineLimit(1)
                     }
@@ -1365,7 +1365,7 @@ private struct DiscoverCandidateDetailSheet: View {
                     .fixedSize()
 
                     Button {
-                        coordinator.saveRecommendationCandidate(candidate, markFavorite: true)
+                        coordinator.saveRecommendationCandidate(candidate, markFavorite: false)
                         dismiss()
                     } label: {
                         Label("无损下载入库", systemImage: "arrow.down.circle.fill")
@@ -1377,7 +1377,10 @@ private struct DiscoverCandidateDetailSheet: View {
             .background(AuraWallSurfaceColors.toolbarBackground)
         }
         .frame(width: 820, height: 640)
-        .dismissSheetOnOutsideClick()
+        .dismissSheetOnOutsideClick {
+            coordinator.inspectingDiscoverCandidate = nil
+            dismiss()
+        }
     }
 }
 

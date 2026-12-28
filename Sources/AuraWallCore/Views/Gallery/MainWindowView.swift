@@ -137,9 +137,15 @@ public struct MainWindowView: View {
         }
         .sheet(item: $coordinator.searchingOriginalWallpaper) { targetWP in
             OriginalSearchSheet(coordinator: coordinator, wallpaper: targetWP)
+                .dismissSheetOnOutsideClick {
+                    coordinator.searchingOriginalWallpaper = nil
+                }
         }
         .sheet(item: $coordinator.manualMergeSheetGroup) { manualGroup in
             ManualDuplicateMergeSheet(coordinator: coordinator, group: manualGroup)
+                .dismissSheetOnOutsideClick {
+                    coordinator.manualMergeSheetGroup = nil
+                }
         }
         .alert(
             coordinator.pendingMetadataMutation?.alertTitle ?? "确认变更",

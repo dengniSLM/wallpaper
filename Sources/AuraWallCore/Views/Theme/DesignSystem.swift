@@ -752,22 +752,47 @@ public struct AuraWallLogoView: View {
 // MARK: - 全局模态弹窗（Sheet）点击外部空白区域自动收起桥接器
 
 public enum SheetOutsideClickEvaluator {
-    /// 纯函数判定：给定鼠标点击的全局屏幕坐标，是否属于对当前顶层 Sheet 弹窗外部父窗口空白遮罩的有效收起点击
+    /// 纯函数判定：给定鼠标点击的全局屏幕坐标，是否属于对当前顶层 Sheet 弹窗外部父窗口遮罩区的有效收起点击
     public static func isOutsideClickEligibleForDismiss(
         mouseScreenLocation: CGPoint,
         sheetFrame: CGRect,
-        rootParentContentScreenRect: CGRect,
+        rootParentWindowFrame: CGRect,
         hasAttachedChildSheet: Bool,
-        hasHigherLevelFloatingPopup: Bool
+        hasAttachedChildPopover: Bool
     ) -> Bool {
         // 1. 若当前 Sheet 上方还挂载着二级子 Sheet 或 Alert，仅允许最顶层子 Sheet 响应，父级按兵不动
         guard !hasAttachedChildSheet else { return false }
-        // 2. 若当前正展开着下拉 Menu / Popover 等浮动面板，优先交由系统收起菜单，不误关底层 Sheet
-        guard !hasHigherLevelFloatingPopup else { return false }
-        // 3. 点击必须落在根宿主窗口的内容区内（排除系统窗口标题栏拖拽区与红黄绿窗口控制按钮）
-        guard rootParentContentScreenRect.contains(mouseScreenLocation) else { return false }
-        // 4. 点击必须严格位于当前 Sheet 矩形框外部（外扩 2pt 缓冲，防边缘描边误触）
+        // 2. 若当前 Sheet 上正挂载着展开的 NSPopover 子浮窗，优先收起浮窗，不误关底层 Sheet
+        guard !hasAttachedChildPopover else { return false }
+        // 3. 点击必须落在根宿主主窗口范围内（覆盖整个半透明灰白遮罩区，仅避开左上角红黄绿系统窗口控制钮区域）
+        guard rootParentWindowFrame.contains(mouseScreenLocation) else { return false }
+        let trafficLightsRect = CGRect(
+            x: rootParentWindowFrame.minX,
+            y: rootParentWindowFrame.maxY - 34,
+            width: 92,
+            height: 34
+        )
+        if trafficLightsRect.contains(mouseScreenLocation) {
+            return false
+        }
+        // 4. 点击必须严格位于当前 Sheet 卡片矩形框外部（外扩 2pt 缓冲，防边缘圆角描边误触）
         return !sheetFrame.insetBy(dx: -2, dy: -2).contains(mouseScreenLocation)
+    }
+
+    /// 判断事件目标窗口是否归属于当前主窗口家族树（涵盖主窗口自身、_NSSheetDimmingWindow 遮罩子窗口及各级 Sheet）
+    @MainActor
+    public static func belongsToWindowFamily(target: NSWindow, rootParent: NSWindow) -> Bool {
+        var cursor: NSWindow? = target
+        var visited = Set<ObjectIdentifier>()
+        while let current = cursor {
+            let oid = ObjectIdentifier(current)
+            if !visited.insert(oid).inserted { break }
+            if current === rootParent {
+                return true
+            }
+            cursor = current.sheetParent ?? current.parent
+        }
+        return false
     }
 }
 
@@ -775,13 +800,14 @@ private struct SheetOutsideClickMonitorRepresentable: NSViewRepresentable {
     var onOutsideClick: () -> Void
 
     func makeNSView(context: Context) -> SheetOutsideClickProbeNSView {
-        let view = SheetOutsideClickProbeNSView()
+        let view = SheetOutsideClickProbeNSView(frame: NSRect(x: 0, y: 0, width: 1, height: 1))
         view.onOutsideClick = onOutsideClick
         return view
     }
 
     func updateNSView(_ nsView: SheetOutsideClickProbeNSView, context: Context) {
         nsView.onOutsideClick = onOutsideClick
+        nsView.ensureMonitorInstalledIfAttached()
     }
 }
 
@@ -789,12 +815,22 @@ private final class SheetOutsideClickProbeNSView: NSView {
     var onOutsideClick: (() -> Void)?
     private var localEventMonitor: Any?
 
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        nil
+    }
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         if window != nil {
             installMonitorIfNeeded()
         } else {
             removeMonitor()
+        }
+    }
+
+    func ensureMonitorInstalledIfAttached() {
+        if window != nil {
+            installMonitorIfNeeded()
         }
     }
 
@@ -832,60 +868,58 @@ private final class SheetOutsideClickProbeNSView: NSView {
             return false
         }
 
-        // 向上追溯最底层根宿主主窗口（兼容二级子 Sheet 点最外圈主窗口空白区同样丝滑收起最顶层子 Sheet）
+        // 向上追溯最底层根宿主主窗口（兼容二级子 Sheet 点最外圈主窗口空白遮罩同样丝滑收起最顶层子 Sheet）
         var rootParent = directParent
         while let upper = rootParent.sheetParent {
             rootParent = upper
         }
 
-        // 若事件明确归属于某个非 Sheet 链路的浮层窗口（如 NSPopover、NSPopupMenuWindow、NSOpenPanel），直接放行
+        // 若事件携带了明确窗口引用：
+        // - 若点击在该 Sheet 自身挂载的 NSPopover 上，不关 Sheet；
+        // - 若点击在主窗口家族树之外的独立窗口（如顶部菜单栏 MenuBarExtraWindow / NSStatusBarWindow / NSOpenPanel），不关 Sheet；
+        // - 若点击在 rootParent 自身或 AppKit 自动生成的 _NSSheetDimmingWindow 遮罩子窗口上，belongsToWindowFamily 返回 true 正常进入坐标裁决！
         if let evWin = event.window {
-            var isInSheetChain = (evWin === sheetWin)
-            var cursor: NSWindow? = directParent
-            while let cur = cursor, !isInSheetChain {
-                if evWin === cur { isInSheetChain = true }
-                cursor = cur.sheetParent
+            let cls = evWin.className
+            if cls.contains("Popover")
+                || cls.contains("StatusBar")
+                || cls.contains("MenuBar")
+                || evWin.level >= .statusBar
+                || (evWin is NSSavePanel) {
+                return false
             }
-            if !isInSheetChain {
+            let inFamily = SheetOutsideClickEvaluator.belongsToWindowFamily(target: evWin, rootParent: rootParent)
+            let isDimmingOverlayOnRoot = cls.contains("Dimming")
+                || cls.contains("Sheet")
+                || rootParent.frame.insetBy(dx: -4, dy: -4).contains(evWin.frame)
+            if !inFamily && !isDimmingOverlayOnRoot {
                 return false
             }
         }
 
-        let hasFloatingPopupAbove = NSApp.windows.contains { other in
-            guard other.isVisible,
-                  other !== sheetWin,
-                  other !== directParent,
-                  other !== rootParent,
-                  other.sheetParent == nil,
-                  other.frame.width > 12,
-                  other.frame.height > 12 else {
-                return false
-            }
-            let cls = other.className
-            if cls.contains("Popover") || cls.contains("Menu") || cls.contains("Popup") {
-                return true
-            }
-            return other.level.rawValue > sheetWin.level.rawValue
-                && !cls.contains("NSToolbar")
-                && !cls.contains("TUINSWindow")
+        let hasChildPopover = (sheetWin.childWindows ?? []).contains { child in
+            child.isVisible && child.className.contains("Popover")
         }
 
         let mouseScreenPt = NSEvent.mouseLocation
-        let rootContentScreenRect = rootParent.convertToScreen(rootParent.contentLayoutRect)
-
         guard SheetOutsideClickEvaluator.isOutsideClickEligibleForDismiss(
             mouseScreenLocation: mouseScreenPt,
             sheetFrame: sheetWin.frame,
-            rootParentContentScreenRect: rootContentScreenRect,
+            rootParentWindowFrame: rootParent.frame,
             hasAttachedChildSheet: sheetWin.attachedSheet != nil,
-            hasHigherLevelFloatingPopup: hasFloatingPopupAbove
+            hasAttachedChildPopover: hasChildPopover
         ) else {
             return false
         }
 
         let callback = self.onOutsideClick
-        DispatchQueue.main.async {
+        DispatchQueue.main.async { [weak sheetWin] in
             callback?()
+            // 120ms 兜底保护：若外层未显式清空绑定且 Sheet 仍挂在父窗口上，调用原生关闭
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                if let sw = sheetWin, sw.isVisible, let parent = sw.sheetParent {
+                    parent.endSheet(sw)
+                }
+            }
         }
         return true
     }
@@ -896,7 +930,7 @@ private struct SheetOutsideClickDismissModifier: ViewModifier {
     let customAction: (() -> Void)?
 
     func body(content: Content) -> some View {
-        content.background(
+        content.overlay(alignment: .topLeading) {
             SheetOutsideClickMonitorRepresentable {
                 if let customAction {
                     customAction()
@@ -904,13 +938,15 @@ private struct SheetOutsideClickDismissModifier: ViewModifier {
                     dismiss()
                 }
             }
-            .frame(width: 0, height: 0)
-        )
+            .frame(width: 1, height: 1)
+            .allowsHitTesting(false)
+            .opacity(0.001)
+        }
     }
 }
 
 public extension View {
-    /// 使 macOS SwiftUI `.sheet` 模态弹窗支持点击弹窗四周的父窗口空白区域自动收起
+    /// 使 macOS SwiftUI `.sheet` 模态弹窗支持点击弹窗四周的父窗口空白遮罩区域自动收起
     func dismissSheetOnOutsideClick(_ customDismiss: (() -> Void)? = nil) -> some View {
         modifier(SheetOutsideClickDismissModifier(customAction: customDismiss))
     }
