@@ -415,6 +415,11 @@ public struct EnvironmentSnapshot: Equatable, Sendable {
     public var runningBundleIds: Set<String>
     public var weather: WeatherConditionType
     public var temperatureCelsius: Double?
+    public var apparentTemperatureCelsius: Double?
+    public var humidityPercent: Int?
+    public var isDaytime: Bool?
+    public var isAutoLocated: Bool
+    public var weatherUpdatedAt: Date?
     public var weatherLocationName: String
     public var powerMode: PowerSourceMode
     public var batteryPercentage: Int?
@@ -430,6 +435,11 @@ public struct EnvironmentSnapshot: Equatable, Sendable {
         runningBundleIds: Set<String> = [],
         weather: WeatherConditionType = .clear,
         temperatureCelsius: Double? = nil,
+        apparentTemperatureCelsius: Double? = nil,
+        humidityPercent: Int? = nil,
+        isDaytime: Bool? = nil,
+        isAutoLocated: Bool = false,
+        weatherUpdatedAt: Date? = nil,
         weatherLocationName: String = "本地",
         powerMode: PowerSourceMode = .acPower,
         batteryPercentage: Int? = nil
@@ -444,6 +454,11 @@ public struct EnvironmentSnapshot: Equatable, Sendable {
         self.runningBundleIds = runningBundleIds
         self.weather = weather
         self.temperatureCelsius = temperatureCelsius
+        self.apparentTemperatureCelsius = apparentTemperatureCelsius
+        self.humidityPercent = humidityPercent
+        self.isDaytime = isDaytime
+        self.isAutoLocated = isAutoLocated
+        self.weatherUpdatedAt = weatherUpdatedAt
         self.weatherLocationName = weatherLocationName
         self.powerMode = powerMode
         self.batteryPercentage = batteryPercentage

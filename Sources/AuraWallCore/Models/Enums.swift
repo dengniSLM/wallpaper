@@ -481,6 +481,98 @@ public enum WeatherConditionType: String, Codable, CaseIterable, Identifiable, S
         case .foggy: return "cloud.fog.fill"
         }
     }
+
+    /// 结合当地昼夜状态返回更具实况氛围的 SF Symbol 图标（夜间晴朗自动切换星月图标）
+    public func liveIconName(isDaytime: Bool?) -> String {
+        switch self {
+        case .clear:
+            return (isDaytime == false) ? "moon.stars.fill" : "sun.max.fill"
+        case .cloudy:
+            return (isDaytime == false) ? "cloud.moon.fill" : "cloud.sun.fill"
+        case .rainy:
+            return "cloud.rain.fill"
+        case .snowy:
+            return "snowflake"
+        case .foggy:
+            return "cloud.fog.fill"
+        }
+    }
+
+    /// 各天气实况对应的主题强调色 Hex
+    public func accentHex(isDaytime: Bool? = true) -> String {
+        switch self {
+        case .clear:
+            return (isDaytime == false) ? "#6366F1" : "#F59E0B"
+        case .cloudy:
+            return "#0EA5E9"
+        case .rainy:
+            return "#0284C7"
+        case .snowy:
+            return "#38BDF8"
+        case .foggy:
+            return "#14B8A6"
+        }
+    }
+}
+
+/// 实时天气地理位置获取模式
+public enum WeatherLocationMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case autoLocation = "autoLocation"   // 自动定位（macOS CoreLocation 系统位置跟随）
+    case manualCity = "manualCity"       // 手动指定城市（支持中文、拼音与英文）
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .autoLocation: return "自动定位"
+        case .manualCity: return "手动指定城市"
+        }
+    }
+
+    public var iconName: String {
+        switch self {
+        case .autoLocation: return "location.fill"
+        case .manualCity: return "mappin.and.ellipse"
+        }
+    }
+}
+
+/// macOS 系统定位服务授权与可用状态
+public enum WeatherLocationAuthState: String, Equatable, Sendable {
+    case notDetermined = "notDetermined"         // 尚未请求系统定位权限
+    case authorized = "authorized"               // 已授予位置访问权限
+    case denied = "denied"                       // 用户已拒绝或已在系统隐私设置中关闭
+    case serviceDisabled = "serviceDisabled"     // 系统定位总开关未开启或当前非标准签名应用包环境
+
+    public var isAuthorized: Bool { self == .authorized }
+
+    public var badgeText: String {
+        switch self {
+        case .notDetermined: return "待授权定位"
+        case .authorized: return "系统定位已授权"
+        case .denied: return "定位权限未开启"
+        case .serviceDisabled: return "定位服务不可用"
+        }
+    }
+}
+
+/// 实时天气与地理位置拉取运行态
+public enum WeatherFetchStatus: Equatable, Sendable {
+    case idle
+    case locating
+    case fetchingWeather(String)
+    case succeeded(Date)
+    case fallbackWithNotice(String)
+    case failed(String)
+
+    public var isBusy: Bool {
+        switch self {
+        case .locating, .fetchingWeather:
+            return true
+        default:
+            return false
+        }
+    }
 }
 
 /// 电源供电模式

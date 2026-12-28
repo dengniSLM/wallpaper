@@ -52,7 +52,7 @@ public final class AppCoordinator {
         case aiEngine = "AI 视觉与角色"
         case credentials = "站点凭证与鉴权"
         case storage = "图库与存储目录"
-        case services = "采集服务与缓存"
+        case services = "服务、天气与缓存"
 
         public var id: String { rawValue }
 
@@ -179,7 +179,7 @@ public final class AppCoordinator {
     private var batchMetadataSyncTask: Task<Void, Never>?
 
     // MARK: - 环境感知与规则调度实时状态
-    public let contextMonitor = ContextMonitor()
+    public let contextMonitor: ContextMonitor
     public var environment: EnvironmentSnapshot { contextMonitor.currentSnapshot }
     private var isSuppressingEnginePauseObserver: Bool = false
 
@@ -628,6 +628,7 @@ public final class AppCoordinator {
 
     public init(inMemoryOnly: Bool = false, customMetadataCenter: MetadataCenterService? = nil) {
         self.isInMemoryOnly = inMemoryOnly
+        self.contextMonitor = ContextMonitor(inMemoryOnly: inMemoryOnly)
         if let customMetadataCenter {
             self.metadataCenter = customMetadataCenter
         } else if inMemoryOnly {

@@ -49,9 +49,10 @@ public struct SettingsView: View {
                         duplicateMergeQuickCard
                         builtInDemoPackSection
                     case .services:
+                        liveWeatherAndLocationSection
                         collectorServerConfigSection
                         metadataBatchSyncConfigSection
-                        weatherAndPerformanceSection
+                        thumbnailPerformanceCacheSection
                     }
                 }
                 .padding(22)
@@ -63,6 +64,11 @@ public struct SettingsView: View {
             launchAtLogin = coordinator.launchAtLoginEnabled
             coordinator.refreshMetadataCenterObservableStats()
             refreshCacheSize()
+        }
+        .onChange(of: coordinator.contextMonitor.weatherCityQuery) { _, newCity in
+            if weatherCityInput != newCity {
+                weatherCityInput = newCity
+            }
         }
     }
 
@@ -1654,59 +1660,434 @@ public struct SettingsView: View {
         .glassCard(cornerRadius: 14)
     }
 
-    private var weatherAndPerformanceSection: some View {
+    // MARK: - 实时天气与地理位置感知独立卡片 + 缩略图性能缓存独立卡片
+
+    private var liveWeatherAndLocationSection: some View {
+        let monitor = coordinator.contextMonitor
         let env = coordinator.environment
-        let currentWeatherDesc = env.temperatureCelsius.map {
-            String(format: "%@ · %@ %.0f°C", env.weatherLocationName, env.weather.displayName, $0)
-        } ?? "\(env.weatherLocationName) · \(env.weather.displayName)"
+        let isSimulated = (monitor.simulatedWeatherOverride != nil)
+        let weatherTint = Color(hex: env.weather.accentHex(isDaytime: env.isDaytime))
+        let heroIcon = env.weather.liveIconName(isDaytime: env.isDaytime)
 
         return VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Label("实时天气感知地区与缩略图性能缓存", systemImage: "bolt.shield.fill")
-                    .font(.system(size: 14, weight: .semibold))
-                Spacer()
-                Label("当前天气快照：\(currentWeatherDesc)", systemImage: env.weather.iconName)
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.teal)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 3)
-                    .background(Capsule().fill(Color.teal.opacity(0.12)))
+            // 1. 顶部标题栏 + 定位模式胶囊切换器 + 立即刷新按钮
+            HStack(alignment: .center, spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Label("实时天气与地理位置感知", systemImage: "cloud.sun.fill")
+                        .font(.system(size: 14, weight: .semibold))
+                    Text("为条件规则引擎提供晴、阴、雨、雪、雾实时感知，支持 macOS 系统自动定位跟随或中英文城市指定。")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer(minLength: 8)
+
+                // 双模式分段胶囊切换器（自动定位 vs 手动指定城市）
+                HStack(spacing: 3) {
+                    ForEach(WeatherLocationMode.allCases) { mode in
+                        let selected = (monitor.locationMode == mode)
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.18)) {
+                                if mode == .manualCity {
+                                    weatherCityInput = monitor.weatherCityQuery
+                                }
+                                monitor.setLocationMode(mode, requestPermissionIfNeeded: true)
+                            }
+                        } label: {
+                            HStack(spacing: 4.5) {
+                                Image(systemName: mode.iconName)
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                Text(mode.displayName)
+                                    .font(.system(size: 11.5, weight: selected ? .semibold : .medium))
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(
+                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                    .fill(selected ? Color.accentColor : Color.clear)
+                            )
+                            .foregroundStyle(selected ? .white : .primary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(3)
+                .background(
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .fill(Color.primary.opacity(0.06))
+                )
+
+                Button {
+                    refreshLiveWeatherManually()
+                } label: {
+                    HStack(spacing: 4) {
+                        if monitor.weatherFetchStatus.isBusy {
+                            ProgressView().controlSize(.mini).scaleEffect(0.75)
+                        } else {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.system(size: 11, weight: .semibold))
+                        }
+                        Text(monitor.weatherFetchStatus.isBusy ? "更新中" : "刷新")
+                            .font(.system(size: 11.5, weight: .medium))
+                    }
+                }
+                .controlSize(.small)
+                .disabled(monitor.weatherFetchStatus.isBusy)
             }
 
-            HStack(spacing: 10) {
-                Text("天气感知城市（英文或拼音，如 Shanghai / Beijing / Shenzhen / Tokyo）：")
-                    .font(.system(size: 12))
-                TextField("城市名", text: $weatherCityInput)
+            // 2. 实况气象看板（Live Weather Hero Banner）
+            HStack(alignment: .center, spacing: 14) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(weatherTint.opacity(0.15))
+                        .frame(width: 48, height: 48)
+                    Image(systemName: heroIcon)
+                        .font(.system(size: 22, weight: .semibold))
+                        .foregroundStyle(weatherTint)
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        HStack(spacing: 4) {
+                            Image(systemName: env.isAutoLocated ? "location.fill" : "mappin.and.ellipse")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(env.isAutoLocated ? Color.accentColor : .secondary)
+                            Text(env.weatherLocationName)
+                                .font(.system(size: 15, weight: .bold))
+                        }
+
+                        Text(env.isAutoLocated ? "系统定位" : "指定城市")
+                            .font(.system(size: 10, weight: .semibold))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(
+                                Capsule().fill((env.isAutoLocated ? Color.accentColor : Color.secondary).opacity(0.13))
+                            )
+                            .foregroundStyle(env.isAutoLocated ? Color.accentColor : .secondary)
+
+                        if let temp = env.temperatureCelsius {
+                            Text(String(format: "%.0f°C · %@", temp, env.weather.displayName))
+                                .font(.system(size: 15, weight: .bold, design: .rounded))
+                                .foregroundStyle(weatherTint)
+                        } else {
+                            Text(env.weather.displayName)
+                                .font(.system(size: 14, weight: .bold))
+                                .foregroundStyle(weatherTint)
+                        }
+
+                        if isSimulated {
+                            Button {
+                                monitor.simulatedWeatherOverride = nil
+                                coordinator.showToast("已退出天气模拟，恢复真实实时天气")
+                            } label: {
+                                Label("退出模拟恢复实况", systemImage: "xmark.circle.fill")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                            }
+                            .buttonStyle(.plain)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 2.5)
+                            .background(Capsule().fill(Color.orange.opacity(0.16)))
+                            .foregroundStyle(.orange)
+                        }
+                    }
+
+                    FlowTagLayout(spacing: 6) {
+                        if let apparent = env.apparentTemperatureCelsius {
+                            weatherMetricPill(
+                                icon: "thermometer.medium",
+                                text: String(format: "体感 %.0f°C", apparent)
+                            )
+                        }
+                        if let humidity = env.humidityPercent {
+                            weatherMetricPill(
+                                icon: "humidity.fill",
+                                text: "相对湿度 \(humidity)%"
+                            )
+                        }
+                        weatherMetricPill(
+                            icon: "sparkles",
+                            text: "命中规则条件：\(env.weather.displayName)"
+                        )
+                        if let updated = env.weatherUpdatedAt {
+                            weatherMetricPill(
+                                icon: "clock",
+                                text: "更新于 \(Self.formatCheckTime(updated))"
+                            )
+                        }
+                    }
+                }
+
+                Spacer(minLength: 8)
+
+                Button {
+                    coordinator.selectedSection = .rulesEngine
+                } label: {
+                    Label("编排天气壁纸规则", systemImage: "bolt.badge.clock.fill")
+                }
+                .controlSize(.small)
+            }
+            .padding(13)
+            .background(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .fill(weatherTint.opacity(0.06))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .strokeBorder(weatherTint.opacity(0.20), lineWidth: 1)
+            )
+
+            // 3. 地理位置配置与权限交互面板（随定位模式动态切换）
+            if monitor.locationMode == .autoLocation {
+                autoLocationPermissionPanel(monitor: monitor)
+            } else {
+                manualCityConfigurationPanel(monitor: monitor)
+            }
+
+            // 4. 异常或降级提示反馈条
+            if case .failed(let errMsg) = monitor.weatherFetchStatus {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(.red)
+                    Text(errMsg)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.red)
+                    Spacer()
+                }
+                .padding(.horizontal, 11)
+                .padding(.vertical, 8)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Color.red.opacity(0.08))
+                )
+            } else if case .fallbackWithNotice(let notice) = monitor.weatherFetchStatus,
+                      monitor.locationMode == .manualCity || monitor.locationAuthState == .authorized {
+                HStack(spacing: 7) {
+                    Image(systemName: "info.circle.fill")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.orange)
+                    Text(notice)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                }
+            }
+        }
+        .padding(16)
+        .glassCard(cornerRadius: 14)
+    }
+
+    @ViewBuilder
+    private func autoLocationPermissionPanel(monitor: ContextMonitor) -> some View {
+        switch monitor.locationAuthState {
+        case .authorized:
+            HStack(alignment: .center, spacing: 10) {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 15))
+                    .foregroundStyle(.green)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("已开启 macOS 系统位置自动跟随")
+                        .font(.system(size: 12.5, weight: .semibold))
+                    Text("每 30 分钟及笔记本合盖跨城唤醒时自动同步最新所在城市天气（仅使用城市级粗略定位，零额外后台耗电）。")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 8)
+                Button {
+                    refreshLiveWeatherManually()
+                } label: {
+                    Label("重新定位", systemImage: "location.fill")
+                }
+                .controlSize(.small)
+                .disabled(monitor.weatherFetchStatus.isBusy)
+            }
+            .padding(11)
+            .background(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(Color.green.opacity(0.07))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .strokeBorder(Color.green.opacity(0.20), lineWidth: 1)
+            )
+
+        case .notDetermined:
+            HStack(alignment: .center, spacing: 11) {
+                Image(systemName: "location.circle.fill")
+                    .font(.system(size: 18))
+                    .foregroundStyle(Color.accentColor)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("授权系统定位权限，自动感知当前所在城市")
+                        .font(.system(size: 12.5, weight: .semibold))
+                    Text("允许访问位置后即可全自动识别所在城市与区县（位置仅用于天气查询；未授权前暂按备用城市「\(monitor.weatherCityQuery)」兜底）。")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 8)
+                Button {
+                    monitor.requestLocationPermissionAndRefresh()
+                } label: {
+                    Label("请求权限并自动定位", systemImage: "location.fill")
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(monitor.weatherFetchStatus.isBusy)
+            }
+            .padding(11)
+            .background(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(Color.accentColor.opacity(0.07))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .strokeBorder(Color.accentColor.opacity(0.22), lineWidth: 1)
+            )
+
+        case .denied, .serviceDisabled:
+            HStack(alignment: .center, spacing: 11) {
+                Image(systemName: "location.slash.fill")
+                    .font(.system(size: 16))
+                    .foregroundStyle(.orange)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(monitor.locationAuthState == .denied ? "当前未开启 AuraWall 定位访问权限" : "macOS 定位服务未开启或当前进程未签名授权")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(.orange)
+                    Text("当前暂以备用城市「\(monitor.weatherCityQuery)」维持天气感知。您可在系统隐私设置中开启 AuraWall 定位权限，或切换为手动指定城市。")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 8)
+                Button {
+                    monitor.openSystemLocationPrivacySettings()
+                } label: {
+                    Label("打开系统定位设置", systemImage: "gearshape.fill")
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.orange)
+                .controlSize(.small)
+
+                Button("改用手动城市") {
+                    weatherCityInput = monitor.weatherCityQuery
+                    monitor.setLocationMode(.manualCity, requestPermissionIfNeeded: false)
+                }
+                .controlSize(.small)
+            }
+            .padding(11)
+            .background(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(Color.orange.opacity(0.08))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .strokeBorder(Color.orange.opacity(0.24), lineWidth: 1)
+            )
+        }
+    }
+
+    private func manualCityConfigurationPanel(monitor: ContextMonitor) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 9) {
+                Text("指定城市：")
+                    .font(.system(size: 12.5, weight: .medium))
+
+                TextField("支持中文、拼音或英文（如 北京 / 深圳南山 / Tokyo）", text: $weatherCityInput)
                     .textFieldStyle(.roundedBorder)
-                    .frame(width: 150)
+                    .frame(width: 300)
                     .controlSize(.small)
                     .onSubmit {
                         saveWeatherCity()
                     }
-                Button("更新并刷新天气") {
+
+                Button {
                     saveWeatherCity()
+                } label: {
+                    Label("查询并应用城市", systemImage: "magnifyingglass")
                 }
+                .buttonStyle(.borderedProminent)
                 .controlSize(.small)
+                .disabled(
+                    weatherCityInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+                    monitor.weatherFetchStatus.isBusy
+                )
+
                 Spacer()
             }
 
-            Divider().opacity(0.5)
+            FlowTagLayout(spacing: 6) {
+                Text("常用城市快选：")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, 3)
 
+                ForEach(ContextMonitor.popularCities, id: \.label) { item in
+                    let normalizedCurrent = ContextMonitor.cleanChineseCityName(monitor.weatherCityQuery).lowercased()
+                    let isCurrent = normalizedCurrent == item.label.lowercased() || normalizedCurrent == item.query.lowercased()
+                    Button {
+                        weatherCityInput = item.query
+                        applyQuickCity(item.query, displayLabel: item.label)
+                    } label: {
+                        Text(item.label)
+                            .font(.system(size: 11, weight: isCurrent ? .semibold : .regular))
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 3.5)
+                            .background(
+                                Capsule().fill(isCurrent ? Color.accentColor.opacity(0.18) : Color.primary.opacity(0.055))
+                            )
+                            .foregroundStyle(isCurrent ? Color.accentColor : .primary)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(monitor.weatherFetchStatus.isBusy)
+                }
+            }
+        }
+        .padding(12)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(Color.primary.opacity(0.035))
+        )
+    }
+
+    private func weatherMetricPill(icon: String, text: String) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: icon)
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(.secondary)
+            Text(text)
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3)
+        .background(Capsule().fill(Color.primary.opacity(0.06)))
+    }
+
+    private var thumbnailPerformanceCacheSection: some View {
+        VStack(alignment: .leading, spacing: 11) {
             HStack {
+                Label("缩略图与全网搜原图磁盘缓存", systemImage: "internaldrive.fill")
+                    .font(.system(size: 14, weight: .semibold))
+                Spacer()
+                Text("当前占用：\(ByteCountFormatter.string(fromByteCount: cacheBytes, countStyle: .file))")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 3)
+                    .background(Capsule().fill(Color.primary.opacity(0.06)))
+            }
+
+            HStack(alignment: .center, spacing: 12) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("缩略图与全网搜原图磁盘缓存")
-                        .font(.system(size: 12, weight: .medium))
                     if coordinator.thumbnailPrewarmRemainingCount > 0 {
-                        Text("正在后台静默补齐磁盘缩略图（剩余 \(coordinator.thumbnailPrewarmRemainingCount) 张）· 当前占用 \(ByteCountFormatter.string(fromByteCount: cacheBytes, countStyle: .file))")
-                            .font(.system(size: 11))
+                        Text("正在后台静默补齐磁盘缩略图（剩余 \(coordinator.thumbnailPrewarmRemainingCount) 张）...")
+                            .font(.system(size: 12, weight: .medium))
                             .foregroundStyle(Color.accentColor)
                     } else {
-                        Text("当前占用：\(ByteCountFormatter.string(fromByteCount: cacheBytes, countStyle: .file))（已缓存 \(cachedThumbCount) 张极速小图及搜原图历史记录，启动与入库后自动补齐）")
-                            .font(.system(size: 11))
+                        Text("已缓存 \(cachedThumbCount) 张极速降采样小图与全网搜原图历史记录（启动与新图入库后自动静默补齐，严禁直接解码 4K/8K 原图）。")
+                            .font(.system(size: 11.5))
                             .foregroundStyle(.secondary)
                     }
                 }
-                Spacer()
+                Spacer(minLength: 8)
                 if coordinator.thumbnailPrewarmRemainingCount > 0 {
                     ProgressView()
                         .controlSize(.small)
@@ -1741,11 +2122,34 @@ public struct SettingsView: View {
 
     // MARK: - 内部辅助方法
 
+    private func refreshLiveWeatherManually() {
+        Task {
+            let ok = await coordinator.contextMonitor.fetchLiveWeather(force: true)
+            let loc = coordinator.environment.weatherLocationName
+            if ok {
+                coordinator.showToast("已更新「\(loc)」实时天气")
+            } else {
+                coordinator.showToast("未能刷新实时天气，请查看卡片提示")
+            }
+        }
+    }
+
     private func saveWeatherCity() {
         let trimmed = weatherCityInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        coordinator.contextMonitor.weatherCityQuery = trimmed
-        coordinator.showToast("正在刷新「\(trimmed)」实时天气...")
+        applyQuickCity(trimmed, displayLabel: trimmed)
+    }
+
+    private func applyQuickCity(_ query: String, displayLabel: String) {
+        Task {
+            let ok = await coordinator.contextMonitor.applyManualCityAndRefresh(query)
+            if ok {
+                let resolved = coordinator.environment.weatherLocationName
+                coordinator.showToast("已切换至「\(resolved)」实时天气")
+            } else {
+                coordinator.showToast("未找到城市「\(displayLabel)」，请检查拼写")
+            }
+        }
     }
 
     private func refreshCacheSize() {

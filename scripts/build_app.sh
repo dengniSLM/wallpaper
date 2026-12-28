@@ -69,6 +69,10 @@ cat << EOF > "$OUT_APP/Contents/Info.plist"
     <true/>
     <key>NSSupportsAutomaticGraphicsSwitching</key>
     <true/>
+    <key>NSLocationUsageDescription</key>
+    <string>AuraWall 需要获取您当前所在的城市位置，以便自动感知实时天气并智能切换契合晴雨雪氛围的桌面壁纸。位置仅用于城市级天气查询，绝不记录或上传轨迹。</string>
+    <key>NSLocationWhenInUseUsageDescription</key>
+    <string>AuraWall 需要获取您当前所在的城市位置，以便自动感知实时天气并智能切换契合晴雨雪氛围的桌面壁纸。位置仅用于城市级天气查询，绝不记录或上传轨迹。</string>
 </dict>
 </plist>
 EOF
