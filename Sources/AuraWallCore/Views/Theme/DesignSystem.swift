@@ -331,37 +331,91 @@ public struct PulseDotView: View {
     }
 }
 
-// MARK: - 全局悬浮轻提示 Toast 胶囊（支持单击即刻关闭与紧凑低遮挡布局）
+// MARK: - 全局悬浮轻提示 Toast 胶囊（支持可选内联撤回/操作按钮、单击关闭与紧凑低遮挡布局）
 
 public struct ToastBannerView: View {
     public let message: String
+    public var actionTitle: String? = nil
+    public var actionIcon: String? = "arrow.uturn.backward"
+    public var onAction: (() -> Void)? = nil
     public var onDismiss: (() -> Void)? = nil
 
     @State private var isHovering = false
+    @State private var isHoveringAction = false
 
-    public init(message: String, onDismiss: (() -> Void)? = nil) {
+    public init(
+        message: String,
+        actionTitle: String? = nil,
+        actionIcon: String? = "arrow.uturn.backward",
+        onAction: (() -> Void)? = nil,
+        onDismiss: (() -> Void)? = nil
+    ) {
         self.message = message
+        self.actionTitle = actionTitle
+        self.actionIcon = actionIcon
+        self.onAction = onAction
         self.onDismiss = onDismiss
     }
 
     public var body: some View {
-        HStack(spacing: 7) {
-            Image(systemName: "sparkles")
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(Color.accentColor)
-            Text(message)
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(.primary)
-                .lineLimit(1)
-            if onDismiss != nil {
-                Image(systemName: "xmark")
-                    .font(.system(size: 9.5, weight: .bold))
-                    .foregroundStyle(isHovering ? .primary : .tertiary)
-                    .padding(.leading, 2)
+        let hasAction = (actionTitle != nil && onAction != nil)
+
+        HStack(spacing: 8) {
+            HStack(spacing: 7) {
+                Image(systemName: "sparkles")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Color.accentColor)
+                Text(message)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+            }
+            .contentShape(Rectangle())
+            .onTapGesture {
+                onDismiss?()
+            }
+
+            if let actionTitle, let onAction {
+                Button {
+                    onAction()
+                } label: {
+                    HStack(spacing: 3.5) {
+                        if let actionIcon, !actionIcon.isEmpty {
+                            Image(systemName: actionIcon)
+                                .font(.system(size: 10, weight: .bold))
+                        }
+                        Text(actionTitle)
+                            .font(.system(size: 11, weight: .bold))
+                    }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 3.5)
+                    .background(
+                        Capsule()
+                            .fill(Color.accentColor.opacity(isHoveringAction ? 0.88 : 1.0))
+                    )
+                    .foregroundStyle(.white)
+                }
+                .buttonStyle(.plain)
+                .fixedSize()
+                .onHover { isHoveringAction = $0 }
+            }
+
+            if let onDismiss {
+                Button {
+                    onDismiss()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 9.5, weight: .bold))
+                        .foregroundStyle(isHovering ? .primary : .tertiary)
+                        .padding(.leading, hasAction ? 1 : 2)
+                        .padding(.vertical, 2)
+                }
+                .buttonStyle(.plain)
+                .help("关闭提示")
             }
         }
         .padding(.horizontal, 13)
-        .padding(.vertical, 7.5)
+        .padding(.vertical, hasAction ? 6.5 : 7.5)
         .background(
             Capsule()
                 .fill(AuraWallSurfaceColors.elevatedCardBackground)
@@ -372,12 +426,8 @@ public struct ToastBannerView: View {
                 .strokeBorder(Color.primary.opacity(isHovering ? 0.20 : 0.11), lineWidth: 1)
         )
         .padding(.horizontal, 32)
-        .contentShape(Capsule())
         .onHover { isHovering = $0 }
-        .onTapGesture {
-            onDismiss?()
-        }
-        .help(onDismiss != nil ? "点击立即关闭提示" : "")
+        .help(!hasAction && onDismiss != nil ? "点击立即关闭提示" : "")
     }
 }
 

@@ -759,6 +759,18 @@ struct WallpaperCardView: View, Equatable {
             Label("全网搜高清原图与原始出处...", systemImage: "sparkle.magnifyingglass")
         }
 
+        if let undoSnap = coordinator.latestOverwriteUndoSnapshot(for: item.id) {
+            Button {
+                coordinator.undoOriginalOverwrite(forWallpaperId: item.id)
+            } label: {
+                Label(
+                    "撤回原图覆盖（还原 \(undoSnap.previousPixelWidth)×\(undoSnap.previousPixelHeight) 旧版）",
+                    systemImage: "arrow.uturn.backward"
+                )
+            }
+            .disabled(coordinator.upgradingWallpaperIds.contains(item.id))
+        }
+
         Button {
             withAnimation(AuraWallAnimation.pillMicro) {
                 coordinator.exploreSimilarStyle(for: item)

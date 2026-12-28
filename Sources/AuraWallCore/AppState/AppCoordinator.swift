@@ -7,6 +7,40 @@ import UniformTypeIdentifiers
 
 // MARK: - 全局核心状态协调器（串联图库、离线分析、目录监听、规则引擎与网页采集）
 
+/// 全局悬浮轻提示内联快捷动作（如「撤回覆盖」、「撤回」）
+public struct ToastAction: Identifiable {
+    public let id: UUID = UUID()
+    public let title: String
+    public let iconName: String?
+    public let handler: @MainActor () -> Void
+
+    public init(
+        title: String,
+        iconName: String? = "arrow.uturn.backward",
+        handler: @escaping @MainActor () -> Void
+    ) {
+        self.title = title
+        self.iconName = iconName
+        self.handler = handler
+    }
+}
+
+/// 「全网搜原图」仅采纳原始命名与标签前的内存轻量回滚快照
+public struct MetadataAdoptionUndoSnapshot: Equatable, Sendable {
+    public let wallpaperId: UUID
+    public let adoptedTitle: String
+    public let previousOriginalTitle: String?
+    public let previousAuthorName: String?
+    public let previousAuthorId: String?
+    public let previousSourcePlatformRaw: String
+    public let previousArtworkId: String?
+    public let previousSourcePageUrl: String?
+    public let previousOriginalImageUrl: String?
+    public let previousStyleCategoryRaw: String
+    public let previousTags: [WallpaperTagEntry]
+    public let previousMetadataFetched: Bool
+}
+
 @MainActor
 @Observable
 public final class AppCoordinator {
@@ -479,8 +513,12 @@ public final class AppCoordinator {
     public internal(set) var downloadTasks: [CollectDownloadTaskItem] = []
     public private(set) var upgradingWallpaperIds: Set<UUID> = []
     public private(set) var upgradingOriginalMatchIds: Set<UUID> = []
+    public private(set) var restoringOverwriteWallpaperIds: Set<UUID> = []
+    public private(set) var overwriteUndoStacksByWallpaperId: [UUID: [OriginalOverwriteUndoSnapshot]] = [:]
+    public private(set) var metadataAdoptionUndoByWallpaperId: [UUID: MetadataAdoptionUndoSnapshot] = [:]
     public private(set) var detectedClipboardURL: URL? = nil
     public private(set) var toastMessage: String? = nil
+    public private(set) var toastAction: ToastAction? = nil
 
     // MARK: - 灵感推荐（每日特辑、二次元同画风探索、桌面试映与直存图册）状态
     public var discoverFeedMode: DiscoverFeedMode = .dailyDigest
@@ -637,11 +675,28 @@ public final class AppCoordinator {
     private var randomSeedMap: [UUID: Int] = [:]
     private var toastDismissTask: Task<Void, Never>?
     private var appActiveObserver: NSObjectProtocol?
+    @ObservationIgnored internal let overwriteBackupRootURL: URL
+    @ObservationIgnored private let shouldPersistOverwriteManifest: Bool
 
     // MARK: - 初始化与引导
 
-    public init(inMemoryOnly: Bool = false, customMetadataCenter: MetadataCenterService? = nil) {
+    public init(
+        inMemoryOnly: Bool = false,
+        customMetadataCenter: MetadataCenterService? = nil,
+        customOverwriteBackupDirectory: URL? = nil
+    ) {
         self.isInMemoryOnly = inMemoryOnly
+        if let customOverwriteBackupDirectory {
+            self.overwriteBackupRootURL = customOverwriteBackupDirectory
+            self.shouldPersistOverwriteManifest = true
+        } else if inMemoryOnly {
+            self.overwriteBackupRootURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("AuraWall_InMemoryOverwriteBackups_\(UUID().uuidString)", isDirectory: true)
+            self.shouldPersistOverwriteManifest = false
+        } else {
+            self.overwriteBackupRootURL = StorageService.shared.overwriteBackupDirectory
+            self.shouldPersistOverwriteManifest = true
+        }
         self.contextMonitor = ContextMonitor(inMemoryOnly: inMemoryOnly)
         if let customMetadataCenter {
             self.metadataCenter = customMetadataCenter
@@ -678,6 +733,9 @@ public final class AppCoordinator {
             self.loadUserPreferences()
         }
         self.reloadAllDataFromStore()
+        if self.shouldPersistOverwriteManifest {
+            self.loadAndPruneOverwriteUndoManifest()
+        }
 
         if !inMemoryOnly {
             self.bootstrapFirstLaunchExperienceIfNeeded()
@@ -2139,6 +2197,11 @@ public final class AppCoordinator {
         replacementByVictimId: [UUID: WallpaperItem] = [:]
     ) {
         guard !deletedIds.isEmpty else { return }
+
+        removeOverwriteUndoBackups(forWallpaperIds: deletedIds)
+        for deletedId in deletedIds {
+            metadataAdoptionUndoByWallpaperId.removeValue(forKey: deletedId)
+        }
 
         if let curSelected = selectedWallpaperId, deletedIds.contains(curSelected) {
             selectedWallpaperId = replacementByVictimId[curSelected]?.id
@@ -4033,8 +4096,23 @@ public final class AppCoordinator {
         target.rebuildSearchableText()
     }
 
-    /// 将「全网搜原图」匹配到的原始标题、画师、平台与原站标签一键写入当前本地图片
+    /// 将「全网搜原图」匹配到的原始标题、画师、平台与原站标签一键写入当前本地图片（自动记录前态，支持一键撤回）
     public func adoptSearchMatchMetadata(_ match: OriginalSearchMatch, for item: WallpaperItem) {
+        let preAdoptionSnapshot = MetadataAdoptionUndoSnapshot(
+            wallpaperId: item.id,
+            adoptedTitle: match.title,
+            previousOriginalTitle: item.originalTitle,
+            previousAuthorName: item.authorName,
+            previousAuthorId: item.authorId,
+            previousSourcePlatformRaw: item.sourcePlatformRaw,
+            previousArtworkId: item.artworkId,
+            previousSourcePageUrl: item.sourcePageUrl,
+            previousOriginalImageUrl: item.originalImageUrl,
+            previousStyleCategoryRaw: item.styleCategoryRaw,
+            previousTags: item.tags,
+            previousMetadataFetched: item.isMetadataFetched
+        )
+
         item.originalTitle = match.title
         if let author = match.authorName, !author.isEmpty {
             item.authorName = author
@@ -4073,9 +4151,44 @@ public final class AppCoordinator {
         }
         item.isMetadataFetched = true
         item.rebuildSearchableText()
+        metadataAdoptionUndoByWallpaperId[item.id] = preAdoptionSnapshot
+        metadataMutationRevision &+= 1
+        bumpLibraryContentRevision()
         saveStore()
         memorizeWallpaperMetadata(item)
-        showToast("已补全原始命名「\(match.title)」与原站标签")
+        let targetId = item.id
+        showToast(
+            "已补全原始命名「\(match.title)」与原站标签",
+            action: ToastAction(title: "撤回") { [weak self] in
+                self?.undoMetadataAdoption(forWallpaperId: targetId)
+            }
+        )
+    }
+
+    /// 撤回最近一次「采纳原始命名与标签」操作，无损恢复采纳前的标题、画师、题材与标签
+    public func undoMetadataAdoption(forWallpaperId targetId: UUID) {
+        guard let snap = metadataAdoptionUndoByWallpaperId.removeValue(forKey: targetId),
+              let item = wallpapers.first(where: { $0.id == targetId }) else {
+            return
+        }
+        item.originalTitle = snap.previousOriginalTitle
+        item.authorName = snap.previousAuthorName
+        item.authorId = snap.previousAuthorId
+        item.sourcePlatformRaw = snap.previousSourcePlatformRaw
+        item.artworkId = snap.previousArtworkId
+        item.sourcePageUrl = snap.previousSourcePageUrl
+        item.originalImageUrl = snap.previousOriginalImageUrl
+        item.styleCategoryRaw = snap.previousStyleCategoryRaw
+        item.tags = snap.previousTags
+        item.isMetadataFetched = snap.previousMetadataFetched
+        item.rebuildSearchableText()
+        metadataMutationRevision &+= 1
+        bumpLibraryContentRevision()
+        saveStore()
+        if WallpaperMetadataRecord.hasValuableMetadata(item) {
+            memorizeWallpaperMetadata(item)
+        }
+        showToast("已撤回命名与标签变更，恢复为「\(item.displayTitle)」")
     }
 
     // MARK: - 画师 / 作者原站其他作品主页智能跳转（支持存量旧图即时补拉 UID 后精准直达）
@@ -4333,7 +4446,12 @@ public final class AppCoordinator {
                     match: match
                 )
                 self.updateDownloadTask(id: taskId, status: .completed, resultingWallpaperId: upgraded.id)
-                self.showToast("已原位覆盖原图：\(upgraded.displayTitle) (\(upgraded.formattedDimensions))")
+                self.showToast(
+                    "已原位覆盖原图：\(upgraded.displayTitle) (\(upgraded.formattedDimensions))",
+                    action: ToastAction(title: "撤回覆盖") { [weak self] in
+                        self?.undoOriginalOverwrite(forWallpaperId: targetId)
+                    }
+                )
             } catch {
                 self.updateDownloadTask(id: taskId, status: .failed, error: error.localizedDescription)
                 self.showToast("覆盖原图失败：\(error.localizedDescription)")
@@ -4341,7 +4459,7 @@ public final class AppCoordinator {
         }
     }
 
-    /// 核心原位覆盖原图执行器：替换本地文件（自动修正如 .jpg -> .png 后缀并清理旧文件）、保留相册/收藏/自定义标签、刷新缩略图缓存及桌面壁纸
+    /// 核心原位覆盖原图执行器：自动无损备份覆盖前原图与全量元数据、替换本地文件（自动修正如 .jpg -> .png 后缀并清理旧文件）、保留相册/收藏/自定义标签、刷新缩略图缓存及桌面壁纸
     @discardableResult
     public func applyInPlaceOriginalOverwrite(
         forWallpaperId targetId: UUID,
@@ -4358,13 +4476,60 @@ public final class AppCoordinator {
         let oldHash = currentTarget.fileHash
         let oldURL = currentTarget.fileURL
 
-        let (finalURL, switchedToManaged) = try StorageService.shared.overwriteWallpaperFile(
+        // 1. 覆盖前强制建立本地原图无损备份与全量属性快照（若备份创建失败则立即中止覆盖，绝不损坏用户原图）
+        let backupId = UUID()
+        let prevEncoding = StorageService.inspectLocalImageEncoding(at: oldURL)
+        let prevEncodingBadge = prevEncoding == .unknown
+            ? (oldURL.pathExtension.isEmpty ? "原图" : oldURL.pathExtension.uppercased())
+            : prevEncoding.badgeLabel
+        let backupFileName = try StorageService.shared.backupWallpaperBeforeOverwrite(
             existingURL: oldURL,
-            newData: newData,
-            detectedExtension: detectedExtension,
-            fallbackTitle: match.title,
-            fallbackPlatform: match.platform
+            backupId: backupId,
+            backupRootDirectory: overwriteBackupRootURL
         )
+        let backupFileURL = overwriteBackupRootURL.appendingPathComponent(backupFileName)
+
+        let preTitle = currentTarget.title
+        let preFilePath = oldURL.standardizedFileURL.path
+        let preContentHash = currentTarget.resolvedContentHash
+        let preFileSizeBytes = currentTarget.fileSizeBytes
+        let preStorageTypeRaw = currentTarget.storageTypeRaw
+        let preSourceFolderId = currentTarget.sourceFolderId
+        let prePixelWidth = currentTarget.pixelWidth
+        let prePixelHeight = currentTarget.pixelHeight
+        let preAspectCategoryRaw = currentTarget.aspectCategoryRaw
+        let preResolutionTierRaw = currentTarget.resolutionTierRaw
+        let prePrimaryHex = currentTarget.primaryHex
+        let prePaletteHexList = currentTarget.paletteHexList
+        let preStandardColorRaw = currentTarget.standardColorRaw
+        let preBrightnessRaw = currentTarget.brightnessRaw
+        let preWarmthRaw = currentTarget.warmthRaw
+        let preStyleCategoryRaw = currentTarget.styleCategoryRaw
+        let preTags = currentTarget.tags
+        let preIsAnalyzed = currentTarget.isAnalyzed
+        let preSourcePlatformRaw = currentTarget.sourcePlatformRaw
+        let preSourcePageUrl = currentTarget.sourcePageUrl
+        let preOriginalImageUrl = currentTarget.originalImageUrl
+        let preOriginalTitle = currentTarget.originalTitle
+        let preAuthorName = currentTarget.authorName
+        let preAuthorId = currentTarget.authorId
+        let preArtworkId = currentTarget.artworkId
+        let preMetadataFetched = currentTarget.isMetadataFetched
+
+        let finalURL: URL
+        let switchedToManaged: Bool
+        do {
+            (finalURL, switchedToManaged) = try StorageService.shared.overwriteWallpaperFile(
+                existingURL: oldURL,
+                newData: newData,
+                detectedExtension: detectedExtension,
+                fallbackTitle: match.title,
+                fallbackPlatform: match.platform
+            )
+        } catch {
+            try? FileManager.default.removeItem(at: backupFileURL)
+            throw error
+        }
 
         let finalStorageType: WallpaperStorageType = switchedToManaged ? .managed : currentTarget.storageType
         let newHash: String
@@ -4407,10 +4572,52 @@ public final class AppCoordinator {
         currentTarget.storageType = finalStorageType
         saveStore()
 
-        // 失效旧/新缩略图双级缓存，并将搜原图历史缓存平滑迁移至新文件指纹（关闭再打开无需重复联网检索）
+        // 将本次覆盖备份压入该壁纸的无损撤回栈，并持久化索引
+        let undoSnapshot = OriginalOverwriteUndoSnapshot(
+            id: backupId,
+            wallpaperId: targetId,
+            createdAt: Date(),
+            overwrittenByTitle: match.title,
+            backupFileName: backupFileName,
+            replacedFilePath: finalURL.standardizedFileURL.path,
+            previousTitle: preTitle,
+            previousFilePath: preFilePath,
+            previousFileHash: oldHash,
+            previousContentHash: preContentHash,
+            previousFileSizeBytes: preFileSizeBytes,
+            previousStorageTypeRaw: preStorageTypeRaw,
+            previousSourceFolderId: preSourceFolderId,
+            previousEncodingBadge: prevEncodingBadge,
+            previousPixelWidth: prePixelWidth,
+            previousPixelHeight: prePixelHeight,
+            previousAspectCategoryRaw: preAspectCategoryRaw,
+            previousResolutionTierRaw: preResolutionTierRaw,
+            previousPrimaryHex: prePrimaryHex,
+            previousPaletteHexList: prePaletteHexList,
+            previousStandardColorRaw: preStandardColorRaw,
+            previousBrightnessRaw: preBrightnessRaw,
+            previousWarmthRaw: preWarmthRaw,
+            previousStyleCategoryRaw: preStyleCategoryRaw,
+            previousTags: preTags,
+            previousIsAnalyzed: preIsAnalyzed,
+            previousSourcePlatformRaw: preSourcePlatformRaw,
+            previousSourcePageUrl: preSourcePageUrl,
+            previousOriginalImageUrl: preOriginalImageUrl,
+            previousOriginalTitle: preOriginalTitle,
+            previousAuthorName: preAuthorName,
+            previousAuthorId: preAuthorId,
+            previousArtworkId: preArtworkId,
+            previousMetadataFetched: preMetadataFetched
+        )
+        pushOverwriteUndoSnapshot(undoSnapshot)
+        metadataAdoptionUndoByWallpaperId.removeValue(forKey: targetId)
+
+        // 失效旧/新缩略图双级缓存与重复检测缓存，并将搜原图历史缓存平滑迁移至新文件指纹（关闭再打开无需重复联网检索）
         await ThumbnailCache.shared.invalidateCache(for: oldHash)
+        await DuplicateDetectionService.shared.invalidateCachedSignature(for: oldHash)
         if newHash != oldHash {
             await ThumbnailCache.shared.invalidateCache(for: newHash)
+            await DuplicateDetectionService.shared.invalidateCachedSignature(for: newHash)
             await OriginalImageSearcher.shared.migrateCache(fromKey: oldHash, toKey: newHash)
         }
 
@@ -4464,6 +4671,8 @@ public final class AppCoordinator {
         currentTarget.isAnalyzed = true
         currentTarget.isMetadataFetched = true
         currentTarget.rebuildSearchableText()
+        metadataMutationRevision &+= 1
+        bumpLibraryContentRevision()
         saveStore()
         memorizeWallpaperMetadata(currentTarget)
 
@@ -4486,8 +4695,358 @@ public final class AppCoordinator {
                 )
             }
         }
+        QuickLookPreviewCoordinator.shared.syncWithCoordinatorState()
 
         return currentTarget
+    }
+
+    // MARK: - 原位覆盖原图无损撤回（Undo Stack · 持久化备份 · 桌面与缓存全链路回滚）
+
+    private static let overwriteUndoMaxStepsPerWallpaper = 3
+    private static let overwriteUndoMaxGlobalEntries = 30
+    private static let overwriteUndoRetentionSeconds: TimeInterval = 7 * 86_400
+
+    private var overwriteUndoManifestURL: URL {
+        overwriteBackupRootURL.appendingPathComponent("manifest.json")
+    }
+
+    /// 获取指定壁纸最近一次可撤回的原位覆盖备份快照
+    public func latestOverwriteUndoSnapshot(for wallpaperId: UUID) -> OriginalOverwriteUndoSnapshot? {
+        overwriteUndoStacksByWallpaperId[wallpaperId]?.last
+    }
+
+    /// 获取指定壁纸当前可连续撤回的覆盖步数
+    public func overwriteUndoCount(for wallpaperId: UUID) -> Int {
+        overwriteUndoStacksByWallpaperId[wallpaperId]?.count ?? 0
+    }
+
+    /// 指定壁纸是否存在可撤回的原位覆盖备份
+    public func canUndoOriginalOverwrite(for wallpaperId: UUID) -> Bool {
+        latestOverwriteUndoSnapshot(for: wallpaperId) != nil
+    }
+
+    /// 获取指定壁纸最近一次可撤回的「仅采纳命名与标签」快照
+    public func latestMetadataAdoptionUndo(for wallpaperId: UUID) -> MetadataAdoptionUndoSnapshot? {
+        metadataAdoptionUndoByWallpaperId[wallpaperId]
+    }
+
+    /// UI 一键触发原位覆盖撤回（自动防重入并提示还原结果）
+    public func undoOriginalOverwrite(forWallpaperId targetId: UUID) {
+        guard !upgradingWallpaperIds.contains(targetId),
+              !restoringOverwriteWallpaperIds.contains(targetId) else {
+            showToast("正在处理该壁纸的原图文件，请稍候...")
+            return
+        }
+        guard canUndoOriginalOverwrite(for: targetId) else {
+            showToast("该壁纸暂无可撤回的覆盖记录")
+            return
+        }
+
+        upgradingWallpaperIds.insert(targetId)
+        restoringOverwriteWallpaperIds.insert(targetId)
+
+        Task { @MainActor [weak self] in
+            guard let self = self else { return }
+            defer {
+                self.upgradingWallpaperIds.remove(targetId)
+                self.restoringOverwriteWallpaperIds.remove(targetId)
+            }
+            do {
+                let restored = try await self.undoInPlaceOriginalOverwrite(forWallpaperId: targetId)
+                let remainingSteps = self.overwriteUndoCount(for: targetId)
+                if remainingSteps > 0 {
+                    self.showToast(
+                        "已撤回覆盖，恢复为：\(restored.displayTitle) (\(restored.formattedDimensions))",
+                        action: ToastAction(title: "继续撤回") { [weak self] in
+                            self?.undoOriginalOverwrite(forWallpaperId: targetId)
+                        }
+                    )
+                } else {
+                    self.showToast("已撤回覆盖，无损恢复原图：\(restored.displayTitle) (\(restored.formattedDimensions))")
+                }
+            } catch {
+                self.showToast("撤回覆盖失败：\(error.localizedDescription)")
+            }
+        }
+    }
+
+    /// 核心原位覆盖无损撤回执行器：从备份还原原路径图片、清理覆盖产生的新后缀文件、100% 恢复覆盖前元数据及桌面壁纸
+    @discardableResult
+    public func undoInPlaceOriginalOverwrite(forWallpaperId targetId: UUID) async throws -> WallpaperItem {
+        guard let currentTarget = wallpapers.first(where: { $0.id == targetId }) else {
+            removeOverwriteUndoBackups(forWallpaperIds: [targetId])
+            throw NSError(domain: "AppCoordinator", code: 404, userInfo: [
+                NSLocalizedDescriptionKey: "目标壁纸已不在图库中"
+            ])
+        }
+        guard var stack = overwriteUndoStacksByWallpaperId[targetId],
+              let snapshot = stack.last else {
+            throw NSError(domain: "AppCoordinator", code: 409, userInfo: [
+                NSLocalizedDescriptionKey: "没有可撤回的原图覆盖备份"
+            ])
+        }
+
+        let backupFileURL = overwriteBackupRootURL.appendingPathComponent(snapshot.backupFileName)
+        guard FileManager.default.fileExists(atPath: backupFileURL.path) else {
+            stack.removeLast()
+            if stack.isEmpty {
+                overwriteUndoStacksByWallpaperId.removeValue(forKey: targetId)
+            } else {
+                overwriteUndoStacksByWallpaperId[targetId] = stack
+            }
+            persistOverwriteUndoManifestIfNeeded()
+            throw NSError(domain: "AppCoordinator", code: 410, userInfo: [
+                NSLocalizedDescriptionKey: "覆盖前的原图备份文件已丢失，无法撤回"
+            ])
+        }
+
+        let overwrittenHash = currentTarget.fileHash
+        let currentURL = currentTarget.fileURL
+        let targetRestoreURL = URL(fileURLWithPath: snapshot.previousFilePath)
+        let otherReferencesCurrentURL = wallpapers.contains {
+            $0.id != targetId && $0.fileURL.standardizedFileURL == currentURL.standardizedFileURL
+        }
+        let prevPlatform = WallpaperSourcePlatform(rawValue: snapshot.previousSourcePlatformRaw) ?? .local
+
+        let (finalRestoredURL, switchedToManaged) = try StorageService.shared.restoreWallpaperFileFromBackup(
+            backupURL: backupFileURL,
+            targetRestoreURL: targetRestoreURL,
+            currentOverwrittenURL: currentURL,
+            shouldRemoveOverwrittenFileIfDifferent: !otherReferencesCurrentURL,
+            fallbackTitle: snapshot.previousTitle,
+            fallbackPlatform: prevPlatform
+        )
+
+        let intendedStorageType = WallpaperStorageType(rawValue: snapshot.previousStorageTypeRaw) ?? .managed
+        let restoredStorageType: WallpaperStorageType = switchedToManaged ? .managed : intendedStorageType
+
+        let fast = try StorageService.shared.computeFastFileHash(for: finalRestoredURL)
+        let restoredContentHash = fast.hash.lowercased()
+        let restoredFileHash: String
+        let restoredFileSize: Int64
+
+        if restoredStorageType == .external,
+           let extFp = StorageService.shared.computeExternalReferenceFingerprint(for: finalRestoredURL) {
+            restoredFileHash = extFp.fingerprint
+            restoredFileSize = extFp.fileSize
+        } else {
+            restoredFileHash = fast.hash
+            restoredFileSize = fast.fileSize
+        }
+
+        // 若还原后的哈希在图库中碰巧与另一条冗余项冲突，自动吸收合并以保护唯一约束
+        if let duplicateOther = wallpapers.first(where: { $0.id != targetId && $0.fileHash == restoredFileHash }) {
+            if duplicateOther.isFavorite {
+                currentTarget.isFavorite = true
+            }
+            cleanupReferencesForDeletedWallpapers(
+                [duplicateOther.id],
+                replacementByVictimId: [duplicateOther.id: currentTarget]
+            )
+            if duplicateOther.storageType == .managed &&
+               duplicateOther.fileURL.standardizedFileURL != finalRestoredURL.standardizedFileURL {
+                try? FileManager.default.removeItem(at: duplicateOther.fileURL)
+            }
+            modelContext.delete(duplicateOther)
+            try? modelContext.save()
+        }
+
+        // 完整恢复覆盖前的全部文件信息、尺寸、色彩特征与多源标签元数据
+        currentTarget.title = snapshot.previousTitle
+        currentTarget.filePath = finalRestoredURL.standardizedFileURL.path
+        currentTarget.fileHash = restoredFileHash
+        currentTarget.contentHash = snapshot.previousContentHash ?? restoredContentHash
+        currentTarget.fileSizeBytes = restoredFileSize
+        currentTarget.storageType = restoredStorageType
+        currentTarget.sourceFolderId = restoredStorageType == .external ? snapshot.previousSourceFolderId : nil
+
+        currentTarget.pixelWidth = snapshot.previousPixelWidth
+        currentTarget.pixelHeight = snapshot.previousPixelHeight
+        currentTarget.aspectCategoryRaw = snapshot.previousAspectCategoryRaw
+        currentTarget.resolutionTierRaw = snapshot.previousResolutionTierRaw
+        currentTarget.primaryHex = snapshot.previousPrimaryHex
+        currentTarget.paletteHexList = snapshot.previousPaletteHexList
+        currentTarget.standardColorRaw = snapshot.previousStandardColorRaw
+        currentTarget.brightnessRaw = snapshot.previousBrightnessRaw
+        currentTarget.warmthRaw = snapshot.previousWarmthRaw
+
+        currentTarget.styleCategoryRaw = snapshot.previousStyleCategoryRaw
+        currentTarget.tags = snapshot.previousTags
+        currentTarget.isAnalyzed = snapshot.previousIsAnalyzed
+        currentTarget.sourcePlatformRaw = snapshot.previousSourcePlatformRaw
+        currentTarget.sourcePageUrl = snapshot.previousSourcePageUrl
+        currentTarget.originalImageUrl = snapshot.previousOriginalImageUrl
+        currentTarget.originalTitle = snapshot.previousOriginalTitle
+        currentTarget.authorName = snapshot.previousAuthorName
+        currentTarget.authorId = snapshot.previousAuthorId
+        currentTarget.artworkId = snapshot.previousArtworkId
+        currentTarget.isMetadataFetched = snapshot.previousMetadataFetched
+        currentTarget.rebuildSearchableText()
+
+        metadataMutationRevision &+= 1
+        bumpLibraryContentRevision()
+        saveStore()
+        if WallpaperMetadataRecord.hasValuableMetadata(currentTarget) {
+            memorizeWallpaperMetadata(currentTarget)
+        }
+
+        // 弹出已消费的撤回快照并删除对应备份文件
+        stack.removeLast()
+        if stack.isEmpty {
+            overwriteUndoStacksByWallpaperId.removeValue(forKey: targetId)
+        } else {
+            overwriteUndoStacksByWallpaperId[targetId] = stack
+        }
+        metadataAdoptionUndoByWallpaperId.removeValue(forKey: targetId)
+        try? FileManager.default.removeItem(at: backupFileURL)
+        persistOverwriteUndoManifestIfNeeded()
+
+        // 失效双级缩略图与重复检测签名，并将搜原图缓存逆向迁回还原后的原图指纹（面板无需重新联网检索）
+        await ThumbnailCache.shared.invalidateCache(for: overwrittenHash)
+        await DuplicateDetectionService.shared.invalidateCachedSignature(for: overwrittenHash)
+        if restoredFileHash != overwrittenHash {
+            await ThumbnailCache.shared.invalidateCache(for: restoredFileHash)
+            await DuplicateDetectionService.shared.invalidateCachedSignature(for: restoredFileHash)
+            await OriginalImageSearcher.shared.migrateCache(fromKey: overwrittenHash, toKey: restoredFileHash)
+        }
+
+        _ = await ThumbnailCache.shared.thumbnail(for: finalRestoredURL, fileHash: restoredFileHash, tier: .grid)
+        _ = await ThumbnailCache.shared.thumbnail(for: finalRestoredURL, fileHash: restoredFileHash, tier: .preview)
+
+        // 若该壁纸当前正显示在任意显示器桌面上，立即热回滚桌面壁纸为覆盖前的原图
+        let activeScale = activeRule?.scalingMode ?? fallbackScalingMode
+        let preferDark = environment.appearance == .dark
+        for (screenId, activeWpId) in activeScreenWallpapers where activeWpId == targetId {
+            if let scInfo = environment.screens.first(where: { $0.id == screenId }),
+               let nsScreen = WallpaperApplier.shared.findNSScreen(matching: scInfo) {
+                WallpaperApplier.shared.applyWallpaper(
+                    fileURL: finalRestoredURL,
+                    primaryHex: currentTarget.primaryHex,
+                    scalingMode: activeScale,
+                    preferDarkBackdrop: preferDark,
+                    to: nsScreen
+                )
+            }
+        }
+        QuickLookPreviewCoordinator.shared.syncWithCoordinatorState()
+
+        return currentTarget
+    }
+
+    private func pushOverwriteUndoSnapshot(_ snapshot: OriginalOverwriteUndoSnapshot) {
+        var perItemStack = overwriteUndoStacksByWallpaperId[snapshot.wallpaperId] ?? []
+        perItemStack.append(snapshot)
+        while perItemStack.count > Self.overwriteUndoMaxStepsPerWallpaper {
+            let evicted = perItemStack.removeFirst()
+            let evictedURL = overwriteBackupRootURL.appendingPathComponent(evicted.backupFileName)
+            try? FileManager.default.removeItem(at: evictedURL)
+        }
+        overwriteUndoStacksByWallpaperId[snapshot.wallpaperId] = perItemStack
+        enforceGlobalOverwriteUndoQuota()
+        persistOverwriteUndoManifestIfNeeded()
+    }
+
+    private func enforceGlobalOverwriteUndoQuota() {
+        var allEntries = overwriteUndoStacksByWallpaperId.values.flatMap { $0 }
+        guard allEntries.count > Self.overwriteUndoMaxGlobalEntries else { return }
+        allEntries.sort { $0.createdAt < $1.createdAt }
+        let overflowCount = allEntries.count - Self.overwriteUndoMaxGlobalEntries
+        let evictedIds = Set(allEntries.prefix(overflowCount).map(\.id))
+
+        for (wpId, stack) in overwriteUndoStacksByWallpaperId {
+            var remaining: [OriginalOverwriteUndoSnapshot] = []
+            for entry in stack {
+                if evictedIds.contains(entry.id) {
+                    let url = overwriteBackupRootURL.appendingPathComponent(entry.backupFileName)
+                    try? FileManager.default.removeItem(at: url)
+                } else {
+                    remaining.append(entry)
+                }
+            }
+            if remaining.isEmpty {
+                overwriteUndoStacksByWallpaperId.removeValue(forKey: wpId)
+            } else {
+                overwriteUndoStacksByWallpaperId[wpId] = remaining
+            }
+        }
+    }
+
+    private func removeOverwriteUndoBackups(forWallpaperIds ids: Set<UUID>) {
+        var mutated = false
+        for wpId in ids {
+            if let removedStack = overwriteUndoStacksByWallpaperId.removeValue(forKey: wpId) {
+                mutated = true
+                for snap in removedStack {
+                    let url = overwriteBackupRootURL.appendingPathComponent(snap.backupFileName)
+                    try? FileManager.default.removeItem(at: url)
+                }
+            }
+        }
+        if mutated {
+            persistOverwriteUndoManifestIfNeeded()
+        }
+    }
+
+    private func persistOverwriteUndoManifestIfNeeded() {
+        guard shouldPersistOverwriteManifest else { return }
+        let fm = FileManager.default
+        let flattened = overwriteUndoStacksByWallpaperId.values
+            .flatMap { $0 }
+            .sorted { $0.createdAt < $1.createdAt }
+
+        if flattened.isEmpty {
+            try? fm.removeItem(at: overwriteUndoManifestURL)
+            return
+        }
+
+        do {
+            try fm.createDirectory(at: overwriteBackupRootURL, withIntermediateDirectories: true)
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            let data = try encoder.encode(flattened)
+            try data.write(to: overwriteUndoManifestURL, options: .atomic)
+        } catch {
+            // 备份索引落盘异常不阻断主流程，内存撤回栈仍完好可用
+        }
+    }
+
+    internal func loadAndPruneOverwriteUndoManifest() {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: overwriteBackupRootURL.path) else { return }
+
+        let liveIds = Set(wallpapers.map(\.id))
+        let cutoff = Date().addingTimeInterval(-Self.overwriteUndoRetentionSeconds)
+        var validByWallpaper: [UUID: [OriginalOverwriteUndoSnapshot]] = [:]
+        var referencedBackupFiles = Set<String>(["manifest.json"])
+
+        if let data = try? Data(contentsOf: overwriteUndoManifestURL) {
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            if let decoded = try? decoder.decode([OriginalOverwriteUndoSnapshot].self, from: data) {
+                for snap in decoded.sorted(by: { $0.createdAt < $1.createdAt }) {
+                    let backupURL = overwriteBackupRootURL.appendingPathComponent(snap.backupFileName)
+                    if snap.createdAt >= cutoff,
+                       liveIds.contains(snap.wallpaperId),
+                       fm.fileExists(atPath: backupURL.path) {
+                        validByWallpaper[snap.wallpaperId, default: []].append(snap)
+                        referencedBackupFiles.insert(snap.backupFileName)
+                    } else {
+                        try? fm.removeItem(at: backupURL)
+                    }
+                }
+            }
+        }
+
+        // 清理备份目录内任何无索引引用的孤儿备份文件
+        if let files = try? fm.contentsOfDirectory(at: overwriteBackupRootURL, includingPropertiesForKeys: nil) {
+            for file in files where !referencedBackupFiles.contains(file.lastPathComponent) {
+                try? fm.removeItem(at: file)
+            }
+        }
+
+        overwriteUndoStacksByWallpaperId = validByWallpaper
+        enforceGlobalOverwriteUndoQuota()
+        persistOverwriteUndoManifestIfNeeded()
     }
 
     // MARK: - 统一设置中心导航与多站点凭证解析/在线校验编排
@@ -5807,23 +6366,36 @@ public final class AppCoordinator {
         manualMergeSheetGroup = group
     }
 
-    // MARK: - 全局丝滑轻提示 Toast（分级短停留 + 单击即刻收起）
+    // MARK: - 全局丝滑轻提示 Toast（分级停留 + 可选内联撤回/操作按钮 + 单击收起）
 
     public func dismissToast() {
         toastDismissTask?.cancel()
         toastDismissTask = nil
         withAnimation(.easeOut(duration: 0.15)) {
             toastMessage = nil
+            toastAction = nil
         }
     }
 
-    public func showToast(_ message: String, duration: TimeInterval? = nil) {
+    public func triggerToastAction() {
+        let pending = toastAction
+        dismissToast()
+        pending?.handler()
+    }
+
+    public func showToast(
+        _ message: String,
+        duration: TimeInterval? = nil,
+        action: ToastAction? = nil
+    ) {
         toastDismissTask?.cancel()
         withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) {
             toastMessage = message
+            toastAction = action
         }
         let resolvedSeconds: TimeInterval = {
             if let duration { return max(0.4, duration) }
+            if action != nil { return 5.50 }
             let isWarningOrError = message.contains("失败")
                 || message.contains("错误")
                 || message.contains("无法")
@@ -5837,6 +6409,7 @@ public final class AppCoordinator {
             guard !Task.isCancelled else { return }
             withAnimation(.easeOut(duration: 0.18)) {
                 self?.toastMessage = nil
+                self?.toastAction = nil
             }
         }
     }

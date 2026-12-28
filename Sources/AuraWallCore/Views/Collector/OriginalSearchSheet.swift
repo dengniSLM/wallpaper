@@ -73,11 +73,28 @@ public struct OriginalSearchSheet: View {
 
                     ScrollView {
                         VStack(alignment: .leading, spacing: 16) {
-                            currentLocalImageSummaryCard(localQuality: localQuality)
+                            currentLocalImageSummaryCard(activeWallpaper: activeWallpaper, localQuality: localQuality)
                             inAppAutomatedMatchesSection(localQuality: localQuality)
                             externalVisualEnginesSection
                         }
                         .padding(18)
+                    }
+                }
+                .overlay(alignment: .bottom) {
+                    if let message = coordinator.toastMessage {
+                        ToastBannerView(
+                            message: message,
+                            actionTitle: coordinator.toastAction?.title,
+                            actionIcon: coordinator.toastAction?.iconName,
+                            onAction: coordinator.toastAction != nil ? {
+                                coordinator.triggerToastAction()
+                            } : nil,
+                            onDismiss: {
+                                coordinator.dismissToast()
+                            }
+                        )
+                        .padding(.bottom, 14)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
                 }
                 .sheet(item: $comparingMatch) { selectedMatch in
@@ -162,10 +179,17 @@ public struct OriginalSearchSheet: View {
         .background(AuraWallSurfaceColors.toolbarBackground)
     }
 
-    // MARK: - 2. 当前本地图片信息对照卡片
+    // MARK: - 2. 当前本地图片信息对照卡片（含覆盖前原图安全备份一键撤回栏）
 
-    private func currentLocalImageSummaryCard(localQuality: LocalImageQualitySummary) -> some View {
-        let isUpgradingThis = coordinator.upgradingWallpaperIds.contains(wallpaper.id)
+    private func currentLocalImageSummaryCard(
+        activeWallpaper: WallpaperItem,
+        localQuality: LocalImageQualitySummary
+    ) -> some View {
+        let isUpgradingThis = coordinator.upgradingWallpaperIds.contains(activeWallpaper.id)
+        let isRestoringThis = coordinator.restoringOverwriteWallpaperIds.contains(activeWallpaper.id)
+        let undoSnapshot = coordinator.latestOverwriteUndoSnapshot(for: activeWallpaper.id)
+        let undoStepCount = coordinator.overwriteUndoCount(for: activeWallpaper.id)
+        let metaAdoptionUndo = coordinator.latestMetadataAdoptionUndo(for: activeWallpaper.id)
 
         return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 14) {
@@ -173,9 +197,9 @@ public struct OriginalSearchSheet: View {
                     .frame(width: 104, height: 68)
                     .overlay {
                         AsyncThumbnailView(
-                            fileURL: wallpaper.fileURL,
-                            fileHash: wallpaper.fileHash,
-                            primaryHex: wallpaper.primaryHex,
+                            fileURL: activeWallpaper.fileURL,
+                            fileHash: activeWallpaper.fileHash,
+                            primaryHex: activeWallpaper.primaryHex,
                             tier: .grid,
                             contentMode: .fill
                         )
@@ -188,7 +212,7 @@ public struct OriginalSearchSheet: View {
 
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 8) {
-                        Text("当前本地图片：\(wallpaper.displayTitle)")
+                        Text("当前本地图片：\(activeWallpaper.displayTitle)")
                             .font(.system(size: 13, weight: .bold))
                             .lineLimit(1)
 
@@ -208,15 +232,15 @@ public struct OriginalSearchSheet: View {
                         }
                     }
 
-                    Text("本地文件：\(wallpaper.localFileName)（下载新原图将直接原位覆盖，不产生重复图）")
+                    Text("本地文件：\(activeWallpaper.localFileName)（原位覆盖自动备份原图，支持一键撤回）")
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
 
                     HStack(spacing: 10) {
-                        Label("当前分辨率 \(wallpaper.formattedDimensions) (\(wallpaper.resolutionTier.rawValue))", systemImage: "aspectratio")
+                        Label("当前分辨率 \(activeWallpaper.formattedDimensions) (\(activeWallpaper.resolutionTier.rawValue))", systemImage: "aspectratio")
                         Text("•")
-                        Text("文件体积 \(wallpaper.formattedFileSize)")
+                        Text("文件体积 \(activeWallpaper.formattedFileSize)")
                     }
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(Color.accentColor)
@@ -227,11 +251,115 @@ public struct OriginalSearchSheet: View {
                 if isUpgradingThis {
                     HStack(spacing: 6) {
                         ProgressView().controlSize(.small)
-                        Text("正在下载并覆盖...")
+                        Text(isRestoringThis ? "正在还原原图..." : "正在下载并覆盖...")
                             .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(Color.accentColor)
                     }
+                    .fixedSize()
                 }
+            }
+
+            if let undoSnapshot {
+                HStack(spacing: 10) {
+                    ZStack {
+                        Circle()
+                            .fill(Color.orange.opacity(0.16))
+                            .frame(width: 28, height: 28)
+                        Image(systemName: "arrow.uturn.backward.circle.fill")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(.orange)
+                    }
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text("已备份覆盖前原图：\(undoSnapshot.previousDisplayFileName)")
+                                .font(.system(size: 11.5, weight: .bold))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+
+                            if undoStepCount > 1 {
+                                Text("可连撤 \(undoStepCount) 步")
+                                    .font(.system(size: 9.5, weight: .bold))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1.5)
+                                    .background(Capsule().fill(Color.orange.opacity(0.16)))
+                                    .foregroundStyle(.orange)
+                                    .fixedSize()
+                            }
+                        }
+
+                        Text("覆盖前规格 \(undoSnapshot.previousPixelWidth)×\(undoSnapshot.previousPixelHeight) · \(undoSnapshot.previousEncodingBadge) · \(undoSnapshot.formattedPreviousFileSize)（若覆盖有误或更喜欢原版，可随时无损还原）")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+
+                    Spacer(minLength: 8)
+
+                    Button {
+                        coordinator.undoOriginalOverwrite(forWallpaperId: activeWallpaper.id)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "arrow.uturn.backward")
+                                .font(.system(size: 10.5, weight: .bold))
+                            Text(isRestoringThis ? "正在还原..." : "撤回覆盖")
+                                .font(.system(size: 11, weight: .bold))
+                        }
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 5.5)
+                        .background(
+                            Capsule()
+                                .fill(Color.orange.opacity(isUpgradingThis ? 0.45 : 0.92))
+                        )
+                        .foregroundStyle(.white)
+                    }
+                    .buttonStyle(PressablePillButtonStyle())
+                    .fixedSize()
+                    .disabled(isUpgradingThis)
+                    .help("无损还原为覆盖前的本地原图文件与原有标题、标签")
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .fill(Color.orange.opacity(0.08))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .strokeBorder(Color.orange.opacity(0.32), lineWidth: 1)
+                )
+            } else if let metaAdoptionUndo {
+                HStack(spacing: 8) {
+                    Image(systemName: "tag.circle.fill")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(Color.accentColor)
+                    Text("刚采纳原站命名「\(metaAdoptionUndo.adoptedTitle)」与标签")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+
+                    Spacer(minLength: 8)
+
+                    Button {
+                        coordinator.undoMetadataAdoption(forWallpaperId: activeWallpaper.id)
+                    } label: {
+                        Label("撤回命名与标签", systemImage: "arrow.uturn.backward")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .fixedSize()
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .fill(Color.accentColor.opacity(0.07))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .strokeBorder(Color.accentColor.opacity(0.24), lineWidth: 1)
+                )
             }
 
             if showApiKeyConfig {
@@ -1318,6 +1446,17 @@ private struct OriginalMatchComparisonSheet: View {
                     }
                     .controlSize(.small)
                     .help(coordinator.authorWorksMenuTitle(for: match))
+                }
+
+                if coordinator.canUndoOriginalOverwrite(for: wallpaper.id) {
+                    Button {
+                        coordinator.undoOriginalOverwrite(forWallpaperId: wallpaper.id)
+                    } label: {
+                        Label("撤回上次覆盖", systemImage: "arrow.uturn.backward")
+                    }
+                    .controlSize(.small)
+                    .tint(.orange)
+                    .disabled(isUpgrading)
                 }
 
                 Button("仅采纳标题与标签") {
