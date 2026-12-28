@@ -7,6 +7,27 @@ import Vision
 
 public enum DislikeSteeringEngine {
 
+    /// 已反序列化的活跃排斥画风视觉原型封装（跨异步任务只读共享）
+    public struct ResolvedVisualPrototype: @unchecked Sendable {
+        public let proto: NegativeVisualStylePrototype
+        public let print: VNFeaturePrintObservation?
+        public let strength: Double
+
+        public init(proto: NegativeVisualStylePrototype, print: VNFeaturePrintObservation?, strength: Double) {
+            self.proto = proto
+            self.print = print
+            self.strength = strength
+        }
+    }
+
+    /// 专用串行 Vision 特征提取队列：
+    /// 彻底将 VNImageRequestHandler.perform 内部同步信号量（VNControlledCapacityTasksQueue）与 Swift Cooperative Thread Pool 隔离，
+    /// 杜绝多任务并发阻塞协作式线程池引发全局 async/await 死锁。
+    private static let visionFeaturePrintQueue = DispatchQueue(
+        label: "com.aurawall.dislike.vision.featureprint",
+        qos: .utility
+    )
+
     // MARK: - 1. 基于本地壁纸数量与收藏质量的连续贝叶斯惯性护盾
 
     /// 根据某特征在本地图库中的真实正证据质量 M_pos (普通张数*1.0 + 收藏张数*3.0) 计算连续先验惯性护盾厚度
@@ -578,6 +599,12 @@ public enum DislikeSteeringEngine {
 
     /// 提取 macOS Vision 深度卷积视觉特征向量并归档为紧凑二进制 Data（锁定 Revision 1 保持跨系统距离尺度恒定）
     public static func computeArchivedFeaturePrint(from cgImage: CGImage) -> Data? {
+        visionFeaturePrintQueue.sync {
+            computeArchivedFeaturePrintOnVisionQueue(from: cgImage)
+        }
+    }
+
+    private static func computeArchivedFeaturePrintOnVisionQueue(from cgImage: CGImage) -> Data? {
         let req = VNGenerateImageFeaturePrintRequest()
         req.revision = VNGenerateImageFeaturePrintRequestRevision1
         let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
@@ -653,26 +680,84 @@ public enum DislikeSteeringEngine {
         return min(62.0, totalPenalty)
     }
 
-    /// 计算已解码候选缩略图与「排斥画风视觉原型池」之间的纯视觉画风排斥惩罚分 (0...28，无需文本标签即可压制同款不喜画风)
+    /// 异步非阻塞计算已解码候选缩略图与「排斥画风视觉原型池」的纯视觉画风排斥惩罚分 (0...28)：
+    /// 通过 withCheckedContinuation 投递至独立串行 visionFeaturePrintQueue，零占用 Swift Cooperative Thread Pool 线程，彻底根治高并发死锁。
+    public static func computeVisualStylePrototypePenaltyAsync(
+        for cgImage: CGImage,
+        resolvedPrototypes: [ResolvedVisualPrototype]
+    ) async -> Double {
+        guard !resolvedPrototypes.isEmpty else { return 0.0 }
+        let colorMetrics = ImageAnalyzer.extractColorMetrics(from: cgImage)
+        let needsVisionPrint = resolvedPrototypes.contains(where: { $0.print != nil })
+
+        guard needsVisionPrint else {
+            return evaluatePrototypeSimilarityPenalty(
+                colorMetrics: colorMetrics,
+                candidatePrint: nil,
+                prototypes: resolvedPrototypes
+            )
+        }
+
+        return await withCheckedContinuation { continuation in
+            visionFeaturePrintQueue.async {
+                if Task.isCancelled {
+                    continuation.resume(returning: 0.0)
+                    return
+                }
+                let req = VNGenerateImageFeaturePrintRequest()
+                req.revision = VNGenerateImageFeaturePrintRequestRevision1
+                let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+                try? handler.perform([req])
+                let candidatePrint = req.results?.first as? VNFeaturePrintObservation
+                let score = evaluatePrototypeSimilarityPenalty(
+                    colorMetrics: colorMetrics,
+                    candidatePrint: candidatePrint,
+                    prototypes: resolvedPrototypes
+                )
+                continuation.resume(returning: score)
+            }
+        }
+    }
+
+    /// 同步计算已解码候选缩略图与「排斥画风视觉原型池」之间的纯视觉画风排斥惩罚分 (0...28，内部经串行队列保护)
     public static func computeVisualStylePrototypePenalty(
         for cgImage: CGImage,
         deserializedPrototypes: [(proto: NegativeVisualStylePrototype, print: VNFeaturePrintObservation?, strength: Double)]
     ) -> Double {
         guard !deserializedPrototypes.isEmpty else { return 0.0 }
-
+        let resolved = deserializedPrototypes.map {
+            ResolvedVisualPrototype(proto: $0.proto, print: $0.print, strength: $0.strength)
+        }
         let colorMetrics = ImageAnalyzer.extractColorMetrics(from: cgImage)
-        let candidatePrint: VNFeaturePrintObservation? = {
-            guard deserializedPrototypes.contains(where: { $0.print != nil }) else { return nil }
+        guard resolved.contains(where: { $0.print != nil }) else {
+            return evaluatePrototypeSimilarityPenalty(
+                colorMetrics: colorMetrics,
+                candidatePrint: nil,
+                prototypes: resolved
+            )
+        }
+        let candidatePrint: VNFeaturePrintObservation? = visionFeaturePrintQueue.sync {
             let req = VNGenerateImageFeaturePrintRequest()
             req.revision = VNGenerateImageFeaturePrintRequestRevision1
             let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
             try? handler.perform([req])
             return req.results?.first as? VNFeaturePrintObservation
-        }()
+        }
+        return evaluatePrototypeSimilarityPenalty(
+            colorMetrics: colorMetrics,
+            candidatePrint: candidatePrint,
+            prototypes: resolved
+        )
+    }
 
+    private static func evaluatePrototypeSimilarityPenalty(
+        colorMetrics: ImageAnalyzer.ColorMetricsResult,
+        candidatePrint: VNFeaturePrintObservation?,
+        prototypes: [ResolvedVisualPrototype]
+    ) -> Double {
         var maxVisualPenalty: Double = 0.0
 
-        for item in deserializedPrototypes where item.strength > 0.05 {
+        for item in prototypes where item.strength > 0.05 {
             var simScore: Double = 0.0
 
             // (a) Vision 神经视觉特征距离比对（Revision 1 空间：同图距离 ~0，高度相近画风纹理通常 < 11.5，完全不同画风 > 16.5）
@@ -682,7 +767,6 @@ public enum DislikeSteeringEngine {
                     let d = Double(dist)
                     // 兼容归一化 [0, 2] 与未归一化 [0, 30] 两种特征尺度
                     if d <= 2.2 {
-                        // 归一化尺度：d < 0.68 视为视觉画风高度接近
                         if d < 0.72 {
                             simScore += max(0.0, (0.72 - d) / 0.72) * 22.0
                         }

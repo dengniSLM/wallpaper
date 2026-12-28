@@ -2082,22 +2082,26 @@ public actor RecommendationService {
         )
         let exposedAnchors = feedback.recentExposedVisualRecords.map(\.anchor)
 
-        // 2. 并发拉取候选缩略图（一举预热 ThumbnailCache 内存+磁盘缓存），同时计算 128-bit 感知去重签名与 Vision 纯视觉画风排斥距离！
+        // 2. 有界并发（滑动窗口上限 6）拉取候选缩略图预热缓存，并通过独立串行 Vision 队列异步计算画风排斥距离（零阻塞 Swift 协作式线程池）
         let now = Date()
-        let activeVisualPrototypes = feedback.negativeVisualPrototypes.compactMap { proto -> (proto: NegativeVisualStylePrototype, print: VNFeaturePrintObservation?, strength: Double)? in
+        let activeVisualPrototypes: [DislikeSteeringEngine.ResolvedVisualPrototype] = feedback.negativeVisualPrototypes.compactMap { proto in
             let strength = proto.effectiveStrength(at: now)
             guard strength >= 0.08 else { return nil }
             let printObs = proto.featurePrintArchive.flatMap { DislikeSteeringEngine.unarchiveFeaturePrint(from: $0) }
-            return (proto, printObs, strength)
+            return DislikeSteeringEngine.ResolvedVisualPrototype(proto: proto, print: printObs, strength: strength)
         }
 
         let inspectSlice = Array(rankedCandidates.prefix(max(targetCount * 2 + 2, 36)))
+        let maxVisualConcurrency = 6
         let computedVisuals: [(String, DuplicateDetectionService.VisualDedupAnchor?, Double)] = await withTaskGroup(
             of: (String, DuplicateDetectionService.VisualDedupAnchor?, Double).self
         ) { group in
-            for cand in inspectSlice {
+            var nextIndex = 0
+            let initialBatch = min(maxVisualConcurrency, inspectSlice.count)
+
+            func enqueueCandidate(_ cand: RecommendationCandidate) {
                 group.addTask {
-                    guard prewarmThumbnails else { return (cand.uniqueKey, nil, 0.0) }
+                    guard prewarmThumbnails, !Task.isCancelled else { return (cand.uniqueKey, nil, 0.0) }
                     guard let nsImg = await ThumbnailCache.shared.remotePreviewImage(
                         primaryURL: cand.previewImageUrl,
                         fallbackURL: cand.fallbackPreviewUrl,
@@ -2110,17 +2114,27 @@ public actor RecommendationService {
                     let decodedRatio = Double(cgImg.width) / Double(max(1, cgImg.height))
                     let visualPenalty = activeVisualPrototypes.isEmpty
                         ? 0.0
-                        : DislikeSteeringEngine.computeVisualStylePrototypePenalty(
+                        : await DislikeSteeringEngine.computeVisualStylePrototypePenaltyAsync(
                             for: cgImg,
-                            deserializedPrototypes: activeVisualPrototypes
+                            resolvedPrototypes: activeVisualPrototypes
                         )
                     return (cand.uniqueKey, DuplicateDetectionService.VisualDedupAnchor(signature: sig, aspectRatio: decodedRatio), visualPenalty)
                 }
             }
+
+            while nextIndex < initialBatch {
+                enqueueCandidate(inspectSlice[nextIndex])
+                nextIndex += 1
+            }
+
             var dictList: [(String, DuplicateDetectionService.VisualDedupAnchor?, Double)] = []
             dictList.reserveCapacity(inspectSlice.count)
             for await triple in group {
                 dictList.append(triple)
+                if nextIndex < inspectSlice.count {
+                    enqueueCandidate(inspectSlice[nextIndex])
+                    nextIndex += 1
+                }
             }
             return dictList
         }
