@@ -280,13 +280,27 @@ public struct DuplicateGroup: Identifiable, Equatable, Sendable {
         self.recommendedMasterId = recommendedMasterId
     }
 
-    /// 计算在指定保留主图与文件处置策略下，合并此组预计可释放的磁盘空间字节数
+    /// 计算在指定主图与额外保留集合下，实际待淘汰移除的冗余副本张数
+    public func effectiveVictimCount(
+        masterId: UUID,
+        additionallyKeptIds: Set<UUID> = []
+    ) -> Int {
+        members.reduce(0) { count, member in
+            if member.wallpaperId != masterId && !additionallyKeptIds.contains(member.wallpaperId) {
+                return count + 1
+            }
+            return count
+        }
+    }
+
+    /// 计算在指定保留主图、额外保留副本与文件处置策略下，合并此组预计可释放的磁盘空间字节数
     public func estimatedReclaimableBytes(
         masterId: UUID,
+        additionallyKeptIds: Set<UUID> = [],
         disposalPolicy: DuplicateDisposalPolicy
     ) -> Int64 {
         var bytes: Int64 = 0
-        for member in members where member.wallpaperId != masterId {
+        for member in members where member.wallpaperId != masterId && !additionallyKeptIds.contains(member.wallpaperId) {
             switch disposalPolicy {
             case .moveToTrash:
                 bytes += max(0, member.quality.fileSizeBytes)
@@ -999,6 +1013,7 @@ public actor DuplicateDetectionService {
     public static func previewMergeGain(
         group: DuplicateGroup,
         selectedMasterId: UUID,
+        additionallyKeptIds: Set<UUID> = [],
         wallpapersById: [UUID: WallpaperItem],
         albums: [AlbumItem],
         disposalPolicy: DuplicateDisposalPolicy
@@ -1017,7 +1032,7 @@ public actor DuplicateDetectionService {
 
         let victims = group.members
             .map(\.wallpaperId)
-            .filter { $0 != selectedMasterId }
+            .filter { $0 != selectedMasterId && !additionallyKeptIds.contains($0) }
             .compactMap { wallpapersById[$0] }
 
         let willInheritFav = !master.isFavorite && victims.contains(where: \.isFavorite)
@@ -1062,6 +1077,7 @@ public actor DuplicateDetectionService {
 
         let reclaimBytes = group.estimatedReclaimableBytes(
             masterId: selectedMasterId,
+            additionallyKeptIds: additionallyKeptIds,
             disposalPolicy: disposalPolicy
         )
 

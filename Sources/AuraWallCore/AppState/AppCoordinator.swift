@@ -165,6 +165,8 @@ public final class AppCoordinator {
     public var duplicateFocusWallpaperId: UUID? = nil
     public var checkedDuplicateGroupIds: Set<String> = []
     public private(set) var customMasterByGroupId: [String: UUID] = [:]
+    /// 用户在某重复组内除主图外显式标记为「同样保留（合并时不淘汰）」的成员 ID 集合
+    public private(set) var additionallyKeptByGroupId: [String: Set<UUID>] = [:]
     private var duplicateScanTask: Task<Void, Never>? = nil
     /// 题材与标签变更控件同步序列号（用于取消变更时强制回滚 NSPopUpButton 选中项）
     public private(set) var metadataMutationRevision: UInt64 = 0
@@ -4578,9 +4580,52 @@ public final class AppCoordinator {
         return group.recommendedMasterId
     }
 
-    /// 用户在重复组卡片上点击任意缩略图手动指定保留主图
+    /// 获取某组内除当前主图外被显式标记为「同样保留（合并时不淘汰）」的有效成员 ID 集合
+    public func additionallyKeptIds(for group: DuplicateGroup) -> Set<UUID> {
+        guard let rawSet = additionallyKeptByGroupId[group.id], !rawSet.isEmpty else {
+            return []
+        }
+        let masterId = effectiveMasterId(for: group)
+        let validMemberIds = Set(group.members.map(\.wallpaperId))
+        return rawSet.intersection(validMemberIds).subtracting([masterId])
+    }
+
+    /// 判断组内某成员是否处于「额外保留（不参与淘汰）」状态
+    public func isAdditionallyKept(_ wallpaperId: UUID, in group: DuplicateGroup) -> Bool {
+        additionallyKeptIds(for: group).contains(wallpaperId)
+    }
+
+    /// 用户在重复组卡片上点击任意缩略图或右键菜单手动指定保留主图
     public func selectCustomMaster(_ wallpaperId: UUID, forGroup groupId: String) {
         customMasterByGroupId[groupId] = wallpaperId
+        if var extra = additionallyKeptByGroupId[groupId] {
+            extra.remove(wallpaperId)
+            if extra.isEmpty {
+                additionallyKeptByGroupId.removeValue(forKey: groupId)
+            } else {
+                additionallyKeptByGroupId[groupId] = extra
+            }
+        }
+    }
+
+    /// 切换组内某张副图的「同样保留（合并时不淘汰）」状态
+    public func toggleAdditionallyKept(_ wallpaperId: UUID, forGroup group: DuplicateGroup) {
+        let masterId = effectiveMasterId(for: group)
+        guard wallpaperId != masterId,
+              group.members.contains(where: { $0.wallpaperId == wallpaperId }) else {
+            return
+        }
+        var current = additionallyKeptIds(for: group)
+        if current.contains(wallpaperId) {
+            current.remove(wallpaperId)
+        } else {
+            current.insert(wallpaperId)
+        }
+        if current.isEmpty {
+            additionallyKeptByGroupId.removeValue(forKey: group.id)
+        } else {
+            additionallyKeptByGroupId[group.id] = current
+        }
     }
 
     public func toggleDuplicateGroupChecked(_ groupId: String) {
@@ -4607,9 +4652,16 @@ public final class AppCoordinator {
         var bytes: Int64 = 0
         for group in duplicateGroups where checkedDuplicateGroupIds.contains(group.id) {
             let masterId = effectiveMasterId(for: group)
+            let extraKept = additionallyKeptIds(for: group)
+            let groupVictims = group.effectiveVictimCount(masterId: masterId, additionallyKeptIds: extraKept)
+            guard groupVictims > 0 else { continue }
             gCount += 1
-            vCount += max(0, group.members.count - 1)
-            bytes += group.estimatedReclaimableBytes(masterId: masterId, disposalPolicy: duplicateDisposalPolicy)
+            vCount += groupVictims
+            bytes += group.estimatedReclaimableBytes(
+                masterId: masterId,
+                additionallyKeptIds: extraKept,
+                disposalPolicy: duplicateDisposalPolicy
+            )
         }
         return (gCount, vCount, bytes)
     }
@@ -4639,9 +4691,21 @@ public final class AppCoordinator {
                     members: keptMembers,
                     recommendedMasterId: newRec
                 ))
+                if let customMaster = customMasterByGroupId[g.id], deletedIds.contains(customMaster) {
+                    customMasterByGroupId.removeValue(forKey: g.id)
+                }
+                if var extraKept = additionallyKeptByGroupId[g.id] {
+                    extraKept.subtract(deletedIds)
+                    if extraKept.isEmpty {
+                        additionallyKeptByGroupId.removeValue(forKey: g.id)
+                    } else {
+                        additionallyKeptByGroupId[g.id] = extraKept
+                    }
+                }
             } else {
                 checkedDuplicateGroupIds.remove(g.id)
                 customMasterByGroupId.removeValue(forKey: g.id)
+                additionallyKeptByGroupId.removeValue(forKey: g.id)
             }
         }
         duplicateGroups = remainingGroups
@@ -4721,9 +4785,10 @@ public final class AppCoordinator {
         isScanningDuplicates = false
         duplicateScanProgress = (candidates.count, candidates.count)
 
-        // 保留既有手动改选过的主图映射，并为新组按安全策略默认勾选高置信度重复项
+        // 保留既有手动改选过的主图与额外保留映射，并为新组按安全策略默认勾选高置信度重复项
         let validGroupIds = Set(found.map(\.id))
         customMasterByGroupId = customMasterByGroupId.filter { validGroupIds.contains($0.key) }
+        additionallyKeptByGroupId = additionallyKeptByGroupId.filter { validGroupIds.contains($0.key) }
         checkedDuplicateGroupIds = Set(
             found.filter(\.matchKind.defaultCheckedForBatch).map(\.id)
         )
@@ -4736,6 +4801,17 @@ public final class AppCoordinator {
         startDuplicateScan(focusWallpaperId: item.id)
     }
 
+    /// 从重复合并页一键跳转回壁纸画廊定位指定壁纸并展开右侧详情检视面板
+    public func revealWallpaperInGallery(_ item: WallpaperItem) {
+        selectedSection = .allWallpapers
+        if !galleryFilter.isEmpty && !filteredWallpapers.contains(where: { $0.id == item.id }) {
+            galleryFilter = SmartFilterCriteria()
+        }
+        selectedWallpaperId = item.id
+        isShowingInspector = true
+        keyboardScrollTargetToken &+= 1
+    }
+
     /// 退出单图定向过滤，恢复全图库重复组扫描视野
     public func clearDuplicateFocusFilter() {
         guard duplicateFocusWallpaperId != nil else { return }
@@ -4743,30 +4819,254 @@ public final class AppCoordinator {
         startDuplicateScan(focusWallpaperId: nil)
     }
 
-    /// 将某组标记为「非重复 / 均保留（如画师表情差分套图）」，记入白名单后续扫描不再打扰
-    public func ignoreDuplicateGroup(_ group: DuplicateGroup) {
-        let memberIds = group.members.map(\.wallpaperId)
-        let lookup = Dictionary(wallpapers.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        var updatedIgnored = ignoredDuplicatePairKeys
+    /// 将两张候选成员之间的稳定忽略键（UUID 对 / 文件指纹对 / 内容快速哈希对）写入白名单集合
+    private static func insertIgnoredPairKeys(
+        between evalA: DuplicateMemberEvaluation,
+        and evalB: DuplicateMemberEvaluation,
+        lookup: [UUID: WallpaperItem],
+        into targetSet: inout Set<String>
+    ) {
+        guard evalA.wallpaperId != evalB.wallpaperId else { return }
+        targetSet.insert(DuplicateDetectionService.makeNormalizedPairKey(
+            evalA.wallpaperId.uuidString,
+            evalB.wallpaperId.uuidString
+        ))
+        if let wpA = lookup[evalA.wallpaperId], let wpB = lookup[evalB.wallpaperId] {
+            targetSet.insert(DuplicateDetectionService.makeNormalizedPairKey(wpA.fileHash, wpB.fileHash))
+        }
+        if let chA = evalA.contentFastHash, let chB = evalB.contentFastHash {
+            targetSet.insert(DuplicateDetectionService.makeNormalizedPairKey(chA, chB))
+        }
+    }
 
-        for a in 0..<memberIds.count {
-            for b in (a + 1)..<memberIds.count {
-                let idA = memberIds[a]
-                let idB = memberIds[b]
-                updatedIgnored.insert(DuplicateDetectionService.makeNormalizedPairKey(idA.uuidString, idB.uuidString))
-                if let wpA = lookup[idA], let wpB = lookup[idB] {
-                    updatedIgnored.insert(DuplicateDetectionService.makeNormalizedPairKey(wpA.fileHash, wpB.fileHash))
-                }
-                if let chA = group.members[a].contentFastHash, let chB = group.members[b].contentFastHash {
-                    updatedIgnored.insert(DuplicateDetectionService.makeNormalizedPairKey(chA, chB))
-                }
+    /// 将一组同时保留的成员（≥ 2 张）两两配对记入忽略白名单，防止后续扫描重复提示
+    private static func insertAllPairwiseIgnoredKeys(
+        among evals: [DuplicateMemberEvaluation],
+        lookup: [UUID: WallpaperItem],
+        into targetSet: inout Set<String>
+    ) {
+        guard evals.count >= 2 else { return }
+        for a in 0..<evals.count {
+            for b in (a + 1)..<evals.count {
+                insertIgnoredPairKeys(between: evals[a], and: evals[b], lookup: lookup, into: &targetSet)
             }
         }
+    }
+
+    /// 将某组标记为「非重复 / 均保留（如画师表情差分套图）」，记入白名单后续扫描不再打扰
+    public func ignoreDuplicateGroup(_ group: DuplicateGroup) {
+        let lookup = Dictionary(wallpapers.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var updatedIgnored = ignoredDuplicatePairKeys
+        Self.insertAllPairwiseIgnoredKeys(among: group.members, lookup: lookup, into: &updatedIgnored)
         ignoredDuplicatePairKeys = updatedIgnored
         duplicateGroups.removeAll { $0.id == group.id }
         checkedDuplicateGroupIds.remove(group.id)
         customMasterByGroupId.removeValue(forKey: group.id)
+        additionallyKeptByGroupId.removeValue(forKey: group.id)
+        if manualMergeSheetGroup?.id == group.id {
+            manualMergeSheetGroup = nil
+        }
         showToast("已将该组加入保留白名单，后续扫描不再提示")
+    }
+
+    /// 将组内某张特定图片移出当前重复组（单独保留不删除，并忽略其与本组其余图片的重复提示）
+    public func excludeMemberFromDuplicateGroup(_ memberId: UUID, in group: DuplicateGroup) {
+        guard let targetEval = group.members.first(where: { $0.wallpaperId == memberId }) else { return }
+        let remainingMembers = group.members.filter { $0.wallpaperId != memberId }
+        let lookup = Dictionary(wallpapers.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+
+        var updatedIgnored = ignoredDuplicatePairKeys
+        for other in remainingMembers {
+            Self.insertIgnoredPairKeys(between: targetEval, and: other, lookup: lookup, into: &updatedIgnored)
+        }
+        if updatedIgnored != ignoredDuplicatePairKeys {
+            ignoredDuplicatePairKeys = updatedIgnored
+        }
+
+        if remainingMembers.count >= 2 {
+            let updatedGroup = DuplicateGroup(
+                id: group.id,
+                matchKind: group.matchKind,
+                similarityPercent: group.similarityPercent,
+                members: remainingMembers,
+                recommendedMasterId: remainingMembers[0].wallpaperId
+            )
+            if let idx = duplicateGroups.firstIndex(where: { $0.id == group.id }) {
+                duplicateGroups[idx] = updatedGroup
+            }
+            if manualMergeSheetGroup?.id == group.id {
+                manualMergeSheetGroup = updatedGroup
+            }
+            if customMasterByGroupId[group.id] == memberId {
+                customMasterByGroupId.removeValue(forKey: group.id)
+            }
+            if var extra = additionallyKeptByGroupId[group.id] {
+                extra.remove(memberId)
+                if extra.isEmpty {
+                    additionallyKeptByGroupId.removeValue(forKey: group.id)
+                } else {
+                    additionallyKeptByGroupId[group.id] = extra
+                }
+            }
+            showToast("已将该图片移出本组单独保留（本组剩余 \(remainingMembers.count) 张）")
+        } else {
+            duplicateGroups.removeAll { $0.id == group.id }
+            checkedDuplicateGroupIds.remove(group.id)
+            customMasterByGroupId.removeValue(forKey: group.id)
+            additionallyKeptByGroupId.removeValue(forKey: group.id)
+            if manualMergeSheetGroup?.id == group.id {
+                manualMergeSheetGroup = nil
+            }
+            showToast("已将该组加入保留白名单，后续扫描不再提示")
+        }
+    }
+
+    /// 仅针对重复组内的单张图片执行无损合并淘汰（将其标签/收藏/相册归入保留主图并移除此图；可选一键将组内其余全部图片保留并完成本组）
+    @discardableResult
+    public func eliminateSingleDuplicateMember(
+        _ victimId: UUID,
+        in group: DuplicateGroup,
+        preferredMasterId: UUID? = nil,
+        keepAllRemainingAndFinishGroup: Bool = false,
+        silent: Bool = false
+    ) -> DuplicateMergeOutcome? {
+        guard let victimEval = group.members.first(where: { $0.wallpaperId == victimId }) else { return nil }
+        let remainingMembers = group.members.filter { $0.wallpaperId != victimId }
+        guard !remainingMembers.isEmpty else { return nil }
+
+        let candidateMaster = preferredMasterId ?? effectiveMasterId(for: group)
+        let extraKept = additionallyKeptIds(for: group)
+        let receiverMasterId: UUID = {
+            if candidateMaster != victimId,
+               remainingMembers.contains(where: { $0.wallpaperId == candidateMaster }) {
+                return candidateMaster
+            }
+            // 若用户直接右键淘汰当前主图，优先升格已标记为额外保留的最高分图，否则取剩余成员中画质评分第一者
+            if let preferredKept = remainingMembers.first(where: { extraKept.contains($0.wallpaperId) }) {
+                return preferredKept.wallpaperId
+            }
+            return remainingMembers[0].wallpaperId
+        }()
+
+        guard let receiverEval = remainingMembers.first(where: { $0.wallpaperId == receiverMasterId }) else {
+            return nil
+        }
+
+        if candidateMaster == victimId && remainingMembers.count >= 2 && !keepAllRemainingAndFinishGroup {
+            customMasterByGroupId[group.id] = receiverMasterId
+        }
+
+        let singlePairGroup = DuplicateGroup(
+            id: "\(group.id)::single::\(victimId.uuidString)",
+            matchKind: group.matchKind,
+            similarityPercent: group.similarityPercent,
+            members: [receiverEval, victimEval],
+            recommendedMasterId: receiverMasterId
+        )
+
+        let outcome = executeLosslessMergeBatch(
+            groupsWithDecisions: [(group: singlePairGroup, masterId: receiverMasterId, additionallyKeptIds: [])],
+            removeCompletedGroupsFromList: false
+        )
+        guard outcome.removedCopyCount > 0 else { return nil }
+
+        // 若要求一键保留其余所有成员（或原组仅 2 张已自然完成），将剩余 ≥2 张成员写入白名单并结束本组
+        if keepAllRemainingAndFinishGroup || remainingMembers.count < 2 {
+            if remainingMembers.count >= 2 {
+                let lookup = Dictionary(wallpapers.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+                var updatedIgnored = ignoredDuplicatePairKeys
+                Self.insertAllPairwiseIgnoredKeys(among: remainingMembers, lookup: lookup, into: &updatedIgnored)
+                if updatedIgnored != ignoredDuplicatePairKeys {
+                    ignoredDuplicatePairKeys = updatedIgnored
+                }
+            }
+            duplicateGroups.removeAll { $0.id == group.id }
+            checkedDuplicateGroupIds.remove(group.id)
+            customMasterByGroupId.removeValue(forKey: group.id)
+            additionallyKeptByGroupId.removeValue(forKey: group.id)
+            if manualMergeSheetGroup?.id == group.id {
+                manualMergeSheetGroup = nil
+            }
+            if !silent {
+                let sizeText = ByteCountFormatter.string(fromByteCount: outcome.reclaimedBytes, countStyle: .file)
+                let sizeNote = outcome.reclaimedBytes > 0 ? "（释放 \(sizeText)）" : ""
+                if remainingMembers.count >= 2 {
+                    showToast("已无损淘汰 1 张冗余副本\(sizeNote)，其余 \(remainingMembers.count) 张已全部保留")
+                } else {
+                    showToast("已无损合并并淘汰冗余副本\(sizeNote)")
+                }
+            }
+        } else {
+            if !silent {
+                let sizeText = ByteCountFormatter.string(fromByteCount: outcome.reclaimedBytes, countStyle: .file)
+                let sizeNote = outcome.reclaimedBytes > 0 ? " · 释放 \(sizeText)" : ""
+                showToast("已淘汰该副本并汇总标签至主图（本组剩余 \(remainingMembers.count) 张\(sizeNote)）")
+            }
+        }
+
+        return outcome
+    }
+
+    /// 在重复合并界面直接删除单张壁纸（不将其标签/收藏属性合并至其他图片，物理文件按当前淘汰处置策略移入废纸篓或隐藏外部引用）
+    public func trashSingleWallpaperFromDuplicateView(_ item: WallpaperItem) {
+        preserveMetadataBeforeRemoval([item])
+        let deletedId = item.id
+        let deletedHash = item.fileHash
+        let affectedFolderId = item.sourceFolderId
+        let stdPath = item.fileURL.standardizedFileURL.path
+        var reclaimedBytes: Int64 = 0
+        var updatedIgnoredExternal = mergedIgnoredExternalRecords
+
+        switch item.storageType {
+        case .managed:
+            if FileManager.default.fileExists(atPath: item.fileURL.path) {
+                if (try? FileManager.default.trashItem(at: item.fileURL, resultingItemURL: nil)) != nil {
+                    reclaimedBytes = max(0, item.fileSizeBytes)
+                } else if (try? FileManager.default.removeItem(at: item.fileURL)) != nil {
+                    reclaimedBytes = max(0, item.fileSizeBytes)
+                }
+            }
+        case .external:
+            if duplicateDisposalPolicy == .moveToTrash &&
+               FileManager.default.fileExists(atPath: item.fileURL.path) {
+                if (try? FileManager.default.trashItem(at: item.fileURL, resultingItemURL: nil)) != nil {
+                    reclaimedBytes = max(0, item.fileSizeBytes)
+                } else {
+                    updatedIgnoredExternal.insert(stdPath)
+                    updatedIgnoredExternal.insert(deletedHash)
+                }
+            } else {
+                updatedIgnoredExternal.insert(stdPath)
+                updatedIgnoredExternal.insert(deletedHash)
+            }
+        }
+
+        if updatedIgnoredExternal != mergedIgnoredExternalRecords {
+            mergedIgnoredExternalRecords = updatedIgnoredExternal
+        }
+
+        cleanupReferencesForDeletedWallpapers([deletedId])
+        modelContext.delete(item)
+        saveStore()
+        if let fid = affectedFolderId,
+           let folder = watchedFolders.first(where: { $0.id == fid }) {
+            folder.indexedCount = wallpapers.filter { $0.sourceFolderId == fid }.count
+            try? modelContext.save()
+        }
+        QuickLookPreviewCoordinator.shared.syncWithCoordinatorState()
+
+        Task {
+            await ThumbnailCache.shared.invalidateCache(for: deletedHash)
+            await OriginalImageSearcher.shared.invalidateCache(forKey: deletedHash)
+            await DuplicateDetectionService.shared.invalidateCachedSignature(for: deletedHash)
+        }
+
+        if reclaimedBytes > 0 {
+            let sizeText = ByteCountFormatter.string(fromByteCount: reclaimedBytes, countStyle: .file)
+            showToast("已删除该壁纸并移入废纸篓（释放 \(sizeText)）")
+        } else {
+            showToast("已从图库移除该壁纸引用")
+        }
     }
 
     /// 清空用户忽略过的重复对比白名单并重新扫描
@@ -4785,19 +5085,36 @@ public final class AppCoordinator {
         showToast("已清空外部目录已合并隐藏记录，可点击同步重新索引")
     }
 
-    /// 执行单组重复壁纸的无损合并（保留主图文件 + 全量融合收藏/多源标签/原站溯源/相册/规则 + 安全处置淘汰副本）
+    /// 执行单组重复壁纸的无损合并（保留主图及额外标记保留的图片 + 全量融合待淘汰副本的收藏/多源标签/原站溯源/相册/规则 + 安全处置淘汰副本）
     @discardableResult
     public func mergeDuplicateGroup(
         _ group: DuplicateGroup,
         masterId explicitMasterId: UUID? = nil,
+        additionallyKeptIds explicitKeptIds: Set<UUID>? = nil,
         silent: Bool = false
     ) -> DuplicateMergeOutcome? {
         let chosenMasterId = explicitMasterId ?? effectiveMasterId(for: group)
-        let outcome = executeLosslessMergeBatch(groupsWithMasters: [(group, chosenMasterId)])
+        let validMemberIds = Set(group.members.map(\.wallpaperId))
+        let chosenKeptIds = (explicitKeptIds ?? additionallyKeptIds(for: group))
+            .intersection(validMemberIds)
+            .subtracting([chosenMasterId])
+
+        if group.effectiveVictimCount(masterId: chosenMasterId, additionallyKeptIds: chosenKeptIds) == 0 {
+            ignoreDuplicateGroup(group)
+            return nil
+        }
+
+        let outcome = executeLosslessMergeBatch(
+            groupsWithDecisions: [(group: group, masterId: chosenMasterId, additionallyKeptIds: chosenKeptIds)]
+        )
         guard outcome.mergedGroupCount > 0 else { return nil }
         if !silent {
+            let keptTotal = 1 + chosenKeptIds.count
             let sizeText = ByteCountFormatter.string(fromByteCount: outcome.reclaimedBytes, countStyle: .file)
-            if outcome.reclaimedBytes > 0 {
+            if keptTotal >= 2 {
+                let reclaimSuffix = outcome.reclaimedBytes > 0 ? " · 释放 \(sizeText)" : ""
+                showToast("已保留 \(keptTotal) 张壁纸并无损清理 \(outcome.removedCopyCount) 张冗余副本\(reclaimSuffix)")
+            } else if outcome.reclaimedBytes > 0 {
                 showToast("已无损合并保留最优画质（清理 \(outcome.removedCopyCount) 张副本 · 释放 \(sizeText)）")
             } else {
                 showToast("已无损合并图库记录（聚合标签与收藏，清理 \(outcome.removedCopyCount) 条冗余项）")
@@ -4806,13 +5123,27 @@ public final class AppCoordinator {
         return outcome
     }
 
-    /// 一键批量无损合并当前所有已勾选的重复组（单次事务批量落盘，零主线程卡顿）
+    /// 一键批量无损合并当前所有已勾选的重复组（单次事务批量落盘，尊重各组内主图与额外保留标记，零主线程卡顿）
     @discardableResult
     public func mergeCheckedDuplicateGroups() -> DuplicateMergeOutcome {
-        let targets: [(DuplicateGroup, UUID)] = duplicateGroups
-            .filter { checkedDuplicateGroupIds.contains($0.id) }
-            .map { ($0, effectiveMasterId(for: $0)) }
-        let outcome = executeLosslessMergeBatch(groupsWithMasters: targets)
+        var targets: [(group: DuplicateGroup, masterId: UUID, additionallyKeptIds: Set<UUID>)] = []
+        var allKeptGroups: [DuplicateGroup] = []
+
+        for group in duplicateGroups where checkedDuplicateGroupIds.contains(group.id) {
+            let masterId = effectiveMasterId(for: group)
+            let extraKept = additionallyKeptIds(for: group)
+            if group.effectiveVictimCount(masterId: masterId, additionallyKeptIds: extraKept) > 0 {
+                targets.append((group: group, masterId: masterId, additionallyKeptIds: extraKept))
+            } else {
+                allKeptGroups.append(group)
+            }
+        }
+
+        for keptOnlyGroup in allKeptGroups {
+            ignoreDuplicateGroup(keptOnlyGroup)
+        }
+
+        let outcome = executeLosslessMergeBatch(groupsWithDecisions: targets)
         if outcome.mergedGroupCount > 0 {
             let sizeText = ByteCountFormatter.string(fromByteCount: outcome.reclaimedBytes, countStyle: .file)
             if outcome.reclaimedBytes > 0 {
@@ -4825,9 +5156,10 @@ public final class AppCoordinator {
     }
 
     private func executeLosslessMergeBatch(
-        groupsWithMasters: [(group: DuplicateGroup, masterId: UUID)]
+        groupsWithDecisions: [(group: DuplicateGroup, masterId: UUID, additionallyKeptIds: Set<UUID>)],
+        removeCompletedGroupsFromList: Bool = true
     ) -> DuplicateMergeOutcome {
-        guard !groupsWithMasters.isEmpty else {
+        guard !groupsWithDecisions.isEmpty else {
             return DuplicateMergeOutcome(mergedGroupCount: 0, removedCopyCount: 0, reclaimedBytes: 0, inheritedTagCount: 0)
         }
 
@@ -4840,20 +5172,29 @@ public final class AppCoordinator {
         var replacementByVictimId: [UUID: WallpaperItem] = [:]
         var invalidatedHashes: [String] = []
         var updatedIgnoredExternal = mergedIgnoredExternalRecords
+        var updatedIgnoredPairs = ignoredDuplicatePairKeys
         var affectedFolderIds = Set<UUID>()
         var desktopRefreshMasters: [String: WallpaperItem] = [:]
         var updatedMastersForMemory: [WallpaperItem] = []
 
-        for (group, masterId) in groupsWithMasters {
+        for (group, masterId, keptIds) in groupsWithDecisions {
             guard let master = lookup[masterId], !allVictimIds.contains(masterId) else { continue }
             let victims = group.members
                 .map(\.wallpaperId)
-                .filter { $0 != masterId && !allVictimIds.contains($0) }
+                .filter { $0 != masterId && !keptIds.contains($0) && !allVictimIds.contains($0) }
                 .compactMap { lookup[$0] }
 
             guard !victims.isEmpty else { continue }
             mergedGroups += 1
             updatedMastersForMemory.append(master)
+
+            // 若该组同时保留了 ≥ 2 张壁纸（主图 + 额外保留的差分图），自动将保留成员两两写入白名单防重扫打扰
+            let keptEvaluations = group.members.filter {
+                ($0.wallpaperId == masterId || keptIds.contains($0.wallpaperId)) && !allVictimIds.contains($0.wallpaperId)
+            }
+            if keptEvaluations.count >= 2 {
+                Self.insertAllPairwiseIgnoredKeys(among: keptEvaluations, lookup: lookup, into: &updatedIgnoredPairs)
+            }
 
             // 1. 收藏状态与最近使用时间无损继承
             if victims.contains(where: \.isFavorite) {
@@ -4989,11 +5330,20 @@ public final class AppCoordinator {
                 modelContext.delete(victim)
             }
 
-            duplicateGroups.removeAll { $0.id == group.id }
-            checkedDuplicateGroupIds.remove(group.id)
-            customMasterByGroupId.removeValue(forKey: group.id)
+            if removeCompletedGroupsFromList {
+                duplicateGroups.removeAll { $0.id == group.id }
+                checkedDuplicateGroupIds.remove(group.id)
+                customMasterByGroupId.removeValue(forKey: group.id)
+                additionallyKeptByGroupId.removeValue(forKey: group.id)
+                if manualMergeSheetGroup?.id == group.id {
+                    manualMergeSheetGroup = nil
+                }
+            }
         }
 
+        if updatedIgnoredPairs != ignoredDuplicatePairKeys {
+            ignoredDuplicatePairKeys = updatedIgnoredPairs
+        }
         if updatedIgnoredExternal != mergedIgnoredExternalRecords {
             mergedIgnoredExternalRecords = updatedIgnoredExternal
         }

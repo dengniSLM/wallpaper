@@ -56,12 +56,10 @@ public struct DuplicateMergeView: View {
             }
         }
         .sheet(item: $comparingContext) { ctx in
-            DuplicatePairZoomComparisonSheet(
+            DuplicateMultiZoomComparisonSheet(
                 coordinator: coordinator,
-                group: ctx.group,
-                initialMasterId: ctx.masterId,
-                initialSecondaryId: ctx.initialCompareTargetId,
-                wallpapersById: lookup
+                initialGroup: ctx.group,
+                initialFocusId: ctx.initialCompareTargetId
             )
         }
         .alert("确认批量无损合并已勾选的 \(summary.groupCount) 组重复壁纸？", isPresented: $showingBatchMergeConfirm) {
@@ -74,7 +72,7 @@ public struct DuplicateMergeView: View {
             let disposalNote = coordinator.duplicateDisposalPolicy == .moveToTrash
                 ? "淘汰的 \(summary.victimCount) 张冗余副本将安全移入 macOS 废纸篓（预计释放 \(sizeStr)，随时可放回还原）。"
                 : "托管库冗余拷贝将移入废纸篓，外部监听目录原文件将保留在磁盘不变并自动隐藏防重扫。"
-            Text("每组将保留已选定的最佳画质主图，并 100% 自动继承组内全部副本的收藏状态、多源标签、原站画师/作品 ID 以及固定相册与规则关联。\n\n\(disposalNote)")
+            Text("每组将保留已选定的主图（以及组内标记为「同样保留」的图片），并 100% 自动继承待淘汰副本的收藏状态、多源标签、原站画师/作品 ID 以及固定相册与规则关联。\n\n\(disposalNote)")
         }
     }
 
@@ -299,12 +297,14 @@ public struct DuplicateMergeView: View {
                     LazyVStack(spacing: 16) {
                         ForEach(coordinator.duplicateGroups) { group in
                             let masterId = coordinator.effectiveMasterId(for: group)
+                            let extraKeptIds = coordinator.additionallyKeptIds(for: group)
                             let isChecked = coordinator.checkedDuplicateGroupIds.contains(group.id)
 
                             DuplicateGroupCardView(
                                 coordinator: coordinator,
                                 group: group,
                                 selectedMasterId: masterId,
+                                additionallyKeptIds: extraKeptIds,
                                 isChecked: isChecked,
                                 showBatchCheckbox: true,
                                 wallpapersById: lookup,
@@ -331,7 +331,11 @@ public struct DuplicateMergeView: View {
                                 },
                                 onMergeSingleGroup: {
                                     withAnimation(AuraWallAnimation.galleryFilter) {
-                                        _ = coordinator.mergeDuplicateGroup(group, masterId: masterId)
+                                        _ = coordinator.mergeDuplicateGroup(
+                                            group,
+                                            masterId: masterId,
+                                            additionallyKeptIds: extraKeptIds
+                                        )
                                     }
                                 }
                             )
@@ -501,6 +505,7 @@ struct DuplicateGroupCardView: View {
     let coordinator: AppCoordinator
     let group: DuplicateGroup
     let selectedMasterId: UUID
+    var additionallyKeptIds: Set<UUID> = []
     let isChecked: Bool
     let showBatchCheckbox: Bool
     let wallpapersById: [UUID: WallpaperItem]
@@ -527,12 +532,19 @@ struct DuplicateGroupCardView: View {
 
     private var defaultSecondaryCompareId: UUID? {
         group.members.first(where: { $0.wallpaperId != selectedMasterId })?.wallpaperId
+            ?? group.members.first?.wallpaperId
     }
 
     var body: some View {
+        let keptTotalCount = 1 + additionallyKeptIds.count
+        let victimCount = group.effectiveVictimCount(
+            masterId: selectedMasterId,
+            additionallyKeptIds: additionallyKeptIds
+        )
         let previewGain = DuplicateDetectionService.previewMergeGain(
             group: group,
             selectedMasterId: selectedMasterId,
+            additionallyKeptIds: additionallyKeptIds,
             wallpapersById: wallpapersById,
             albums: coordinator.albums,
             disposalPolicy: coordinator.duplicateDisposalPolicy
@@ -566,7 +578,7 @@ struct DuplicateGroupCardView: View {
                 .background(Capsule().fill(kindTintColor.opacity(0.14)))
                 .foregroundStyle(kindTintColor)
 
-                Text("共 \(group.members.count) 个版本（点击下方任意卡片可改选保留主图）")
+                Text("共 \(group.members.count) 个版本（单击选主图 · 右键单独操作）")
                     .font(.system(size: 11.5))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -577,11 +589,14 @@ struct DuplicateGroupCardView: View {
                     Button {
                         onOpenZoomCompare(secondId)
                     } label: {
-                        Label("放大对比细节", systemImage: "rectangle.split.2x1.fill")
-                            .font(.system(size: 11.5, weight: .medium))
+                        Label(
+                            group.members.count >= 3 ? "放大对比 (\(group.members.count) 张)" : "放大对比细节",
+                            systemImage: group.members.count >= 3 ? "rectangle.3.group.fill" : "rectangle.split.2x1.fill"
+                        )
+                        .font(.system(size: 11.5, weight: .medium))
                     }
                     .controlSize(.small)
-                    .help("并排放大 1.75× / 2.5× 检视画质细节与表情微差分")
+                    .help("同屏放大 1.75× / 2.5× 并联动拖拽检视组内全部图片的画质细节与微差分")
                 }
 
                 if let onIgnoreGroup {
@@ -594,15 +609,27 @@ struct DuplicateGroupCardView: View {
                 }
 
                 Button(action: onMergeSingleGroup) {
-                    Label("合并此组", systemImage: "arrow.triangle.merge")
-                        .font(.system(size: 11.5, weight: .semibold))
+                    if victimCount == 0 {
+                        Label("确认均保留", systemImage: "checkmark.circle.fill")
+                            .font(.system(size: 11.5, weight: .semibold))
+                    } else if keptTotalCount >= 2 {
+                        Label("合并 (留 \(keptTotalCount) 删 \(victimCount))", systemImage: "arrow.triangle.merge")
+                            .font(.system(size: 11.5, weight: .semibold))
+                    } else {
+                        Label("合并此组", systemImage: "arrow.triangle.merge")
+                            .font(.system(size: 11.5, weight: .semibold))
+                    }
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
             }
 
             // 2. 无损合并资产继承与空间释放预览胶囊流（FlowTagLayout 零截断自适应换行）
-            mergeGainPreviewRow(gain: previewGain)
+            mergeGainPreviewRow(
+                gain: previewGain,
+                keptTotalCount: keptTotalCount,
+                victimCount: victimCount
+            )
 
             // 3. 组内候选版本并排画质对比网格（双图严格对称双栏撑满，3 图及以上自适应流式网格）
             let columns: [GridItem] = group.members.count == 2
@@ -615,6 +642,7 @@ struct DuplicateGroupCardView: View {
                             member: member,
                             wallpaper: wp,
                             isMaster: member.wallpaperId == selectedMasterId,
+                            isAdditionallyKept: additionallyKeptIds.contains(member.wallpaperId),
                             isRecommendedBest: member.wallpaperId == group.recommendedMasterId,
                             isHighestResInGroup: member.quality.totalPixels >= maxPixelsInGroup
                         )
@@ -627,13 +655,29 @@ struct DuplicateGroupCardView: View {
     }
 
     @ViewBuilder
-    private func mergeGainPreviewRow(gain: DuplicateMergePreviewSummary) -> some View {
+    private func mergeGainPreviewRow(
+        gain: DuplicateMergePreviewSummary,
+        keptTotalCount: Int,
+        victimCount: Int
+    ) -> some View {
         FlowTagLayout(spacing: 6) {
-            if gain.reclaimableBytes > 0 {
-                let formatted = ByteCountFormatter.string(fromByteCount: gain.reclaimableBytes, countStyle: .file)
-                gainBadge(icon: "internaldrive", text: "预计释放 \(formatted)", color: .green)
-            } else {
-                gainBadge(icon: "eye.slash", text: "清理冗余图库引用（保留外部文件）", color: .secondary)
+            if keptTotalCount >= 2 {
+                gainBadge(
+                    icon: "checkmark.shield.fill",
+                    text: victimCount > 0
+                        ? "同时保留 \(keptTotalCount) 张壁纸（仅淘汰 \(victimCount) 张冗余项）"
+                        : "已标记全部 \(keptTotalCount) 张壁纸均保留",
+                    color: .teal
+                )
+            }
+
+            if victimCount > 0 {
+                if gain.reclaimableBytes > 0 {
+                    let formatted = ByteCountFormatter.string(fromByteCount: gain.reclaimableBytes, countStyle: .file)
+                    gainBadge(icon: "internaldrive", text: "预计释放 \(formatted)", color: .green)
+                } else {
+                    gainBadge(icon: "eye.slash", text: "清理冗余图库引用（保留外部文件）", color: .secondary)
+                }
             }
 
             if gain.willInheritFavorite {
@@ -661,7 +705,7 @@ struct DuplicateGroupCardView: View {
                 gainBadge(icon: "tag.fill", text: "吸纳 \(previewList)\(moreSuffix)", color: .accentColor)
             }
 
-            if !gain.hasMetadataGain {
+            if victimCount > 0 && !gain.hasMetadataGain {
                 gainBadge(icon: "checkmark.circle.fill", text: "所选主图已包含完整标签与收藏属性", color: .secondary)
             }
         }
@@ -685,9 +729,23 @@ struct DuplicateGroupCardView: View {
         member: DuplicateMemberEvaluation,
         wallpaper: WallpaperItem,
         isMaster: Bool,
+        isAdditionallyKept: Bool,
         isRecommendedBest: Bool,
         isHighestResInGroup: Bool
     ) -> some View {
+        let isKeptAny = isMaster || isAdditionallyKept
+        let roleColor: Color = isMaster ? .green : (isAdditionallyKept ? .teal : .secondary)
+        let roleIcon: String = isMaster ? "star.fill" : (isAdditionallyKept ? "checkmark.circle.fill" : "minus.circle")
+        let roleText: String = {
+            if isMaster {
+                return isRecommendedBest ? "保留主图（最佳推荐）" : "已手动指定主图"
+            } else if isAdditionallyKept {
+                return "同样保留（不淘汰）"
+            } else {
+                return "合并后淘汰移除"
+            }
+        }()
+
         let storageText: String = {
             if wallpaper.storageType == .external {
                 if let fid = wallpaper.sourceFolderId, let fname = folderNamesById[fid] {
@@ -699,39 +757,51 @@ struct DuplicateGroupCardView: View {
         }()
 
         return VStack(alignment: .leading, spacing: 9) {
-            // 顶部角色状态行：主图绿色高光徽章 vs 待移除次要徽章 + 快捷打开 Finder / 放大对比
+            // 顶部角色状态行：主图绿色高光 / 同样保留青色徽章 / 待淘汰次要徽章 + 快捷操作与更多下拉菜单
             HStack(spacing: 6) {
                 HStack(spacing: 4) {
-                    Image(systemName: isMaster ? "star.fill" : "minus.circle")
+                    Image(systemName: roleIcon)
                         .font(.system(size: 10, weight: .bold))
-                    Text(
-                        isMaster
-                            ? (isRecommendedBest ? "保留主图（最佳推荐）" : "已手动指定保留")
-                            : "合并后淘汰移除"
-                    )
-                    .font(.system(size: 11, weight: .bold))
-                    .lineLimit(1)
+                    Text(roleText)
+                        .font(.system(size: 11, weight: .bold))
+                        .lineLimit(1)
                 }
                 .padding(.horizontal, 8)
                 .padding(.vertical, 3)
                 .background(
-                    Capsule().fill(isMaster ? Color.green.opacity(0.18) : Color.primary.opacity(0.06))
+                    Capsule().fill(isKeptAny ? roleColor.opacity(0.18) : Color.primary.opacity(0.06))
                 )
-                .foregroundStyle(isMaster ? .green : .secondary)
+                .foregroundStyle(isKeptAny ? roleColor : .secondary)
 
                 Spacer(minLength: 4)
 
-                if !isMaster {
+                if !isMaster && group.members.count >= 3 {
                     Button {
-                        onOpenZoomCompare(wallpaper.id)
+                        withAnimation(AuraWallAnimation.pillMicro) {
+                            coordinator.toggleAdditionallyKept(wallpaper.id, forGroup: group)
+                        }
                     } label: {
-                        Image(systemName: "magnifyingglass.circle")
+                        Image(systemName: isAdditionallyKept ? "checkmark.shield.fill" : "plus.circle")
                             .font(.system(size: 13))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(isAdditionallyKept ? .teal : .secondary)
                     }
                     .buttonStyle(.plain)
-                    .help("将此副本与当前保留主图并排放大对比")
+                    .help(isAdditionallyKept ? "取消额外保留（恢复为合并淘汰项）" : "同样保留此图（合并本组时不淘汰此图）")
                 }
+
+                Button {
+                    onOpenZoomCompare(wallpaper.id)
+                } label: {
+                    Image(systemName: "magnifyingglass.circle")
+                        .font(.system(size: 13))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help(
+                    group.members.count >= 3
+                        ? "打开全部 \(group.members.count) 张图片同屏放大细节对比"
+                        : "打开双图并排放大细节对比"
+                )
 
                 Button {
                     NSWorkspace.shared.activateFileViewerSelecting([wallpaper.fileURL])
@@ -742,6 +812,26 @@ struct DuplicateGroupCardView: View {
                 }
                 .buttonStyle(.plain)
                 .help("在 Finder 中定位此文件：\(wallpaper.filePath)")
+
+                Menu {
+                    DuplicateMemberActionMenuContent(
+                        coordinator: coordinator,
+                        group: group,
+                        wallpaper: wallpaper,
+                        selectedMasterId: selectedMasterId,
+                        isAdditionallyKept: isAdditionallyKept,
+                        onSelectMaster: onSelectMaster,
+                        onOpenZoomCompare: onOpenZoomCompare
+                    )
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                        .font(.system(size: 13))
+                        .foregroundStyle(.secondary)
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help("打开此图片的操作下拉菜单（也可直接在图片上点击右键）")
             }
 
             // 严格锁定边界的缩略图容器（Color.clear + overlay + clipped 防超长竖图或带鱼屏溢出）
@@ -778,7 +868,7 @@ struct DuplicateGroupCardView: View {
                 Text(wallpaper.displayTitle)
                     .font(.system(size: 12.5, weight: .semibold))
                     .lineLimit(1)
-                    .foregroundStyle(isMaster ? .primary : .secondary)
+                    .foregroundStyle(isKeptAny ? .primary : .secondary)
 
                 Text(wallpaper.localFileName)
                     .font(.system(size: 10.5, design: .monospaced))
@@ -840,18 +930,29 @@ struct DuplicateGroupCardView: View {
         .padding(11)
         .background(
             RoundedRectangle(cornerRadius: 11, style: .continuous)
-                .fill(isMaster ? Color.green.opacity(0.055) : Color.primary.opacity(0.03))
+                .fill(isKeptAny ? roleColor.opacity(0.055) : Color.primary.opacity(0.03))
         )
         .overlay(
             RoundedRectangle(cornerRadius: 11, style: .continuous)
                 .strokeBorder(
-                    isMaster ? Color.green.opacity(0.68) : Color.primary.opacity(0.09),
-                    lineWidth: isMaster ? 1.8 : 1
+                    isKeptAny ? roleColor.opacity(0.68) : Color.primary.opacity(0.09),
+                    lineWidth: isMaster ? 1.8 : (isAdditionallyKept ? 1.55 : 1)
                 )
         )
         .contentShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
         .onTapGesture {
             onSelectMaster(wallpaper.id)
+        }
+        .contextMenu {
+            DuplicateMemberActionMenuContent(
+                coordinator: coordinator,
+                group: group,
+                wallpaper: wallpaper,
+                selectedMasterId: selectedMasterId,
+                isAdditionallyKept: isAdditionallyKept,
+                onSelectMaster: onSelectMaster,
+                onOpenZoomCompare: onOpenZoomCompare
+            )
         }
     }
 
@@ -868,6 +969,180 @@ struct DuplicateGroupCardView: View {
     }
 }
 
+// MARK: - 单张候选图片右键上下文菜单与快捷下拉菜单复用内容
+
+private struct DuplicateMemberActionMenuContent: View {
+    let coordinator: AppCoordinator
+    let group: DuplicateGroup
+    let wallpaper: WallpaperItem
+    let selectedMasterId: UUID
+    let isAdditionallyKept: Bool
+    let onSelectMaster: (UUID) -> Void
+    let onOpenZoomCompare: ((UUID) -> Void)?
+
+    private var isMaster: Bool {
+        wallpaper.id == selectedMasterId
+    }
+
+    var body: some View {
+        // 1. 去重保留决策与组内调整
+        if !isMaster {
+            Button {
+                withAnimation(AuraWallAnimation.pillMicro) {
+                    onSelectMaster(wallpaper.id)
+                }
+            } label: {
+                Label("设为主保留图（吸收淘汰项属性）", systemImage: "star.fill")
+            }
+
+            Button {
+                withAnimation(AuraWallAnimation.pillMicro) {
+                    coordinator.toggleAdditionallyKept(wallpaper.id, forGroup: group)
+                }
+            } label: {
+                Label(
+                    isAdditionallyKept ? "取消额外保留（恢复为待淘汰）" : "同样保留此图（合并时不淘汰）",
+                    systemImage: isAdditionallyKept ? "minus.circle" : "checkmark.shield"
+                )
+            }
+        }
+
+        if group.members.count >= 3 {
+            Button {
+                withAnimation(AuraWallAnimation.galleryFilter) {
+                    coordinator.excludeMemberFromDuplicateGroup(wallpaper.id, in: group)
+                }
+            } label: {
+                Label("移出本组单独保留（不再与本组提示重复）", systemImage: "arrow.up.right.circle")
+            }
+        }
+
+        Divider()
+
+        // 2. 单张即时无损淘汰（精准满足“删掉这一张，保留另外几张”）
+        if group.members.count >= 3 {
+            let remainingCount = group.members.count - 1
+            Button {
+                withAnimation(AuraWallAnimation.galleryFilter) {
+                    _ = coordinator.eliminateSingleDuplicateMember(
+                        wallpaper.id,
+                        in: group,
+                        preferredMasterId: selectedMasterId,
+                        keepAllRemainingAndFinishGroup: true
+                    )
+                }
+            } label: {
+                Label(
+                    "仅淘汰此图，其余 \(remainingCount) 张全部保留",
+                    systemImage: "checkmark.circle.fill"
+                )
+            }
+        }
+
+        Button {
+            withAnimation(AuraWallAnimation.galleryFilter) {
+                _ = coordinator.eliminateSingleDuplicateMember(
+                    wallpaper.id,
+                    in: group,
+                    preferredMasterId: selectedMasterId,
+                    keepAllRemainingAndFinishGroup: false
+                )
+            }
+        } label: {
+            Label(
+                isMaster
+                    ? "仅淘汰移除此图（属性转交次优保留图）"
+                    : "仅淘汰移除此图（标签与收藏合并至主图）",
+                systemImage: "arrow.triangle.merge"
+            )
+        }
+
+        Divider()
+
+        // 3. 多图放大对比与快速预览
+        if let onOpenZoomCompare {
+            Button {
+                onOpenZoomCompare(wallpaper.id)
+            } label: {
+                Label(
+                    group.members.count >= 3
+                        ? "多图同屏放大对比细节 (\(group.members.count) 张)..."
+                        : "并排放大对比细节...",
+                    systemImage: group.members.count >= 3 ? "rectangle.3.group" : "rectangle.split.2x1"
+                )
+            }
+        }
+
+        Button {
+            QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
+            coordinator.selectedWallpaperId = wallpaper.id
+            QuickLookPreviewCoordinator.shared.presentQuickLook(for: wallpaper)
+        } label: {
+            Label("快速查看原图预览 (空格)", systemImage: "eye")
+        }
+
+        Divider()
+
+        // 4. 常用壁纸操作与文件/画廊定位
+        Button {
+            coordinator.toggleFavorite(wallpaper)
+        } label: {
+            Label(
+                wallpaper.isFavorite ? "取消收藏" : "加入收藏",
+                systemImage: wallpaper.isFavorite ? "heart.slash" : "heart"
+            )
+        }
+
+        Button {
+            coordinator.applyWallpaperManually(wallpaper, scalingMode: .fill)
+        } label: {
+            Label("设为全部屏幕壁纸", systemImage: "desktopcomputer")
+        }
+
+        Button {
+            NSWorkspace.shared.activateFileViewerSelecting([wallpaper.fileURL])
+        } label: {
+            Label("在 Finder 中显示原文件", systemImage: "folder")
+        }
+
+        Button {
+            coordinator.revealWallpaperInGallery(wallpaper)
+        } label: {
+            Label("在壁纸画廊中定位并查看详情", systemImage: "photo.on.rectangle.angled")
+        }
+
+        if let pageUrl = wallpaper.sourcePageUrl, let url = URL(string: pageUrl) {
+            Button {
+                NSWorkspace.shared.open(url)
+            } label: {
+                Label("在浏览器打开来源网页", systemImage: "safari")
+            }
+        }
+
+        Button {
+            coordinator.searchingOriginalWallpaper = wallpaper
+        } label: {
+            Label("全网搜高清原图与原始出处...", systemImage: "sparkle.magnifyingglass")
+        }
+
+        Divider()
+
+        // 5. 直接物理删除（不向主图合并标签与收藏）
+        Button(role: .destructive) {
+            withAnimation(AuraWallAnimation.galleryFilter) {
+                coordinator.trashSingleWallpaperFromDuplicateView(wallpaper)
+            }
+        } label: {
+            Label(
+                coordinator.duplicateDisposalPolicy == .moveToTrash || wallpaper.storageType == .managed
+                    ? "直接删除此图并移至废纸篓（不合并属性）"
+                    : "直接移除此图引用（不合并属性）",
+                systemImage: "trash"
+            )
+        }
+    }
+}
+
 // MARK: - 画廊手动多选壁纸对比与无损合并模态弹窗
 
 public struct ManualDuplicateMergeSheet: View {
@@ -875,13 +1150,18 @@ public struct ManualDuplicateMergeSheet: View {
     @Bindable var coordinator: AppCoordinator
     let initialGroup: DuplicateGroup
 
-    @State private var selectedMasterId: UUID
-    @State private var comparingSecondId: UUID? = nil
+    @State private var comparingTargetId: UUID? = nil
 
     public init(coordinator: AppCoordinator, group: DuplicateGroup) {
         self.coordinator = coordinator
         self.initialGroup = group
-        self._selectedMasterId = State(initialValue: group.recommendedMasterId)
+    }
+
+    private var activeGroup: DuplicateGroup {
+        if let liveManual = coordinator.manualMergeSheetGroup, liveManual.id == initialGroup.id {
+            return liveManual
+        }
+        return initialGroup
     }
 
     private var wallpapersById: [UUID: WallpaperItem] {
@@ -893,15 +1173,20 @@ public struct ManualDuplicateMergeSheet: View {
     }
 
     public var body: some View {
+        let group = activeGroup
         let lookup = wallpapersById
         let folderLookup = folderNamesById
+        let masterId = coordinator.effectiveMasterId(for: group)
+        let extraKeptIds = coordinator.additionallyKeptIds(for: group)
+        let keptTotal = 1 + extraKeptIds.count
+        let victimCount = group.effectiveVictimCount(masterId: masterId, additionallyKeptIds: extraKeptIds)
 
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 Image(systemName: "arrow.triangle.merge")
                     .font(.system(size: 16, weight: .bold))
                     .foregroundStyle(Color.accentColor)
-                Text("对比并无损合并所选的 \(initialGroup.members.count) 张壁纸")
+                Text("对比并无损合并所选的 \(group.members.count) 张壁纸")
                     .font(.system(size: 15, weight: .bold))
 
                 Spacer()
@@ -936,8 +1221,9 @@ public struct ManualDuplicateMergeSheet: View {
             ScrollView {
                 DuplicateGroupCardView(
                     coordinator: coordinator,
-                    group: initialGroup,
-                    selectedMasterId: selectedMasterId,
+                    group: group,
+                    selectedMasterId: masterId,
+                    additionallyKeptIds: extraKeptIds,
                     isChecked: true,
                     showBatchCheckbox: false,
                     wallpapersById: lookup,
@@ -945,15 +1231,15 @@ public struct ManualDuplicateMergeSheet: View {
                     onToggleCheck: {},
                     onSelectMaster: { newId in
                         withAnimation(AuraWallAnimation.pillMicro) {
-                            selectedMasterId = newId
+                            coordinator.selectCustomMaster(newId, forGroup: group.id)
                         }
                     },
-                    onOpenZoomCompare: { secondId in
-                        comparingSecondId = secondId
+                    onOpenZoomCompare: { targetId in
+                        comparingTargetId = targetId
                     },
                     onIgnoreGroup: nil,
                     onMergeSingleGroup: {
-                        performConfirmMerge()
+                        performConfirmMerge(group: group, masterId: masterId, extraKeptIds: extraKeptIds)
                     }
                 )
                 .padding(18)
@@ -962,10 +1248,14 @@ public struct ManualDuplicateMergeSheet: View {
             Divider()
 
             HStack {
-                Text("提示：合并后将仅保留绿色标记的 1 张主图文件，其余所选壁纸的标签、收藏、画师出处与所属相册将全部汇总至主图。")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                Text(
+                    keptTotal >= 2
+                        ? "提示：将同时保留 \(keptTotal) 张已标记壁纸，仅清理其余 \(victimCount) 张副本并将其标签、收藏与相册汇总至主图。"
+                        : "提示：合并后将保留绿色主图（右键图片可单独淘汰某张或标记多张同时保留），其余副本属性全部汇总至主图。"
+                )
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
 
                 Spacer()
 
@@ -973,9 +1263,14 @@ public struct ManualDuplicateMergeSheet: View {
                     .controlSize(.regular)
 
                 Button {
-                    performConfirmMerge()
+                    performConfirmMerge(group: group, masterId: masterId, extraKeptIds: extraKeptIds)
                 } label: {
-                    Label("确认无损合并", systemImage: "checkmark.circle.fill")
+                    Label(
+                        victimCount == 0
+                            ? "确认全部保留"
+                            : (keptTotal >= 2 ? "保留 \(keptTotal) 张并合并" : "确认无损合并"),
+                        systemImage: "checkmark.circle.fill"
+                    )
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.regular)
@@ -983,42 +1278,44 @@ public struct ManualDuplicateMergeSheet: View {
             .padding(14)
             .background(AuraWallSurfaceColors.toolbarBackground)
         }
-        .frame(width: 860, height: 560)
+        .frame(width: 880, height: 570)
         .sheet(
             isPresented: Binding(
-                get: { comparingSecondId != nil },
-                set: { if !$0 { comparingSecondId = nil } }
+                get: { comparingTargetId != nil },
+                set: { if !$0 { comparingTargetId = nil } }
             )
         ) {
-            if let secId = comparingSecondId {
-                DuplicatePairZoomComparisonSheet(
+            if let targetId = comparingTargetId {
+                DuplicateMultiZoomComparisonSheet(
                     coordinator: coordinator,
-                    group: initialGroup,
-                    initialMasterId: selectedMasterId,
-                    initialSecondaryId: secId,
-                    wallpapersById: lookup
+                    initialGroup: group,
+                    initialFocusId: targetId
                 )
             }
         }
     }
 
-    private func performConfirmMerge() {
-        _ = coordinator.mergeDuplicateGroup(initialGroup, masterId: selectedMasterId)
+    private func performConfirmMerge(group: DuplicateGroup, masterId: UUID, extraKeptIds: Set<UUID>) {
+        _ = coordinator.mergeDuplicateGroup(
+            group,
+            masterId: masterId,
+            additionallyKeptIds: extraKeptIds
+        )
         coordinator.clearMultiSelection()
         dismiss()
     }
 }
 
-// MARK: - 保留主图 vs 待合并副本 多倍率（1× / 1.75× / 2.5×）并排细节纹理对比弹窗
+// MARK: - 多图同屏联动细节对比与单张灵活保留/淘汰工作台（支持 2~N 张同屏网格 & 双图专注 & 跨图同步缩放平移）
 
-private struct DuplicatePairZoomComparisonSheet: View {
-    private enum ZoomScaleOption: CGFloat, CaseIterable, Identifiable {
+public struct DuplicateMultiZoomComparisonSheet: View {
+    public enum ZoomScaleOption: CGFloat, CaseIterable, Identifiable {
         case fit = 1.0
         case zoom175x = 1.75
         case zoom25x = 2.5
 
-        var id: CGFloat { rawValue }
-        var label: String {
+        public var id: CGFloat { rawValue }
+        public var label: String {
             switch self {
             case .fit: return "适应窗口"
             case .zoom175x: return "1.75× 细节"
@@ -1027,40 +1324,111 @@ private struct DuplicatePairZoomComparisonSheet: View {
         }
     }
 
-    @Environment(\.dismiss) private var dismiss
-    @Bindable var coordinator: AppCoordinator
-    let group: DuplicateGroup
-    @State private var leftMasterId: UUID
-    @State private var rightCandidateId: UUID
-    @State private var zoomOption: ZoomScaleOption = .fit
-    let wallpapersById: [UUID: WallpaperItem]
+    public enum ComparisonLayoutMode: String, CaseIterable, Identifiable {
+        case allSimultaneous
+        case pairFocus
 
-    init(
-        coordinator: AppCoordinator,
-        group: DuplicateGroup,
-        initialMasterId: UUID,
-        initialSecondaryId: UUID,
-        wallpapersById: [UUID: WallpaperItem]
-    ) {
-        self.coordinator = coordinator
-        self.group = group
-        self._leftMasterId = State(initialValue: initialMasterId)
-        self._rightCandidateId = State(initialValue: initialSecondaryId)
-        self.wallpapersById = wallpapersById
+        public var id: String { rawValue }
     }
 
-    var body: some View {
-        let leftItem = wallpapersById[leftMasterId]
-        let rightItem = wallpapersById[rightCandidateId]
-        let leftEval = group.members.first(where: { $0.wallpaperId == leftMasterId })
-        let rightEval = group.members.first(where: { $0.wallpaperId == rightCandidateId })
+    @Environment(\.dismiss) private var dismiss
+    @Bindable var coordinator: AppCoordinator
+    let initialGroup: DuplicateGroup
+    let wasTrackedInCoordinator: Bool
+
+    @State private var layoutMode: ComparisonLayoutMode = .allSimultaneous
+    @State private var zoomOption: ZoomScaleOption = .fit
+    @State private var panOffset: CGSize = .zero
+    @State private var dragBasePan: CGSize? = nil
+    @State private var pairLeftId: UUID
+    @State private var pairRightId: UUID
+
+    public init(
+        coordinator: AppCoordinator,
+        initialGroup: DuplicateGroup,
+        initialFocusId: UUID? = nil
+    ) {
+        self.coordinator = coordinator
+        self.initialGroup = initialGroup
+        let tracked = coordinator.duplicateGroups.contains(where: { $0.id == initialGroup.id })
+            || (coordinator.manualMergeSheetGroup?.id == initialGroup.id)
+        self.wasTrackedInCoordinator = tracked
+
+        let masterId = coordinator.effectiveMasterId(for: initialGroup)
+        let defaultRight: UUID = {
+            if let focus = initialFocusId, focus != masterId,
+               initialGroup.members.contains(where: { $0.wallpaperId == focus }) {
+                return focus
+            }
+            return initialGroup.members.first(where: { $0.wallpaperId != masterId })?.wallpaperId
+                ?? masterId
+        }()
+        self._pairLeftId = State(initialValue: masterId)
+        self._pairRightId = State(initialValue: defaultRight)
+    }
+
+    private var liveGroupFromCoordinator: DuplicateGroup? {
+        if let found = coordinator.duplicateGroups.first(where: { $0.id == initialGroup.id }) {
+            return found
+        }
+        if let manual = coordinator.manualMergeSheetGroup, manual.id == initialGroup.id {
+            return manual
+        }
+        return nil
+    }
+
+    private var activeGroup: DuplicateGroup {
+        liveGroupFromCoordinator ?? initialGroup
+    }
+
+    private var wallpapersById: [UUID: WallpaperItem] {
+        Dictionary(coordinator.wallpapers.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+    }
+
+    public var body: some View {
+        let lookup = wallpapersById
+        let group = activeGroup
+        let validMembers = group.members.filter { lookup[$0.wallpaperId] != nil }
+        let masterId = coordinator.effectiveMasterId(for: group)
+        let extraKeptIds = coordinator.additionallyKeptIds(for: group)
+        let keptTotal = 1 + extraKeptIds.count
+        let victimCount = group.effectiveVictimCount(masterId: masterId, additionallyKeptIds: extraKeptIds)
+        let isMultiGroup = validMembers.count >= 3
 
         VStack(spacing: 0) {
-            HStack(spacing: 12) {
-                Label("重复/差分壁纸画质与细节并排对比", systemImage: "rectangle.split.2x1.fill")
-                    .font(.system(size: 14, weight: .bold))
+            // 1. 顶部多图对比控制栏
+            HStack(spacing: 10) {
+                Label(
+                    isMultiGroup
+                        ? "多图同屏画质与微差分对比（共 \(validMembers.count) 张）"
+                        : "重复/差分壁纸画质与细节并排对比",
+                    systemImage: isMultiGroup ? "rectangle.3.group.fill" : "rectangle.split.2x1.fill"
+                )
+                .font(.system(size: 14, weight: .bold))
+                .lineLimit(1)
 
-                Spacer()
+                if isMultiGroup {
+                    HStack(spacing: 3) {
+                        layoutModeTabButton(
+                            mode: .allSimultaneous,
+                            title: "全部同屏 (\(validMembers.count) 张)",
+                            icon: validMembers.count == 4 ? "square.grid.2x2.fill" : "rectangle.3.group.fill"
+                        )
+                        layoutModeTabButton(
+                            mode: .pairFocus,
+                            title: "双图专注",
+                            icon: "rectangle.split.2x1.fill"
+                        )
+                    }
+                    .padding(2.5)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(Color.primary.opacity(0.06))
+                    )
+                    .fixedSize()
+                }
+
+                Spacer(minLength: 6)
 
                 Picker("缩放倍率", selection: $zoomOption) {
                     ForEach(ZoomScaleOption.allCases) { opt in
@@ -1069,171 +1437,529 @@ private struct DuplicatePairZoomComparisonSheet: View {
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
-                .frame(width: 228)
+                .frame(width: 224)
                 .controlSize(.small)
-
-                Button {
-                    let tmp = leftMasterId
-                    leftMasterId = rightCandidateId
-                    rightCandidateId = tmp
-                    coordinator.selectCustomMaster(leftMasterId, forGroup: group.id)
-                } label: {
-                    Label("交换主从保留关系", systemImage: "arrow.left.arrow.right")
-                        .font(.system(size: 11.5))
+                .onChange(of: zoomOption) { _, newZoom in
+                    if newZoom == .fit {
+                        panOffset = .zero
+                        dragBasePan = nil
+                    }
                 }
-                .controlSize(.small)
+
+                if zoomOption != .fit && (abs(panOffset.width) > 0.01 || abs(panOffset.height) > 0.01) {
+                    Button {
+                        withAnimation(AuraWallAnimation.pillMicro) {
+                            panOffset = .zero
+                            dragBasePan = nil
+                        }
+                    } label: {
+                        Label("重置居中", systemImage: "arrow.counterclockwise")
+                            .font(.system(size: 11))
+                    }
+                    .controlSize(.small)
+                }
+
+                if !isMultiGroup || layoutMode == .pairFocus {
+                    Button {
+                        let tmp = pairLeftId
+                        pairLeftId = pairRightId
+                        pairRightId = tmp
+                        if group.members.contains(where: { $0.wallpaperId == pairLeftId }) {
+                            coordinator.selectCustomMaster(pairLeftId, forGroup: group.id)
+                        }
+                    } label: {
+                        Label("交换左右", systemImage: "arrow.left.arrow.right")
+                            .font(.system(size: 11.5))
+                    }
+                    .controlSize(.small)
+                }
 
                 Button("关闭") { dismiss() }
                     .keyboardShortcut(.cancelAction)
             }
-            .padding(14)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
             .background(AuraWallSurfaceColors.toolbarBackground)
 
             Divider()
 
-            HStack(spacing: 14) {
-                if let leftItem {
-                    zoomPane(
-                        wallpaper: leftItem,
-                        evaluation: leftEval,
-                        badgeTitle: "★ 当前保留主图",
-                        badgeColor: .green
+            // 2. 主对比视口（默认展示组内全部图片同屏并排/自适应网格；亦支持双图专注特写）
+            Group {
+                if isMultiGroup && layoutMode == .allSimultaneous {
+                    simultaneousAllMembersCanvas(
+                        members: validMembers,
+                        group: group,
+                        masterId: masterId,
+                        extraKeptIds: extraKeptIds,
+                        lookup: lookup
                     )
-                }
-                if let rightItem {
-                    zoomPane(
-                        wallpaper: rightItem,
-                        evaluation: rightEval,
-                        badgeTitle: "待合并淘汰副本",
-                        badgeColor: .orange
+                } else {
+                    pairFocusCanvas(
+                        members: validMembers,
+                        group: group,
+                        masterId: masterId,
+                        extraKeptIds: extraKeptIds,
+                        lookup: lookup
                     )
                 }
             }
-            .padding(16)
+            .padding(14)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
 
             Divider()
 
+            // 3. 底部提示、双图选片条与合并/保留动作栏
             HStack(spacing: 10) {
-                if group.members.count > 2 {
-                    Text("切换右侧对比副本：")
+                if isMultiGroup && layoutMode == .pairFocus {
+                    Text("切换右侧对比图：")
                         .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
 
-                    ForEach(group.members.filter { $0.wallpaperId != leftMasterId }) { other in
-                        if let wp = wallpapersById[other.wallpaperId] {
+                    ForEach(validMembers.filter { $0.wallpaperId != effectivePairLeftId(in: validMembers, masterId: masterId) }) { other in
+                        if let wp = lookup[other.wallpaperId] {
+                            let active = effectivePairRightId(in: validMembers, masterId: masterId) == other.wallpaperId
                             Button {
-                                rightCandidateId = other.wallpaperId
+                                pairRightId = other.wallpaperId
                             } label: {
                                 Text(wp.localFileName)
-                                    .font(.system(size: 11, weight: rightCandidateId == other.wallpaperId ? .bold : .regular))
+                                    .font(.system(size: 11, weight: active ? .bold : .regular))
                                     .lineLimit(1)
+                                    .frame(maxWidth: 150)
                             }
-                            .controlSize(.mini)
+                            .controlSize(.small)
                         }
                     }
+                } else if zoomOption != .fit {
+                    Label("按住任意放大画面拖拽可跨图同步平移视角；右键图片可单独淘汰该图或保留多张", systemImage: "hand.draw")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 } else {
-                    Text("提示：若发现两张图片为希望同时保留的画师表情/换装差分，可点击「均保留（加入白名单）」。")
+                    Text("当前将保留 \(keptTotal) 张、淘汰 \(victimCount) 张（在任意图片上右键可一键「仅淘汰此图并保留其余全部」）")
                         .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
 
-                Spacer()
+                Spacer(minLength: 8)
 
                 if group.matchKind != .manualSelection {
                     Button {
                         coordinator.ignoreDuplicateGroup(group)
                         dismiss()
                     } label: {
-                        Label("均保留（加入白名单）", systemImage: "hand.raised")
+                        Label("全部保留（加入白名单）", systemImage: "hand.raised")
                     }
                     .controlSize(.small)
                 }
 
                 Button {
-                    coordinator.selectCustomMaster(leftMasterId, forGroup: group.id)
-                    _ = coordinator.mergeDuplicateGroup(group, masterId: leftMasterId)
+                    _ = coordinator.mergeDuplicateGroup(
+                        group,
+                        masterId: masterId,
+                        additionallyKeptIds: extraKeptIds
+                    )
+                    if group.matchKind == .manualSelection {
+                        coordinator.clearMultiSelection()
+                    }
                     dismiss()
                 } label: {
-                    Label("保留左图并立即合并此组", systemImage: "arrow.triangle.merge")
+                    if victimCount == 0 {
+                        Label("确认全部保留 (\(keptTotal) 张)", systemImage: "checkmark.circle.fill")
+                    } else if keptTotal >= 2 {
+                        Label("保留 \(keptTotal) 张并合并淘汰 \(victimCount) 张", systemImage: "arrow.triangle.merge")
+                    } else {
+                        Label("保留主图并合并淘汰 \(victimCount) 张", systemImage: "arrow.triangle.merge")
+                    }
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
             }
-            .padding(14)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
             .background(AuraWallSurfaceColors.toolbarBackground)
         }
-        .frame(width: 900, height: 580)
+        .frame(
+            width: initialGroup.members.count >= 3 ? 1100 : 940,
+            height: initialGroup.members.count >= 4 ? 680 : (initialGroup.members.count == 3 ? 640 : 590)
+        )
+        .onChange(of: liveGroupFromCoordinator == nil) { _, isNowRemoved in
+            if wasTrackedInCoordinator && isNowRemoved {
+                dismiss()
+            }
+        }
+        .onChange(of: validMembers.map(\.wallpaperId)) { _, currentIds in
+            if currentIds.count < 2 && wasTrackedInCoordinator {
+                dismiss()
+                return
+            }
+            if !currentIds.contains(pairLeftId) {
+                pairLeftId = masterId
+            }
+            if !currentIds.contains(pairRightId) || pairRightId == pairLeftId {
+                pairRightId = currentIds.first(where: { $0 != pairLeftId }) ?? masterId
+            }
+        }
+    }
+
+    private func layoutModeTabButton(
+        mode: ComparisonLayoutMode,
+        title: String,
+        icon: String
+    ) -> some View {
+        let selected = (layoutMode == mode)
+        return Button {
+            withAnimation(AuraWallAnimation.pillMicro) {
+                layoutMode = mode
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: icon)
+                    .font(.system(size: 10.5, weight: .semibold))
+                Text(title)
+                    .font(.system(size: 11.5, weight: selected ? .semibold : .medium))
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 4)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(selected ? Color.accentColor : Color.clear)
+            )
+            .foregroundStyle(selected ? .white : .primary)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func effectivePairLeftId(in validMembers: [DuplicateMemberEvaluation], masterId: UUID) -> UUID {
+        if validMembers.contains(where: { $0.wallpaperId == pairLeftId }) {
+            return pairLeftId
+        }
+        return masterId
+    }
+
+    private func effectivePairRightId(in validMembers: [DuplicateMemberEvaluation], masterId: UUID) -> UUID {
+        let leftId = effectivePairLeftId(in: validMembers, masterId: masterId)
+        if pairRightId != leftId && validMembers.contains(where: { $0.wallpaperId == pairRightId }) {
+            return pairRightId
+        }
+        return validMembers.first(where: { $0.wallpaperId != leftId })?.wallpaperId ?? leftId
+    }
+
+    @ViewBuilder
+    private func pairFocusCanvas(
+        members: [DuplicateMemberEvaluation],
+        group: DuplicateGroup,
+        masterId: UUID,
+        extraKeptIds: Set<UUID>,
+        lookup: [UUID: WallpaperItem]
+    ) -> some View {
+        let leftId = effectivePairLeftId(in: members, masterId: masterId)
+        let rightId = effectivePairRightId(in: members, masterId: masterId)
+
+        HStack(spacing: 12) {
+            if let leftWP = lookup[leftId] {
+                zoomPane(
+                    wallpaper: leftWP,
+                    evaluation: members.first(where: { $0.wallpaperId == leftId }),
+                    group: group,
+                    selectedMasterId: masterId,
+                    isAdditionallyKept: extraKeptIds.contains(leftId)
+                )
+            }
+            if rightId != leftId, let rightWP = lookup[rightId] {
+                zoomPane(
+                    wallpaper: rightWP,
+                    evaluation: members.first(where: { $0.wallpaperId == rightId }),
+                    group: group,
+                    selectedMasterId: masterId,
+                    isAdditionallyKept: extraKeptIds.contains(rightId)
+                )
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func simultaneousAllMembersCanvas(
+        members: [DuplicateMemberEvaluation],
+        group: DuplicateGroup,
+        masterId: UUID,
+        extraKeptIds: Set<UUID>,
+        lookup: [UUID: WallpaperItem]
+    ) -> some View {
+        let count = members.count
+        if count <= 3 {
+            // 2~3 张图：单行等宽全高并排同屏对比
+            HStack(spacing: 12) {
+                ForEach(members) { eval in
+                    if let wp = lookup[eval.wallpaperId] {
+                        zoomPane(
+                            wallpaper: wp,
+                            evaluation: eval,
+                            group: group,
+                            selectedMasterId: masterId,
+                            isAdditionallyKept: extraKeptIds.contains(eval.wallpaperId)
+                        )
+                    }
+                }
+            }
+        } else if count == 4 {
+            // 4 张图：2×2 四宫格零滚动条全屏对比
+            VStack(spacing: 12) {
+                HStack(spacing: 12) {
+                    ForEach(members.prefix(2)) { eval in
+                        if let wp = lookup[eval.wallpaperId] {
+                            zoomPane(
+                                wallpaper: wp,
+                                evaluation: eval,
+                                group: group,
+                                selectedMasterId: masterId,
+                                isAdditionallyKept: extraKeptIds.contains(eval.wallpaperId)
+                            )
+                        }
+                    }
+                }
+                HStack(spacing: 12) {
+                    ForEach(members.suffix(2)) { eval in
+                        if let wp = lookup[eval.wallpaperId] {
+                            zoomPane(
+                                wallpaper: wp,
+                                evaluation: eval,
+                                group: group,
+                                selectedMasterId: masterId,
+                                isAdditionallyKept: extraKeptIds.contains(eval.wallpaperId)
+                            )
+                        }
+                    }
+                }
+            }
+        } else if count <= 6 {
+            // 5~6 张图：3×2 双行网格全屏同屏对比
+            VStack(spacing: 12) {
+                HStack(spacing: 12) {
+                    ForEach(members.prefix(3)) { eval in
+                        if let wp = lookup[eval.wallpaperId] {
+                            zoomPane(
+                                wallpaper: wp,
+                                evaluation: eval,
+                                group: group,
+                                selectedMasterId: masterId,
+                                isAdditionallyKept: extraKeptIds.contains(eval.wallpaperId)
+                            )
+                        }
+                    }
+                }
+                HStack(spacing: 12) {
+                    ForEach(members.dropFirst(3)) { eval in
+                        if let wp = lookup[eval.wallpaperId] {
+                            zoomPane(
+                                wallpaper: wp,
+                                evaluation: eval,
+                                group: group,
+                                selectedMasterId: masterId,
+                                isAdditionallyKept: extraKeptIds.contains(eval.wallpaperId)
+                            )
+                        }
+                    }
+                }
+            }
+        } else {
+            // 7 张及以上：3 列自适应网格滚动同屏对比
+            ScrollView {
+                LazyVGrid(
+                    columns: [
+                        GridItem(.flexible(), spacing: 12),
+                        GridItem(.flexible(), spacing: 12),
+                        GridItem(.flexible(), spacing: 12)
+                    ],
+                    spacing: 12
+                ) {
+                    ForEach(members) { eval in
+                        if let wp = lookup[eval.wallpaperId] {
+                            zoomPane(
+                                wallpaper: wp,
+                                evaluation: eval,
+                                group: group,
+                                selectedMasterId: masterId,
+                                isAdditionallyKept: extraKeptIds.contains(eval.wallpaperId)
+                            )
+                            .frame(height: 270)
+                        }
+                    }
+                }
+            }
+        }
     }
 
     private func zoomPane(
         wallpaper: WallpaperItem,
         evaluation: DuplicateMemberEvaluation?,
-        badgeTitle: String,
-        badgeColor: Color
+        group: DuplicateGroup,
+        selectedMasterId: UUID,
+        isAdditionallyKept: Bool
     ) -> some View {
+        let isMaster = (wallpaper.id == selectedMasterId)
+        let isKeptAny = isMaster || isAdditionallyKept
+        let badgeColor: Color = isMaster ? .green : (isAdditionallyKept ? .teal : .orange)
+        let badgeTitle: String = isMaster ? "★ 保留主图" : (isAdditionallyKept ? "✓ 同样保留" : "⊖ 待合并淘汰")
         let encText = evaluation?.quality.encoding.badgeLabel ?? wallpaper.fileURL.pathExtension.uppercased()
 
-        return VStack(alignment: .leading, spacing: 8) {
+        return VStack(alignment: .leading, spacing: 6) {
+            // 第 1 行：角色徽章 + 快捷保留/设主图按钮 + 更多操作下拉菜单
             HStack(spacing: 6) {
                 Text(badgeTitle)
                     .font(.system(size: 11, weight: .bold))
+                    .lineLimit(1)
                     .padding(.horizontal, 8)
-                    .padding(.vertical, 2)
+                    .padding(.vertical, 2.5)
                     .background(Capsule().fill(badgeColor.opacity(0.16)))
                     .foregroundStyle(badgeColor)
 
+                Spacer(minLength: 4)
+
+                if !isMaster {
+                    Button {
+                        withAnimation(AuraWallAnimation.pillMicro) {
+                            coordinator.toggleAdditionallyKept(wallpaper.id, forGroup: group)
+                        }
+                    } label: {
+                        Text(isAdditionallyKept ? "取消保留" : "+ 同样保留")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .lineLimit(1)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2.5)
+                            .background(
+                                Capsule().fill(isAdditionallyKept ? Color.teal.opacity(0.16) : Color.primary.opacity(0.06))
+                            )
+                            .foregroundStyle(isAdditionallyKept ? .teal : .primary)
+                    }
+                    .buttonStyle(.plain)
+                    .help(isAdditionallyKept ? "取消额外保留（恢复为待淘汰）" : "保留此图（合并时不淘汰）")
+
+                    Button {
+                        withAnimation(AuraWallAnimation.pillMicro) {
+                            coordinator.selectCustomMaster(wallpaper.id, forGroup: group.id)
+                            pairLeftId = wallpaper.id
+                        }
+                    } label: {
+                        Text("设为主图")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .lineLimit(1)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2.5)
+                            .background(Capsule().fill(Color.primary.opacity(0.06)))
+                            .foregroundStyle(.primary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("将此图设为主保留图")
+                }
+
+                Menu {
+                    DuplicateMemberActionMenuContent(
+                        coordinator: coordinator,
+                        group: group,
+                        wallpaper: wallpaper,
+                        selectedMasterId: selectedMasterId,
+                        isAdditionallyKept: isAdditionallyKept,
+                        onSelectMaster: { newId in
+                            coordinator.selectCustomMaster(newId, forGroup: group.id)
+                            pairLeftId = newId
+                        },
+                        onOpenZoomCompare: nil
+                    )
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                        .font(.system(size: 13))
+                        .foregroundStyle(.secondary)
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help("打开此图片操作菜单（也可直接右键图片）")
+            }
+
+            // 第 2 行：文件名与画质编码规格（双行分层设计，三栏/四栏同屏下 100% 零截断）
+            HStack(spacing: 6) {
                 Text(wallpaper.localFileName)
-                    .font(.system(size: 11.5, weight: .semibold))
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(isKeptAny ? .primary : .secondary)
                     .lineLimit(1)
                     .truncationMode(.middle)
 
-                Spacer()
+                Spacer(minLength: 4)
 
                 Text("\(wallpaper.formattedDimensions) · \(encText) · \(wallpaper.formattedFileSize)")
-                    .font(.system(size: 11, design: .monospaced))
+                    .font(.system(size: 10.5, design: .monospaced))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
             }
 
+            // 图像画布（支持多面板归一化同步缩放平移 + 严格边界裁切）
             GeometryReader { geo in
-                if zoomOption == .fit {
-                    Color.clear
+                let scale = zoomOption.rawValue
+                let maxShiftX = max(1.0, geo.size.width * (scale - 1.0) / 2.0)
+                let maxShiftY = max(1.0, geo.size.height * (scale - 1.0) / 2.0)
+
+                Color.clear
+                    .frame(width: geo.size.width, height: geo.size.height)
+                    .overlay {
+                        AsyncThumbnailView(
+                            fileURL: wallpaper.fileURL,
+                            fileHash: wallpaper.fileHash,
+                            primaryHex: wallpaper.primaryHex,
+                            tier: .preview,
+                            contentMode: .fit
+                        )
+                        .padding(zoomOption == .fit ? 6 : 0)
                         .frame(width: geo.size.width, height: geo.size.height)
-                        .overlay {
-                            AsyncThumbnailView(
-                                fileURL: wallpaper.fileURL,
-                                fileHash: wallpaper.fileHash,
-                                primaryHex: wallpaper.primaryHex,
-                                tier: .preview,
-                                contentMode: .fit
-                            )
-                            .padding(8)
-                        }
-                } else {
-                    ScrollView([.horizontal, .vertical]) {
-                        Color.clear
-                            .frame(
-                                width: geo.size.width * zoomOption.rawValue,
-                                height: geo.size.height * zoomOption.rawValue
-                            )
-                            .overlay {
-                                AsyncThumbnailView(
-                                    fileURL: wallpaper.fileURL,
-                                    fileHash: wallpaper.fileHash,
-                                    primaryHex: wallpaper.primaryHex,
-                                    tier: .preview,
-                                    contentMode: .fit
-                                )
-                            }
+                        .scaleEffect(scale)
+                        .offset(
+                            x: zoomOption == .fit ? 0 : (-panOffset.width * maxShiftX),
+                            y: zoomOption == .fit ? 0 : (-panOffset.height * maxShiftY)
+                        )
                     }
-                }
+                    .clipped()
+                    .contentShape(Rectangle())
+                    .gesture(
+                        DragGesture(minimumDistance: 2)
+                            .onChanged { value in
+                                guard zoomOption != .fit else { return }
+                                let start = dragBasePan ?? panOffset
+                                if dragBasePan == nil {
+                                    dragBasePan = panOffset
+                                }
+                                let nextX = min(1.0, max(-1.0, start.width - value.translation.width / maxShiftX))
+                                let nextY = min(1.0, max(-1.0, start.height - value.translation.height / maxShiftY))
+                                panOffset = CGSize(width: nextX, height: nextY)
+                            }
+                            .onEnded { _ in
+                                dragBasePan = nil
+                            }
+                    )
             }
             .background(RoundedRectangle(cornerRadius: 10).fill(Color.black.opacity(0.18)))
             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(badgeColor.opacity(0.42), lineWidth: 1.2)
+                    .strokeBorder(
+                        badgeColor.opacity(isMaster ? 0.65 : (isAdditionallyKept ? 0.55 : 0.35)),
+                        lineWidth: isKeptAny ? 1.5 : 1.0
+                    )
+            )
+        }
+        .contextMenu {
+            DuplicateMemberActionMenuContent(
+                coordinator: coordinator,
+                group: group,
+                wallpaper: wallpaper,
+                selectedMasterId: selectedMasterId,
+                isAdditionallyKept: isAdditionallyKept,
+                onSelectMaster: { newId in
+                    coordinator.selectCustomMaster(newId, forGroup: group.id)
+                    pairLeftId = newId
+                },
+                onOpenZoomCompare: nil
             )
         }
     }
