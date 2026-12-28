@@ -2212,12 +2212,245 @@ final class RecommendationTests: XCTestCase {
             cacheKey: nil,
             runCamieProportionCheck: false
         )
-        XCTAssertTrue(eval.hasDedicatedAestheticModel, "已安装的 ConvNeXt-V2 画功模型必须成功加载并产出真实分数")
+        XCTAssertTrue(eval.hasDedicatedAestheticModel, "已安装的 CaFormer-S36 七档美学模型必须成功加载并产出真实分数")
+        XCTAssertTrue(eval.hasFaceAuditCompleted, "已安装的二次元人脸检测模型必须完成人脸扫描标记")
         XCTAssertTrue(eval.aestheticScore.isFinite && eval.aestheticScore >= 0.0 && eval.aestheticScore <= 1.0)
+        XCTAssertTrue(eval.fullTierScore >= 0.0 && eval.fullTierScore <= 6.0)
 
         let styleVec = try XCTUnwrap(eval.styleVector256, "已安装的 Kaloscope 3.0 ONNX 模型必须成功产出 256 维纯画风向量")
         XCTAssertEqual(styleVec.count, 256)
         let normSelf = AnimeQualityAndStyleService.cosineSimilarity256(styleVec, styleVec)
         XCTAssertEqual(normSelf, 1.0, accuracy: 0.002, "256 维纯画风嵌入必须为 L2 单位向量")
+
+        let inferredMasters = await AnimeQualityAndStyleService.shared.inferStyleMatchedMasterArtists(
+            from: testCG,
+            maxCount: 8
+        )
+        XCTAssertFalse(inferredMasters.isEmpty, "双输出 Kaloscope 3.0 推理必须成功返回同流派名家标签")
+    }
+
+    func testFaceCropGateAndKaloscopeMasterArtistSelection() throws {
+        // 1. 验证 CaFormer 7 档 logits 加权档位与崩坏概率计算
+        let masterpieceLogits: [Float] = [4.2, 2.8, 0.5, -1.2, -2.5, -4.0, -5.0]
+        let masterTier = AnimeQualityAndStyleService.computeCaFormerTierScore(fromLogits: masterpieceLogits)
+        XCTAssertGreaterThan(masterTier.tierScore, 5.4)
+        XCTAssertLessThan(masterTier.lowWorstProb, 0.01)
+
+        let collapsedLogits: [Float] = [-3.0, -2.5, -1.5, -0.5, 1.2, 2.6, 2.1]
+        let collapsedTier = AnimeQualityAndStyleService.computeCaFormerTierScore(fromLogits: collapsedLogits)
+        XCTAssertLessThan(collapsedTier.tierScore, 1.5)
+        XCTAssertGreaterThan(collapsedTier.lowWorstProb, 0.70)
+
+        // 2. 验证二次元抠脸放大神态铁血门控（拦截特效伪装下的“唐脸”并对竖屏施加更高门槛）
+        let refinedAnimeRec = VisualQualityAndStyleRecord(
+            aestheticScore: 4.68 / 6.0,
+            hasDedicatedAestheticModel: true,
+            amateurOrStandeeRisk: 0.04,
+            extremeProportionRisk: 0.01,
+            fullTierScore: 4.68,
+            minFaceTierScore: 4.25,
+            detectedFaceCount: 1,
+            worstLowProbability: 0.02,
+            hasFaceAuditCompleted: true
+        )
+        XCTAssertTrue(refinedAnimeRec.passesStrictFaceAndCraftGate(isPortrait: false, isAnime: true))
+        XCTAssertTrue(refinedAnimeRec.passesStrictFaceAndCraftGate(isPortrait: true, isAnime: true))
+
+        // 全图靠特效拿 4.72 高分，但抠出 1.35x 头肩人脸后暴跌至 2.15 的典型“特效诈骗唐脸” -> 一击拦截
+        let flashyBadFaceRec = VisualQualityAndStyleRecord(
+            aestheticScore: 4.72 / 6.0,
+            hasDedicatedAestheticModel: true,
+            amateurOrStandeeRisk: 0.05,
+            extremeProportionRisk: 0.02,
+            fullTierScore: 4.72,
+            minFaceTierScore: 2.15,
+            detectedFaceCount: 1,
+            worstLowProbability: 0.14,
+            hasFaceAuditCompleted: true
+        )
+        XCTAssertFalse(flashyBadFaceRec.passesStrictFaceAndCraftGate(isPortrait: false, isAnime: true))
+
+        // 临界中等偏上竖版图（full=3.52, face=3.43）：横屏可擦线通过，但作为竖版推荐因未达竖版精品线 (3.60/3.48) 被拦截
+        let borderlinePortraitRec = VisualQualityAndStyleRecord(
+            aestheticScore: 3.52 / 6.0,
+            hasDedicatedAestheticModel: true,
+            amateurOrStandeeRisk: 0.04,
+            extremeProportionRisk: 0.0,
+            fullTierScore: 3.52,
+            minFaceTierScore: 3.43,
+            detectedFaceCount: 1,
+            worstLowProbability: 0.05,
+            hasFaceAuditCompleted: true
+        )
+        XCTAssertTrue(borderlinePortraitRec.passesStrictFaceAndCraftGate(isPortrait: false, isAnime: true))
+        XCTAssertFalse(borderlinePortraitRec.passesStrictFaceAndCraftGate(isPortrait: true, isAnime: true))
+
+        // 3. 验证 YOLOv8 二次元人脸解码 NMS 与 1.35x 头肩框左上原点裁切方向 100% 准确无颠倒
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
+        let imgW = 400, imgH = 300
+        var rgba = [UInt8](repeating: 0, count: imgW * imgH * 4)
+        for y in 0..<imgH {
+            for x in 0..<imgW {
+                let off = (y * imgW + x) * 4
+                // 上半部 (y < 120) 填充亮青色 (R=20, G=230, B=240)，下半部填充深暗红 (R=160, G=15, B=20)
+                if y < 120 {
+                    rgba[off] = 20; rgba[off + 1] = 230; rgba[off + 2] = 240; rgba[off + 3] = 255
+                } else {
+                    rgba[off] = 160; rgba[off + 1] = 15; rgba[off + 2] = 20; rgba[off + 3] = 255
+                }
+            }
+        }
+        let ctx = try XCTUnwrap(CGContext(
+            data: &rgba, width: imgW, height: imgH, bitsPerComponent: 8, bytesPerRow: imgW * 4,
+            space: colorSpace, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        let splitCG = try XCTUnwrap(ctx.makeImage())
+        let lb = try XCTUnwrap(AnimeQualityAndStyleService.renderFaceDetectLetterbox640(from: splitCG))
+
+        var fakeDet = [Float](repeating: 0, count: 5 * 10)
+        // 模拟位于原图上部 (cx=200, cy=50, w=44, h=44) 的主脸与一个重叠冗余框
+        let cx640 = Float(200.0 * lb.scale + lb.padX)
+        let cy640 = Float(50.0 * lb.scale + lb.padY)
+        let w640 = Float(44.0 * lb.scale)
+        fakeDet[0] = cx640; fakeDet[10] = cy640; fakeDet[20] = w640; fakeDet[30] = w640; fakeDet[40] = 0.88
+        fakeDet[1] = cx640 + 3; fakeDet[11] = cy640 + 2; fakeDet[21] = w640; fakeDet[31] = w640; fakeDet[41] = 0.62
+
+        let faces = AnimeQualityAndStyleService.decodeAndNMSAnimeFaces(
+            rawOutput: fakeDet,
+            anchorsCount: 10,
+            scale: lb.scale,
+            padX: lb.padX,
+            padY: lb.padY,
+            imageWidth: imgW,
+            imageHeight: imgH
+        )
+        XCTAssertEqual(faces.count, 1, "高重叠人脸候选框必须经 NMS 合并为 1 张主脸")
+        let croppedFace = try XCTUnwrap(AnimeQualityAndStyleService.cropExpandedFacePatch(from: splitCG, box: faces[0], radiusMultiplier: 1.35))
+        // 读取裁切中心像素，验证切出的是上半部亮青色而非下半部深红色
+        var samplePx = [UInt8](repeating: 0, count: 4)
+        let sampleCtx = try XCTUnwrap(CGContext(
+            data: &samplePx, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+            space: colorSpace, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        sampleCtx.draw(croppedFace, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+        XCTAssertGreaterThan(samplePx[1], 180, "1.35x 头肩抠图必须精确命中原图上半部人脸坐标区")
+
+        // 4. 验证 Kaloscope logits 名家遴选（Top 直出 + 高产名家交集）
+        let mockLabels = ["amateur_a", "loundraw", "obscure_b", "csyday", "sheya", "blocked_one"]
+        let mockLogits: [Float] = [5.1, 4.8, 4.5, 3.9, 3.6, 6.0]
+        let masters = AnimeQualityAndStyleService.selectMasterArtistsFromKaloscopeLogits(
+            logits: mockLogits,
+            labels: mockLabels,
+            prolificSet: ["csyday", "sheya"],
+            excludedArtists: ["blocked_one"],
+            topWindow: 6,
+            directTopCount: 2,
+            maxCount: 4
+        )
+        XCTAssertTrue(masters.contains("loundraw"))
+        XCTAssertTrue(masters.contains("csyday"))
+        XCTAssertTrue(masters.contains("sheya"))
+        XCTAssertFalse(masters.contains("blocked_one"))
+    }
+
+    @MainActor
+    func testFilenameExtensionStrippingAndDiscoverPagination() async throws {
+        // 1. 验证含 .jpg / .png 扩展名的本地文件名 100% 穿透识别出 Pixiv ID（即使曾被标记为 .web 出处）
+        let inferredWithExt = try XCTUnwrap(
+            StorageService.inferPlatformMetadataFromFilename("Sheya_无题_104060648_p0.jpg")
+        )
+        XCTAssertEqual(inferredWithExt.platform, .pixiv)
+        XCTAssertEqual(inferredWithExt.artworkId, "104060648")
+
+        let wp = WallpaperItem(
+            title: "Sheya_无题",
+            filePath: "/tmp/Sheya_无题_104060648_p0.jpg",
+            fileHash: "hash_sheya_104060648",
+            fileSizeBytes: 2_048_000,
+            storageType: .external,
+            pixelWidth: 3840,
+            pixelHeight: 2160,
+            primaryHex: "#392F5A",
+            paletteHexList: ["#392F5A"],
+            standardColor: .purple,
+            brightness: .dark,
+            warmth: .cool,
+            styleCategory: .anime,
+            tags: [WallpaperTagEntry(name: "雷电将军", source: .character)],
+            isFavorite: true,
+            isAnalyzed: true,
+            sourcePlatform: .web,
+            sourcePageUrl: "https://e-shuushuu.net/image/1099123/"
+        )
+        let seedDesc = SeedWallpaperDescriptor(from: wp)
+        XCTAssertEqual(seedDesc.resolvedPixivId, "104060648", "含扩展名文件名必须成功为 SeedWallpaperDescriptor 恢复 Pixiv 协同 ID")
+        let anchor = try XCTUnwrap(UserTasteProfileBuilder.extractSeedAnchor(from: wp, weight: 3.0))
+        XCTAssertEqual(anchor.platform, .pixiv)
+        XCTAssertEqual(anchor.artworkId, "104060648")
+
+        // 2. 验证多页翻页懒审、翻回 0ms 缓存与「仅限横屏」对竖版佳作的即时过滤
+        let coord = AppCoordinator(inMemoryOnly: true)
+        XCTAssertFalse(coord.discoverMatchScreenAspect, "默认应允许高质量竖版佳作入场展示")
+
+        func makeCand(_ idx: Int, isPortrait: Bool = false) -> RecommendationCandidate {
+            RecommendationCandidate(
+                uniqueKey: "pixiv:\(900000 + idx)",
+                platform: .pixiv,
+                siteBadge: "Pixiv",
+                artworkId: "\(900000 + idx)",
+                title: "精选插画 #\(idx)",
+                authorName: "Master_\(idx)",
+                authorId: "\(5000 + idx)",
+                tags: ["tag_\(idx)"],
+                previewImageUrl: "https://i.pximg.net/img-master/\(900000 + idx).jpg",
+                originalImageUrl: "https://www.pixiv.net/artworks/\(900000 + idx)",
+                sourcePageUrl: "https://www.pixiv.net/artworks/\(900000 + idx)",
+                pixelWidth: isPortrait ? 1800 : 3840,
+                pixelHeight: isPortrait ? 2880 : 2160,
+                primaryHexHint: "#314266",
+                styleHint: .anime,
+                popularityCount: 6000,
+                reason: RecommendationReason(kind: .collaborativeStyle, badgeText: "同流派名家", detailText: "测试")
+            )
+        }
+
+        let page1 = (0..<8).map { makeCand($0, isPortrait: $0 == 1) }
+        let unverifiedTail = (8..<18).map { makeCand($0, isPortrait: $0 == 9) }
+        coord.discoverDailyTargetCount = 8
+        coord.injectDiscoverStateForTesting(
+            dailyCandidates: page1,
+            dailyPages: [page1],
+            dailyPendingPool: unverifiedTail,
+            isRead: true
+        )
+        coord.discoverFeedMode = .dailyDigest
+
+        XCTAssertEqual(coord.currentDiscoverPageNumber, 1)
+        XCTAssertTrue(coord.canGoNextDiscoverPage)
+        XCTAssertFalse(coord.canGoPreviousDiscoverPage)
+        XCTAssertEqual(coord.activeDiscoverCandidates.count, 8)
+
+        // 开启「仅限横屏」后，竖版佳作即时隐藏；关闭后立即恢复
+        coord.discoverMatchScreenAspect = true
+        XCTAssertEqual(coord.activeDiscoverCandidates.count, 7)
+        XCTAssertFalse(coord.activeDiscoverCandidates.contains(where: { $0.aspectCategory == .portrait }))
+        coord.discoverMatchScreenAspect = false
+        XCTAssertEqual(coord.activeDiscoverCandidates.count, 8)
+
+        // 点击下一页：从储备池懒审生成第 2 页（8 张），剩余 2 张保留在储备池供第 3 页
+        coord.nextDiscoverPage()
+        for _ in 0..<40 where coord.isAuditingNextDiscoverPage {
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertEqual(coord.currentDiscoverPageNumber, 2)
+        XCTAssertEqual(coord.verifiedDiscoverPageCount, 2)
+        XCTAssertEqual(coord.activeDiscoverCandidates.count, 8)
+        XCTAssertEqual(coord.pendingUnverifiedDiscoverCount, 2)
+        XCTAssertEqual(coord.activeDiscoverCandidates.first?.artworkId, "900008")
+
+        // 点击上一页：0ms 纯内存回到第 1 页
+        coord.previousDiscoverPage()
+        XCTAssertEqual(coord.currentDiscoverPageNumber, 1)
+        XCTAssertEqual(coord.activeDiscoverCandidates.first?.artworkId, "900000")
     }
 }

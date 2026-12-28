@@ -95,6 +95,10 @@ public actor CamieTaggerService {
         dylibFileURL
     }
 
+    public nonisolated static var sharedMetadataFileURL: URL {
+        metadataFileURL
+    }
+
     private nonisolated static var dylibFileURL: URL {
         modelStorageDirectory.appendingPathComponent("libonnxruntime.dylib")
     }
@@ -677,18 +681,23 @@ public actor CamieTaggerService {
             score("doodles"),
             score("doodle_inset"),
             score("lineart") * 0.90,
+            score("speech_bubble") * 1.15,
+            score("thought_bubble") * 1.15,
+            score("comic") * 1.15,
+            score("4koma") * 1.25,
+            score("white_border") * 1.05,
             score("microsoft_paint_(medium)"),
             score("tegaki_draw_and_tweet")
         )
         let monochromeFlat = max(score("monochrome"), score("greyscale")) * 0.85
         let plainStandee = max(
-            score("simple_background") * 0.78,
-            score("white_background") * 0.88,
-            score("transparent_background") * 0.82
+            score("simple_background") * 0.82,
+            score("white_background") * 0.92,
+            score("transparent_background") * 0.85
         )
         let lowTechQuality = max(score("lowres"), score("jpeg_artifacts") * 0.75)
         // 若是官方原画立绘则适度宽容背景简约，若是低成熟度同人摸鱼 + 白底/草稿则严厉拉高风险
-        let standeeMitigation = proPositive >= 0.45 ? 0.55 : 1.0
+        let standeeMitigation = proPositive >= 0.55 ? 0.65 : 1.0
         let rawAmateur = max(hardSketch, monochromeFlat, plainStandee * standeeMitigation, lowTechQuality)
         let lowMaturityPenalty = (proArtistAffinity < 0.10 && modernEraScore < 0.45 && lightingAndScene < 0.12) ? 0.26 : 0.0
         let amateurRisk = max(0.0, min(1.0, rawAmateur + lowMaturityPenalty))
@@ -696,7 +705,7 @@ public actor CamieTaggerService {
         // 5. 极端畸形夸张身体比例与人体崩坏风险（精准狙击 gigantic_breasts / 超夸张巨臀 / bad_proportions，绝不误伤正常协调性感身材！）
         let giganticBreasts = score("gigantic_breasts")
         let extremeHugeBreasts = score("huge_breasts") >= 0.66 ? (score("huge_breasts") - 0.40) * 1.35 : 0.0
-        let extremeHugeAss = score("huge_ass") >= 0.60 ? (score("huge_ass") - 0.35) * 1.30 : 0.0
+        let extremeHugeAss = score("huge_ass") >= 0.46 ? (score("huge_ass") - 0.22) * 1.48 : 0.0
         let headlessOrganCloseup = (max(score("ass_focus"), score("butt_focus")) >= 0.58 && score("close-up") >= 0.35) ? 0.72 : 0.0
         let anatomyCollapse = max(score("bad_anatomy"), score("bad_proportions"), score("absurdly_fat_mons")) * 1.25
 

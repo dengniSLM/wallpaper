@@ -521,20 +521,44 @@ public final class AppCoordinator {
     public private(set) var toastMessage: String? = nil
     public private(set) var toastAction: ToastAction? = nil
 
-    // MARK: - 灵感推荐（每日特辑、二次元同画风探索、桌面试映与直存图册）状态
+    /// 单推荐模式的多页已审缓存与未审大容量储备池会话（支持翻回已审页 0ms 秒切、翻新页按需零风控懒审）
+    public struct DiscoverFeedPaginationSession: Sendable {
+        public var verifiedPages: [[RecommendationCandidate]] = []
+        public var currentPageIndex: Int = 0
+        public var pendingUnverifiedPool: [RecommendationCandidate] = []
+        public var auditContext: RecommendationService.PageVisualAuditContext? = nil
+        public var accumulatedAnchors: [DuplicateDetectionService.VisualDedupAnchor] = []
+
+        public init(
+            verifiedPages: [[RecommendationCandidate]] = [],
+            currentPageIndex: Int = 0,
+            pendingUnverifiedPool: [RecommendationCandidate] = [],
+            auditContext: RecommendationService.PageVisualAuditContext? = nil,
+            accumulatedAnchors: [DuplicateDetectionService.VisualDedupAnchor] = []
+        ) {
+            self.verifiedPages = verifiedPages
+            self.currentPageIndex = currentPageIndex
+            self.pendingUnverifiedPool = pendingUnverifiedPool
+            self.auditContext = auditContext
+            self.accumulatedAnchors = accumulatedAnchors
+        }
+    }
+
+    // MARK: - 灵感推荐（每日特辑、二次元同画风探索、多页翻页、桌面试映与直存图册）状态
     public var discoverFeedMode: DiscoverFeedMode = .dailyDigest
     public var discoverFilterAI: Bool = true {
         didSet {
             savePreference(discoverFilterAI, forKey: "AuraWall.DiscoverFilterAI")
-            if !isLoadingPreferences && selectedSection == .discover {
+            if !isLoadingPreferences && selectedSection == .discover && !isInMemoryOnly {
                 refreshCurrentDiscoverFeed(forceNextBatch: false)
             }
         }
     }
-    public var discoverMatchScreenAspect: Bool = true {
+    /// 是否仅限横屏/适配显示器画幅（默认 false：允许高质量竖版佳作入场并醒目标注；开启 true 时仅展示横屏桌面壁纸）
+    public var discoverMatchScreenAspect: Bool = false {
         didSet {
-            savePreference(discoverMatchScreenAspect, forKey: "AuraWall.DiscoverMatchScreenAspect")
-            if !isLoadingPreferences && selectedSection == .discover {
+            savePreference(discoverMatchScreenAspect, forKey: "AuraWall.DiscoverLandscapeOnlyV2")
+            if !isLoadingPreferences && selectedSection == .discover && !isInMemoryOnly {
                 refreshCurrentDiscoverFeed(forceNextBatch: false)
             }
         }
@@ -573,8 +597,8 @@ public final class AppCoordinator {
             }
         }
     }
-    /// 每日特辑每期生成张数（支持 12 / 18 / 24 / 30 张）
-    public var discoverDailyTargetCount: Int = 18 {
+    /// 每日特辑每页生成张数（默认 20 张，支持 12 / 18 / 20 / 24 / 30 张）
+    public var discoverDailyTargetCount: Int = 20 {
         didSet {
             let clamped = max(8, min(36, discoverDailyTargetCount))
             if discoverDailyTargetCount != clamped {
@@ -601,6 +625,8 @@ public final class AppCoordinator {
     public internal(set) var isAnalyzingExternalSeed: Bool = false
     public internal(set) var discoverTasteProfile: UserTasteProfile? = nil
     public internal(set) var recommendationFeedback: RecommendationFeedbackStore = RecommendationFeedbackStore()
+    public internal(set) var discoverPaginationByMode: [DiscoverFeedMode: DiscoverFeedPaginationSession] = [:]
+    public internal(set) var isAuditingNextDiscoverPage: Bool = false
     public internal(set) var isDiscoverLoading: Bool = false
     public internal(set) var discoverErrorMessage: String? = nil
     public internal(set) var collectingCandidateKeys: Set<String> = []
@@ -760,7 +786,7 @@ public final class AppCoordinator {
                 ? .ready(diskSizeBytes: 286_600_000, isLoadedInMemory: false)
                 : .notInstalled
             self.aestheticStyleStatus = AnimeQualityAndStyleService.isSuiteInstalledOnDisk
-                ? .ready(diskSizeBytes: 281_270_000, isLoadedInMemory: false)
+                ? .ready(diskSizeBytes: 331_432_000, isLoadedInMemory: false)
                 : .notInstalled
         }
     }
@@ -842,8 +868,8 @@ public final class AppCoordinator {
         if defaults.object(forKey: "AuraWall.DiscoverFilterAI") != nil {
             discoverFilterAI = defaults.bool(forKey: "AuraWall.DiscoverFilterAI")
         }
-        if defaults.object(forKey: "AuraWall.DiscoverMatchScreenAspect") != nil {
-            discoverMatchScreenAspect = defaults.bool(forKey: "AuraWall.DiscoverMatchScreenAspect")
+        if defaults.object(forKey: "AuraWall.DiscoverLandscapeOnlyV2") != nil {
+            discoverMatchScreenAspect = defaults.bool(forKey: "AuraWall.DiscoverLandscapeOnlyV2")
         }
         if let savedPopRaw = defaults.string(forKey: "AuraWall.DiscoverPopularityStrategy"),
            let parsedStrategy = DiscoverPopularityStrategy(rawValue: savedPopRaw) {

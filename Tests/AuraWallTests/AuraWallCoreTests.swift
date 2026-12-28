@@ -1651,6 +1651,52 @@ final class AuraWallCoreTests: XCTestCase {
             )
             coord.discoverFeedMode = .similarSeed
             try snapshotView(MainWindowView(coordinator: coord), width: 1200, height: 820, filename: "19f_discover_similar_console_and_local_strip_1200.png")
+
+            // 18f. 零风控多页翻页导航栏 + 「竖版佳作」防切头柔焦衬底卡片快照（1200x860 最小宽度）
+            let portraitSample = coord.wallpapers.first(where: { $0.aspectCategory == .portrait }) ?? sampleWallpapers[0]
+            let portraitPreviewStr = portraitSample.fileURL.absoluteString
+            _ = await ThumbnailCache.shared.remotePreviewImage(primaryURL: portraitPreviewStr, maxPixel: 720)
+            var mixedPage1 = Array(mockDiscoverList.prefix(3))
+            mixedPage1[1] = RecommendationCandidate(
+                uniqueKey: "pixiv:94115694",
+                platform: .pixiv,
+                siteBadge: "Pixiv",
+                artworkId: "94115694",
+                title: "夏空と潮風のメモリー · 竖幅原画",
+                authorName: "超凶の狄璐卡",
+                authorId: "1039353",
+                tags: ["光辉", "碧蓝航线", "阳光海滩"],
+                previewImageUrl: portraitPreviewStr,
+                originalImageUrl: portraitPreviewStr,
+                sourcePageUrl: "https://www.pixiv.net/artworks/94115694",
+                pixelWidth: 2480,
+                pixelHeight: 3860,
+                primaryHexHint: portraitSample.primaryHex,
+                styleHint: .anime,
+                popularityCount: 15000,
+                rawFavoritesCount: 10000,
+                popularityBadgeLabel: "★ 1w+ 收藏",
+                isAIGenerated: false,
+                reason: RecommendationReason(
+                    kind: .similarToSeed,
+                    badgeText: "同流派名家 · @csyday",
+                    detailText: "经 Kaloscope 纯画风基因推演的同流派知名画师高赞竖版佳作"
+                )
+            )
+            let mockPage2 = Array(mockDiscoverList.dropFirst(3))
+            coord.isShowingLocalSimilarStrip = false
+            coord.injectDiscoverStateForTesting(
+                dailyCandidates: mixedPage1,
+                dailyPages: [mixedPage1, mockPage2],
+                dailyPendingPool: mockDiscoverList,
+                isRead: true,
+                similarSeed: demoSeed,
+                similarCandidates: mixedPage1,
+                similarPages: [mixedPage1, mockPage2],
+                similarPendingPool: mockDiscoverList
+            )
+            coord.discoverFeedMode = .similarSeed
+            try snapshotView(MainWindowView(coordinator: coord), width: 1200, height: 860, filename: "19g_discover_pagination_and_portrait_1200.png")
         }
 
         // 19. 0 图新用户冷启动审美破冰引导页快照

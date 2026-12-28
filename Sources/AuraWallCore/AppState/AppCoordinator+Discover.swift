@@ -192,6 +192,7 @@ extension AppCoordinator {
             dailyRefreshPageCursor += 1
         }
         discoverFetchTask?.cancel()
+        isAuditingNextDiscoverPage = false
         isDiscoverLoading = true
         discoverErrorMessage = nil
 
@@ -243,9 +244,17 @@ extension AppCoordinator {
                 dateKey: todayKey,
                 generatedAt: now,
                 isRead: self.selectedSection == .discover,
-                candidates: batch.candidates
+                candidates: batch.candidates,
+                pages: [batch.candidates]
             )
             self.dailyDigestSnapshot = snap
+            self.discoverPaginationByMode[.dailyDigest] = DiscoverFeedPaginationSession(
+                verifiedPages: [batch.candidates],
+                currentPageIndex: 0,
+                pendingUnverifiedPool: batch.remainingUnverifiedPool,
+                auditContext: batch.auditContext,
+                accumulatedAnchors: Array(batch.visualAnchorsByKey.values)
+            )
             self.saveDailyDigestToDisk(snap)
             self.recommendationFeedback.recordExposedBatch(
                 batch.candidates,
@@ -282,20 +291,31 @@ extension AppCoordinator {
         return snap.candidates.count
     }
 
-    /// 当前激活浏览模式下经过局部兴趣簇与 AI 开关过滤后的可见推荐候选列表
+    /// 当前激活浏览模式下经过局部兴趣簇、横竖屏与 AI 开关过滤后的可见推荐候选列表
     public var activeDiscoverCandidates: [RecommendationCandidate] {
         let rawList: [RecommendationCandidate]
-        switch discoverFeedMode {
-        case .dailyDigest:
-            rawList = dailyDigestSnapshot?.candidates ?? []
-        case .forYou:
-            rawList = forYouCandidates
-        case .similarSeed:
-            rawList = similarSeedCandidates
+        if let session = discoverPaginationByMode[discoverFeedMode],
+           session.verifiedPages.indices.contains(session.currentPageIndex) {
+            rawList = session.verifiedPages[session.currentPageIndex]
+        } else {
+            switch discoverFeedMode {
+            case .dailyDigest:
+                rawList = dailyDigestSnapshot?.candidates ?? []
+            case .forYou:
+                rawList = forYouCandidates
+            case .similarSeed:
+                rawList = similarSeedCandidates
+            }
         }
+
+        let prefersPortraitMonitor = (discoverTasteProfile?.targetAspectCategories.isEmpty == false)
+            && (discoverTasteProfile?.targetAspectCategories.isSubset(of: [.portrait]) == true)
 
         return rawList.filter { item in
             if discoverFilterAI && item.isAIGenerated {
+                return false
+            }
+            if discoverMatchScreenAspect && !prefersPortraitMonitor && item.aspectCategory == .portrait {
                 return false
             }
             if recommendationFeedback.dismissedCandidateKeys.contains(item.uniqueKey) {
@@ -314,6 +334,183 @@ extension AppCoordinator {
                 return item.matchedClusterId == focusCluster
             }
             return true
+        }
+    }
+
+    // MARK: - 灵感推荐零风控多页浏览控制器（翻回已审页 0ms 瞬时直出 · 翻新页从大容量储备池按需抠脸懒审）
+
+    public var currentDiscoverPaginationSession: DiscoverFeedPaginationSession? {
+        discoverPaginationByMode[discoverFeedMode]
+    }
+
+    public var currentDiscoverPageIndex: Int {
+        guard let session = currentDiscoverPaginationSession, !session.verifiedPages.isEmpty else {
+            return 0
+        }
+        return max(0, min(session.verifiedPages.count - 1, session.currentPageIndex))
+    }
+
+    public var currentDiscoverPageNumber: Int {
+        currentDiscoverPageIndex + 1
+    }
+
+    public var verifiedDiscoverPageCount: Int {
+        max(1, currentDiscoverPaginationSession?.verifiedPages.count ?? 1)
+    }
+
+    public var pendingUnverifiedDiscoverCount: Int {
+        currentDiscoverPaginationSession?.pendingUnverifiedPool.count ?? 0
+    }
+
+    public var estimatedTotalDiscoverPages: Int {
+        let verified = verifiedDiscoverPageCount
+        let pending = pendingUnverifiedDiscoverCount
+        guard pending > 0 else { return verified }
+        let pageUnit = (discoverFeedMode == .dailyDigest) ? max(12, discoverDailyTargetCount) : 20
+        // 考量端侧抠脸与视觉去重约淘汰 35%~45%，按保守系数估算剩余储备可产出的精品页数
+        let extraPages = max(1, (pending + pageUnit) / max(18, Int(Double(pageUnit) * 1.55)))
+        return verified + extraPages
+    }
+
+    public var shouldShowDiscoverPaginationControls: Bool {
+        verifiedDiscoverPageCount > 1 || pendingUnverifiedDiscoverCount > 0 || isAuditingNextDiscoverPage
+    }
+
+    public var canGoPreviousDiscoverPage: Bool {
+        !isDiscoverLoading && !isAuditingNextDiscoverPage && currentDiscoverPageIndex > 0
+    }
+
+    public var canGoNextDiscoverPage: Bool {
+        guard !isDiscoverLoading && !isAuditingNextDiscoverPage else { return false }
+        if currentDiscoverPageIndex + 1 < verifiedDiscoverPageCount {
+            return true
+        }
+        return pendingUnverifiedDiscoverCount > 0
+    }
+
+    /// 同步当前分页会话激活页至各模式主候选数组与快照
+    private func syncActivePageSlice(for mode: DiscoverFeedMode) {
+        guard let session = discoverPaginationByMode[mode],
+              session.verifiedPages.indices.contains(session.currentPageIndex) else {
+            return
+        }
+        let slice = session.verifiedPages[session.currentPageIndex]
+        switch mode {
+        case .dailyDigest:
+            if var snap = dailyDigestSnapshot {
+                snap.candidates = slice
+                snap.pages = session.verifiedPages
+                dailyDigestSnapshot = snap
+                saveDailyDigestToDisk(snap)
+            }
+        case .forYou:
+            forYouCandidates = slice
+        case .similarSeed:
+            similarSeedCandidates = slice
+        }
+    }
+
+    public func previousDiscoverPage() {
+        guard canGoPreviousDiscoverPage else { return }
+        goToDiscoverPage(currentDiscoverPageIndex - 1)
+    }
+
+    public func goToDiscoverPage(_ targetIndex: Int) {
+        let mode = discoverFeedMode
+        guard var session = discoverPaginationByMode[mode], !session.verifiedPages.isEmpty else {
+            return
+        }
+        if session.verifiedPages.indices.contains(targetIndex) {
+            session.currentPageIndex = targetIndex
+            discoverPaginationByMode[mode] = session
+            syncActivePageSlice(for: mode)
+            return
+        }
+        if targetIndex == session.verifiedPages.count && !session.pendingUnverifiedPool.isEmpty {
+            nextDiscoverPage()
+        }
+    }
+
+    public func nextDiscoverPage() {
+        let mode = discoverFeedMode
+        guard var session = discoverPaginationByMode[mode], !session.verifiedPages.isEmpty else {
+            return
+        }
+        let nextIdx = session.currentPageIndex + 1
+        // 1. 目标页已通过抠脸质检 -> 0ms 纯内存瞬时切页
+        if session.verifiedPages.indices.contains(nextIdx) {
+            session.currentPageIndex = nextIdx
+            discoverPaginationByMode[mode] = session
+            syncActivePageSlice(for: mode)
+            return
+        }
+
+        // 2. 从单次召回的大容量未审储备池中按需懒执行端侧抠脸精审（无需重发 Pixiv 搜索，零风控）
+        guard !session.pendingUnverifiedPool.isEmpty,
+              !isAuditingNextDiscoverPage,
+              !isDiscoverLoading else {
+            return
+        }
+
+        isAuditingNextDiscoverPage = true
+        let unverifiedSnap = session.pendingUnverifiedPool
+        let alreadyAccepted = session.verifiedPages.flatMap { $0 }
+        let alreadyAnchors = session.accumulatedAnchors
+        let ownership = LocalLibraryOwnershipIndex(wallpapers: wallpapers)
+        var feedbackSnap = recommendationFeedback
+        feedbackSnap.pruneExpiredExposures()
+        let pageSize = (mode == .dailyDigest) ? discoverDailyTargetCount : 20
+        let fallbackContext = RecommendationService.PageVisualAuditContext(
+            seedForVisualRerank: mode == .similarSeed ? similarSeedDescriptor : nil,
+            focusMode: similarExploreFocusMode,
+            personalBaseline: nil,
+            maxPerArtistPerPage: (mode == .similarSeed && similarExploreFocusMode == .sameArtist) ? 0 : 3,
+            maxPerTagPerPage: 2,
+            prewarmThumbnails: discoverPrewarmThumbnails
+        )
+        let auditCtx = session.auditContext ?? fallbackContext
+
+        discoverFetchTask?.cancel()
+        discoverFetchTask = Task { @MainActor [weak self] in
+            guard let self = self else { return }
+            let nextBatch = await RecommendationService.shared.auditNextRecommendationPage(
+                unverifiedPool: unverifiedSnap,
+                alreadyAcceptedAcrossPages: alreadyAccepted,
+                alreadyAcceptedAnchors: alreadyAnchors,
+                ownership: ownership,
+                feedback: feedbackSnap,
+                context: auditCtx,
+                targetPageSize: pageSize
+            )
+            guard !Task.isCancelled else {
+                self.isAuditingNextDiscoverPage = false
+                return
+            }
+            self.isAuditingNextDiscoverPage = false
+
+            guard var latestSession = self.discoverPaginationByMode[mode] else { return }
+            latestSession.pendingUnverifiedPool = nextBatch.remainingUnverifiedPool
+
+            if nextBatch.candidates.isEmpty {
+                self.discoverPaginationByMode[mode] = latestSession
+                self.showToast("当前储备池剩余候选均未通过抠脸画功质检，可点击「换一批」拉取全新作品池")
+                return
+            }
+
+            let now = Date()
+            self.recommendationFeedback.recordExposedBatch(
+                nextBatch.candidates,
+                visualAnchorsByKey: nextBatch.visualAnchorsByKey,
+                now: now
+            )
+            self.recommendationFeedback.pruneExpiredExposures(now: now)
+            self.saveRecommendationFeedbackToDisk()
+
+            latestSession.verifiedPages.append(nextBatch.candidates)
+            latestSession.currentPageIndex = latestSession.verifiedPages.count - 1
+            latestSession.accumulatedAnchors.append(contentsOf: nextBatch.visualAnchorsByKey.values)
+            self.discoverPaginationByMode[mode] = latestSession
+            self.syncActivePageSlice(for: mode)
         }
     }
 
@@ -409,6 +606,7 @@ extension AppCoordinator {
 
         self.similarSeedDescriptor = initialSeed
         self.similarSeedCandidates = []
+        self.discoverPaginationByMode[.similarSeed] = nil
         self.similarSeedPageCursor = 0
         self.similarExploreFocusMode = .comprehensive
         self.similarActiveAnchorTags = nil
@@ -443,6 +641,7 @@ extension AppCoordinator {
         discoverErrorMessage = nil
         similarSeedDescriptor = nil
         similarSeedCandidates = []
+        discoverPaginationByMode[.similarSeed] = nil
         similarSeedPageCursor = 0
         similarActiveAnchorTags = nil
     }
@@ -822,6 +1021,7 @@ extension AppCoordinator {
         guard let profile = discoverTasteProfile else { return }
 
         discoverFetchTask?.cancel()
+        isAuditingNextDiscoverPage = false
         isDiscoverLoading = true
         discoverErrorMessage = nil
 
@@ -940,6 +1140,14 @@ extension AppCoordinator {
             self.recommendationFeedback.pruneExpiredExposures(now: now)
             self.saveRecommendationFeedbackToDisk()
 
+            self.discoverPaginationByMode[mode] = DiscoverFeedPaginationSession(
+                verifiedPages: [batch.candidates],
+                currentPageIndex: 0,
+                pendingUnverifiedPool: batch.remainingUnverifiedPool,
+                auditContext: batch.auditContext,
+                accumulatedAnchors: Array(batch.visualAnchorsByKey.values)
+            )
+
             switch mode {
             case .dailyDigest:
                 let todayKey = DailyDigestSnapshot.makeDateKey(for: now)
@@ -947,7 +1155,8 @@ extension AppCoordinator {
                     dateKey: todayKey,
                     generatedAt: now,
                     isRead: self.selectedSection == .discover,
-                    candidates: batch.candidates
+                    candidates: batch.candidates,
+                    pages: [batch.candidates]
                 )
                 self.dailyDigestSnapshot = snap
                 self.saveDailyDigestToDisk(snap)
@@ -1008,7 +1217,7 @@ extension AppCoordinator {
                 popularityStrategy: popularityStrategy,
                 prewarmThumbnails: prewarm,
                 page: fyPage,
-                targetCount: 24,
+                targetCount: 20,
                 personalBaseline: personalBaseline
             )
         case .similarSeed:
@@ -1028,7 +1237,7 @@ extension AppCoordinator {
                 popularityStrategy: popularityStrategy,
                 pageOffset: simPage,
                 prewarmThumbnails: prewarm,
-                targetCount: targetCountFallback(24),
+                targetCount: targetCountFallback(20),
                 personalBaseline: personalBaseline
             )
         }
@@ -1735,6 +1944,11 @@ extension AppCoordinator {
            let snap = try? JSONDecoder().decode(DailyDigestSnapshot.self, from: data) {
             if snap.schemaVersion >= DailyDigestSnapshot.currentSchemaVersion {
                 self.dailyDigestSnapshot = snap
+                let savedPages = (snap.pages?.isEmpty == false) ? (snap.pages ?? [snap.candidates]) : [snap.candidates]
+                self.discoverPaginationByMode[.dailyDigest] = DiscoverFeedPaginationSession(
+                    verifiedPages: savedPages,
+                    currentPageIndex: 0
+                )
             } else {
                 // 旧版未经过四重视觉去重与 1080P+ 清晰度升级的缓存自动失效重建
                 try? FileManager.default.removeItem(at: url)
@@ -1766,32 +1980,62 @@ extension AppCoordinator {
         }
     }
 
-    /// 供自动化单元测试与离屏 UI 视觉快照生成器注入确定性的推荐列表与桌面试映状态
+    /// 供自动化单元测试与离屏 UI 视觉快照生成器注入确定性的推荐列表、多页分页与桌面试映状态
     public func injectDiscoverStateForTesting(
         dailyCandidates: [RecommendationCandidate],
+        dailyPages: [[RecommendationCandidate]]? = nil,
+        dailyPendingPool: [RecommendationCandidate] = [],
         isRead: Bool = false,
         forYouCandidates: [RecommendationCandidate] = [],
         similarSeed: SeedWallpaperDescriptor? = nil,
         similarCandidates: [RecommendationCandidate] = [],
+        similarPages: [[RecommendationCandidate]]? = nil,
+        similarPendingPool: [RecommendationCandidate] = [],
         trialSession: DesktopTrialSession? = nil
     ) {
         rebuildDiscoverTasteProfile()
+        let resolvedDailyPages = dailyPages ?? (dailyCandidates.isEmpty ? [] : [dailyCandidates])
         self.dailyDigestSnapshot = DailyDigestSnapshot(
             dateKey: DailyDigestSnapshot.makeDateKey(),
             generatedAt: Date(),
             isRead: isRead,
-            candidates: dailyCandidates
+            candidates: resolvedDailyPages.first ?? dailyCandidates,
+            pages: resolvedDailyPages.isEmpty ? nil : resolvedDailyPages
         )
+        if !resolvedDailyPages.isEmpty {
+            self.discoverPaginationByMode[.dailyDigest] = DiscoverFeedPaginationSession(
+                verifiedPages: resolvedDailyPages,
+                currentPageIndex: 0,
+                pendingUnverifiedPool: dailyPendingPool,
+                auditContext: RecommendationService.PageVisualAuditContext(prewarmThumbnails: false)
+            )
+        }
         if !forYouCandidates.isEmpty {
             self.forYouCandidates = forYouCandidates
+            self.discoverPaginationByMode[.forYou] = DiscoverFeedPaginationSession(
+                verifiedPages: [forYouCandidates],
+                currentPageIndex: 0,
+                auditContext: RecommendationService.PageVisualAuditContext(prewarmThumbnails: false)
+            )
         }
         if let seed = similarSeed {
             self.similarSeedDescriptor = seed
         }
-        if !similarCandidates.isEmpty {
-            self.similarSeedCandidates = similarCandidates
+        let resolvedSimPages = similarPages ?? (similarCandidates.isEmpty ? [] : [similarCandidates])
+        if !resolvedSimPages.isEmpty {
+            self.similarSeedCandidates = resolvedSimPages[0]
+            self.discoverPaginationByMode[.similarSeed] = DiscoverFeedPaginationSession(
+                verifiedPages: resolvedSimPages,
+                currentPageIndex: 0,
+                pendingUnverifiedPool: similarPendingPool,
+                auditContext: RecommendationService.PageVisualAuditContext(
+                    seedForVisualRerank: similarSeed,
+                    prewarmThumbnails: false
+                )
+            )
         }
         self.activeTrialSession = trialSession
+        self.isAuditingNextDiscoverPage = false
         self.isDiscoverLoading = false
         self.discoverErrorMessage = nil
     }
