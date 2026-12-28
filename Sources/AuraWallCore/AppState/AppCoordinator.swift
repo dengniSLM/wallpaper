@@ -555,6 +555,11 @@ public final class AppCoordinator {
     public internal(set) var forYouCandidates: [RecommendationCandidate] = []
     public internal(set) var similarSeedDescriptor: SeedWallpaperDescriptor? = nil
     public internal(set) var similarSeedCandidates: [RecommendationCandidate] = []
+    public var similarSeedHistoryStack: [SeedWallpaperDescriptor] = []
+    public var similarExploreFocusMode: SimilarExploreFocusMode = .comprehensive
+    public var similarActiveAnchorTags: Set<String>? = nil
+    public var isShowingLocalSimilarStrip: Bool = true
+    public internal(set) var isAnalyzingExternalSeed: Bool = false
     public internal(set) var discoverTasteProfile: UserTasteProfile? = nil
     public internal(set) var recommendationFeedback: RecommendationFeedbackStore = RecommendationFeedbackStore()
     public internal(set) var isDiscoverLoading: Bool = false
@@ -570,6 +575,7 @@ public final class AppCoordinator {
     @ObservationIgnored internal var dailyRefreshPageCursor: Int = 0
     @ObservationIgnored internal var forYouPageCursor: Int = 1
     @ObservationIgnored internal var similarSeedPageCursor: Int = 0
+    @ObservationIgnored internal var similarSeedBridgeTask: Task<Void, Never>? = nil
 
     // 画廊过滤、排序与侧边栏聚合统计的高速内存缓存（消除主线程近两千张壁纸的重复过滤重排）
     internal var libraryContentRevision: UInt64 = 0

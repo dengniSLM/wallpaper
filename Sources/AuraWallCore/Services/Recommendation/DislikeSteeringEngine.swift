@@ -1,7 +1,7 @@
 import Foundation
 import CoreGraphics
 import AppKit
-import Vision
+@preconcurrency import Vision
 
 // MARK: - 端侧贝叶斯数量惯性护盾、三维画风排斥与多源上游搜索方向制导引擎
 
@@ -604,6 +604,20 @@ public enum DislikeSteeringEngine {
         }
     }
 
+    /// 异步非阻塞提取 macOS Vision 深度卷积视觉特征归档（经专用串行队列隔离，零占用 Swift 协作式线程池）
+    public static func computeArchivedFeaturePrintAsync(from cgImage: CGImage) async -> Data? {
+        await withCheckedContinuation { continuation in
+            visionFeaturePrintQueue.async {
+                if Task.isCancelled {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                let archived = computeArchivedFeaturePrintOnVisionQueue(from: cgImage)
+                continuation.resume(returning: archived)
+            }
+        }
+    }
+
     private static func computeArchivedFeaturePrintOnVisionQueue(from cgImage: CGImage) -> Data? {
         let req = VNGenerateImageFeaturePrintRequest()
         req.revision = VNGenerateImageFeaturePrintRequestRevision1
@@ -680,28 +694,104 @@ public enum DislikeSteeringEngine {
         return min(62.0, totalPenalty)
     }
 
-    /// 异步非阻塞计算已解码候选缩略图与「排斥画风视觉原型池」的纯视觉画风排斥惩罚分 (0...28)：
-    /// 通过 withCheckedContinuation 投递至独立串行 visionFeaturePrintQueue，零占用 Swift Cooperative Thread Pool 线程，彻底根治高并发死锁。
-    public static func computeVisualStylePrototypePenaltyAsync(
-        for cgImage: CGImage,
-        resolvedPrototypes: [ResolvedVisualPrototype]
-    ) async -> Double {
-        guard !resolvedPrototypes.isEmpty else { return 0.0 }
-        let colorMetrics = ImageAnalyzer.extractColorMetrics(from: cgImage)
-        let needsVisionPrint = resolvedPrototypes.contains(where: { $0.print != nil })
+    /// 候选缩略图单次解码综合视觉评估结果（同时输出负向排斥画风惩罚 + 相对种子图的端侧神经视觉与影调相似度）
+    public struct CandidateVisualEvaluation: Sendable, Equatable {
+        public let dislikePenalty: Double
+        public let seedVisualSimilarity: Double // 0.0 ... 1.0
+        public let colorMoodSimilarity: Double  // 0.0 ... 1.0
 
+        public init(
+            dislikePenalty: Double = 0.0,
+            seedVisualSimilarity: Double = 0.0,
+            colorMoodSimilarity: Double = 0.0
+        ) {
+            self.dislikePenalty = dislikePenalty
+            self.seedVisualSimilarity = seedVisualSimilarity
+            self.colorMoodSimilarity = colorMoodSimilarity
+        }
+    }
+
+    /// 计算两个十六进制色号在感知加权 sRGB 空间中的连续相似度 (0.0 ... 1.0)
+    public static func computeHexColorSimilarity(_ hexA: String, _ hexB: String) -> Double {
+        guard let cA = NSColor(hexString: hexA)?.usingColorSpace(.sRGB),
+              let cB = NSColor(hexString: hexB)?.usingColorSpace(.sRGB) else {
+            return 0.0
+        }
+        let dr = Double(cA.redComponent - cB.redComponent)
+        let dg = Double(cA.greenComponent - cB.greenComponent)
+        let db = Double(cA.blueComponent - cB.blueComponent)
+        let rMean = Double(cA.redComponent + cB.redComponent) * 0.5
+        // Redmean 低开销人眼感知色差近似公式，最大理论距离约为 3.0
+        let weightedSq = (2.0 + rMean) * dr * dr + 4.0 * dg * dg + (3.0 - rMean) * db * db
+        let normDist = sqrt(max(0.0, weightedSq)) / 3.0
+        return max(0.0, min(1.0, 1.0 - normDist * 1.35))
+    }
+
+    /// 将 Vision FeaturePrint (Revision 1) 距离映射为 [0.0, 1.0] 连续视觉画风相似度
+    public static func normalizeFeaturePrintSimilarity(distance: Float) -> Double {
+        let d = Double(distance)
+        guard d.isFinite, d >= 0 else { return 0.0 }
+        if d <= 2.2 {
+            // 归一化欧氏距离空间 [0, 2]
+            return max(0.0, min(1.0, (1.35 - d) / 1.15))
+        }
+        // 未归一化 Revision 1 特征距离空间（同图 ~0，相近画风笔触 ~7..14，无关图 >21）
+        if d <= 5.0 { return 1.0 }
+        if d >= 22.0 { return 0.0 }
+        return max(0.0, min(1.0, (22.0 - d) / 17.0))
+    }
+
+    /// 单次 Vision 特征提取同时完成「负向排斥原型惩罚」与「以图寻觅正向种子视觉+色调契合度」评估（串行队列隔离零死锁、零重复推理）
+    public static func evaluateCandidateVisualsAsync(
+        for cgImage: CGImage,
+        resolvedPrototypes: [ResolvedVisualPrototype],
+        seedPrint: VNFeaturePrintObservation? = nil,
+        seedColor: StandardColorCategory? = nil,
+        seedBrightness: BrightnessLevel? = nil,
+        seedWarmth: WarmthLevel? = nil,
+        seedPrimaryHex: String? = nil
+    ) async -> CandidateVisualEvaluation {
+        let colorMetrics = ImageAnalyzer.extractColorMetrics(from: cgImage)
+        let colorMoodSim: Double = {
+            guard let sColor = seedColor else { return 0.0 }
+            var score = 0.0
+            if colorMetrics.standardColor == sColor {
+                score += 0.44
+            }
+            if let sHex = seedPrimaryHex {
+                score += computeHexColorSimilarity(colorMetrics.primaryHex, sHex) * 0.28
+            } else if colorMetrics.standardColor == sColor {
+                score += 0.18
+            }
+            if let sBr = seedBrightness, colorMetrics.brightness == sBr {
+                score += 0.16
+            }
+            if let sWm = seedWarmth, colorMetrics.warmth == sWm {
+                score += 0.12
+            }
+            return max(0.0, min(1.0, score))
+        }()
+
+        let needsVisionPrint = (seedPrint != nil) || resolvedPrototypes.contains(where: { $0.print != nil })
         guard needsVisionPrint else {
-            return evaluatePrototypeSimilarityPenalty(
-                colorMetrics: colorMetrics,
-                candidatePrint: nil,
-                prototypes: resolvedPrototypes
+            let pen = resolvedPrototypes.isEmpty
+                ? 0.0
+                : evaluatePrototypeSimilarityPenalty(
+                    colorMetrics: colorMetrics,
+                    candidatePrint: nil,
+                    prototypes: resolvedPrototypes
+                )
+            return CandidateVisualEvaluation(
+                dislikePenalty: pen,
+                seedVisualSimilarity: 0.0,
+                colorMoodSimilarity: colorMoodSim
             )
         }
 
         return await withCheckedContinuation { continuation in
             visionFeaturePrintQueue.async {
                 if Task.isCancelled {
-                    continuation.resume(returning: 0.0)
+                    continuation.resume(returning: CandidateVisualEvaluation(colorMoodSimilarity: colorMoodSim))
                     return
                 }
                 let req = VNGenerateImageFeaturePrintRequest()
@@ -709,14 +799,45 @@ public enum DislikeSteeringEngine {
                 let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
                 try? handler.perform([req])
                 let candidatePrint = req.results?.first as? VNFeaturePrintObservation
-                let score = evaluatePrototypeSimilarityPenalty(
-                    colorMetrics: colorMetrics,
-                    candidatePrint: candidatePrint,
-                    prototypes: resolvedPrototypes
+
+                let penalty = resolvedPrototypes.isEmpty
+                    ? 0.0
+                    : evaluatePrototypeSimilarityPenalty(
+                        colorMetrics: colorMetrics,
+                        candidatePrint: candidatePrint,
+                        prototypes: resolvedPrototypes
+                    )
+
+                var seedVisSim = 0.0
+                if let cPrint = candidatePrint, let sPrint = seedPrint {
+                    var dist: Float = 999.0
+                    if (try? cPrint.computeDistance(&dist, to: sPrint)) != nil {
+                        seedVisSim = normalizeFeaturePrintSimilarity(distance: dist)
+                    }
+                }
+
+                continuation.resume(
+                    returning: CandidateVisualEvaluation(
+                        dislikePenalty: penalty,
+                        seedVisualSimilarity: seedVisSim,
+                        colorMoodSimilarity: colorMoodSim
+                    )
                 )
-                continuation.resume(returning: score)
             }
         }
+    }
+
+    /// 异步非阻塞计算已解码候选缩略图与「排斥画风视觉原型池」的纯视觉画风排斥惩罚分 (0...28)：
+    /// 通过 withCheckedContinuation 投递至独立串行 visionFeaturePrintQueue，零占用 Swift Cooperative Thread Pool 线程，彻底根治高并发死锁。
+    public static func computeVisualStylePrototypePenaltyAsync(
+        for cgImage: CGImage,
+        resolvedPrototypes: [ResolvedVisualPrototype]
+    ) async -> Double {
+        let eval = await evaluateCandidateVisualsAsync(
+            for: cgImage,
+            resolvedPrototypes: resolvedPrototypes
+        )
+        return eval.dislikePenalty
     }
 
     /// 同步计算已解码候选缩略图与「排斥画风视觉原型池」之间的纯视觉画风排斥惩罚分 (0...28，内部经串行队列保护)

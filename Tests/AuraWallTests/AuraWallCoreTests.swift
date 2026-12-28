@@ -1335,6 +1335,47 @@ final class AuraWallCoreTests: XCTestCase {
             coord.showToast("已无损存入相册「二次元精选」：星降る夜の約束")
             try snapshotView(MainWindowView(coordinator: coord), width: 1200, height: 760, filename: "19d_discover_compact_dismissible_toast_1200.png")
             coord.dismissToast()
+
+            // 18d. 「以图寻觅」模式快照 1：未选定种子时的零污染灵感投放台（含拖拽/粘贴入口与本地收藏快选网格，最小宽度 1200x760）
+            coord.activeTrialSession = nil
+            if mockDiscoverList.count >= 2, coord.isCandidateSoftDisliked(mockDiscoverList[1]) {
+                coord.toggleSoftDislikeCandidate(mockDiscoverList[1])
+            }
+            coord.clearSimilarSeedToDropzone()
+            coord.selectDiscoverFeedMode(.similarSeed)
+            try snapshotView(MainWindowView(coordinator: coord), width: 1200, height: 760, filename: "19e_discover_similar_dropzone_1200.png")
+
+            // 18e. 「以图寻觅」模式快照 2：激活种子交互式控制台（含接力历史回退、逆向溯源徽标、视角胶囊、特征标签芯片与顶部本地相似壁纸配对栏）
+            var demoSeed = SeedWallpaperDescriptor(from: sampleWallpapers[0])
+            demoSeed.title = "星降る夜の約束"
+            demoSeed.authorName = "藤原あき"
+            demoSeed.authorId = "27517"
+            demoSeed.resolvedPixivId = "108452310"
+            demoSeed.bridgeStatus = .bridged("已自动关联 Pixiv #108452310")
+            demoSeed.tags = [
+                WallpaperTagEntry(name: "芙莉莲", source: .character),
+                WallpaperTagEntry(name: "葬送的芙莉莲", source: .copyright),
+                WallpaperTagEntry(name: "璀璨星空", source: .vision),
+                WallpaperTagEntry(name: "水彩光影", source: .vision)
+            ]
+            // 让图库中另一张壁纸共享同色调与特征标签以触发顶部「本地图库相似存量（双屏搭配）」配对栏真实渲染
+            if sampleWallpapers.count >= 2 {
+                sampleWallpapers[1].standardColor = sampleWallpapers[0].standardColor
+                sampleWallpapers[1].primaryHex = sampleWallpapers[0].primaryHex
+                sampleWallpapers[1].tags = WallpaperItem.deduplicateTags(
+                    sampleWallpapers[1].tags + [WallpaperTagEntry(name: "璀璨星空", source: .vision)]
+                )
+            }
+            coord.similarSeedHistoryStack = [SeedWallpaperDescriptor(from: mockDiscoverList[0])]
+            coord.isShowingLocalSimilarStrip = true
+            coord.injectDiscoverStateForTesting(
+                dailyCandidates: mockDiscoverList,
+                isRead: true,
+                similarSeed: demoSeed,
+                similarCandidates: mockDiscoverList
+            )
+            coord.discoverFeedMode = .similarSeed
+            try snapshotView(MainWindowView(coordinator: coord), width: 1200, height: 820, filename: "19f_discover_similar_console_and_local_strip_1200.png")
         }
 
         // 19. 0 图新用户冷启动审美破冰引导页快照

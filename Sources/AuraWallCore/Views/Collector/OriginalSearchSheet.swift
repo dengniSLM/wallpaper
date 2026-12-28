@@ -788,7 +788,7 @@ public struct OriginalSearchSheet: View {
                     }
                 }
 
-                HStack(spacing: 6) {
+                FlowTagLayout(spacing: 6) {
                     // 仅当来源画质更优（或远端规格未知但有直链）时才提供下载覆盖按钮；若画质不如本地或已持平则直接省去下载按钮
                     if match.hdImageUrl != nil && !shouldSkip {
                         if isDownloadingThisMatch {
@@ -799,28 +799,31 @@ public struct OriginalSearchSheet: View {
                                     .foregroundStyle(Color.accentColor)
                             }
                             .padding(.trailing, 4)
+                            .fixedSize()
                         } else if isUpgrade {
                             Button {
                                 coordinator.downloadHDOriginalFromMatch(match, replaceItem: wallpaper)
                             } label: {
                                 Label(
-                                    isTopRecommended ? "下载最佳原图并覆盖" : "下载并覆盖本地原图",
+                                    isTopRecommended ? "下载最佳原图覆盖" : "下载覆盖原图",
                                     systemImage: "arrow.down.circle.fill"
                                 )
                                 .font(.system(size: 11, weight: .semibold))
                             }
                             .buttonStyle(.borderedProminent)
                             .controlSize(.small)
+                            .fixedSize()
                             .disabled(isUpgradingAnyForThisWP)
                         } else {
                             Button {
                                 coordinator.downloadHDOriginalFromMatch(match, replaceItem: wallpaper)
                             } label: {
-                                Label("按需下载覆盖原图", systemImage: "arrow.down.circle")
+                                Label("下载覆盖原图", systemImage: "arrow.down.circle")
                                     .font(.system(size: 11, weight: .medium))
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
+                            .fixedSize()
                             .disabled(isUpgradingAnyForThisWP)
                         }
                     }
@@ -828,11 +831,26 @@ public struct OriginalSearchSheet: View {
                     Button {
                         pendingAdoptMatch = match
                     } label: {
-                        Label("仅采纳原始命名与标签", systemImage: "tag.fill")
+                        Label("采纳命名与标签", systemImage: "tag.fill")
                             .font(.system(size: 11, weight: .medium))
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
+                    .fixedSize()
+
+                    Button {
+                        dismiss()
+                        withAnimation(AuraWallAnimation.pillMicro) {
+                            coordinator.exploreSimilarStyle(from: match, fallbackWallpaper: wallpaper)
+                        }
+                    } label: {
+                        Label("相似推荐", systemImage: "point.3.connected.trianglepath.dotted")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .fixedSize()
+                    .help("以此原站作品的协同图谱、画师与标签为种子，寻觅更多同画风壁纸")
 
                     Button {
                         comparingMatch = match
@@ -842,6 +860,7 @@ public struct OriginalSearchSheet: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
+                    .fixedSize()
 
                     if let pageURL = URL(string: match.sourcePageUrl) {
                         Button {
@@ -852,6 +871,7 @@ public struct OriginalSearchSheet: View {
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
+                        .fixedSize()
                     }
 
                     if coordinator.canOpenAuthorWorks(for: match) {
@@ -863,10 +883,9 @@ public struct OriginalSearchSheet: View {
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
+                        .fixedSize()
                         .help(coordinator.authorWorksMenuTitle(for: match))
                     }
-
-                    Spacer(minLength: 0)
                 }
                 .padding(.top, 2)
             }
