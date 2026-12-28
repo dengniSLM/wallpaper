@@ -353,7 +353,7 @@ public struct DiscoverView: View {
 
     private func activeTrialControlBanner(session: DesktopTrialSession) -> some View {
         let candidate = session.candidate
-        let isSaved = coordinator.collectedWallpaperIdByCandidateKey[candidate.uniqueKey] != nil
+        let isSaved = coordinator.existingLibraryWallpaperId(for: candidate) != nil
         let isSaving = coordinator.collectingCandidateKeys.contains(candidate.uniqueKey)
 
         return HStack(spacing: 12) {
@@ -632,8 +632,10 @@ public struct DiscoverView: View {
             Divider()
 
             if !coordinator.albums.isEmpty {
+                let savedId = coordinator.existingLibraryWallpaperId(for: candidate)
                 Section("直接存入我的相册") {
                     ForEach(coordinator.albums, id: \.id) { album in
+                        let inThisAlbum = savedId.map { album.wallpaperIds.contains($0) } ?? false
                         Button {
                             coordinator.saveRecommendationCandidate(
                                 candidate,
@@ -642,7 +644,10 @@ public struct DiscoverView: View {
                                 applyToDesktop: applyToDesktop
                             )
                         } label: {
-                            Label(album.name, systemImage: album.iconName)
+                            Label(
+                                inThisAlbum ? "\(album.name)（已在相册）" : album.name,
+                                systemImage: inThisAlbum ? "checkmark.circle.fill" : album.iconName
+                            )
                         }
                     }
                 }
@@ -709,7 +714,19 @@ private struct DiscoverCandidateCardView: View {
     @State private var isHovering: Bool = false
 
     private var savedWallpaperId: UUID? {
-        coordinator.collectedWallpaperIdByCandidateKey[candidate.uniqueKey]
+        coordinator.existingLibraryWallpaperId(for: candidate)
+    }
+
+    private var savedAlbumNames: [String] {
+        guard let wpId = savedWallpaperId else { return [] }
+        return coordinator.containingAlbumNames(for: wpId)
+    }
+
+    private var savedTooltipText: String {
+        if savedAlbumNames.isEmpty {
+            return "已在本地图库中，点击前往画廊定位查看"
+        }
+        return "已在本地图库（已归入相册：\(savedAlbumNames.joined(separator: "、"))），点击前往画廊定位查看"
     }
 
     private var isCollecting: Bool {
@@ -790,6 +807,23 @@ private struct DiscoverCandidateCardView: View {
                 .overlay(alignment: .topLeading) {
                     if !isSoftDisliked {
                         HStack(spacing: 5) {
+                            if savedWallpaperId != nil {
+                                HStack(spacing: 3.5) {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .font(.system(size: 9.5, weight: .bold))
+                                    Text("已入库")
+                                        .font(.system(size: 10, weight: .bold))
+                                }
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(
+                                    Capsule()
+                                        .fill(Color(red: 0.10, green: 0.65, blue: 0.33).opacity(0.94))
+                                )
+                                .foregroundStyle(.white)
+                                .shadow(color: .black.opacity(0.22), radius: 3, y: 1)
+                            }
+
                             if isCurrentlyTrialing {
                                 HStack(spacing: 4) {
                                     Circle().fill(.green).frame(width: 6, height: 6)
@@ -809,12 +843,14 @@ private struct DiscoverCandidateCardView: View {
                                     .foregroundStyle(.white)
                             }
 
-                            Text(candidate.resolutionTier.rawValue)
-                                .font(.system(size: 9.5, weight: .bold, design: .rounded))
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2.5)
-                                .background(Capsule().fill(.black.opacity(0.48)))
-                                .foregroundStyle(.white.opacity(0.92))
+                            if !(isCurrentlyTrialing && savedWallpaperId != nil) {
+                                Text(candidate.resolutionTier.rawValue)
+                                    .font(.system(size: 9.5, weight: .bold, design: .rounded))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2.5)
+                                    .background(Capsule().fill(.black.opacity(0.48)))
+                                    .foregroundStyle(.white.opacity(0.92))
+                            }
                         }
                         .padding(8)
                     }
@@ -838,7 +874,21 @@ private struct DiscoverCandidateCardView: View {
                                 coordinator.dismissRecommendationCandidate(candidate)
                             }
                         } label: {
-                            Label("从当前列表直接移除", systemImage: "eye.slash")
+                            Label("仅隐藏此单图（不影响审美偏好）", systemImage: "eye.slash")
+                        }
+
+                        let actionableTags = candidate.meaningfulDislikeMenuTags(maxCount: 3)
+                        if !actionableTags.isEmpty {
+                            Divider()
+                            ForEach(actionableTags, id: \.self) { tag in
+                                Button {
+                                    withAnimation(AuraWallAnimation.pillMicro) {
+                                        coordinator.dislikeRecommendationTag(tag, from: candidate)
+                                    }
+                                } label: {
+                                    Label("减少「#\(tag)」相关推荐", systemImage: "tag.slash")
+                                }
+                            }
                         }
 
                         if let author = candidate.authorName, !author.isEmpty {
@@ -985,19 +1035,20 @@ private struct DiscoverCandidateCardView: View {
                                 HStack(spacing: 4) {
                                     Image(systemName: "checkmark.circle.fill")
                                         .font(.system(size: 11))
-                                    Text("已存入")
+                                    Text("已入库")
                                         .font(.system(size: 11, weight: .semibold))
+                                        .lineLimit(1)
                                 }
                                 .padding(.horizontal, 9)
                                 .padding(.vertical, 5)
                                 .background(
                                     RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                        .fill(Color.green.opacity(0.15))
+                                        .fill(Color.green.opacity(0.17))
                                 )
-                                .foregroundStyle(.green)
+                                .foregroundStyle(Color(red: 0.08, green: 0.60, blue: 0.30))
                             }
                             .buttonStyle(.plain)
-                            .help("已存入本地图库，点击前往画廊查看")
+                            .help(savedTooltipText)
                         } else {
                             Button {
                                 coordinator.saveRecommendationCandidate(candidate)
@@ -1029,16 +1080,32 @@ private struct DiscoverCandidateCardView: View {
                         }
 
                         Menu {
+                            if let wpId = savedWallpaperId {
+                                Button {
+                                    coordinator.selectedWallpaperId = wpId
+                                    coordinator.selectedSection = .allWallpapers
+                                } label: {
+                                    Label("在图库中定位查看", systemImage: "photo.on.rectangle.angled")
+                                }
+                                Divider()
+                            }
+
                             Button {
                                 coordinator.saveRecommendationCandidate(candidate, markFavorite: true)
                             } label: {
-                                Label("入库并点亮「我的收藏」", systemImage: "heart.fill")
+                                Label(
+                                    savedWallpaperId != nil ? "点亮「我的收藏」" : "入库并点亮「我的收藏」",
+                                    systemImage: "heart.fill"
+                                )
                             }
 
                             Button {
                                 coordinator.saveRecommendationCandidate(candidate, applyToDesktop: true)
                             } label: {
-                                Label("入库并立即设为桌面壁纸", systemImage: "desktopcomputer")
+                                Label(
+                                    savedWallpaperId != nil ? "立即设为桌面壁纸" : "入库并立即设为桌面壁纸",
+                                    systemImage: "desktopcomputer"
+                                )
                             }
 
                             Divider()
@@ -1046,10 +1113,14 @@ private struct DiscoverCandidateCardView: View {
                             if !coordinator.albums.isEmpty {
                                 Section("直接存入我的相册") {
                                     ForEach(coordinator.albums, id: \.id) { album in
+                                        let inThisAlbum = savedWallpaperId.map { album.wallpaperIds.contains($0) } ?? false
                                         Button {
                                             coordinator.saveRecommendationCandidate(candidate, targetAlbum: album)
                                         } label: {
-                                            Label(album.name, systemImage: album.iconName)
+                                            Label(
+                                                inThisAlbum ? "\(album.name)（已在相册）" : album.name,
+                                                systemImage: inThisAlbum ? "checkmark.circle.fill" : album.iconName
+                                            )
                                         }
                                     }
                                 }
@@ -1098,6 +1169,13 @@ private struct DiscoverCandidateCardView: View {
         }
         .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
         .glassCard(cornerRadius: 13, isHighlighted: isCurrentlyTrialing)
+        .overlay {
+            if savedWallpaperId != nil && !isCurrentlyTrialing && !isSoftDisliked {
+                RoundedRectangle(cornerRadius: 13, style: .continuous)
+                    .strokeBorder(Color.green.opacity(0.45), lineWidth: 1.25)
+                    .allowsHitTesting(false)
+            }
+        }
         .onHover { isHovering = $0 }
     }
 }
@@ -1419,13 +1497,42 @@ private struct DiscoverCandidateDetailSheet: View {
     let candidate: RecommendationCandidate
     let onRequestNewAlbumSave: (RecommendationCandidate) -> Void
 
+    private var savedWallpaperId: UUID? {
+        coordinator.existingLibraryWallpaperId(for: candidate)
+    }
+
+    private var savedAlbumNames: [String] {
+        guard let wpId = savedWallpaperId else { return [] }
+        return coordinator.containingAlbumNames(for: wpId)
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(candidate.title)
-                        .font(.system(size: 15, weight: .bold))
-                        .lineLimit(1)
+                    HStack(spacing: 8) {
+                        Text(candidate.title)
+                            .font(.system(size: 15, weight: .bold))
+                            .lineLimit(1)
+
+                        if savedWallpaperId != nil {
+                            HStack(spacing: 4) {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .font(.system(size: 10.5, weight: .bold))
+                                Text(
+                                    savedAlbumNames.isEmpty
+                                        ? "已在本地图库"
+                                        : "已入库 · \(savedAlbumNames.prefix(2).joined(separator: " / "))"
+                                )
+                                .font(.system(size: 11, weight: .semibold))
+                                .lineLimit(1)
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 2.5)
+                            .background(Capsule().fill(Color.green.opacity(0.16)))
+                            .foregroundStyle(Color(red: 0.08, green: 0.60, blue: 0.30))
+                        }
+                    }
                     HStack(spacing: 8) {
                         Text("\(candidate.siteBadge) · \(candidate.formattedDimensions) (\(candidate.resolutionTier.rawValue))")
                             .font(.system(size: 11.5))
@@ -1520,11 +1627,15 @@ private struct DiscoverCandidateDetailSheet: View {
 
                     Menu {
                         ForEach(coordinator.albums, id: \.id) { album in
+                            let inThisAlbum = savedWallpaperId.map { album.wallpaperIds.contains($0) } ?? false
                             Button {
                                 coordinator.saveRecommendationCandidate(candidate, targetAlbum: album)
                                 dismiss()
                             } label: {
-                                Label("存入「\(album.name)」", systemImage: album.iconName)
+                                Label(
+                                    inThisAlbum ? "已在「\(album.name)」" : "存入「\(album.name)」",
+                                    systemImage: inThisAlbum ? "checkmark.circle.fill" : album.iconName
+                                )
                             }
                         }
                         Button {
@@ -1537,13 +1648,26 @@ private struct DiscoverCandidateDetailSheet: View {
                     }
                     .fixedSize()
 
-                    Button {
-                        coordinator.saveRecommendationCandidate(candidate, markFavorite: false)
-                        dismiss()
-                    } label: {
-                        Label("无损下载入库", systemImage: "arrow.down.circle.fill")
+                    if let wpId = savedWallpaperId {
+                        Button {
+                            coordinator.selectedWallpaperId = wpId
+                            coordinator.selectedSection = .allWallpapers
+                            coordinator.inspectingDiscoverCandidate = nil
+                            dismiss()
+                        } label: {
+                            Label("已在图库（前往查看）", systemImage: "checkmark.circle.fill")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(Color(red: 0.10, green: 0.65, blue: 0.33))
+                    } else {
+                        Button {
+                            coordinator.saveRecommendationCandidate(candidate, markFavorite: false)
+                            dismiss()
+                        } label: {
+                            Label("无损下载入库", systemImage: "arrow.down.circle.fill")
+                        }
+                        .buttonStyle(.borderedProminent)
                     }
-                    .buttonStyle(.borderedProminent)
                 }
             }
             .padding(14)

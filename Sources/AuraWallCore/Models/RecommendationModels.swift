@@ -228,6 +228,48 @@ public struct RecommendationCandidate: Codable, Identifiable, Equatable, Sendabl
         }
         return nil
     }
+
+    /// 提取供右上角更多反馈菜单展示的高价值可降权具体标签（优先纳入推荐理由锚点词，严格剔除 1080P/4K 等分辨率伪标签与大类泛名）
+    public func meaningfulDislikeMenuTags(maxCount: Int = 3) -> [String] {
+        guard maxCount > 0 else { return [] }
+
+        var ignoredTokens: Set<String> = [
+            "sd", "hd", "fhd", "qhd", "uhd", "720p", "1080p", "2k", "4k", "5k", "5k+", "8k",
+            "4k超清", "2k高清", "超清", "高清", "每日精选", "同画风推荐", "喜爱画师",
+            "wallpaper", "wallpapers", "anime", "highres", "absurdres", "original", "オリジナル"
+        ]
+        for tier in ResolutionTier.allCases {
+            ignoredTokens.insert(tier.rawValue.lowercased())
+        }
+        for style in WallpaperStyleCategory.allCases {
+            ignoredTokens.insert(style.rawValue.lowercased())
+        }
+
+        var rawPool: [String] = []
+        if let anchor = reason.anchorTag {
+            rawPool.append(anchor)
+        }
+        rawPool.append(contentsOf: tags)
+
+        var seenLower = Set<String>()
+        var result: [String] = []
+        for raw in rawPool {
+            var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            while cleaned.hasPrefix("#") {
+                cleaned.removeFirst()
+                cleaned = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            guard cleaned.count >= 2 else { continue }
+            let lower = cleaned.lowercased()
+            guard !ignoredTokens.contains(lower), !seenLower.contains(lower) else { continue }
+            seenLower.insert(lower)
+            result.append(cleaned)
+            if result.count >= maxCount {
+                break
+            }
+        }
+        return result
+    }
 }
 
 // MARK: - 端侧用户审美画像结构（Taste DNA）

@@ -126,6 +126,151 @@ public struct LocalLibraryOwnershipIndex: Sendable {
         }
         return false
     }
+
+    /// 构建本地可用图库的跨平台同源指纹 -> `WallpaperItem.id` O(1) 反向查找字典（支持重启后持久识别推荐卡片「已入库」状态）
+    public static func buildOwnedWallpaperIdLookup(wallpapers: [WallpaperItem]) -> [String: UUID] {
+        var lookup: [String: UUID] = [:]
+        lookup.reserveCapacity(wallpapers.count * 4)
+
+        func insertIfAbsent(_ key: String, id: UUID) {
+            if lookup[key] == nil {
+                lookup[key] = id
+            }
+        }
+
+        func registerPlatformId(platform: WallpaperSourcePlatform, rawId: String, hintURL: String? = nil, wallpaperId: UUID) {
+            let cleanId = rawId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !cleanId.isEmpty else { return }
+            if cleanId.hasPrefix("md5:"), cleanId.count == 36 {
+                insertIfAbsent("md5:\(cleanId.dropFirst(4))", id: wallpaperId)
+                return
+            }
+            insertIfAbsent("\(platform.rawValue):\(cleanId)", id: wallpaperId)
+            let lowerHint = (hintURL ?? "").lowercased()
+            if platform == .pixiv || lowerHint.contains("pixiv.net") || lowerHint.contains("pximg.net") {
+                insertIfAbsent("pixiv:\(cleanId)", id: wallpaperId)
+                insertIfAbsent("src:pixiv:\(cleanId)", id: wallpaperId)
+            }
+            if platform == .wallhaven || lowerHint.contains("wallhaven.cc") {
+                insertIfAbsent("wallhaven:\(cleanId)", id: wallpaperId)
+            }
+            if platform == .konachan || lowerHint.contains("konachan.") {
+                insertIfAbsent("konachan:\(cleanId)", id: wallpaperId)
+            }
+            if lowerHint.contains("donmai.us") || (platform == .web && cleanId.allSatisfy(\.isNumber)) {
+                insertIfAbsent("danbooru:\(cleanId)", id: wallpaperId)
+                insertIfAbsent("web:\(cleanId)", id: wallpaperId)
+            }
+        }
+
+        for wp in wallpapers where !wp.isGlobalBlocked {
+            let wpId = wp.id
+            if let artId = wp.artworkId {
+                registerPlatformId(
+                    platform: wp.sourcePlatform,
+                    rawId: artId,
+                    hintURL: wp.sourcePageUrl ?? wp.originalImageUrl,
+                    wallpaperId: wpId
+                )
+            }
+
+            let stem = wp.fileURL.deletingPathExtension().lastPathComponent
+            for nameCandidate in [stem, wp.title] {
+                if let inferred = StorageService.inferPlatformMetadataFromFilename(nameCandidate) {
+                    registerPlatformId(
+                        platform: inferred.platform,
+                        rawId: inferred.artworkId,
+                        hintURL: inferred.pageUrl,
+                        wallpaperId: wpId
+                    )
+                }
+                if let fileMD5 = RecommendationService.extract32HexMD5(from: nameCandidate) {
+                    insertIfAbsent("md5:\(fileMD5)", id: wpId)
+                }
+            }
+
+            for urlText in [wp.sourcePageUrl, wp.originalImageUrl].compactMap({ $0 }) {
+                let lowerURL = urlText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                guard !lowerURL.isEmpty else { continue }
+                insertIfAbsent("url:\(lowerURL)", id: wpId)
+                if let pxId = PlatformMetadataFetcher.extractPixivIdFromSourceURL(urlText) {
+                    registerPlatformId(platform: .pixiv, rawId: pxId, hintURL: urlText, wallpaperId: wpId)
+                }
+                if let urlObj = URL(string: urlText),
+                   let byURL = StorageService.inferPlatformMetadata(fromURL: urlObj) {
+                    registerPlatformId(
+                        platform: byURL.platform,
+                        rawId: byURL.artworkId,
+                        hintURL: byURL.pageUrl,
+                        wallpaperId: wpId
+                    )
+                }
+                if let urlMD5 = RecommendationService.extract32HexMD5(from: urlText) {
+                    insertIfAbsent("md5:\(urlMD5)", id: wpId)
+                }
+                if let srcKey = RecommendationService.normalizeCanonicalSourceKey(urlText) {
+                    insertIfAbsent("src:\(srcKey.lowercased())", id: wpId)
+                }
+            }
+        }
+
+        return lookup
+    }
+
+    /// 在反向查找字典中 O(1) 匹配推荐候选对应的本地已入库 `WallpaperItem.id`
+    public static func matchExistingWallpaperId(
+        for candidate: RecommendationCandidate,
+        in lookup: [String: UUID]
+    ) -> UUID? {
+        if lookup.isEmpty { return nil }
+
+        let lowerKey = candidate.uniqueKey.lowercased()
+        if let hit = lookup[lowerKey] {
+            return hit
+        }
+
+        let cleanArt = candidate.artworkId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !cleanArt.isEmpty {
+            if let hit = lookup["\(candidate.platform.rawValue):\(cleanArt)"] {
+                return hit
+            }
+            if candidate.siteBadge.lowercased() == "danbooru",
+               let hit = lookup["danbooru:\(cleanArt)"] ?? lookup["web:\(cleanArt)"] {
+                return hit
+            }
+        }
+
+        if let upPx = candidate.upstreamPixivId?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !upPx.isEmpty,
+           let hit = lookup["pixiv:\(upPx)"] {
+            return hit
+        }
+
+        if let md5 = candidate.remoteMD5?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !md5.isEmpty,
+           let hit = lookup["md5:\(md5)"] {
+            return hit
+        }
+
+        if let src = candidate.canonicalSourceKey?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !src.isEmpty {
+            if let hit = lookup["src:\(src)"] ?? lookup[src] {
+                return hit
+            }
+        }
+
+        let origLower = candidate.originalImageUrl.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !origLower.isEmpty, let hit = lookup["url:\(origLower)"] {
+            return hit
+        }
+
+        let pageLower = candidate.sourcePageUrl.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !pageLower.isEmpty, let hit = lookup["url:\(pageLower)"] {
+            return hit
+        }
+
+        return nil
+    }
 }
 
 // MARK: - 单张本地种子壁纸快照（跨 Actor 安全传递）

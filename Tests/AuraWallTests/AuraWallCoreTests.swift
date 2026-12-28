@@ -1255,6 +1255,15 @@ final class AuraWallCoreTests: XCTestCase {
                 savedSystemDesktopURLsByScreenId: [:],
                 wasEnginePausedBeforeTrial: false
             )
+            // 将第 3 张推荐候选（konachan:368912）绑定到真实本地图库条目，同屏检验「✓ 已入库」左上角翠绿角标、柔和绿框与底部「✓ 已入库」按钮
+            if mockDiscoverList.count >= 3 {
+                sampleWallpapers[2].sourcePlatform = .konachan
+                sampleWallpapers[2].artworkId = mockDiscoverList[2].artworkId
+                if let demoAlbum = coord.albums.first {
+                    demoAlbum.wallpaperIds.append(sampleWallpapers[2].id)
+                }
+                coord.saveStore()
+            }
             coord.injectDiscoverStateForTesting(
                 dailyCandidates: mockDiscoverList,
                 isRead: false,

@@ -1030,4 +1030,141 @@ final class RecommendationTests: XCTestCase {
 
         XCTAssertGreaterThan(penaltyForSimilarStyle, penaltyForSereneNight + 5.0)
     }
+
+    // MARK: - 13. 推荐候选「已入库」跨会话持久识别、删图即时解绑与菜单伪标签清洗测试
+
+    @MainActor
+    func testPersistentLibrarySavedBadgeRecognitionAndDislikeMenuTagFiltering() {
+        let coord = AppCoordinator(inMemoryOnly: true)
+
+        let pxWallpaper = WallpaperItem(
+            title: "星夜回响",
+            filePath: "/tmp/11920451_p0.png",
+            fileHash: "hash_px_saved",
+            sourcePlatform: .pixiv,
+            sourcePageUrl: "https://www.pixiv.net/artworks/11920451",
+            artworkId: "11920451"
+        )
+        let konaLocalFileWallpaper = WallpaperItem(
+            title: "Konachan.com - 368912 frieren",
+            filePath: "/tmp/Konachan.com - 368912 frieren.jpg",
+            fileHash: "hash_kona_saved",
+            sourcePlatform: .local
+        )
+        let whWallpaper = WallpaperItem(
+            title: "Wallhaven 本地收藏",
+            filePath: "/tmp/wallhaven-x1vpjl.jpg",
+            fileHash: "hash_wh_saved",
+            sourcePlatform: .local
+        )
+        coord.modelContext.insert(pxWallpaper)
+        coord.modelContext.insert(konaLocalFileWallpaper)
+        coord.modelContext.insert(whWallpaper)
+
+        let album = AlbumItem(name: "东方与芙莉莲精选", wallpaperIds: [konaLocalFileWallpaper.id])
+        coord.modelContext.insert(album)
+        try? coord.modelContext.save()
+        coord.reloadAllDataFromStore()
+
+        // 模拟应用重启后，内存临时字典 collectedWallpaperIdByCandidateKey 完全为空
+        XCTAssertTrue(coord.collectedWallpaperIdByCandidateKey.isEmpty)
+
+        let reasonTouhou = RecommendationReason(
+            kind: .characterOrIP,
+            badgeText: "挚爱角色/IP · #东方 Project",
+            detailText: "基于本地角色偏好召回",
+            anchorTag: "东方 Project"
+        )
+        let candPixiv = RecommendationCandidate(
+            uniqueKey: "pixiv:11920451",
+            platform: .pixiv,
+            siteBadge: "Pixiv",
+            artworkId: "11920451",
+            title: "星夜回响",
+            tags: ["星空", "少女"],
+            previewImageUrl: "https://example.com/px_prev.jpg",
+            originalImageUrl: "https://example.com/px_orig.png",
+            sourcePageUrl: "https://www.pixiv.net/artworks/11920451",
+            pixelWidth: 3840,
+            pixelHeight: 2160,
+            reason: reasonTouhou
+        )
+        let candCrossSiteRepost = RecommendationCandidate(
+            uniqueKey: "danbooru:908070",
+            platform: .web,
+            siteBadge: "Danbooru",
+            artworkId: "908070",
+            upstreamPixivId: "11920451",
+            title: "Cross-site Pixiv Repost",
+            previewImageUrl: "https://example.com/dan_prev.jpg",
+            originalImageUrl: "https://example.com/dan_orig.png",
+            sourcePageUrl: "https://danbooru.donmai.us/posts/908070",
+            pixelWidth: 3840,
+            pixelHeight: 2160,
+            reason: reasonTouhou
+        )
+        let candKonachan = RecommendationCandidate(
+            uniqueKey: "konachan:368912",
+            platform: .konachan,
+            siteBadge: "Konachan",
+            artworkId: "368912",
+            title: "Frieren Starry",
+            previewImageUrl: "https://example.com/kona_prev.jpg",
+            originalImageUrl: "https://example.com/kona_orig.jpg",
+            sourcePageUrl: "https://konachan.com/post/show/368912",
+            pixelWidth: 3840,
+            pixelHeight: 2160,
+            reason: reasonTouhou
+        )
+        let candWallhaven = RecommendationCandidate(
+            uniqueKey: "wallhaven:x1vpjl",
+            platform: .wallhaven,
+            siteBadge: "Wallhaven",
+            artworkId: "x1vpjl",
+            title: "动漫插画 · 1080P (#x1vpjl)",
+            tags: ["动漫插画", "1080P"],
+            previewImageUrl: "https://example.com/wh_prev.jpg",
+            originalImageUrl: "https://example.com/wh_orig.jpg",
+            sourcePageUrl: "https://wallhaven.cc/w/x1vpjl",
+            pixelWidth: 1920,
+            pixelHeight: 1080,
+            reason: reasonTouhou
+        )
+        let candUnsaved = RecommendationCandidate(
+            uniqueKey: "pixiv:99999999",
+            platform: .pixiv,
+            siteBadge: "Pixiv",
+            artworkId: "99999999",
+            title: "尚未入库作品",
+            previewImageUrl: "https://example.com/new_prev.jpg",
+            originalImageUrl: "https://example.com/new_orig.png",
+            sourcePageUrl: "https://www.pixiv.net/artworks/99999999",
+            pixelWidth: 3840,
+            pixelHeight: 2160,
+            reason: reasonTouhou
+        )
+
+        // 1. 即使跨重启清空了会话字典，Pixiv 直连、跨站上游 Pixiv ID、本地文件名推断的 Konachan 与 Wallhaven 均能 100% 持久匹配到图库实体
+        XCTAssertEqual(coord.existingLibraryWallpaperId(for: candPixiv), pxWallpaper.id)
+        XCTAssertEqual(coord.existingLibraryWallpaperId(for: candCrossSiteRepost), pxWallpaper.id)
+        XCTAssertEqual(coord.existingLibraryWallpaperId(for: candKonachan), konaLocalFileWallpaper.id)
+        XCTAssertEqual(coord.existingLibraryWallpaperId(for: candWallhaven), whWallpaper.id)
+        XCTAssertNil(coord.existingLibraryWallpaperId(for: candUnsaved))
+        XCTAssertEqual(coord.containingAlbumNames(for: konaLocalFileWallpaper.id), ["东方与芙莉莲精选"])
+
+        // 2. 当用户将某张已入库壁纸移入全局屏蔽或从图库删除后，「已入库」标记必须自动即时解除，绝不残留幽灵状态
+        whWallpaper.isGlobalBlocked = true
+        try? coord.modelContext.save()
+        coord.reloadAllDataFromStore()
+        XCTAssertNil(coord.existingLibraryWallpaperId(for: candWallhaven))
+
+        coord.modelContext.delete(pxWallpaper)
+        try? coord.modelContext.save()
+        coord.reloadAllDataFromStore()
+        XCTAssertNil(coord.existingLibraryWallpaperId(for: candPixiv))
+
+        // 3. 验证右上角菜单可降权标签提取：彻底过滤 "1080P" 与 "动漫插画" 伪标签，精准置顶 anchorTag "东方 Project"
+        XCTAssertEqual(candWallhaven.meaningfulDislikeMenuTags(), ["东方 Project"])
+        XCTAssertEqual(candPixiv.meaningfulDislikeMenuTags(maxCount: 3), ["东方 Project", "星空", "少女"])
+    }
 }

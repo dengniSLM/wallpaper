@@ -550,7 +550,7 @@ public final class AppCoordinator {
     @ObservationIgnored internal var similarSeedPageCursor: Int = 0
 
     // 画廊过滤、排序与侧边栏聚合统计的高速内存缓存（消除主线程近两千张壁纸的重复过滤重排）
-    private var libraryContentRevision: UInt64 = 0
+    internal var libraryContentRevision: UInt64 = 0
     private(set) var randomSortRevision: UInt64 = 0
 
     private struct FilteredGalleryCacheKey: Equatable {
@@ -599,6 +599,7 @@ public final class AppCoordinator {
     @ObservationIgnored private var cachedStatsSnapshot: LibraryStatsSnapshot?
     @ObservationIgnored private var cachedSourceContextKey: SourceContextCacheKey?
     @ObservationIgnored private var cachedSourceContextCounts: SourceFilterContextCounts?
+    @ObservationIgnored internal var cachedDiscoverOwnedLookup: (revision: UInt64, count: Int, map: [String: UUID], validIds: Set<UUID>)?
     @ObservationIgnored private var backgroundThumbnailPrewarmTask: Task<Void, Never>?
 
     private var folderMonitor: FolderMonitor?
@@ -842,6 +843,7 @@ public final class AppCoordinator {
         libraryContentRevision &+= 1
         cachedFilteredKey = nil
         cachedStatsSnapshot = nil
+        cachedDiscoverOwnedLookup = nil
     }
 
     /// 后台静默补齐图库中所有缺失的磁盘网格缩略图（前景滚动时自动让路，完成后任意位置滚动均 100% 命中本地小图）

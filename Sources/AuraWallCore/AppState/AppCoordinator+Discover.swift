@@ -761,7 +761,49 @@ extension AppCoordinator {
         }
     }
 
-    // MARK: - 「一键无损入库 / 直存指定我的相册（图册）」闭环
+    // MARK: - 「一键无损入库 / 直存指定我的相册（图册）」与跨重启已入库状态实时匹配
+
+    /// O(1) 查询推荐候选是否已在本地可用图库中（跨页面切换、跨应用重启及浏览器插件采集入库均实时持久命中；若壁纸从图库删除则自动解除标记）
+    public func existingLibraryWallpaperId(for candidate: RecommendationCandidate) -> UUID? {
+        // 显式读取 @Observable 属性，确保图库增删或下载完成时 SwiftUI 卡片立即自动刷新状态
+        let rev = libraryContentRevision
+        let currentWallpapers = wallpapers
+        let sessionRecordedId = collectedWallpaperIdByCandidateKey[candidate.uniqueKey]
+
+        let lookupSnapshot: (revision: UInt64, count: Int, map: [String: UUID], validIds: Set<UUID>)
+        if let cached = cachedDiscoverOwnedLookup,
+           cached.revision == rev,
+           cached.count == currentWallpapers.count {
+            lookupSnapshot = cached
+        } else {
+            let builtMap = LocalLibraryOwnershipIndex.buildOwnedWallpaperIdLookup(wallpapers: currentWallpapers)
+            let activeIds = Set(currentWallpapers.lazy.filter { !$0.isGlobalBlocked }.map(\.id))
+            let fresh = (revision: rev, count: currentWallpapers.count, map: builtMap, validIds: activeIds)
+            cachedDiscoverOwnedLookup = fresh
+            lookupSnapshot = fresh
+        }
+
+        if let matchedId = LocalLibraryOwnershipIndex.matchExistingWallpaperId(for: candidate, in: lookupSnapshot.map) {
+            return matchedId
+        }
+        if let sessionId = sessionRecordedId, lookupSnapshot.validIds.contains(sessionId) {
+            return sessionId
+        }
+        return nil
+    }
+
+    /// 查询推荐候选对应的本地已入库 `WallpaperItem` 实体
+    public func existingLibraryWallpaper(for candidate: RecommendationCandidate) -> WallpaperItem? {
+        guard let wpId = existingLibraryWallpaperId(for: candidate) else { return nil }
+        return wallpapers.first(where: { $0.id == wpId && !$0.isGlobalBlocked })
+    }
+
+    /// 查询指定已入库壁纸当前已归入的所有「我的相册」名称列表
+    public func containingAlbumNames(for wallpaperId: UUID) -> [String] {
+        albums.compactMap { album in
+            album.wallpaperIds.contains(wallpaperId) ? album.name : nil
+        }
+    }
 
     /// 新建固定相册并将指定推荐壁纸无损下载直接归入该新相册
     public func createAlbumAndSaveCandidate(
@@ -789,9 +831,8 @@ extension AppCoordinator {
         markFavorite: Bool = false,
         applyToDesktop: Bool = false
     ) {
-        // 若本次会话已下载入库过该候选，直接执行相册挂载或设为壁纸，绝不重复消耗流量
-        if let existingId = collectedWallpaperIdByCandidateKey[candidate.uniqueKey],
-           let existingWP = wallpapers.first(where: { $0.id == existingId }) {
+        // 若本地图库中已存在该壁纸（无论本次会话下载还是过往已入库），直接执行相册挂载或设为壁纸，绝不重复消耗流量
+        if let existingWP = existingLibraryWallpaper(for: candidate) {
             attachSavedWallpaperToDestination(
                 existingWP,
                 candidateKey: candidate.uniqueKey,
