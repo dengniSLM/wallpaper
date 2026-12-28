@@ -710,17 +710,18 @@ extension AppCoordinator {
     /// 当前种子在本地图库中匹配到的高契合度存量壁纸列表（供顶部可折叠「本地相似壁纸」双屏配对栏实时展示）
     public var localSimilarMatchesForCurrentSeed: [(item: WallpaperItem, reasonBadge: String)] {
         guard let seed = similarSeedDescriptor else { return [] }
+        let visiblePool = wallpapers.filter { isWallpaperVisibleInLocalLibrary($0) }
         let targetAspects = discoverTasteProfile?.targetAspectCategories ?? []
         let matches = RecommendationService.findLocalSimilarWallpapers(
             for: seed,
-            in: wallpapers,
+            in: visiblePool,
             focusMode: similarExploreFocusMode,
             activeAnchorTags: similarActiveAnchorTags,
             targetAspectCategories: targetAspects,
             maxCount: 6
         )
         guard !matches.isEmpty else { return [] }
-        let byId = Dictionary(uniqueKeysWithValues: wallpapers.map { ($0.id, $0) })
+        let byId = Dictionary(uniqueKeysWithValues: visiblePool.map { ($0.id, $0) })
         return matches.compactMap { m in
             guard let wp = byId[m.wallpaperId] else { return nil }
             return (wp, m.reasonBadge)
@@ -1572,6 +1573,7 @@ extension AppCoordinator {
 
             do {
                 var enriched = candidate
+                var upstreamPixivStrictR18: Bool? = nil
                 // 对 Pixiv（或含上游 Pixiv ID 的作品）自动补齐 img-original 无损原图直链与 ?lang=zh 官方中文标签
                 let lookupPxId = (candidate.platform == .pixiv) ? candidate.artworkId : candidate.upstreamPixivId
                 if let pxId = lookupPxId,
@@ -1579,6 +1581,7 @@ extension AppCoordinator {
                        illustId: pxId,
                        auth: authSnap
                    ) {
+                    upstreamPixivStrictR18 = pxMeta.isStrictR18
                     if let origTitle = pxMeta.originalTitle, !origTitle.isEmpty {
                         enriched.title = origTitle
                     }
@@ -1643,6 +1646,15 @@ extension AppCoordinator {
                 let resolvedPlatform: WallpaperSourcePlatform =
                     (enriched.upstreamPixivId != nil && enriched.platform == .web) ? .pixiv : enriched.platform
                 let dims = (analysis?.pixelWidth ?? enriched.pixelWidth, analysis?.pixelHeight ?? enriched.pixelHeight)
+                let resolvedRating: WallpaperContentRating = {
+                    if upstreamPixivStrictR18 == true || analysis?.detectedContentRating == .r18 {
+                        return .r18
+                    }
+                    if enriched.isRestrictedNSFW && (resolvedPlatform == .pixiv || ImageAnalyzer.containsStrictGenitalOrSexBooruTokens(enriched.tags)) {
+                        return .r18
+                    }
+                    return analysis?.detectedContentRating ?? .safe
+                }()
 
                 let wp = WallpaperItem(
                     title: enriched.title,
@@ -1661,6 +1673,7 @@ extension AppCoordinator {
                     tags: combinedTags,
                     isFavorite: markFavorite,
                     isAnalyzed: true,
+                    contentRating: resolvedRating,
                     sourcePlatform: resolvedPlatform,
                     sourcePageUrl: enriched.sourcePageUrl,
                     originalImageUrl: enriched.originalImageUrl,

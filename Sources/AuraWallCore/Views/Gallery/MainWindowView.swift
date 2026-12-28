@@ -132,6 +132,14 @@ public struct MainWindowView: View {
         }
         .onDisappear {
             QuickLookPreviewCoordinator.shared.detach()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                let hasVisibleMainWin = NSApp?.windows.contains { win in
+                    win.isVisible && win.canBecomeMain && win.level == .normal
+                } ?? false
+                if !hasVisibleMainWin {
+                    coordinator.autoLockLocalR18OnMainWindowClosed()
+                }
+            }
         }
         .onChange(of: coordinator.selectedWallpaperId) { _, _ in
             QuickLookPreviewCoordinator.shared.syncWithCoordinatorState()
@@ -140,6 +148,9 @@ public struct MainWindowView: View {
             QuickLookPreviewCoordinator.shared.syncWithCoordinatorState()
         }
         .onChange(of: coordinator.galleryFilter) { _, _ in
+            QuickLookPreviewCoordinator.shared.syncWithCoordinatorState()
+        }
+        .onChange(of: coordinator.showLocalR18InGallery) { _, _ in
             QuickLookPreviewCoordinator.shared.syncWithCoordinatorState()
         }
         .sheet(isPresented: $showingNewAlbumSheet) {

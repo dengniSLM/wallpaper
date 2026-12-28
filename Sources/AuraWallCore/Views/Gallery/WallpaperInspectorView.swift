@@ -344,6 +344,37 @@ public struct WallpaperInspectorView: View {
             specRow(key: "文件大小", value: item.formattedFileSize)
             specRow(key: "存储方式", value: item.storageType.displayName)
 
+            HStack(spacing: 6) {
+                Text("内容分级")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .fixedSize()
+                Spacer(minLength: 4)
+                Text(item.isR18 ? (item.isContentRatingLockedByUser ? "R-18 · 手动" : "R-18") : (item.isContentRatingLockedByUser ? "常规 · 手动" : "常规可见"))
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(item.isR18 ? Color(hex: "#E11D48") : .secondary)
+                    .lineLimit(1)
+                Button {
+                    coordinator.toggleManualR18Rating(for: item)
+                } label: {
+                    Text(item.isR18 ? "解除 R-18" : "标为 R-18")
+                        .font(.system(size: 10, weight: .semibold))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2.5)
+                        .background(
+                            Capsule().fill(
+                                item.isR18
+                                ? Color.green.opacity(0.15)
+                                : Color.primary.opacity(0.07)
+                            )
+                        )
+                        .foregroundStyle(item.isR18 ? .green : .primary)
+                }
+                .buttonStyle(.plain)
+                .fixedSize()
+                .help(item.isR18 ? "解除 R-18 标记，恢复常规展示与自动轮播" : "手动标记为 R-18（默认无痕隐藏且不进入桌面自动轮播）")
+            }
+
             if item.sourcePlatform != .local || item.authorName != nil {
                 Divider().opacity(0.5)
                 specRow(key: "采集来源", value: item.sourcePlatform.displayName)

@@ -919,6 +919,20 @@ final class AuraWallCoreTests: XCTestCase {
         try snapshotView(MainWindowView(coordinator: coord), width: 1200, height: 700, filename: "02b_gallery_unlinked_source_filter.png")
         coord.applySourcePlatformFilter([])
 
+        // 2c. 临时解锁显示本地 R-18 时的最小窗口布局测试（验证顶栏 R-18 胶囊、隐藏按钮、卡片微章与检视器分级行零截断）
+        if let sampleItem = coord.wallpapers.first {
+            coord.setManualContentRating(.r18, for: sampleItem)
+            coord.dismissToast()
+            coord.setShowLocalR18InGallery(true, silentToast: true)
+            coord.selectedWallpaperId = sampleItem.id
+            try snapshotView(MainWindowView(coordinator: coord), width: 1200, height: 700, filename: "02c_gallery_r18_unlocked_compact.png")
+            coord.setManualContentRating(.safe, for: sampleItem)
+            sampleItem.isContentRatingLockedByUser = false
+            sampleItem.contentRatingRaw = nil
+            coord.setShowLocalR18InGallery(false, silentToast: true)
+            coord.dismissToast()
+        }
+
         // 3. 智能条件规则引擎页
         coord.selectedSection = .rulesEngine
         try snapshotView(MainWindowView(coordinator: coord), width: 1240, height: 800, filename: "03_rules_engine.png")
@@ -927,9 +941,9 @@ final class AuraWallCoreTests: XCTestCase {
         coord.selectedSection = .webCollector
         try snapshotView(MainWindowView(coordinator: coord), width: 1240, height: 760, filename: "04_web_collector.png")
 
-        // 5. 应用设置中心 — Tab 1: 通用与调度 & Tab 2: AI 视觉与角色模型
+        // 5. 应用设置中心 — Tab 1: 通用与调度（含新增「隐私与内容分级」卡片） & Tab 2: AI 视觉与角色模型
         coord.openSettings(tab: .general)
-        try snapshotView(MainWindowView(coordinator: coord), width: 1240, height: 800, filename: "05_settings.png")
+        try snapshotView(MainWindowView(coordinator: coord), width: 1240, height: 980, filename: "05_settings.png")
 
         coord.openSettings(tab: .aiEngine)
         try snapshotView(MainWindowView(coordinator: coord), width: 1200, height: 860, filename: "05a_settings_ai_engine.png")
@@ -4521,6 +4535,252 @@ final class AuraWallCoreTests: XCTestCase {
             ),
             "距离上次定位超过 7 天时，应自动重新校准一次系统位置"
         )
+    }
+
+    // MARK: - 27. 本地图库严格 R-18 判定边界（保留泳装/擦边）、默认隐藏、关窗自锁、Touch ID 锁与轮播门禁测试
+
+    func testStrictR18ContentClassifierPreservesSwimsuitAndEcchi() {
+        // 1. 唯美泳装、微比基尼、内衣、高 Questionable 擦边、背影裸露（无性器官暴露）必须全部保留为 .safe
+        let bikiniEcchiPred = WDTaggerPrediction(
+            generalScores: [
+                "1girl": 0.98,
+                "swimsuit": 0.93,
+                "bikini": 0.91,
+                "micro_bikini": 0.76,
+                "cleavage": 0.89,
+                "sideboob": 0.64,
+                "ass": 0.72,
+                "cameltoe": 0.45
+            ],
+            characterHits: [],
+            ratingScores: ["general": 0.02, "sensitive": 0.14, "questionable": 0.72, "explicit": 0.41]
+        )
+        XCTAssertEqual(
+            ImageAnalyzer.evaluateStrictR18ContentRating(
+                wdPrediction: bikiniEcchiPred,
+                hintTags: ["泳装", "bikini", "questionable"],
+                filePath: "/Users/eve/Pictures/夏威夷海滩/wallhaven_ar1802.png"
+            ),
+            .safe,
+            "泳衣、微比基尼、乳沟与大尺度擦边（含文件名中 ar1802 粘连字符）绝不应被误判为 R-18"
+        )
+
+        let backNudeHotSpringPred = WDTaggerPrediction(
+            generalScores: [
+                "1girl": 0.97,
+                "nude": 0.74,
+                "from_behind": 0.86,
+                "onsen": 0.82,
+                "convenient_censoring": 0.62,
+                "steam_censor": 0.58
+            ],
+            characterHits: [],
+            ratingScores: ["general": 0.01, "sensitive": 0.18, "questionable": 0.68, "explicit": 0.38]
+        )
+        XCTAssertEqual(
+            ImageAnalyzer.evaluateStrictR18ContentRating(wdPrediction: backNudeHotSpringPred),
+            .safe,
+            "蒸汽/长发自然遮挡且未暴露性器官的温泉背影不应被判为严格 R-18"
+        )
+
+        // 2. 直接暴露男女生殖器或露骨性器官交互必须精准判定为 .r18
+        let exposedGenitalPred = WDTaggerPrediction(
+            generalScores: ["1girl": 0.98, "nude": 0.91, "pussy": 0.78, "spread_legs": 0.66],
+            characterHits: [],
+            ratingScores: ["general": 0.0, "sensitive": 0.01, "questionable": 0.06, "explicit": 0.93]
+        )
+        XCTAssertEqual(ImageAnalyzer.evaluateStrictR18ContentRating(wdPrediction: exposedGenitalPred), .r18)
+
+        let sexActPred = WDTaggerPrediction(
+            generalScores: ["1girl": 0.96, "1boy": 0.92, "fellatio": 0.81, "penis": 0.74],
+            characterHits: [],
+            ratingScores: ["general": 0.0, "sensitive": 0.0, "questionable": 0.04, "explicit": 0.96]
+        )
+        XCTAssertEqual(ImageAnalyzer.evaluateStrictR18ContentRating(wdPrediction: sexActPred), .r18)
+
+        // 3. 日系 Pixiv 法定马赛克/黑条生殖器打码（pussy 单项被马赛克压低，但 mosaic_censoring + explicit + bottomless 高）应精准识别为 .r18
+        let censoredGenitalPred = WDTaggerPrediction(
+            generalScores: [
+                "1girl": 0.98,
+                "mosaic_censoring": 0.84,
+                "censored": 0.89,
+                "bottomless": 0.61,
+                "no_panties": 0.58,
+                "pussy": 0.19
+            ],
+            characterHits: [],
+            ratingScores: ["general": 0.0, "sensitive": 0.01, "questionable": 0.11, "explicit": 0.86]
+        )
+        XCTAssertEqual(ImageAnalyzer.evaluateStrictR18ContentRating(wdPrediction: censoredGenitalPred), .r18)
+
+        // 4. 独立 R-18 目录名或原站 R-18 标签信号应零等待直判 .r18
+        XCTAssertEqual(
+            ImageAnalyzer.evaluateStrictR18ContentRating(
+                wdPrediction: nil,
+                hintTags: ["插画"],
+                filePath: "/Users/eve/Pictures/私密珍藏_R-18/illust_998877.png"
+            ),
+            .r18
+        )
+        XCTAssertTrue(ImageAnalyzer.containsExplicitR18TagOrFolderSignal(tags: ["R-18", "少女"]))
+        XCTAssertFalse(ImageAnalyzer.containsExplicitR18TagOrFolderSignal(tags: ["泳装", "比基尼"], filePath: "/tmp/ddr1800_model/ar18.jpg"))
+    }
+
+    @MainActor
+    func testLocalR18DefaultHiddenAutoLockOnWindowCloseTouchIDAndRotationGate() async throws {
+        let coord = AppCoordinator(inMemoryOnly: true)
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("aurawall_r18_gate_\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        func makeTempFile(_ name: String) throws -> String {
+            let p = tmpDir.appendingPathComponent(name)
+            try Data([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10]).write(to: p)
+            return p.path
+        }
+
+        let safeLandscape = WallpaperItem(
+            title: "常规海边泳装插画",
+            filePath: try makeTempFile("safe_swimsuit.jpg"),
+            fileHash: "hash_safe_swimsuit_01",
+            pixelWidth: 3840,
+            pixelHeight: 2160,
+            styleCategory: .anime,
+            tags: [WallpaperTagEntry(name: "泳装", source: .web)],
+            isFavorite: true,
+            isAnalyzed: true,
+            contentRating: .safe
+        )
+        let r18Landscape = WallpaperItem(
+            title: "受限露点作品",
+            filePath: try makeTempFile("strict_r18_work.jpg"),
+            fileHash: "hash_strict_r18_02",
+            pixelWidth: 3840,
+            pixelHeight: 2160,
+            styleCategory: .anime,
+            tags: [WallpaperTagEntry(name: "R-18", source: .web)],
+            isFavorite: true,
+            isAnalyzed: true,
+            contentRating: .r18
+        )
+        coord.modelContext.insert(safeLandscape)
+        coord.modelContext.insert(r18Landscape)
+
+        let mixedAlbum = AlbumItem(name: "混合收藏集", wallpaperIds: [safeLandscape.id, r18Landscape.id])
+        let r18OnlyAlbum = AlbumItem(name: "纯受限相册", wallpaperIds: [r18Landscape.id])
+        coord.modelContext.insert(mixedAlbum)
+        coord.modelContext.insert(r18OnlyAlbum)
+        try coord.modelContext.save()
+        coord.reloadAllDataFromStore()
+
+        // 1. 默认态校验：本地图库、收藏、相册、侧边栏统计均完全隐藏 R-18 壁纸
+        XCTAssertFalse(coord.showLocalR18InGallery)
+        XCTAssertFalse(coord.allowLocalR18InRotation)
+        XCTAssertEqual(coord.localR18WallpaperCount, 1)
+        XCTAssertEqual(coord.availableWallpaperCount, 1)
+        XCTAssertEqual(coord.favoriteWallpaperCount, 1)
+        XCTAssertEqual(coord.filteredWallpapers.map(\.id), [safeLandscape.id])
+
+        coord.selectedSection = .favorites
+        XCTAssertEqual(coord.filteredWallpapers.map(\.id), [safeLandscape.id])
+
+        coord.selectedSection = .album(mixedAlbum.id)
+        XCTAssertEqual(coord.filteredWallpapers.map(\.id), [safeLandscape.id])
+
+        // 2. 临时开启图库显示 R-18：图库可见且支持 onlyR18 胶囊筛选，但桌面自动轮播依然硬性拦截 R-18！
+        coord.selectedSection = .allWallpapers
+        coord.setShowLocalR18InGallery(true, silentToast: true)
+        XCTAssertTrue(coord.showLocalR18InGallery)
+        XCTAssertEqual(coord.filteredWallpapers.count, 2)
+
+        coord.galleryFilter.onlyR18 = true
+        XCTAssertEqual(coord.filteredWallpapers.map(\.id), [r18Landscape.id])
+
+        // 验证智能条件规则（含默认池、单张指定 R-18 规则、纯 R-18 相册规则）与直连轮播均严禁抽中 R-18
+        let singleR18Rule = ScheduleRuleItem(
+            name: "误绑单张 R18",
+            priority: 1,
+            targetType: .singleWallpaper,
+            targetWallpaperId: r18Landscape.id
+        )
+        let r18AlbumRule = ScheduleRuleItem(
+            name: "纯 R18 相册规则",
+            priority: 2,
+            targetType: .album,
+            targetAlbumId: r18OnlyAlbum.id
+        )
+        let poolDefault = RuleEngine.candidateWallpapers(
+            for: nil,
+            screen: nil,
+            allWallpapers: coord.wallpapers,
+            albums: coord.albums,
+            allowR18: coord.allowLocalR18InRotation
+        )
+        XCTAssertEqual(poolDefault.map(\.id), [safeLandscape.id], "即使图库临时解锁显示 R-18，默认轮播池仍必须排除 R-18")
+
+        let poolSingleFallback = RuleEngine.candidateWallpapers(
+            for: singleR18Rule,
+            screen: nil,
+            allWallpapers: coord.wallpapers,
+            albums: coord.albums,
+            allowR18: false
+        )
+        XCTAssertEqual(poolSingleFallback.map(\.id), [safeLandscape.id], "单张规则指向 R-18 且禁止轮播时应优雅回退至安全壁纸")
+
+        let poolAlbumFallback = RuleEngine.candidateWallpapers(
+            for: r18AlbumRule,
+            screen: nil,
+            allWallpapers: coord.wallpapers,
+            albums: coord.albums,
+            allowR18: false
+        )
+        XCTAssertEqual(poolAlbumFallback.map(\.id), [safeLandscape.id], "相册全为 R-18 且禁止轮播时应优雅回退至安全壁纸")
+
+        let directFavPool = RuleEngine.candidateWallpapersForDirectRotation(
+            mode: .favoritesOnly,
+            customPlaylist: nil,
+            screen: nil,
+            allWallpapers: coord.wallpapers,
+            albums: coord.albums,
+            allowR18: false
+        )
+        XCTAssertEqual(directFavPool.map(\.id), [safeLandscape.id])
+
+        // 3. 关闭主窗口退回后台防忘关测试：自动恢复隐藏、清空 onlyR18 筛选、取消选中并将桌面上的 R-18 壁纸换下
+        coord.selectedWallpaperId = r18Landscape.id
+        coord.activeScreenWallpapers = ["mock_screen_1": r18Landscape.id]
+        coord.autoLockLocalR18OnMainWindowClosed()
+
+        XCTAssertFalse(coord.showLocalR18InGallery, "关闭主窗口退回后台后应自动恢复隐藏 R-18")
+        XCTAssertFalse(coord.galleryFilter.onlyR18, "恢复隐藏后应自动清除 onlyR18 筛选胶囊")
+        XCTAssertNil(coord.selectedWallpaperId, "原本选中的 R-18 壁纸应在隐藏后自动取消选中")
+        XCTAssertEqual(coord.activeScreenWallpapers["mock_screen_1"], safeLandscape.id, "关闭窗口锁回隐私态时桌面上的 R-18 壁纸应自动替换为安全壁纸")
+
+        // 4. Touch ID / 系统密码保护锁测试（验证拒绝鉴权与通过鉴权）
+        coord.biometricAuthenticator = { _ in false }
+        coord.requestSetRequireAuthForLocalR18(true)
+        XCTAssertTrue(coord.requireAuthForLocalR18)
+
+        // 鉴权失败时：不能开启显示、不能开启轮播、也不能偷偷关掉保护锁本身
+        coord.requestSetShowLocalR18InGallery(true)
+        coord.requestSetAllowLocalR18InRotation(true)
+        coord.requestSetRequireAuthForLocalR18(false)
+        try await Task.sleep(nanoseconds: 60_000_000)
+        XCTAssertFalse(coord.showLocalR18InGallery)
+        XCTAssertFalse(coord.allowLocalR18InRotation)
+        XCTAssertTrue(coord.requireAuthForLocalR18, "未通过身份验证时绝不能允许关闭 Touch ID 保护锁")
+
+        // 鉴权通过时：正常解锁
+        coord.biometricAuthenticator = { _ in true }
+        coord.requestSetShowLocalR18InGallery(true)
+        try await Task.sleep(nanoseconds: 60_000_000)
+        XCTAssertTrue(coord.showLocalR18InGallery)
+
+        // 5. 手动分级纠偏与永久锁定保护测试（手动解除 R-18 后不被后续自动检测覆盖）
+        coord.setManualContentRating(.safe, for: r18Landscape)
+        XCTAssertFalse(r18Landscape.isR18)
+        XCTAssertTrue(r18Landscape.isContentRatingLockedByUser)
+        XCTAssertFalse(r18Landscape.applyDetectedContentRatingIfUnlocked(.r18), "用户手动解除 R-18 后应永久免疫后台自动误标")
     }
 }
 

@@ -309,6 +309,30 @@ public enum TagSourceType: String, Codable, Sendable {
     }
 }
 
+/// 本地图库壁纸内容分级（严格界定：仅暴露性器官与露骨性器官交互归为 R-18；泳装、礼服及常规大尺度擦边均为 safe）
+public enum WallpaperContentRating: String, Codable, CaseIterable, Identifiable, Sendable {
+    case safe = "safe"
+    case r18 = "r18"
+
+    public var id: String { rawValue }
+
+    public var isR18: Bool { self == .r18 }
+
+    public var displayName: String {
+        switch self {
+        case .safe: return "常规可见"
+        case .r18: return "R-18 限制级"
+        }
+    }
+
+    public var shortBadge: String {
+        switch self {
+        case .safe: return "常规"
+        case .r18: return "R-18"
+        }
+    }
+}
+
 /// 本地端侧 AI 视觉与角色识别模型档位
 public enum LocalAIModelTier: String, Codable, CaseIterable, Identifiable, Sendable {
     case camieV2 = "camieV2"                   // 旗舰全能档：Camie-Tagger-v2 (26,968 角色 + 5,364 作品 IP + 70,527 标签)

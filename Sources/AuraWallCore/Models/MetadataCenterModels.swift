@@ -19,6 +19,8 @@ public struct WallpaperMetadataRecord: Codable, Equatable, Sendable {
     public var isAnalyzed: Bool
     public var isFavorite: Bool
     public var isGlobalBlocked: Bool
+    public var contentRating: String?
+    public var isRatingManuallyOverridden: Bool?
     public var sourcePlatform: String
     public var sourcePageUrl: String?
     public var originalImageUrl: String?
@@ -46,6 +48,8 @@ public struct WallpaperMetadataRecord: Codable, Equatable, Sendable {
         isAnalyzed: Bool = false,
         isFavorite: Bool = false,
         isGlobalBlocked: Bool = false,
+        contentRating: String? = nil,
+        isRatingManuallyOverridden: Bool? = nil,
         sourcePlatform: String = WallpaperSourcePlatform.local.rawValue,
         sourcePageUrl: String? = nil,
         originalImageUrl: String? = nil,
@@ -72,6 +76,8 @@ public struct WallpaperMetadataRecord: Codable, Equatable, Sendable {
         self.isAnalyzed = isAnalyzed
         self.isFavorite = isFavorite
         self.isGlobalBlocked = isGlobalBlocked
+        self.contentRating = contentRating
+        self.isRatingManuallyOverridden = (isRatingManuallyOverridden == true) ? true : nil
         self.sourcePlatform = sourcePlatform
         self.sourcePageUrl = sourcePageUrl
         self.originalImageUrl = originalImageUrl
@@ -97,7 +103,7 @@ public struct WallpaperMetadataRecord: Codable, Equatable, Sendable {
 
     /// 判断某张壁纸是否已拥有值得沉淀/同步的有效附属信息（避免刚扫入未分析的白板记录污染记忆库）
     public static func hasValuableMetadata(_ item: WallpaperItem) -> Bool {
-        if item.isAnalyzed || item.isMetadataFetched || item.isFavorite || item.isGlobalBlocked {
+        if item.isAnalyzed || item.isMetadataFetched || item.isFavorite || item.isGlobalBlocked || item.isContentRatingLockedByUser || item.hasEvaluatedContentRating {
             return true
         }
         if let artId = item.artworkId, !artId.isEmpty {
@@ -131,6 +137,8 @@ public struct WallpaperMetadataRecord: Codable, Equatable, Sendable {
             isAnalyzed: item.isAnalyzed,
             isFavorite: item.isFavorite,
             isGlobalBlocked: item.isGlobalBlocked,
+            contentRating: item.contentRatingRaw,
+            isRatingManuallyOverridden: item.isContentRatingLockedByUser ? true : nil,
             sourcePlatform: item.sourcePlatformRaw,
             sourcePageUrl: item.sourcePageUrl,
             originalImageUrl: item.originalImageUrl,
@@ -201,6 +209,15 @@ public struct WallpaperMetadataRecord: Codable, Equatable, Sendable {
             newer.serverSeq = max(inSeq, exSeq)
         } else {
             newer.serverSeq = incoming.serverSeq ?? existing.serverSeq
+        }
+
+        // 内容分级防冲刷合并：用户手动覆盖优先于自动检测；若新记录尚未评估分级则无损继承旧记录的分级结果
+        if newer.isRatingManuallyOverridden != true && older.isRatingManuallyOverridden == true {
+            newer.isRatingManuallyOverridden = true
+            newer.contentRating = older.contentRating
+        } else if (newer.contentRating == nil || newer.contentRating?.isEmpty == true),
+                  let oldRating = older.contentRating, !oldRating.isEmpty {
+            newer.contentRating = oldRating
         }
 
         return newer
@@ -279,6 +296,30 @@ public struct WallpaperMetadataRecord: Codable, Equatable, Sendable {
         if item.isGlobalBlocked != targetBlocked {
             item.isGlobalBlocked = targetBlocked
             mutated = true
+        }
+
+        // 内容分级复原：保护本地手动覆盖不被外部自动记录冲刷；若记录携带手动覆盖或本地尚未锁定则同步分级
+        if let incomingRatingRaw = contentRating,
+           let parsedRating = WallpaperContentRating(rawValue: incomingRatingRaw) {
+            if isRatingManuallyOverridden == true {
+                if !additiveMergeWithLocal || !item.isContentRatingLockedByUser {
+                    if item.contentRatingRaw != parsedRating.rawValue || !item.isContentRatingLockedByUser {
+                        item.contentRating = parsedRating
+                        item.isContentRatingLockedByUser = true
+                        mutated = true
+                    }
+                }
+            } else if !item.isContentRatingLockedByUser {
+                if additiveMergeWithLocal {
+                    if item.contentRatingRaw == nil || (parsedRating == .r18 && item.contentRating != .r18) {
+                        item.contentRating = parsedRating
+                        mutated = true
+                    }
+                } else if item.contentRatingRaw != parsedRating.rawValue {
+                    item.contentRating = parsedRating
+                    mutated = true
+                }
+            }
         }
 
         if let plat = WallpaperSourcePlatform(rawValue: sourcePlatform),

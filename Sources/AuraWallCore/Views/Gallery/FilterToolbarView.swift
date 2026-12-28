@@ -127,6 +127,57 @@ public struct FilterToolbarView: View {
                     // 采集与溯源来源下拉筛选胶囊（默认低调仅显「来源」，可一键查找未关联出处的本地壁纸或按具体站点细分）
                     sourcePlatformMenuCapsule
 
+                    // 仅在临时开启「显示本地 R-18 壁纸」期间动态浮现 R-18 专项筛选胶囊与一键恢复隐藏锁（平时彻底无痕）
+                    if coordinator.showLocalR18InGallery {
+                        let onlyR18Active = coordinator.galleryFilter.onlyR18
+                        Button {
+                            withAnimation(AuraWallAnimation.galleryFilter) {
+                                coordinator.galleryFilter.onlyR18.toggle()
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: onlyR18Active ? "checkmark.circle.fill" : "flame.fill")
+                                    .font(.system(size: 10, weight: .semibold))
+                                Text("R-18 (\(coordinator.localR18WallpaperCount))")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                            }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(
+                                Capsule().fill(
+                                    onlyR18Active
+                                    ? Color(hex: "#E11D48")
+                                    : Color(hex: "#E11D48").opacity(0.13)
+                                )
+                            )
+                            .overlay(
+                                Capsule().strokeBorder(Color(hex: "#E11D48").opacity(onlyR18Active ? 0.9 : 0.42), lineWidth: 1)
+                            )
+                            .foregroundStyle(onlyR18Active ? .white : Color(hex: "#E11D48"))
+                        }
+                        .buttonStyle(PressablePillButtonStyle())
+                        .fixedSize()
+                        .help(onlyR18Active ? "正在仅查看本地 R-18 壁纸，再次点击显示全部" : "筛选仅查看本地 R-18 壁纸")
+
+                        Button {
+                            coordinator.setShowLocalR18InGallery(false)
+                        } label: {
+                            HStack(spacing: 3.5) {
+                                Image(systemName: "eye.slash.fill")
+                                    .font(.system(size: 10, weight: .semibold))
+                                Text("隐藏 R-18")
+                                    .font(.system(size: 11, weight: .semibold))
+                            }
+                            .padding(.horizontal, 8.5)
+                            .padding(.vertical, 5)
+                            .background(Capsule().fill(Color.primary.opacity(0.06)))
+                            .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(PressablePillButtonStyle())
+                        .fixedSize()
+                        .help("立即恢复无痕隐藏本地 R-18 壁纸（关闭主窗口时也会自动隐藏）")
+                    }
+
                     // 已激活的冷暖调筛选胶囊（由详情检视器点击冷暖徽章联动触发）
                     ForEach(Array(coordinator.galleryFilter.warmthLevels).sorted(by: { $0.rawValue < $1.rawValue })) { warmth in
                         Button {
