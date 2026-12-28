@@ -188,7 +188,7 @@ public actor ImageAnalyzer {
         at url: URL,
         hintTags: [String] = []
     ) async -> WallpaperContentRating? {
-        if Self.containsExplicitR18TagOrFolderSignal(tags: hintTags, filePath: url.path) {
+        if Self.containsHardAnatomicalOrFolderR18Signal(tags: hintTags, filePath: url.path) {
             return .r18
         }
         await acquireSlot()
@@ -232,7 +232,7 @@ public actor ImageAnalyzer {
             )
         }
 
-        return nil
+        return Self.containsExplicitR18TagOrFolderSignal(tags: hintTags, filePath: url.path) ? .r18 : nil
     }
 
     // MARK: - 同步底层分析实现（供内置演示集生成与离线单元测试直接调用）
@@ -1076,20 +1076,27 @@ public actor ImageAnalyzer {
         "pointillism_censoring", "blank_censor", "novelty_censoring", "heart_censor"
     ]
 
-    /// 显式声明 R-18 分级的独立标记词（用于匹配原站标签、手动标签或专属 R18 子目录名称）
-    private static let explicitR18MarkerTokens: Set<String> = [
-        "r-18", "r18", "r-18g", "r18g",
+    /// 显式解剖露点中文词（任何时候出现均直接认定为暴露性器官）
+    private static let explicitChineseAnatomicalTokens: Set<String> = [
         "露阴", "性交", "口交", "中出", "肉棒"
     ]
 
-    /// 判断一组 Booru / 原站标签是否明确包含性器官暴露、露骨性交或生殖器打码特征
-    public static func containsStrictGenitalOrSexBooruTokens(_ rawTags: [String]) -> Bool {
+    /// 宽泛分级标签词（在未运行端侧视觉模型时作为保守信号；若已运行校准视觉模型且画面无任何性器官暴露，以实际画面为准）
+    private static let broadR18LabelMarkers: Set<String> = [
+        "r-18", "r18", "r-18g", "r18g"
+    ]
+
+    /// 判断是否包含明确的性器官解剖标签或本地专属 R-18 目录路径（硬直判信号）
+    public static func containsHardAnatomicalOrFolderR18Signal(
+        tags: [String],
+        filePath: String? = nil
+    ) -> Bool {
         var normalizedSet = Set<String>()
-        for raw in rawTags {
+        for raw in tags {
             let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             guard !clean.isEmpty else { continue }
             let snake = clean.replacingOccurrences(of: " ", with: "_")
-            if explicitR18MarkerTokens.contains(clean) || explicitR18MarkerTokens.contains(snake) {
+            if explicitChineseAnatomicalTokens.contains(clean) || explicitChineseAnatomicalTokens.contains(snake) {
                 return true
             }
             if strictGenitalAndSexActTokens.contains(clean) || strictGenitalAndSexActTokens.contains(snake) {
@@ -1097,7 +1104,6 @@ public actor ImageAnalyzer {
             }
             normalizedSet.insert(snake)
         }
-        // Booru Explicit 帖子若同时携带法定打码标签 + 下体无遮挡/裸体标签，亦属于日系打码生殖器暴露
         let hasHardCensor = genitalCensorTokens.contains { normalizedSet.contains($0) }
         if hasHardCensor && !normalizedSet.isDisjoint(with: ["nude", "bottomless", "no_panties", "uncensored", "spread_legs"]) {
             let hasSwimOrUnderwear = !normalizedSet.isDisjoint(with: [
@@ -1105,22 +1111,6 @@ public actor ImageAnalyzer {
                 "panties", "underwear", "lingerie"
             ])
             if !hasSwimOrUnderwear {
-                return true
-            }
-        }
-        return false
-    }
-
-    /// 检查已有标签或本地目录层级中是否存在明确的 R-18 / 性器官暴露标记（不扫描随机哈希文件名，防止误碰 16 进制子串）
-    public static func containsExplicitR18TagOrFolderSignal(
-        tags: [String],
-        filePath: String? = nil
-    ) -> Bool {
-        if containsStrictGenitalOrSexBooruTokens(tags) {
-            return true
-        }
-        for raw in tags {
-            if matchesStandaloneR18Marker(in: raw) {
                 return true
             }
         }
@@ -1136,10 +1126,41 @@ public actor ImageAnalyzer {
         return false
     }
 
+    /// 判断一组 Booru / 原站标签是否明确包含性器官暴露、露骨性交、生殖器打码或 R-18 标记
+    public static func containsStrictGenitalOrSexBooruTokens(_ rawTags: [String]) -> Bool {
+        if containsHardAnatomicalOrFolderR18Signal(tags: rawTags, filePath: nil) {
+            return true
+        }
+        for raw in rawTags {
+            let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let snake = clean.replacingOccurrences(of: " ", with: "_")
+            if broadR18LabelMarkers.contains(clean) || broadR18LabelMarkers.contains(snake) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// 检查已有标签或本地目录层级中是否存在 R-18 / 性器官暴露标记（含宽泛 R-18 标签，供未运行 AI 视觉推理前保守初判）
+    public static func containsExplicitR18TagOrFolderSignal(
+        tags: [String],
+        filePath: String? = nil
+    ) -> Bool {
+        if containsHardAnatomicalOrFolderR18Signal(tags: tags, filePath: filePath) {
+            return true
+        }
+        for raw in tags {
+            if matchesStandaloneR18Marker(in: raw) {
+                return true
+            }
+        }
+        return false
+    }
+
     private static func matchesStandaloneR18Marker(in text: String) -> Bool {
         let lower = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !lower.isEmpty else { return false }
-        if explicitR18MarkerTokens.contains(lower) {
+        if broadR18LabelMarkers.contains(lower) || explicitChineseAnatomicalTokens.contains(lower) {
             return true
         }
         // 仅当 R-18 / R18 作为独立词边界出现（例如 "[R-18]"、"R18精选"、"同人_R-18"）而非英文字母数字粘连型号（如 "ar18"、"ddr1800"）时命中
@@ -1156,13 +1177,16 @@ public actor ImageAnalyzer {
         hintTags: [String] = [],
         filePath: String? = nil
     ) -> WallpaperContentRating? {
-        if containsExplicitR18TagOrFolderSignal(tags: hintTags, filePath: filePath) {
+        // 1. 本地专属 R-18 文件夹或明确解剖性器官标签（如 pussy / penis / sex）：直接一票认定为 .r18
+        if containsHardAnatomicalOrFolderR18Signal(tags: hintTags, filePath: filePath) {
             return .r18
         }
 
+        let hasBroadR18Tag = hintTags.contains { matchesStandaloneR18Marker(in: $0) }
+
         guard let wd = wdPrediction else {
-            // 未运行 Camie-v2 / WD-SwinV2（例如仅运行原生 Vision）且无显式外部 R-18 标签时，暂留 nil 以便后续安装 AI 模型后可增量补检
-            return nil
+            // 未运行端侧视觉引擎时，若原站标签含 R-18 则保守采信；否则留空待后续视觉补检
+            return hasBroadR18Tag ? .r18 : nil
         }
 
         let g = wd.generalScores
@@ -1300,8 +1324,15 @@ public actor ImageAnalyzer {
         // 4. 极高 Explicit 成人级 + 无码下体裸露兜底（排除背影/遮胸等无性器官暴露的艺术裸背）
         if explicitProb >= 0.76 && swimwearOrUnderwearProb < 0.20 {
             if uncensoredProb >= 0.34 ||
-               (bottomlessProb >= 0.48 && (g["spread_legs"] ?? 0) >= 0.28) ||
+               (bottomlessProb >= 0.48 && (g["spread_legs"] ?? 0.0) >= 0.28) ||
                (maxCoreGenitalProb >= 0.22 && nudeProb >= 0.50) {
+                return .r18
+            }
+        }
+
+        // 5. 若原站画师打了宽泛 "R-18" 标签，但校准视觉模型实测画面既无性器官解剖特征也无打码/Explicit 成人特征（例如浴衣乳沟、体操服内裤、温泉背面擦边），尊重「仅暴露性器官算 R-18」原则保留为 .safe；若视觉存在中度以上 Explicit/打码特征则联合采信为 .r18
+        if hasBroadR18Tag {
+            if explicitProb >= 0.22 || maxCoreGenitalProb >= 0.16 || maxCoreSexActProb >= 0.18 || (maxCensorProb >= 0.32 && swimwearOrUnderwearProb < 0.25 && convenientCoverProb < 0.40) {
                 return .r18
             }
         }

@@ -11,13 +11,13 @@ public struct FilterToolbarView: View {
 
     public var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            // 第一行：12 颗完整标准色卡圆点 + 即时搜索框 + 排序下拉胶囊 + 精致卡片尺寸缩放胶囊
-            HStack(spacing: 8) {
-                HStack(spacing: 3) {
+            // 第一行：12 颗完整标准色卡圆点 + 即时搜索框 + 排序下拉胶囊 + 卡片尺寸缩放胶囊 + 刷新胶囊
+            HStack(spacing: 6) {
+                HStack(spacing: 2.5) {
                     Image(systemName: "paintpalette.fill")
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
-                        .padding(.trailing, 3)
+                        .padding(.trailing, 2)
 
                     ForEach(StandardColorCategory.allCases) { colorCat in
                         let selected = coordinator.galleryFilter.colorCategories.contains(colorCat)
@@ -32,7 +32,7 @@ public struct FilterToolbarView: View {
                         }
                     }
                 }
-                .padding(.horizontal, 10)
+                .padding(.horizontal, 8.5)
                 .padding(.vertical, 4)
                 .background(
                     Capsule()
@@ -48,7 +48,7 @@ public struct FilterToolbarView: View {
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                     TextField(
-                        coordinator.galleryFilter.requiredTags.isEmpty ? "搜索标题 / 标签" : "标签内再搜索",
+                        coordinator.galleryFilter.requiredTags.isEmpty ? "搜索壁纸" : "再搜索",
                         text: $coordinator.galleryFilter.searchKeyword
                     )
                         .textFieldStyle(.plain)
@@ -68,9 +68,9 @@ public struct FilterToolbarView: View {
                     }
                 }
                 .animation(AuraWallAnimation.pillMicro, value: coordinator.galleryFilter.searchKeyword.isEmpty)
-                .padding(.horizontal, 9)
+                .padding(.horizontal, 8)
                 .padding(.vertical, 5)
-                .frame(minWidth: 124, idealWidth: 190, maxWidth: 245)
+                .frame(minWidth: 94, idealWidth: 176, maxWidth: 235)
                 .background(
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .fill(Color.primary.opacity(0.05))
@@ -85,6 +85,9 @@ public struct FilterToolbarView: View {
 
                 // 卡片列宽缩放控制胶囊（紧凑等高，彻底替代顶栏突兀原生粗大 Slider）
                 cardZoomStepperCapsule
+
+                // 画廊与当前目录一键刷新胶囊（紧凑等高，支持 ⌘R 快捷键）
+                refreshGalleryCapsule
             }
 
             // 第二行：FlowTagLayout 流式筛选胶囊 + 右侧总数徽章与「一键轮播此列表」快捷触发
@@ -522,6 +525,44 @@ public struct FilterToolbarView: View {
                 .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
         )
         .fixedSize()
+    }
+
+    private var refreshGalleryCapsule: some View {
+        let isBusy = coordinator.isRefreshingLibraryView
+        return Button {
+            coordinator.refreshCurrentGalleryView()
+        } label: {
+            Group {
+                if isBusy {
+                    ProgressView()
+                        .controlSize(.mini)
+                } else {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .frame(width: 22, height: 20)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal, 4)
+        .padding(.vertical, 3.5)
+        .background(
+            Capsule()
+                .fill(Color.primary.opacity(0.05))
+        )
+        .overlay(
+            Capsule()
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+        )
+        .fixedSize()
+        .disabled(isBusy)
+        .help(
+            coordinator.sortOrder == .random
+            ? "刷新图库同步状态并重新随机排列 (⌘R)"
+            : "刷新当前图库与本地监听目录 (⌘R)"
+        )
     }
 
     private var countAndProgressBadge: some View {

@@ -604,6 +604,11 @@ public final class AppCoordinator {
     public private(set) var ratingCalibrationRemainingCount: Int = 0
     @ObservationIgnored private var inFlightRatingCalibrationIds = Set<UUID>()
     @ObservationIgnored private var ratingCalibrationTask: Task<Void, Never>? = nil
+    /// 画廊或当前页面正在执行手动刷新时的短暂视觉反馈标志
+    public private(set) var isRefreshingLibraryView: Bool = false
+    /// 设置中心手动点击刷新时递增的修订号（驱动缓存大小等局部统计同步更新）
+    public private(set) var settingsRefreshRevision: UInt64 = 0
+    @ObservationIgnored private var refreshResetTask: Task<Void, Never>? = nil
     public var discoverPopularityStrategy: DiscoverPopularityStrategy = .hallOfFame {
         didSet {
             savePreference(discoverPopularityStrategy.rawValue, forKey: "AuraWall.DiscoverPopularityStrategy")
@@ -6898,7 +6903,7 @@ public final class AppCoordinator {
 
     /// 启动时自动清洗 v1 未校准 Camie 底噪导致的误标 R-18 记录，并立即触发 CoreML 校准引擎高速重审（保留用户手动锁定项）
     public func migrateAndRecalibrateV1ContentRatingsIfNeeded() {
-        let migrationKey = "AuraWall.ContentRatingCalibratedV2"
+        let migrationKey = "AuraWall.ContentRatingCalibratedV3"
         guard isInMemoryOnly || !UserDefaults.standard.bool(forKey: migrationKey) else {
             return
         }
@@ -6911,11 +6916,11 @@ public final class AppCoordinator {
 
         for wp in wallpapers where !wp.isContentRatingLockedByUser {
             if wp.isR18 {
-                let hasExplicitSignal = ImageAnalyzer.containsExplicitR18TagOrFolderSignal(
+                let hasHardSignal = ImageAnalyzer.containsHardAnatomicalOrFolderR18Signal(
                     tags: wp.tags.map(\.name),
                     filePath: wp.filePath
                 )
-                if !hasExplicitSignal {
+                if !hasHardSignal {
                     wp.contentRating = .safe
                     resetItems.append(wp)
                     if !wp.isGlobalBlocked {
@@ -7198,5 +7203,141 @@ public final class AppCoordinator {
             }
         }
         return true
+    }
+
+    // MARK: - 全局上下文智能刷新（各页面刷新按钮与 ⌘R 快捷键统一调度）
+
+    /// 根据当前所在的主界面分区执行针对性的刷新同步操作（绑定菜单栏 ⌘R 快捷键）
+    public func refreshCurrentPage() {
+        switch selectedSection {
+        case .discover:
+            refreshCurrentDiscoverFeed(forceNextBatch: true)
+        case .duplicateMerger:
+            if !isScanningDuplicates {
+                startDuplicateScan(focusWallpaperId: duplicateFocusWallpaperId)
+            }
+        case .webCollector:
+            refreshWebCollectorPage()
+        case .rulesEngine:
+            refreshRulesEnvironmentState()
+        case .settings:
+            refreshSettingsContext()
+        default:
+            refreshCurrentGalleryView()
+        }
+    }
+
+    /// 刷新当前画廊视图：重读数据库最新状态、按需增量同步当前或全部本地监听目录、唤醒待处理离线识别队列
+    public func refreshCurrentGalleryView() {
+        triggerBriefRefreshIndicator()
+        reloadAllDataFromStore()
+        bumpLibraryContentRevision()
+
+        // 若当前处于随机排序模式，点击刷新顺带重新洗牌呈现新排列
+        if sortOrder == .random {
+            reshuffleRandomSort()
+        }
+
+        switch selectedSection {
+        case .folder(let folderId), .folderSubgroup(let folderId, _):
+            if let targetFolder = watchedFolders.first(where: { $0.id == folderId }) {
+                syncSingleWatchedFolder(targetFolder, silent: false)
+                if !isInMemoryOnly {
+                    resumePendingImageAnalyses()
+                }
+                return
+            }
+        default:
+            break
+        }
+
+        if !isInMemoryOnly {
+            syncAllWatchedFolders(silent: true)
+            resumePendingImageAnalyses()
+            if externalMetadataCenterEnabled && canPerformExternalMetadataSync && !metadataCenterSyncState.isBusy {
+                Task { @MainActor [weak self] in
+                    await self?.syncWithExternalMetadataCenter(forceFullPush: false, silent: true)
+                }
+            }
+        }
+
+        let count = filteredWallpapers.count
+        showToast("已刷新「\(currentGalleryDisplayTitle)」（共 \(count) 张）")
+    }
+
+    /// 刷新网页原图采集中心：重检剪贴板链接、自愈本地接收服务状态并扫描未关联出处的平台作品信息
+    public func refreshWebCollectorPage() {
+        triggerBriefRefreshIndicator()
+        refreshClipboardDetection()
+        if !isInMemoryOnly && !isCollectorServerOnline {
+            setupLocalCollectorServer()
+        }
+        syncServerStatusSnapshot()
+        upgradeExistingLibraryPlatformInferences()
+        if let clip = detectedClipboardURL {
+            showToast("已刷新采集状态（检测到剪贴板链接：\(clip.host ?? "网页作品")）")
+        } else {
+            showToast("已刷新采集服务状态（127.0.0.1:\(collectorServerPort) \(isCollectorServerOnline ? "在线" : "未启动")）")
+        }
+    }
+
+    /// 刷新智能条件规则环境感知看板（更新传感器、实时天气与规则命中高亮，不强制打断当前桌面壁纸）
+    public func refreshRulesEnvironmentState() {
+        triggerBriefRefreshIndicator()
+        contextMonitor.forceRefresh()
+        evaluateCurrentWinningRuleOnly()
+        if !isInMemoryOnly {
+            Task { @MainActor [weak self] in
+                guard let self = self else { return }
+                _ = await self.contextMonitor.fetchLiveWeather(force: true)
+                self.evaluateCurrentWinningRuleOnly()
+            }
+        }
+        showToast("已刷新实时环境感知与规则命中状态")
+    }
+
+    /// 刷新应用设置中心当前标签页的实时统计、模型磁盘状态、目录对账与缓存信息
+    public func refreshSettingsContext() {
+        triggerBriefRefreshIndicator()
+        refreshMetadataCenterObservableStats()
+        settingsRefreshRevision &+= 1
+
+        switch selectedSettingsTab {
+        case .aiEngine:
+            Task { @MainActor [weak self] in
+                guard let self = self else { return }
+                self.camieTaggerStatus = await CamieTaggerService.shared.status()
+                self.wdTaggerStatus = await WDTaggerService.shared.status()
+                self.aestheticStyleStatus = await AnimeQualityAndStyleService.shared.status()
+            }
+        case .storage:
+            reloadAllDataFromStore()
+            if !isInMemoryOnly {
+                syncAllWatchedFolders(silent: true)
+            }
+        case .services:
+            if !isInMemoryOnly {
+                if !isCollectorServerOnline {
+                    setupLocalCollectorServer()
+                }
+                Task { @MainActor [weak self] in
+                    _ = await self?.contextMonitor.fetchLiveWeather(force: true)
+                }
+            }
+        case .general, .credentials:
+            reloadAllDataFromStore()
+        }
+
+        showToast("已刷新「\(selectedSettingsTab.rawValue)」状态")
+    }
+
+    private func triggerBriefRefreshIndicator() {
+        refreshResetTask?.cancel()
+        isRefreshingLibraryView = true
+        refreshResetTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 520_000_000)
+            guard !Task.isCancelled else { return }
+            self?.isRefreshingLibraryView = false
+        }
     }
 }
