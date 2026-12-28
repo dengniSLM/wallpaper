@@ -34,6 +34,38 @@ public struct WDTaggerCharacterHit: Sendable, Equatable {
     }
 }
 
+/// Camie-Tagger-v2 零额外耗时派生的画功完成度、年代精致度、画师流派指纹与畸形身体比例风险信号
+public struct CamieCraftAndProportionSignals: Sendable, Equatable, Codable {
+    /// 现代商业渲染年代倾向 (0.0 ... 1.0，偏好 2020-2024 细腻光影，压制古早生硬画风)
+    public let modernEraScore: Double
+    /// 在 7,007 位知名画师分类器上的成熟流派响应强度 (0.0 ... 1.0，稚嫩新手涂鸦响应极低)
+    public let proArtistAffinity: Double
+    /// 商业成图、精细场景与光影层次正向得分 (0.0 ... 1.0)
+    public let craftsmanshipScore: Double
+    /// 稚嫩草稿、未完成速涂、简陋白底立绘风险 (0.0 ... 1.0)
+    public let amateurSketchRisk: Double
+    /// 极端畸形夸张身体比例与人体结构崩坏风险 (0.0 ... 1.0，靶向超巨乳/巨臀/bad_proportions，不误伤正常协调丰满比例)
+    public let extremeProportionRisk: Double
+    /// L2 归一化的 Top-20 画师流派稀疏向量（供 Kaloscope 未就绪时零等待计算纯画风余弦相似度）
+    public let sparseArtistStyleWeights: [Int: Float]
+
+    public init(
+        modernEraScore: Double = 0.65,
+        proArtistAffinity: Double = 0.50,
+        craftsmanshipScore: Double = 0.55,
+        amateurSketchRisk: Double = 0.0,
+        extremeProportionRisk: Double = 0.0,
+        sparseArtistStyleWeights: [Int: Float] = [:]
+    ) {
+        self.modernEraScore = max(0.0, min(1.0, modernEraScore))
+        self.proArtistAffinity = max(0.0, min(1.0, proArtistAffinity))
+        self.craftsmanshipScore = max(0.0, min(1.0, craftsmanshipScore))
+        self.amateurSketchRisk = max(0.0, min(1.0, amateurSketchRisk))
+        self.extremeProportionRisk = max(0.0, min(1.0, extremeProportionRisk))
+        self.sparseArtistStyleWeights = sparseArtistStyleWeights
+    }
+}
+
 public struct WDTaggerPrediction: Sendable {
     /// 所有概率 >= 0.08 的通用标签得分（key 为原始小写 snake_case 标签名）
     public let generalScores: [String: Double]
@@ -43,17 +75,21 @@ public struct WDTaggerPrediction: Sendable {
     public let copyrightHits: [WDTaggerCharacterHit]
     /// 分级得分（general / sensitive / questionable / explicit）
     public let ratingScores: [String: Double]
+    /// Camie-Tagger-v2 顺带提取的画功精细度、画师风格指纹与畸形比例检测信号（不影响可见壁纸标签）
+    public let camieCraftSignals: CamieCraftAndProportionSignals?
 
     public init(
         generalScores: [String: Double],
         characterHits: [WDTaggerCharacterHit],
         copyrightHits: [WDTaggerCharacterHit] = [],
-        ratingScores: [String: Double]
+        ratingScores: [String: Double],
+        camieCraftSignals: CamieCraftAndProportionSignals? = nil
     ) {
         self.generalScores = generalScores
         self.characterHits = characterHits
         self.copyrightHits = copyrightHits
         self.ratingScores = ratingScores
+        self.camieCraftSignals = camieCraftSignals
     }
 }
 

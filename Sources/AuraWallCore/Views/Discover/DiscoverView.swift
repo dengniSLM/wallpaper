@@ -516,19 +516,19 @@ public struct DiscoverView: View {
         case .notNeeded:
             let originNote: String = {
                 if let px = seed.resolvedPixivId {
-                    return "Pixiv #\(px) 原站协同图谱 + 端侧 Vision 神经视觉精排"
+                    return "Pixiv #\(px) 原站协同图谱 + 端侧画功质检与纯画风精排"
                 }
                 if let wh = seed.resolvedWallhavenId {
-                    return "Wallhaven #\(wh) 视觉相似图谱 + 端侧色调精排"
+                    return "Wallhaven #\(wh) 视觉相似图谱 + 端侧画功与色调精排"
                 }
-                return "已绑定原站元数据 + 端侧 Vision 神经视觉精排"
+                return "已绑定原站元数据 + 端侧画功质检与纯画风精排"
             }()
             Text(originNote)
                 .font(.system(size: 10.5))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
         case .localFeaturesOnly:
-            Text("端侧 \(seed.standardColor.displayName)调色板 + AI 特征标签 + Vision 神经视觉相似度精排")
+            Text("端侧 \(seed.standardColor.displayName)调色板 + 画功美学质检 + 纯画风向量精排")
                 .font(.system(size: 10.5))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)

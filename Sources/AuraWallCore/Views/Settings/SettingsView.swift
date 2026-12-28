@@ -571,6 +571,58 @@ public struct SettingsView: View {
                     .strokeBorder(isWDSelected ? Color.indigo.opacity(0.30) : Color.primary.opacity(0.07), lineWidth: 1)
             )
 
+            // 4. 灵感推荐专属：端侧画功美学质检 (ConvNeXt-V2) + Kaloscope 3.0 纯画风解耦双引擎
+            VStack(alignment: .leading, spacing: 9) {
+                HStack(alignment: .center, spacing: 11) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(Color.teal.opacity(0.15))
+                            .frame(width: 36, height: 36)
+                        Image(systemName: "paintbrush.pointed.fill")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(.teal)
+                    }
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 7) {
+                            Text("推荐专属 · 画功美学质检 & Kaloscope 3.0 纯画风引擎")
+                                .font(.system(size: 13, weight: .semibold))
+                            aiModelStatusBadge(coordinator.aestheticStyleStatus, isPreferred: coordinator.aestheticStyleStatus.isReady)
+                        }
+                        Text("融合 ConvNeXt-V2 画功评分器与 DINOv3 256 维纯画风编码器：在每日特辑、猜你喜欢、以图寻觅全模式统一拦截稚嫩涂鸦、白底立绘与畸形人体比例，对齐本地收藏画风质感。")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                }
+
+                FlowTagLayout(spacing: 6) {
+                    aiSpecPill(icon: "checkmark.seal.fill", text: "全模式一票否决稚嫩草稿与白底立绘", tint: .teal)
+                    aiSpecPill(icon: "swatchpalette.fill", text: "Kaloscope 256 维内容解耦纯画风对齐", tint: .orange)
+                    aiSpecPill(icon: "memorychip", text: "空闲常驻内存：0 MB（15s 自动释放）", tint: .green)
+                }
+
+                modelActionRow(
+                    status: coordinator.aestheticStyleStatus,
+                    isPreferred: true,
+                    downloadTitle: "下载画功质检与纯画风双引擎 (~268 MB)",
+                    tintColor: .teal,
+                    onDownload: { coordinator.startAestheticStyleModelDownload() },
+                    onCancel: { coordinator.cancelAestheticStyleModelDownload() },
+                    onActivate: {},
+                    onUninstall: { coordinator.uninstallAestheticStyleModel() }
+                )
+            }
+            .padding(12)
+            .background(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .fill(coordinator.aestheticStyleStatus.isReady ? Color.teal.opacity(0.05) : Color.primary.opacity(0.03))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .strokeBorder(coordinator.aestheticStyleStatus.isReady ? Color.teal.opacity(0.28) : Color.primary.opacity(0.07), lineWidth: 1)
+            )
+
             Divider().opacity(0.45)
 
             // 4. 角色/作品置信度阈值与首次安装自动刷新设置

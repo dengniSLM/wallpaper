@@ -42,7 +42,10 @@ public actor CamieTaggerService {
         case character = 1
         case copyright = 2
         case rating = 3
-        case ignored = 4
+        case artist = 4
+        case meta = 5
+        case year = 6
+        case ignored = 7
     }
 
     private struct LabelSlot: Sendable {
@@ -86,6 +89,10 @@ public actor CamieTaggerService {
             .appendingPathComponent("CamieV2", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
+    }
+
+    public nonisolated static var sharedDylibFileURL: URL {
+        dylibFileURL
     }
 
     private nonisolated static var dylibFileURL: URL {
@@ -498,20 +505,52 @@ public actor CamieTaggerService {
         guard rc == 0 else { return nil }
 
         let limit = min(slots.count, logits.count)
-        // Sigmoid(x) >= 0.08 等价于 x >= ln(0.08 / 0.92) = -2.442347，零 exp 开销跳过 99.8% 低分维度
+        // Sigmoid(x) >= 0.08 等价于 x >= ln(0.08 / 0.92) = -2.442347，零 exp 开销跳过绝大部分低分维度
         let minLogitGate: Float = -2.44235
+        // 画师流派风格与年代响应采样门控（Sigmoid(-3.35) ≈ 0.034，用于提取跨画师流派软分布与年代期望）
+        let styleLogitGate: Float = -3.35
 
         var generalScores: [String: Double] = [:]
         var bestCharByChinese: [String: WDTaggerCharacterHit] = [:]
         var bestCopByChinese: [String: WDTaggerCharacterHit] = [:]
         var ratingScores: [String: Double] = [:]
 
+        var topArtists: [(idx: Int, prob: Float)] = []
+        topArtists.reserveCapacity(24)
+        var yearWeightedSum: Double = 0.0
+        var yearProbSum: Double = 0.0
+        var metaScores: [String: Double] = [:]
+
         for idx in 0..<limit {
             let logit = logits[idx]
-            guard logit >= minLogitGate else { continue }
+            guard logit >= styleLogitGate else { continue }
             let slot = slots[idx]
             if slot.category == .ignored { continue }
 
+            if slot.category == .artist {
+                let prob = Float(1.0 / (1.0 + exp(-Double(logit))))
+                if topArtists.count < 20 {
+                    topArtists.append((idx, prob))
+                    if topArtists.count == 20 {
+                        topArtists.sort { $0.prob > $1.prob }
+                    }
+                } else if let last = topArtists.last, prob > last.prob {
+                    topArtists[topArtists.count - 1] = (idx, prob)
+                    topArtists.sort { $0.prob > $1.prob }
+                }
+                continue
+            }
+
+            if slot.category == .year {
+                let prob = 1.0 / (1.0 + exp(-Double(logit)))
+                if slot.name.hasPrefix("year_"), let yr = Int(slot.name.dropFirst(5)), yr >= 2000 && yr <= 2030 {
+                    yearWeightedSum += Double(yr) * prob
+                    yearProbSum += prob
+                }
+                continue
+            }
+
+            guard logit >= minLogitGate else { continue }
             let prob = 1.0 / (1.0 + exp(-Double(logit)))
             switch slot.category {
             case .general:
@@ -541,10 +580,20 @@ public actor CamieTaggerService {
                 }
             case .rating:
                 ratingScores[slot.name] = prob
-            case .ignored:
+            case .meta:
+                metaScores[slot.name] = prob
+            case .artist, .year, .ignored:
                 break
             }
         }
+
+        let craftSignals = deriveCraftAndProportionSignals(
+            generalScores: generalScores,
+            metaScores: metaScores,
+            topArtists: topArtists,
+            yearWeightedSum: yearWeightedSum,
+            yearProbSum: yearProbSum
+        )
 
         let sortedChars = bestCharByChinese.values.sorted { $0.confidence > $1.confidence }
         let sortedCops = bestCopByChinese.values.sorted { $0.confidence > $1.confidence }
@@ -553,7 +602,116 @@ public actor CamieTaggerService {
             generalScores: generalScores,
             characterHits: Array(sortedChars.prefix(4)),
             copyrightHits: Array(sortedCops.prefix(2)),
-            ratingScores: ratingScores
+            ratingScores: ratingScores,
+            camieCraftSignals: craftSignals
+        )
+    }
+
+    /// 从 Camie-Tagger-v2 原始激活中综合评估画功成熟度、现代商业光影质感及极端畸形比例风险
+    private nonisolated static func deriveCraftAndProportionSignals(
+        generalScores: [String: Double],
+        metaScores: [String: Double],
+        topArtists: [(idx: Int, prob: Float)],
+        yearWeightedSum: Double,
+        yearProbSum: Double
+    ) -> CamieCraftAndProportionSignals {
+        // 1. 画风年代精致度：2021~2024 现代清透光影得高分，2005~2013 古早生硬涂色降分
+        let modernEraScore: Double = {
+            guard yearProbSum >= 0.08 else { return 0.66 }
+            let expectedYear = yearWeightedSum / yearProbSum
+            let normalized = (expectedYear - 2011.0) / (2023.5 - 2011.0)
+            return max(0.12, min(1.0, normalized))
+        }()
+
+        // 2. 知名画师流派契合度与 L2 稀疏画风指纹（新手两月稚嫩练习稿往往无法激活任何成熟商业画师流派）
+        let sortedTop = topArtists.sorted { $0.prob > $1.prob }
+        let peakArtist = Double(sortedTop.first?.prob ?? 0)
+        let top5Sum = Double(sortedTop.prefix(5).reduce(Float(0)) { $0 + $1.prob })
+        let proArtistAffinity = max(0.0, min(1.0, peakArtist * 1.15 + top5Sum * 0.42))
+
+        var sparseStyle: [Int: Float] = [:]
+        var normSq: Float = 0
+        for item in sortedTop {
+            let w = sqrt(max(0, item.prob))
+            normSq += w * w
+            sparseStyle[item.idx] = w
+        }
+        if normSq > 1e-6 {
+            let invNorm = 1.0 / sqrt(normSq)
+            for k in sparseStyle.keys {
+                sparseStyle[k, default: 0] *= invNorm
+            }
+        }
+
+        // 3. 商业插画级完成度正向信号
+        func score(_ key: String) -> Double {
+            max(generalScores[key] ?? 0, metaScores[key] ?? 0)
+        }
+        let proPositive = max(
+            score("official_art"),
+            score("official_wallpaper"),
+            score("key_visual"),
+            score("game_cg"),
+            score("promotional_art")
+        )
+        let lightingAndScene = min(
+            1.0,
+            score("scenery") * 0.45 +
+            score("depth_of_field") * 0.42 +
+            score("backlighting") * 0.36 +
+            score("dappled_sunlight") * 0.35 +
+            score("chromatic_aberration") * 0.25 +
+            score("lens_flare") * 0.25 +
+            score("no_lineart") * 0.28 +
+            score("watercolor_(medium)") * 0.26 +
+            score("painting_(medium)") * 0.28 +
+            score("incredibly_absurdres") * 0.30 +
+            score("absurdres") * 0.18
+        )
+        let craftsmanship = max(0.0, min(1.0, 0.28 + proPositive * 0.45 + lightingAndScene * 0.42 + proArtistAffinity * 0.24 + (modernEraScore - 0.5) * 0.25))
+
+        // 4. 稚嫩草稿、速涂、简陋白底立绘风险
+        let hardSketch = max(
+            score("sketch"),
+            score("unfinished"),
+            score("doodles"),
+            score("doodle_inset"),
+            score("lineart") * 0.90,
+            score("microsoft_paint_(medium)"),
+            score("tegaki_draw_and_tweet")
+        )
+        let monochromeFlat = max(score("monochrome"), score("greyscale")) * 0.85
+        let plainStandee = max(
+            score("simple_background") * 0.78,
+            score("white_background") * 0.88,
+            score("transparent_background") * 0.82
+        )
+        let lowTechQuality = max(score("lowres"), score("jpeg_artifacts") * 0.75)
+        // 若是官方原画立绘则适度宽容背景简约，若是低成熟度同人摸鱼 + 白底/草稿则严厉拉高风险
+        let standeeMitigation = proPositive >= 0.45 ? 0.55 : 1.0
+        let rawAmateur = max(hardSketch, monochromeFlat, plainStandee * standeeMitigation, lowTechQuality)
+        let lowMaturityPenalty = (proArtistAffinity < 0.10 && modernEraScore < 0.45 && lightingAndScene < 0.12) ? 0.26 : 0.0
+        let amateurRisk = max(0.0, min(1.0, rawAmateur + lowMaturityPenalty))
+
+        // 5. 极端畸形夸张身体比例与人体崩坏风险（精准狙击 gigantic_breasts / 超夸张巨臀 / bad_proportions，绝不误伤正常协调性感身材！）
+        let giganticBreasts = score("gigantic_breasts")
+        let extremeHugeBreasts = score("huge_breasts") >= 0.66 ? (score("huge_breasts") - 0.40) * 1.35 : 0.0
+        let extremeHugeAss = score("huge_ass") >= 0.60 ? (score("huge_ass") - 0.35) * 1.30 : 0.0
+        let headlessOrganCloseup = (max(score("ass_focus"), score("butt_focus")) >= 0.58 && score("close-up") >= 0.35) ? 0.72 : 0.0
+        let anatomyCollapse = max(score("bad_anatomy"), score("bad_proportions"), score("absurdly_fat_mons")) * 1.25
+
+        let proportionRisk = max(
+            0.0,
+            min(1.0, max(giganticBreasts * 1.45, extremeHugeBreasts, extremeHugeAss, headlessOrganCloseup, anatomyCollapse))
+        )
+
+        return CamieCraftAndProportionSignals(
+            modernEraScore: modernEraScore,
+            proArtistAffinity: proArtistAffinity,
+            craftsmanshipScore: craftsmanship,
+            amateurSketchRisk: amateurRisk,
+            extremeProportionRisk: proportionRisk,
+            sparseArtistStyleWeights: sparseStyle
         )
     }
 
@@ -652,7 +810,10 @@ public actor CamieTaggerService {
             case "character": cat = .character
             case "copyright": cat = .copyright
             case "rating": cat = .rating
-            default: cat = .ignored // artist / meta / year 不污染桌面壁纸标签栏
+            case "artist": cat = .artist
+            case "meta": cat = .meta
+            case "year": cat = .year
+            default: cat = .ignored
             }
             slots[idx] = LabelSlot(name: rawName.lowercased(), category: cat)
         }
