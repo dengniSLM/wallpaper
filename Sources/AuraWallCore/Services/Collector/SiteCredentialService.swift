@@ -199,6 +199,10 @@ public struct CredentialValidationResult: Codable, Equatable, Sendable {
     public let detail: String?
     public let accountLabel: String?
     public let discoveredApiKey: String?
+    /// 站点在线校验确认的高级会员标识（如 Pixiv Premium 高级会员、Danbooru Gold/Platinum 会员）
+    public let isPremiumAccount: Bool?
+    /// 站点账号等级短标签（如 "Premium" / "Standard" / "Member" / "Gold" / "Platinum"）
+    public let accountTier: String?
     public let checkedAt: Date?
 
     public init(
@@ -207,6 +211,8 @@ public struct CredentialValidationResult: Codable, Equatable, Sendable {
         detail: String? = nil,
         accountLabel: String? = nil,
         discoveredApiKey: String? = nil,
+        isPremiumAccount: Bool? = nil,
+        accountTier: String? = nil,
         checkedAt: Date? = nil
     ) {
         self.state = state
@@ -214,6 +220,8 @@ public struct CredentialValidationResult: Codable, Equatable, Sendable {
         self.detail = detail
         self.accountLabel = accountLabel
         self.discoveredApiKey = discoveredApiKey
+        self.isPremiumAccount = isPremiumAccount
+        self.accountTier = accountTier
         self.checkedAt = checkedAt
     }
 
@@ -228,10 +236,14 @@ public struct CredentialValidationResult: Codable, Equatable, Sendable {
 public struct SiteAuthBundle: Sendable {
     public let pixivParsed: ParsedSiteCredential
     public let pixivMultiPagePolicy: PixivMultiPagePolicy
+    /// 站点在线校验识别出的 Pixiv Premium 高级会员状态（nil 表示尚未探测，推荐引擎将按需实时补探并缓存）
+    public let isPixivPremium: Bool?
     public let wallhavenParsed: ParsedSiteCredential
     public let wallhavenDiscoveredApiKey: String?
     public let sauceNAOParsed: ParsedSiteCredential
     public let danbooruParsed: ParsedSiteCredential
+    /// Danbooru 在线校验识别出的账号等级（如 "Member" / "Gold" / "Platinum"）
+    public let danbooruAccountTier: String?
     public let moebooruParsed: ParsedSiteCredential
     public let customUserAgent: String?
 
@@ -240,21 +252,37 @@ public struct SiteAuthBundle: Sendable {
     public init(
         pixivRaw: String = "",
         pixivMultiPagePolicy: PixivMultiPagePolicy = .firstPageOnly,
+        isPixivPremium: Bool? = nil,
         wallhavenRaw: String = "",
         wallhavenDiscoveredApiKey: String? = nil,
         sauceNAORaw: String = "",
         danbooruRaw: String = "",
+        danbooruAccountTier: String? = nil,
         moebooruRaw: String = "",
         customUserAgent: String? = nil
     ) {
         self.pixivParsed = SiteCredentialService.parse(rawInput: pixivRaw, for: .pixiv)
         self.pixivMultiPagePolicy = pixivMultiPagePolicy
+        self.isPixivPremium = isPixivPremium
         self.wallhavenParsed = SiteCredentialService.parse(rawInput: wallhavenRaw, for: .wallhaven)
         self.wallhavenDiscoveredApiKey = wallhavenDiscoveredApiKey
         self.sauceNAOParsed = SiteCredentialService.parse(rawInput: sauceNAORaw, for: .sauceNAO)
         self.danbooruParsed = SiteCredentialService.parse(rawInput: danbooruRaw, for: .danbooru)
+        self.danbooruAccountTier = danbooruAccountTier
         self.moebooruParsed = SiteCredentialService.parse(rawInput: moebooruRaw, for: .moebooru)
         self.customUserAgent = customUserAgent
+    }
+
+    /// Danbooru 单次查询可携带的最大普通标签（非 Metatag）配额（Member/访客严格为 2，Gold 为 6，Platinum 为 12）
+    public var danbooruMaxRegularTags: Int {
+        guard let tier = danbooruAccountTier?.lowercased() else { return 2 }
+        if tier.contains("platinum") || tier.contains("builder") || tier.contains("moderator") || tier.contains("admin") {
+            return 12
+        }
+        if tier.contains("gold") {
+            return 6
+        }
+        return 2
     }
 
     public var effectiveUserAgent: String {
@@ -352,6 +380,10 @@ public struct SiteAuthBundle: Sendable {
                 to: &request
             )
         } else if host.contains("konachan.") || host.contains("yande.re") {
+            if request.value(forHTTPHeaderField: "Referer") == nil {
+                let refHost = host.contains("yande.re") ? "yande.re" : "konachan.com"
+                request.setValue("https://\(refHost)/", forHTTPHeaderField: "Referer")
+            }
             if !moebooruParsed.normalizedCookieHeader.isEmpty {
                 request.setValue(moebooruParsed.normalizedCookieHeader, forHTTPHeaderField: "Cookie")
             }
@@ -727,17 +759,21 @@ public actor SiteCredentialService {
                 let headerUid = http?.value(forHTTPHeaderField: "x-userid")?.trimmingCharacters(in: .whitespacesAndNewlines)
                 let uid = (headerUid?.isEmpty == false) ? headerUid : parsed.extractedUserId
 
-                // 尝试顺带查询当前登录账号昵称，提供更直观的确认反馈
+                // 同步查询当前登录账号昵称与 Pixiv Premium 高级会员状态（full=1 零额外请求返回 body.premium）
                 var nickname: String? = nil
+                var detectedPremium: Bool? = nil
                 if let uid = uid,
-                   let profileURL = URL(string: "https://www.pixiv.net/ajax/user/\(uid)?full=0&lang=zh") {
+                   let profileURL = URL(string: "https://www.pixiv.net/ajax/user/\(uid)?full=1&lang=zh") {
                     var profReq = URLRequest(url: profileURL)
                     profReq.timeoutInterval = 8.0
                     profReq.setValue(userAgent, forHTTPHeaderField: "User-Agent")
                     profReq.setValue("https://www.pixiv.net/", forHTTPHeaderField: "Referer")
                     profReq.setValue(parsed.normalizedCookieHeader, forHTTPHeaderField: "Cookie")
                     struct UserResp: Decodable {
-                        struct Body: Decodable { let name: String? }
+                        struct Body: Decodable {
+                            let name: String?
+                            let premium: Bool?
+                        }
                         let error: Bool
                         let body: Body?
                     }
@@ -745,6 +781,7 @@ public actor SiteCredentialService {
                        let uParsed = try? JSONDecoder().decode(UserResp.self, from: uData),
                        !uParsed.error {
                         nickname = uParsed.body?.name
+                        detectedPremium = uParsed.body?.premium
                     }
                 }
 
@@ -757,11 +794,21 @@ public actor SiteCredentialService {
                     accountText = "已登录会话"
                 }
 
+                let isPremium = (detectedPremium == true)
+                let summaryText = isPremium
+                    ? "Pixiv Cookie 验证可用 · Premium 会员 · \(accountText)"
+                    : "Pixiv Cookie 验证可用 · \(accountText)"
+                let detailText = isPremium
+                    ? "已识别为 Pixiv Premium 高级会员：灵感推荐已自动解锁全站热度直排 (order=popular_d) 与真实高收藏筛选 (blt)，同时支持无损原图直下与受限作品中文标签。"
+                    : "已成功解析 \(parsed.cookiePairs.count) 项 Cookie 并通过在线登录态校验，支持直链下载无损原图、多 P 图集与受限作品中文标签。"
+
                 return CredentialValidationResult(
                     state: .valid,
-                    summary: "Pixiv Cookie 验证可用 · \(accountText)",
-                    detail: "已成功解析 \(parsed.cookiePairs.count) 项 Cookie 并通过在线登录态校验，支持直链下载无损原图、多 P 图集与受限作品中文标签。",
+                    summary: summaryText,
+                    detail: detailText,
                     accountLabel: accountText,
+                    isPremiumAccount: detectedPremium,
+                    accountTier: isPremium ? "Premium" : (detectedPremium == false ? "Standard" : nil),
                     checkedAt: Date()
                 )
             }
@@ -1053,6 +1100,7 @@ public actor SiteCredentialService {
             struct ProfileResp: Decodable {
                 let id: Int?
                 let name: String?
+                let level: Int?
                 let level_string: String?
             }
 
@@ -1061,12 +1109,18 @@ public actor SiteCredentialService {
                let name = prof.name,
                name.lowercased() != "anonymous" {
                 let level = prof.level_string ?? "Member"
+                let levelNum = prof.level ?? 20
+                let isGoldOrAbove = levelNum >= 30
+                    || level.lowercased().contains("gold")
+                    || level.lowercased().contains("platinum")
                 let label = "\(name) (\(level))"
                 return CredentialValidationResult(
                     state: .valid,
                     summary: "Danbooru 验证可用 · 已登录：\(label)",
-                    detail: "账号 ID: \(uid)。已在搜原图穿透及帖子直链下载中启用该认证会话。",
+                    detail: "账号 ID: \(uid)（等级：\(level)）。已在灵感推荐、搜原图穿透及无损原图直连中启用该认证会话。",
                     accountLabel: label,
+                    isPremiumAccount: isGoldOrAbove,
+                    accountTier: level,
                     checkedAt: Date()
                 )
             }

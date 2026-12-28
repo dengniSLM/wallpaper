@@ -31,8 +31,12 @@ public struct LocalLibraryOwnershipIndex: Sendable {
                 md5s.insert(String(cleanId.dropFirst(4)))
                 return
             }
-            platformKeys.insert("\(platform.rawValue):\(cleanId)")
             let lowerHint = (hintURL ?? "").lowercased()
+            if lowerHint.contains("yande.re") {
+                platformKeys.insert("yandere:\(cleanId)")
+            } else {
+                platformKeys.insert("\(platform.rawValue):\(cleanId)")
+            }
             if platform == .pixiv || lowerHint.contains("pixiv.net") || lowerHint.contains("pximg.net") {
                 pixivIds.insert(cleanId)
                 platformKeys.insert("pixiv:\(cleanId)")
@@ -42,7 +46,7 @@ public struct LocalLibraryOwnershipIndex: Sendable {
                 wallhavenIds.insert(cleanId)
                 platformKeys.insert("wallhaven:\(cleanId)")
             }
-            if platform == .konachan || lowerHint.contains("konachan.") {
+            if !lowerHint.contains("yande.re") && (platform == .konachan || lowerHint.contains("konachan.")) {
                 platformKeys.insert("konachan:\(cleanId)")
             }
             if lowerHint.contains("donmai.us") || (platform == .web && cleanId.allSatisfy(\.isNumber)) {
@@ -146,8 +150,12 @@ public struct LocalLibraryOwnershipIndex: Sendable {
                 insertIfAbsent("md5:\(cleanId.dropFirst(4))", id: wallpaperId)
                 return
             }
-            insertIfAbsent("\(platform.rawValue):\(cleanId)", id: wallpaperId)
             let lowerHint = (hintURL ?? "").lowercased()
+            if lowerHint.contains("yande.re") {
+                insertIfAbsent("yandere:\(cleanId)", id: wallpaperId)
+            } else {
+                insertIfAbsent("\(platform.rawValue):\(cleanId)", id: wallpaperId)
+            }
             if platform == .pixiv || lowerHint.contains("pixiv.net") || lowerHint.contains("pximg.net") {
                 insertIfAbsent("pixiv:\(cleanId)", id: wallpaperId)
                 insertIfAbsent("src:pixiv:\(cleanId)", id: wallpaperId)
@@ -155,7 +163,7 @@ public struct LocalLibraryOwnershipIndex: Sendable {
             if platform == .wallhaven || lowerHint.contains("wallhaven.cc") {
                 insertIfAbsent("wallhaven:\(cleanId)", id: wallpaperId)
             }
-            if platform == .konachan || lowerHint.contains("konachan.") {
+            if !lowerHint.contains("yande.re") && (platform == .konachan || lowerHint.contains("konachan.")) {
                 insertIfAbsent("konachan:\(cleanId)", id: wallpaperId)
             }
             if lowerHint.contains("donmai.us") || (platform == .web && cleanId.allSatisfy(\.isNumber)) {
@@ -232,7 +240,11 @@ public struct LocalLibraryOwnershipIndex: Sendable {
 
         let cleanArt = candidate.artworkId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if !cleanArt.isEmpty {
-            if let hit = lookup["\(candidate.platform.rawValue):\(cleanArt)"] {
+            if candidate.siteBadge.lowercased() == "yande.re" {
+                if let hit = lookup["yandere:\(cleanArt)"] {
+                    return hit
+                }
+            } else if let hit = lookup["\(candidate.platform.rawValue):\(cleanArt)"] {
                 return hit
             }
             if candidate.siteBadge.lowercased() == "danbooru",
@@ -835,6 +847,10 @@ public actor RecommendationService {
     /// 长尾角色/作品 Danbooru Wiki `other_names` -> Pixiv 官方日文标签动态桥接持久缓存
     private var dynamicPixivTagBridgeCache: [String: String] = [:]
     private var hasLoadedPixivTagBridgeCache: Bool = false
+    /// 进程级 Pixiv UID -> Premium 高级会员实时探测缓存（当 SiteAuthBundle 尚未落盘会员布尔值时零配置兜底识别）
+    private var detectedPixivPremiumByUID: [String: Bool] = [:]
+    /// 进程级 Pixiv 作品详情真实互动数据缓存（供协同推荐池陌生画师高收藏抽检与徽章补全复用）
+    private var pixivArtworkMetricsCache: [String: (bookmarks: Int, views: Int)] = [:]
 
     private init() {}
 
@@ -978,7 +994,7 @@ public actor RecommendationService {
         return nil
     }
 
-    // MARK: - 礼貌限流门控
+    // MARK: - 礼貌限流门控与 Pixiv 会员/作品真实收藏探测
 
     private func waitPoliteSlot(forDomain domain: String) async {
         let now = DispatchTime.now().uptimeNanoseconds
@@ -994,6 +1010,117 @@ public actor RecommendationService {
         }
     }
 
+    /// 识别当前 Pixiv 会话是否具备 Pixiv Premium 高级会员权限（优先读取凭证校验结果，未探测时实时查一次 `/ajax/user/{uid}?full=1` 并缓存）
+    private func resolveIsPixivPremium(auth: SiteAuthBundle) async -> Bool {
+        guard auth.pixivCookieHeader != nil else { return false }
+        if let explicit = auth.isPixivPremium {
+            return explicit
+        }
+        guard let uid = auth.pixivParsed.extractedUserId?.trimmingCharacters(in: .whitespacesAndNewlines),
+              uid.allSatisfy(\.isNumber), !uid.isEmpty else {
+            return false
+        }
+        if let cached = detectedPixivPremiumByUID[uid] {
+            return cached
+        }
+        guard let url = URL(string: "https://www.pixiv.net/ajax/user/\(uid)?full=1&lang=zh") else {
+            return false
+        }
+        await waitPoliteSlot(forDomain: "pixiv.net")
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 8.0
+        auth.applyPixivHeaders(to: &req, referer: "https://www.pixiv.net/")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+
+        struct UserPremiumResp: Decodable {
+            struct Body: Decodable { let premium: Bool? }
+            let error: Bool
+            let body: Body?
+        }
+        if let (data, resp) = try? await URLSession.shared.data(for: req),
+           let http = resp as? HTTPURLResponse,
+           (200...299).contains(http.statusCode),
+           let parsed = try? JSONDecoder().decode(UserPremiumResp.self, from: data),
+           !parsed.error,
+           let isPrem = parsed.body?.premium {
+            detectedPixivPremiumByUID[uid] = isPrem
+            return isPrem
+        }
+        return false
+    }
+
+    /// 轻量查询单张 Pixiv 作品的真实 `bookmarkCount` 与 `viewCount`（带进程级缓存，专用于过滤协同推荐池中的陌生低赞练手作）
+    private func fetchPixivArtworkMetricsIfNeeded(illustId: String, auth: SiteAuthBundle) async -> (bookmarks: Int, views: Int)? {
+        let cleanId = illustId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard cleanId.allSatisfy(\.isNumber), !cleanId.isEmpty else { return nil }
+        if let cached = pixivArtworkMetricsCache[cleanId] {
+            return cached
+        }
+        guard let url = URL(string: "https://www.pixiv.net/ajax/illust/\(cleanId)?lang=zh") else {
+            return nil
+        }
+        await waitPoliteSlot(forDomain: "pixiv.net")
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 8.0
+        auth.applyPixivHeaders(to: &req, referer: "https://www.pixiv.net/artworks/\(cleanId)")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              let http = resp as? HTTPURLResponse,
+              (200...299).contains(http.statusCode),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              (root["error"] as? Bool) == false,
+              let body = root["body"] as? [String: Any],
+              let bCount = Self.flexibleInt(body["bookmarkCount"]) else {
+            return nil
+        }
+        let vCount = Self.flexibleInt(body["viewCount"]) ?? 0
+        let pair = (bookmarks: max(0, bCount), views: max(0, vCount))
+        pixivArtworkMetricsCache[cleanId] = pair
+        return pair
+    }
+
+    /// 构建免受陌生画师高赞抽检拦截的认证画师标识白名单（本地喜爱画师 + Kaloscope 推演名家 + 内置精选大师 + 当前种子画师）
+    private static func buildTrustedArtistKeys(
+        profile: UserTasteProfile,
+        personalBaseline: PersonalAestheticBaseline?,
+        seed: SeedWallpaperDescriptor? = nil
+    ) -> Set<String> {
+        var keys = Set<String>()
+        for fav in profile.topArtists {
+            keys.insert(fav.artistKey.lowercased())
+            keys.insert(fav.authorName.lowercased())
+            keys.insert(fav.authorName.lowercased().replacingOccurrences(of: " ", with: "_"))
+            if let aid = fav.authorId?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !aid.isEmpty {
+                keys.insert(aid)
+                keys.insert("\(fav.platform.rawValue):\(aid)")
+            }
+        }
+        for master in AnimeQualityAndStyleService.builtInCuratedMasterArtists {
+            let low = master.lowercased()
+            keys.insert(low)
+            keys.insert(low.replacingOccurrences(of: "_", with: " "))
+        }
+        if let inferred = personalBaseline?.inferredMasterArtists {
+            for m in inferred {
+                let low = m.lowercased()
+                keys.insert(low)
+                keys.insert(low.replacingOccurrences(of: "_", with: " "))
+            }
+        }
+        if let s = seed {
+            if let aid = s.authorId?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !aid.isEmpty {
+                keys.insert(aid)
+                keys.insert("\(s.platform.rawValue):\(aid)")
+            }
+            if let aname = s.authorName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !aname.isEmpty {
+                keys.insert(aname)
+                keys.insert(aname.replacingOccurrences(of: " ", with: "_"))
+            }
+        }
+        return keys
+    }
+
     // MARK: - 1. 生成「每日灵感特辑」（60% 核心审美 + 25% 同画风/喜爱画师/同流派名家 + 15% 破茧奇遇）
 
     public struct PageVisualAuditContext: Sendable {
@@ -1004,6 +1131,9 @@ public actor RecommendationService {
         public let maxPerArtistPerPage: Int
         public let maxPerTagPerPage: Int
         public let prewarmThumbnails: Bool
+        public let allowNSFW: Bool
+        public let auth: SiteAuthBundle
+        public let trustedArtistKeys: Set<String>
 
         public init(
             seedForVisualRerank: SeedWallpaperDescriptor? = nil,
@@ -1012,7 +1142,10 @@ public actor RecommendationService {
             personalBaseline: PersonalAestheticBaseline? = nil,
             maxPerArtistPerPage: Int = 2,
             maxPerTagPerPage: Int = 2,
-            prewarmThumbnails: Bool = true
+            prewarmThumbnails: Bool = true,
+            allowNSFW: Bool = true,
+            auth: SiteAuthBundle = .empty,
+            trustedArtistKeys: Set<String> = []
         ) {
             self.seedForVisualRerank = seedForVisualRerank
             self.focusMode = focusMode
@@ -1021,6 +1154,9 @@ public actor RecommendationService {
             self.maxPerArtistPerPage = maxPerArtistPerPage
             self.maxPerTagPerPage = maxPerTagPerPage
             self.prewarmThumbnails = prewarmThumbnails
+            self.allowNSFW = allowNSFW
+            self.auth = auth
+            self.trustedArtistKeys = trustedArtistKeys
         }
     }
 
@@ -1052,6 +1188,7 @@ public actor RecommendationService {
         auth: SiteAuthBundle,
         filterAI: Bool,
         strictScreenAspect: Bool,
+        allowNSFW: Bool = true,
         popularityStrategy: DiscoverPopularityStrategy = .hallOfFame,
         prewarmThumbnails: Bool = true,
         targetCount: Int = 20,
@@ -1065,6 +1202,7 @@ public actor RecommendationService {
             auth: auth,
             filterAI: filterAI,
             strictScreenAspect: strictScreenAspect,
+            allowNSFW: allowNSFW,
             popularityStrategy: popularityStrategy,
             pageOffset: pageOffset,
             includeSerendipity: true,
@@ -1079,18 +1217,23 @@ public actor RecommendationService {
             feedback: feedback,
             filterAI: filterAI,
             strictScreenAspect: strictScreenAspect,
+            allowNSFW: allowNSFW,
             popularityStrategy: popularityStrategy,
             excludeRecentDailyExposures: true,
             maxPerArtist: 6,
             maxPerTag: 6,
             maxResults: max(targetCount * 5, 110)
         )
+        let trustedArtists = Self.buildTrustedArtistKeys(profile: profile, personalBaseline: personalBaseline)
 
         return await finalizeWithVisualDedupAndPrewarm(
             rankedCandidates: overfetched,
             ownership: ownership,
             feedback: feedback,
             prewarmThumbnails: prewarmThumbnails,
+            allowNSFW: allowNSFW,
+            auth: auth,
+            trustedArtistKeys: trustedArtists,
             maxPerArtist: 2,
             maxPerTag: 2,
             targetCount: targetCount,
@@ -1108,6 +1251,7 @@ public actor RecommendationService {
         focusedClusterId: String? = nil,
         filterAI: Bool,
         strictScreenAspect: Bool,
+        allowNSFW: Bool = true,
         popularityStrategy: DiscoverPopularityStrategy = .hallOfFame,
         prewarmThumbnails: Bool = true,
         page: Int = 1,
@@ -1122,6 +1266,7 @@ public actor RecommendationService {
             focusedClusterId: focusedClusterId,
             filterAI: filterAI,
             strictScreenAspect: strictScreenAspect,
+            allowNSFW: allowNSFW,
             popularityStrategy: popularityStrategy,
             pageOffset: max(0, page - 1),
             includeSerendipity: focusedClusterId == nil,
@@ -1135,18 +1280,23 @@ public actor RecommendationService {
             feedback: feedback,
             filterAI: filterAI,
             strictScreenAspect: strictScreenAspect,
+            allowNSFW: allowNSFW,
             popularityStrategy: popularityStrategy,
             excludeRecentDailyExposures: page > 1,
             maxPerArtist: 6,
             maxPerTag: 6,
             maxResults: max(targetCount * 5, 120)
         )
+        let trustedArtists = Self.buildTrustedArtistKeys(profile: profile, personalBaseline: personalBaseline)
 
         return await finalizeWithVisualDedupAndPrewarm(
             rankedCandidates: overfetched,
             ownership: ownership,
             feedback: feedback,
             prewarmThumbnails: prewarmThumbnails,
+            allowNSFW: allowNSFW,
+            auth: auth,
+            trustedArtistKeys: trustedArtists,
             maxPerArtist: 3,
             maxPerTag: 2,
             targetCount: targetCount,
@@ -1316,6 +1466,7 @@ public actor RecommendationService {
         activeAnchorTags: Set<String>? = nil,
         filterAI: Bool,
         strictScreenAspect: Bool,
+        allowNSFW: Bool = true,
         popularityStrategy: DiscoverPopularityStrategy = .hallOfFame,
         pageOffset: Int = 0,
         prewarmThumbnails: Bool = true,
@@ -1361,6 +1512,7 @@ public actor RecommendationService {
                     seedTitle: seed.title,
                     seedHex: seed.primaryHex,
                     auth: auth,
+                    allowNSFW: allowNSFW,
                     limit: 160,
                     pageOffset: pageOffset,
                     isDirectSeedMode: true
@@ -1377,6 +1529,7 @@ public actor RecommendationService {
                     authorName: seed.authorName ?? "同画师",
                     ownership: ownership,
                     feedback: feedback,
+                    allowNSFW: allowNSFW,
                     pageOffset: pageOffset,
                     auth: auth,
                     limit: artistLimit
@@ -1391,14 +1544,16 @@ public actor RecommendationService {
                 seed: seed,
                 profile: profile,
                 feedback: feedback,
+                filterAI: filterAI,
                 strictScreenAspect: strictScreenAspect,
+                allowNSFW: allowNSFW,
                 pageOffset: pageOffset,
                 auth: auth
             )
             gathered.append(contentsOf: masterWorks)
         }
 
-        // 1B. 「同画师佳作」专项多站补召回（支持免 Pixiv Cookie 检索画师名及 Danbooru/Konachan 画师作品）
+        // 1B. 「同画师佳作」专项多站补召回（支持免 Pixiv Cookie 检索画师名及 Danbooru/Yande.re/Konachan 画师作品）
         if focusMode == .sameArtist {
             if let authorName = seed.authorName?.trimmingCharacters(in: .whitespacesAndNewlines), !authorName.isEmpty {
                 let artistReason = RecommendationReason(
@@ -1419,6 +1574,7 @@ public actor RecommendationService {
                         clusterId: "fav_artists",
                         filterAI: filterAI,
                         strictScreenAspect: strictScreenAspect,
+                        allowNSFW: allowNSFW,
                         popularityStrategy: popularityStrategy,
                         page: page,
                         auth: auth
@@ -1439,11 +1595,32 @@ public actor RecommendationService {
                         reason: artistReason,
                         primaryHexHint: seed.primaryHex,
                         clusterId: "fav_artists",
+                        filterAI: filterAI,
+                        strictScreenAspect: strictScreenAspect,
+                        allowNSFW: allowNSFW,
                         popularityStrategy: popularityStrategy,
+                        customMinFavThreshold: 25,
                         page: page,
                         auth: auth
                     )
                     gathered.append(contentsOf: danArtist)
+
+                    let yanArtist = await fetchYandereByTag(
+                        booruTag: bArtist,
+                        displayTag: authorName,
+                        profile: profile,
+                        feedback: feedback,
+                        reason: artistReason,
+                        primaryHexHint: seed.primaryHex,
+                        clusterId: "fav_artists",
+                        strictScreenAspect: strictScreenAspect,
+                        allowNSFW: allowNSFW,
+                        popularityStrategy: popularityStrategy,
+                        customMinScoreThreshold: 25,
+                        page: page,
+                        auth: auth
+                    )
+                    gathered.append(contentsOf: yanArtist)
 
                     let konaArtist = await fetchKonachanByTag(
                         booruTag: bArtist,
@@ -1453,7 +1630,10 @@ public actor RecommendationService {
                         reason: artistReason,
                         primaryHexHint: seed.primaryHex,
                         clusterId: "fav_artists",
+                        strictScreenAspect: strictScreenAspect,
+                        allowNSFW: allowNSFW,
                         popularityStrategy: popularityStrategy,
+                        customMinScoreThreshold: 18,
                         page: page,
                         auth: auth
                     )
@@ -1473,13 +1653,15 @@ public actor RecommendationService {
                 wallhavenId: whId,
                 seedTitle: seed.title,
                 styleHint: seed.styleCategory,
+                filterAI: filterAI,
+                allowNSFW: allowNSFW,
                 page: page,
                 auth: auth
             )
             gathered.append(contentsOf: whSimilar)
         }
 
-        // 3. 按当前探索维度提取参与检索的核心标签，跨源向 Pixiv 高收藏 + Danbooru + Konachan 扇出
+        // 3. 按当前探索维度提取参与检索的核心标签，跨源向 Pixiv (支持 Premium 全站高赞) + Danbooru + Yande.re + Konachan 扇出
         if focusMode != .sameArtist || gathered.count < 6 {
             let effectiveTagsForRecall: [WallpaperTagEntry] = {
                 if focusMode == .colorAndMood {
@@ -1525,6 +1707,7 @@ public actor RecommendationService {
                         clusterId: nil,
                         filterAI: filterAI,
                         strictScreenAspect: strictScreenAspect,
+                        allowNSFW: allowNSFW,
                         popularityStrategy: popularityStrategy,
                         page: page,
                         auth: auth
@@ -1541,7 +1724,9 @@ public actor RecommendationService {
                         reason: reason,
                         primaryHexHint: seed.primaryHex,
                         clusterId: nil,
+                        filterAI: filterAI,
                         strictScreenAspect: strictScreenAspect,
+                        allowNSFW: allowNSFW,
                         popularityStrategy: popularityStrategy,
                         page: page,
                         auth: auth
@@ -1549,7 +1734,7 @@ public actor RecommendationService {
                     gathered.append(contentsOf: dan)
 
                     if isPrimarySeedTag {
-                        let kona = await fetchKonachanByTag(
+                        let yan = await fetchYandereByTag(
                             booruTag: bt,
                             displayTag: triple.display,
                             profile: profile,
@@ -1558,11 +1743,30 @@ public actor RecommendationService {
                             primaryHexHint: seed.primaryHex,
                             clusterId: nil,
                             strictScreenAspect: strictScreenAspect,
+                            allowNSFW: allowNSFW,
                             popularityStrategy: popularityStrategy,
                             page: page,
                             auth: auth
                         )
-                        gathered.append(contentsOf: kona)
+                        gathered.append(contentsOf: yan)
+
+                        if tagIdx == 0 {
+                            let kona = await fetchKonachanByTag(
+                                booruTag: bt,
+                                displayTag: triple.display,
+                                profile: profile,
+                                feedback: feedback,
+                                reason: reason,
+                                primaryHexHint: seed.primaryHex,
+                                clusterId: nil,
+                                strictScreenAspect: strictScreenAspect,
+                                allowNSFW: allowNSFW,
+                                popularityStrategy: popularityStrategy,
+                                page: page,
+                                auth: auth
+                            )
+                            gathered.append(contentsOf: kona)
+                        }
                     }
                 }
             }
@@ -1596,7 +1800,9 @@ public actor RecommendationService {
                     feedback: feedback,
                     reason: whFallbackReason,
                     clusterId: nil,
+                    filterAI: filterAI,
                     strictScreenAspect: strictScreenAspect,
+                    allowNSFW: allowNSFW,
                     popularityStrategy: popularityStrategy,
                     page: page,
                     auth: auth
@@ -1620,6 +1826,7 @@ public actor RecommendationService {
             feedback: feedback,
             filterAI: filterAI,
             strictScreenAspect: strictScreenAspect,
+            allowNSFW: allowNSFW,
             popularityStrategy: popularityStrategy,
             excludeRecentDailyExposures: pageOffset > 0,
             maxPerArtist: poolMaxPerArtist,
@@ -1628,12 +1835,20 @@ public actor RecommendationService {
             seedContext: seedScoringContext,
             exemptQuotaTagKeys: exemptQuotaTagKeys
         )
+        let trustedArtists = Self.buildTrustedArtistKeys(
+            profile: profile,
+            personalBaseline: personalBaseline,
+            seed: seed
+        )
 
         return await finalizeWithVisualDedupAndPrewarm(
             rankedCandidates: overfetched,
             ownership: ownership,
             feedback: feedback,
             prewarmThumbnails: prewarmThumbnails,
+            allowNSFW: allowNSFW,
+            auth: auth,
+            trustedArtistKeys: trustedArtists,
             maxPerArtist: pageMaxPerArtist,
             maxPerTag: 2,
             targetCount: targetCount,
@@ -1665,6 +1880,7 @@ public actor RecommendationService {
         focusedClusterId: String? = nil,
         filterAI: Bool = true,
         strictScreenAspect: Bool = true,
+        allowNSFW: Bool = true,
         popularityStrategy: DiscoverPopularityStrategy = .hallOfFame,
         pageOffset: Int = 0,
         includeSerendipity: Bool = true,
@@ -1852,6 +2068,7 @@ public actor RecommendationService {
                                 seedTitle: seed.title,
                                 seedHex: seed.primaryHex,
                                 auth: auth,
+                                allowNSFW: allowNSFW,
                                 limit: 80,
                                 pageOffset: deepBatchIndex,
                                 isDirectSeedMode: false
@@ -1878,7 +2095,9 @@ public actor RecommendationService {
                                     seedTitle: nil,
                                     primaryHexHint: "#2C3A57",
                                     sourceSeedId: nil,
+                                    filterAI: filterAI,
                                     strictScreenAspect: strictScreenAspect,
+                                    allowNSFW: allowNSFW,
                                     profile: profile,
                                     page: mDeepPage,
                                     auth: auth
@@ -1898,6 +2117,8 @@ public actor RecommendationService {
                             wallhavenId: whSeed.artworkId,
                             seedTitle: whSeed.title,
                             styleHint: whSeed.styleCategory,
+                            filterAI: filterAI,
+                            allowNSFW: allowNSFW,
                             page: whPage,
                             auth: auth
                         )
@@ -1921,6 +2142,7 @@ public actor RecommendationService {
                                     authorName: artist.authorName,
                                     ownership: ownership,
                                     feedback: feedback,
+                                    allowNSFW: allowNSFW,
                                     pageOffset: artistDeepOffset,
                                     auth: auth,
                                     limit: 10
@@ -1942,9 +2164,11 @@ public actor RecommendationService {
                                     reason: reason,
                                     primaryHexHint: "#313D5A",
                                     clusterId: "fav_artists",
+                                    filterAI: filterAI,
                                     strictScreenAspect: strictScreenAspect,
+                                    allowNSFW: allowNSFW,
                                     popularityStrategy: popularityStrategy,
-                                    customMinFavThreshold: 20,
+                                    customMinFavThreshold: 25,
                                     page: artistDeepOffset + 1,
                                     auth: auth
                                 )
@@ -1954,7 +2178,7 @@ public actor RecommendationService {
                 }
             }
 
-            // 通道 C & D：按去重后的多元标签槽位跨站礼貌扇出（前 3 槽位走全通道，第 4~8 槽位跨图站交错分流，兼顾多样性与低延迟）
+            // 通道 C & D：按去重后的多元标签槽位跨站礼貌扇出（Pixiv Premium 全站高赞 + Danbooru + Yande.re 画集源 + Konachan + Wallhaven）
             for slot in tagRecallSlots {
                 let chosenTag = slot.tag
                 let tagPage = slot.tagPage
@@ -1977,11 +2201,12 @@ public actor RecommendationService {
                 let isPrimarySlot = (slot.slotIndex < 3)
                 let usePixivForSlot = slot.styleCategory != .minimalist && (isPrimarySlot || slot.slotIndex % 2 == 1)
                 let useDanbooruForSlot = (slot.styleCategory == .anime || isCharacterOrIP) && (isPrimarySlot || slot.slotIndex % 2 == 0)
-                let useKonachanForSlot = (slot.styleCategory == .anime || isCharacterOrIP) && (isPrimarySlot || slot.slotIndex == 4)
+                let useYandereForSlot = (slot.styleCategory == .anime || isCharacterOrIP) && (isPrimarySlot || slot.slotIndex == 3 || slot.slotIndex == 5)
+                let useKonachanForSlot = (slot.styleCategory == .anime || isCharacterOrIP) && (slot.slotIndex == 0 || slot.slotIndex == 4)
                 // 二次元方向严格要求有明确英文检索词才查 Wallhaven，杜绝无词色号盲搜混入写实杂图
                 let useWallhavenForSlot = (slot.styleCategory != .anime && isPrimarySlot) || (!isCharacterOrIP && whTerm != nil)
 
-                // Pixiv 高收藏 (`users入り` + `popular` 殿堂榜) 标签直搜主力通道
+                // Pixiv 高收藏（Premium 账号走 order=popular_d + blt；普通账号走高阶 users入り + popular 殿堂榜）标签直搜主力通道
                 if usePixivForSlot {
                     group.addTask {
                         await self.fetchPixivByTag(
@@ -1995,6 +2220,7 @@ public actor RecommendationService {
                             clusterId: slot.clusterId,
                             filterAI: filterAI,
                             strictScreenAspect: strictScreenAspect,
+                            allowNSFW: allowNSFW,
                             popularityStrategy: popularityStrategy,
                             page: tagPage,
                             auth: auth
@@ -2013,7 +2239,27 @@ public actor RecommendationService {
                                 reason: clusterReason,
                                 primaryHexHint: slot.dominantHex,
                                 clusterId: slot.clusterId,
+                                filterAI: filterAI,
                                 strictScreenAspect: strictScreenAspect,
+                                allowNSFW: allowNSFW,
+                                popularityStrategy: popularityStrategy,
+                                page: tagPage,
+                                auth: auth
+                            )
+                        }
+                    }
+                    if useYandereForSlot {
+                        group.addTask {
+                            await self.fetchYandereByTag(
+                                booruTag: bt,
+                                displayTag: tagLabel,
+                                profile: profile,
+                                feedback: feedback,
+                                reason: clusterReason,
+                                primaryHexHint: slot.dominantHex,
+                                clusterId: slot.clusterId,
+                                strictScreenAspect: strictScreenAspect,
+                                allowNSFW: allowNSFW,
                                 popularityStrategy: popularityStrategy,
                                 page: tagPage,
                                 auth: auth
@@ -2031,6 +2277,7 @@ public actor RecommendationService {
                                 primaryHexHint: slot.dominantHex,
                                 clusterId: slot.clusterId,
                                 strictScreenAspect: strictScreenAspect,
+                                allowNSFW: allowNSFW,
                                 popularityStrategy: popularityStrategy,
                                 page: tagPage,
                                 auth: auth
@@ -2054,7 +2301,9 @@ public actor RecommendationService {
                             feedback: feedback,
                             reason: clusterReason,
                             clusterId: slot.clusterId,
+                            filterAI: filterAI,
                             strictScreenAspect: strictScreenAspect,
+                            allowNSFW: allowNSFW,
                             popularityStrategy: popularityStrategy,
                             page: tagPage,
                             auth: auth
@@ -2068,6 +2317,8 @@ public actor RecommendationService {
                 group.addTask {
                     await self.fetchSerendipityCandidates(
                         profile: profile,
+                        filterAI: filterAI,
+                        allowNSFW: allowNSFW,
                         page: page,
                         auth: auth
                     )
@@ -2096,6 +2347,7 @@ public actor RecommendationService {
         seedTitle: String,
         seedHex: String,
         auth: SiteAuthBundle,
+        allowNSFW: Bool = true,
         limit: Int,
         pageOffset: Int = 0,
         isDirectSeedMode: Bool
@@ -2153,6 +2405,7 @@ public actor RecommendationService {
                    (200...299).contains(moreHttp.statusCode) {
                     let deepParsed = Self.parsePixivIllustSummaries(
                         fromRecommendJSON: moreData,
+                        allowNSFW: allowNSFW,
                         reason: reason,
                         primaryHexHint: seedHex,
                         clusterId: "collab_style",
@@ -2167,6 +2420,7 @@ public actor RecommendationService {
 
         return Self.parsePixivIllustSummaries(
             fromRecommendJSON: data,
+            allowNSFW: allowNSFW,
             reason: reason,
             primaryHexHint: seedHex,
             clusterId: "collab_style",
@@ -2180,6 +2434,7 @@ public actor RecommendationService {
         authorName: String,
         ownership: LocalLibraryOwnershipIndex,
         feedback: RecommendationFeedbackStore,
+        allowNSFW: Bool = true,
         pageOffset: Int = 0,
         auth: SiteAuthBundle,
         limit: Int
@@ -2256,11 +2511,14 @@ public actor RecommendationService {
             fromJSON: wData,
             fallbackAuthorName: authorName,
             fallbackAuthorId: cleanUid,
+            allowNSFW: allowNSFW,
             reason: reason
         )
     }
 
-    /// 1C. Pixiv 标签高收藏直搜通道 (/ajax/search/illustrations/{word} + `users入り` 自适应阶梯 + `body.popular` 殿堂榜 + `wlt/hlt/ratio/ai_type` 原生过滤)
+    /// 1C. Pixiv 标签高收藏直搜通道
+    /// - Premium 会员账号：自动启用 `order=popular_d` 全站热度降序 + `blt` 真实收藏数下限服务端直搜（不锁死年份，完整保留十年经典与近期神作）
+    /// - 普通账号：抬高 `users入り` 高收藏阶梯 + `body.popular` 殿堂榜 + `-漫画 -4コマ -落書き` 服务端排杂
     private func fetchPixivByTag(
         displayName: String,
         booruTag: String?,
@@ -2272,6 +2530,7 @@ public actor RecommendationService {
         clusterId: String?,
         filterAI: Bool,
         strictScreenAspect: Bool,
+        allowNSFW: Bool = true,
         popularityStrategy: DiscoverPopularityStrategy,
         page: Int,
         auth: SiteAuthBundle
@@ -2285,39 +2544,89 @@ public actor RecommendationService {
             return []
         }
 
-        // 按热度策略选择 Pixiv `users入り` 收藏里程碑阶梯（兼顾殿堂神作召回与小众角色防搜空自动降阶）
-        let milestoneLadder: [Int?] = {
-            switch popularityStrategy {
-            case .hallOfFame:
-                return [5000, 1000, 500]
-            case .risingPopular:
-                return [1000, 500, nil]
-            case .balanced:
-                return (page % 2 == 1) ? [1000, 500, nil] : [500, nil]
-            }
-        }()
-
+        let isPremium = await resolveIsPixivPremium(auth: auth)
         let prefersPortraitOnly = !profile.targetAspectCategories.isEmpty
             && profile.targetAspectCategories.isSubset(of: [.portrait])
+        let isArtistSearch = (clusterId == "fav_artists")
 
         var accumulated: [RecommendationCandidate] = []
         var seenIds = Set<String>()
 
+        if isPremium {
+            // Pixiv Premium 高级会员专属管线：按全站真实收藏热度降序 (order=popular_d) + 服务端真实收藏下限 (blt)
+            let bltLadder: [Int] = {
+                if isArtistSearch { return [500, 150] }
+                switch popularityStrategy {
+                case .hallOfFame:
+                    return [3000, 1200, 500]
+                case .risingPopular:
+                    return [1800, 700]
+                case .balanced:
+                    return [1500, 600]
+                }
+            }()
+
+            for (stepIdx, bltVal) in bltLadder.enumerated() {
+                let queryWord = (stepIdx == 0 && !isArtistSearch)
+                    ? "\(jpTag) -漫画 -4コマ -落書き -ラフ"
+                    : jpTag
+                let stepCandidates = await executePixivSearchQuery(
+                    queryWord: queryWord,
+                    milestoneHint: bltVal,
+                    isPremiumPopularOrder: true,
+                    minBookmarkBlt: bltVal,
+                    styleHint: styleHint,
+                    prefersPortraitOnly: prefersPortraitOnly,
+                    filterAI: filterAI,
+                    strictScreenAspect: strictScreenAspect,
+                    allowNSFW: allowNSFW,
+                    reason: reason,
+                    primaryHexHint: primaryHexHint,
+                    clusterId: clusterId,
+                    page: max(1, page),
+                    auth: auth
+                )
+                for item in stepCandidates where seenIds.insert(item.artworkId).inserted {
+                    accumulated.append(item)
+                }
+                if accumulated.count >= 10 || stepIdx >= 1 {
+                    break
+                }
+            }
+            return accumulated
+        }
+
+        // 普通免费账号高收藏提纯阶梯（彻底剔除无门槛 0 赞最新池，保底亦携带排杂负词）
+        let milestoneLadder: [Int?] = {
+            if isArtistSearch { return [1000, nil] }
+            switch popularityStrategy {
+            case .hallOfFame:
+                return [10000, 5000, 1000]
+            case .risingPopular:
+                return [5000, 1000]
+            case .balanced:
+                return [5000, 1000]
+            }
+        }()
+
         for (stepIdx, milestone) in milestoneLadder.enumerated() {
             let queryWord: String
             if let m = milestone {
-                queryWord = "\(jpTag) \(m)users入り"
+                queryWord = "\(jpTag) \(m)users入り -漫画 -4コマ -落書き"
             } else {
-                queryWord = jpTag
+                queryWord = "\(jpTag) -漫画 -4コマ -落書き -ラフ"
             }
 
             let stepCandidates = await executePixivSearchQuery(
                 queryWord: queryWord,
                 milestoneHint: milestone,
+                isPremiumPopularOrder: false,
+                minBookmarkBlt: nil,
                 styleHint: styleHint,
                 prefersPortraitOnly: prefersPortraitOnly,
                 filterAI: filterAI,
                 strictScreenAspect: strictScreenAspect,
+                allowNSFW: allowNSFW,
                 reason: reason,
                 primaryHexHint: primaryHexHint,
                 clusterId: clusterId,
@@ -2329,8 +2638,7 @@ public actor RecommendationService {
                 accumulated.append(item)
             }
 
-            // 首档已拿到充足高收藏高清候选（>= 6 张）或已降阶尝试 2 次时立即收手，严守礼貌请求配额
-            if accumulated.count >= 6 || stepIdx >= 1 {
+            if accumulated.count >= 8 || stepIdx >= 1 {
                 break
             }
         }
@@ -2341,10 +2649,13 @@ public actor RecommendationService {
     private func executePixivSearchQuery(
         queryWord: String,
         milestoneHint: Int?,
+        isPremiumPopularOrder: Bool = false,
+        minBookmarkBlt: Int? = nil,
         styleHint: WallpaperStyleCategory,
         prefersPortraitOnly: Bool,
         filterAI: Bool,
         strictScreenAspect: Bool,
+        allowNSFW: Bool = true,
         reason: RecommendationReason,
         primaryHexHint: String,
         clusterId: String?,
@@ -2353,8 +2664,10 @@ public actor RecommendationService {
     ) async -> [RecommendationCandidate] {
         var allowedPathChars = CharacterSet.urlPathAllowed
         allowedPathChars.remove(charactersIn: "/?#[]@!$&'()*+,;=")
-        guard let encodedWord = queryWord.addingPercentEncoding(withAllowedCharacters: allowedPathChars),
-              var comps = URLComponents(string: "https://www.pixiv.net/ajax/search/illustrations/\(encodedWord)") else {
+        let primaryPathWord = queryWord.split(separator: " ").first.map(String.init) ?? queryWord
+        guard let encodedPathWord = primaryPathWord.addingPercentEncoding(withAllowedCharacters: allowedPathChars),
+              let encodedFullWord = queryWord.addingPercentEncoding(withAllowedCharacters: allowedPathChars),
+              var comps = URLComponents(string: "https://www.pixiv.net/ajax/search/illustrations/\(encodedFullWord)") else {
             return []
         }
 
@@ -2367,10 +2680,11 @@ public actor RecommendationService {
             if !strictScreenAspect { return "1200" }
             return prefersPortraitOnly ? "1920" : "1080"
         }()
+        let effectiveMode = (allowNSFW && auth.pixivCookieHeader != nil) ? "all" : "safe"
         var qItems: [URLQueryItem] = [
             URLQueryItem(name: "word", value: queryWord),
-            URLQueryItem(name: "order", value: "date_d"),
-            URLQueryItem(name: "mode", value: "safe"),
+            URLQueryItem(name: "order", value: isPremiumPopularOrder ? "popular_d" : "date_d"),
+            URLQueryItem(name: "mode", value: effectiveMode),
             URLQueryItem(name: "p", value: String(max(1, page))),
             URLQueryItem(name: "s_mode", value: sMode),
             URLQueryItem(name: "type", value: "illust"),
@@ -2378,6 +2692,9 @@ public actor RecommendationService {
             URLQueryItem(name: "hlt", value: minHeightParam),
             URLQueryItem(name: "lang", value: "zh")
         ]
+        if isPremiumPopularOrder, let blt = minBookmarkBlt, blt > 0 {
+            qItems.append(URLQueryItem(name: "blt", value: String(blt)))
+        }
         if strictScreenAspect {
             qItems.append(URLQueryItem(name: "ratio", value: prefersPortraitOnly ? "-0.5" : "0.5"))
         }
@@ -2391,7 +2708,7 @@ public actor RecommendationService {
         await waitPoliteSlot(forDomain: "pixiv.net")
         var req = URLRequest(url: url)
         req.timeoutInterval = 12.0
-        auth.applyPixivHeaders(to: &req, referer: "https://www.pixiv.net/tags/\(encodedWord)/illustrations")
+        auth.applyPixivHeaders(to: &req, referer: "https://www.pixiv.net/tags/\(encodedPathWord)/illustrations")
         req.setValue("zh-CN,zh;q=0.9,ja;q=0.8,en;q=0.7", forHTTPHeaderField: "Accept-Language")
         req.setValue("application/json", forHTTPHeaderField: "Accept")
 
@@ -2404,6 +2721,7 @@ public actor RecommendationService {
         return Self.parsePixivSearchResponse(
             fromJSON: data,
             milestoneHint: milestoneHint,
+            allowNSFW: allowNSFW,
             styleHint: styleHint,
             reason: reason,
             primaryHexHint: primaryHexHint,
@@ -2416,7 +2734,9 @@ public actor RecommendationService {
         seed: SeedWallpaperDescriptor,
         profile: UserTasteProfile,
         feedback: RecommendationFeedbackStore,
+        filterAI: Bool = true,
         strictScreenAspect: Bool,
+        allowNSFW: Bool = true,
         pageOffset: Int,
         auth: SiteAuthBundle
     ) async -> [RecommendationCandidate] {
@@ -2464,7 +2784,9 @@ public actor RecommendationService {
                         seedTitle: seed.title,
                         primaryHexHint: seed.primaryHex,
                         sourceSeedId: seed.seedKey,
+                        filterAI: filterAI,
                         strictScreenAspect: strictScreenAspect,
+                        allowNSFW: allowNSFW,
                         profile: profile,
                         page: deepPage,
                         auth: auth
@@ -2484,7 +2806,9 @@ public actor RecommendationService {
         seedTitle: String?,
         primaryHexHint: String,
         sourceSeedId: String?,
+        filterAI: Bool = true,
         strictScreenAspect: Bool,
+        allowNSFW: Bool = true,
         profile: UserTasteProfile,
         page: Int,
         auth: SiteAuthBundle
@@ -2513,16 +2837,28 @@ public actor RecommendationService {
 
         let hasAuth = auth.danbooruParsed.hasUsablePayload
         let prefersLandscape = !profile.targetAspectCategories.isSubset(of: [.portrait])
-        let authExtra: [String] = hasAuth
-            ? (["-rating:explicit", "-rating:questionable"] + ((strictScreenAspect && prefersLandscape) ? ["ratio:>=1.25"] : []))
-            : []
-        let query = ([cleanArtist, "order:favcount"] + authExtra).joined(separator: " ")
+        var metaTokens: [String] = [
+            "order:favcount",
+            "favcount:>=25",
+            "filetype:jpg,png,webp"
+        ]
+        if strictScreenAspect && prefersLandscape {
+            metaTokens.append(contentsOf: ["width:>=1920", "height:>=1080", "ratio:>=1.25"])
+        } else {
+            metaTokens.append(contentsOf: ["width:>=1200", "height:>=1200"])
+        }
+        if hasAuth && !allowNSFW {
+            metaTokens.append("rating:g,s")
+        }
+        let regularNeg: [String] = filterAI ? ["-ai-generated"] : ["-comic"]
+        let query = ([cleanArtist] + regularNeg + metaTokens).joined(separator: " ")
 
         let rawResults = await executeDanbooruPostsQuery(
             rawTags: query,
             useSafebooruMirror: !hasAuth,
+            allowNSFW: allowNSFW && hasAuth,
             popularityStrategy: .hallOfFame,
-            customMinFavThreshold: 20,
+            customMinFavThreshold: 25,
             limitCount: 28,
             displayTag: readableArtist,
             reason: reason,
@@ -2537,8 +2873,8 @@ public actor RecommendationService {
     }
 
     /// 2. Danbooru / Safebooru 角色 / 作品 IP / 视觉标签高收藏直搜
-    /// - 匿名态自动路由至官方全年龄镜像域 `safebooru.donmai.us`（0 tag 配额消耗锁定安全分级，释放宝贵的 2-tag 配额给 `order:favcount` / `order:rank`）
-    /// - 鉴权态路由至 `danbooru.donmai.us`，解锁安全排除、屏幕宽高比与负向 `-tag` 制导
+    /// - 严格遵循账号等级普通标签配额（Member/访客 2 词、Gold 6 词、Platinum 12 词），彻底杜绝 HTTP 422 超限报错
+    /// - 全量白嫖 0 配额消耗的原生 Metatag（`favcount:>=`、`width:>=`、`height:>=`、`ratio:>=1.25`、`filetype:jpg,png,webp`）
     private func fetchDanbooruByTag(
         booruTag: String,
         displayTag: String,
@@ -2547,7 +2883,9 @@ public actor RecommendationService {
         reason: RecommendationReason,
         primaryHexHint: String,
         clusterId: String?,
+        filterAI: Bool = true,
         strictScreenAspect: Bool = false,
+        allowNSFW: Bool = true,
         popularityStrategy: DiscoverPopularityStrategy = .hallOfFame,
         customMinFavThreshold: Int? = nil,
         page: Int,
@@ -2557,13 +2895,29 @@ public actor RecommendationService {
         guard !cleanTag.isEmpty, !cleanTag.contains(" ") else { return [] }
 
         let hasAuth = auth.danbooruParsed.hasUsablePayload
-        let negTokens = DislikeSteeringEngine.buildDanbooruNegativeTokens(
+        let maxRegularBudget = hasAuth ? max(2, auth.danbooruMaxRegularTags) : 2
+        let remainingRegularBudget = max(0, maxRegularBudget - 1)
+
+        var regularNegTokens = DislikeSteeringEngine.buildDanbooruNegativeTokens(
             positiveBooruTag: cleanTag,
             profile: profile,
             feedback: feedback,
             auth: auth,
-            maxTokensWhenAuthenticated: 2
+            maxTokensWhenAuthenticated: remainingRegularBudget
         )
+        if regularNegTokens.isEmpty && remainingRegularBudget >= 1 {
+            regularNegTokens = filterAI ? ["-ai-generated"] : ["-comic"]
+        } else if regularNegTokens.count > remainingRegularBudget {
+            regularNegTokens = Array(regularNegTokens.prefix(remainingRegularBudget))
+        }
+
+        let minFavFloor: Int = customMinFavThreshold ?? {
+            switch popularityStrategy {
+            case .hallOfFame: return 350
+            case .risingPopular: return 140
+            case .balanced: return 200
+            }
+        }()
 
         let sortToken: String = {
             switch popularityStrategy {
@@ -2577,16 +2931,28 @@ public actor RecommendationService {
         }()
 
         let prefersLandscape = !profile.targetAspectCategories.isSubset(of: [.portrait])
-        let authExtraTokens: [String] = hasAuth
-            ? (["-rating:explicit", "-rating:questionable"] + ((strictScreenAspect && prefersLandscape) ? ["ratio:>=1.25"] : []))
-            : []
+        var metaTokens: [String] = [
+            sortToken,
+            "favcount:>=\(minFavFloor)",
+            "filetype:jpg,png,webp"
+        ]
+        if strictScreenAspect && prefersLandscape {
+            metaTokens.append(contentsOf: ["width:>=1920", "height:>=1080", "ratio:>=1.25"])
+        } else {
+            metaTokens.append(contentsOf: ["width:>=1200", "height:>=1200"])
+        }
+        if hasAuth && !allowNSFW {
+            metaTokens.append("rating:g,s")
+        }
 
-        let primaryQuery = ([cleanTag, sortToken] + authExtraTokens + negTokens).joined(separator: " ")
+        let effectiveAllowNSFW = allowNSFW && hasAuth
+        let primaryQuery = ([cleanTag] + regularNegTokens + metaTokens).joined(separator: " ")
         let primaryResults = await executeDanbooruPostsQuery(
             rawTags: primaryQuery,
             useSafebooruMirror: !hasAuth,
+            allowNSFW: effectiveAllowNSFW,
             popularityStrategy: popularityStrategy,
-            customMinFavThreshold: customMinFavThreshold,
+            customMinFavThreshold: minFavFloor,
             displayTag: displayTag,
             reason: reason,
             primaryHexHint: primaryHexHint,
@@ -2595,14 +2961,29 @@ public actor RecommendationService {
             auth: auth
         )
 
-        // 防搜空自动降级熔断：若 `order:rank` 或携带负向排除词后结果过窄 (< 3 条)，回退 `order:favcount` 无负词查询
-        if primaryResults.count < 3 && (!negTokens.isEmpty || sortToken != "order:favcount") {
-            let fallbackQuery = ([cleanTag, "order:favcount"] + authExtraTokens).joined(separator: " ")
+        // 防搜空自动降级熔断：若小众标签在 350 赞门槛下结果过窄 (< 3 条)，自动放宽收藏下限回退检索
+        if primaryResults.count < 3 {
+            let relaxedFav = max(25, minFavFloor / 3)
+            var fallbackMeta: [String] = [
+                "order:favcount",
+                "favcount:>=\(relaxedFav)",
+                "filetype:jpg,png,webp",
+                "width:>=1200",
+                "height:>=1000"
+            ]
+            if strictScreenAspect && prefersLandscape {
+                fallbackMeta.append("ratio:>=1.25")
+            }
+            if hasAuth && !allowNSFW {
+                fallbackMeta.append("rating:g,s")
+            }
+            let fallbackQuery = ([cleanTag] + fallbackMeta).joined(separator: " ")
             return await executeDanbooruPostsQuery(
                 rawTags: fallbackQuery,
                 useSafebooruMirror: !hasAuth,
+                allowNSFW: effectiveAllowNSFW,
                 popularityStrategy: popularityStrategy,
-                customMinFavThreshold: customMinFavThreshold,
+                customMinFavThreshold: relaxedFav,
                 displayTag: displayTag,
                 reason: reason,
                 primaryHexHint: primaryHexHint,
@@ -2617,6 +2998,7 @@ public actor RecommendationService {
     private func executeDanbooruPostsQuery(
         rawTags: String,
         useSafebooruMirror: Bool,
+        allowNSFW: Bool = false,
         popularityStrategy: DiscoverPopularityStrategy,
         customMinFavThreshold: Int? = nil,
         limitCount: Int = 60,
@@ -2671,12 +3053,11 @@ public actor RecommendationService {
             return []
         }
 
-        // 拉齐 Danbooru 高品质收藏准入门槛（认证名家专搜支持 customMinFavThreshold=20，避免误杀中日名家在英文站的佳作）
         let minFavThreshold: Int = customMinFavThreshold ?? {
             switch popularityStrategy {
-            case .hallOfFame: return 150
-            case .risingPopular: return 65
-            case .balanced: return 85
+            case .hallOfFame: return 350
+            case .risingPopular: return 140
+            case .balanced: return 200
             }
         }()
 
@@ -2684,15 +3065,18 @@ public actor RecommendationService {
         let allowedExts: Set<String> = ["jpg", "jpeg", "png", "webp"]
 
         for post in posts {
-            // 安全合规门控：支持 General ("g") 与协调唯美性感 ("s")，剔除动图视频
             let rating = (post.rating ?? "").lowercased()
-            guard rating == "g" || rating == "s" else { continue }
+            if !allowNSFW {
+                guard rating == "g" || rating == "s" else { continue }
+            } else {
+                guard rating == "g" || rating == "s" || rating == "q" || rating == "e" else { continue }
+            }
             if let ext = post.file_ext?.lowercased(), !allowedExts.contains(ext) {
                 continue
             }
-            // 桌面高清门槛：长边 >= 1800 且短边 >= 1000（剔除低清 SD 糊图）
+            // 桌面高清门槛：横图 >= 1800x1000（兼容 1080P 壁纸），竖版作品门槛更高 >= 1440x2048（淘汰 1414x2000 等低清小竖图）
             guard let w = post.image_width, let h = post.image_height,
-                  max(w, h) >= 1800, min(w, h) >= 1000 else {
+                  Self.meetsWallpaperResolutionGate(width: w, height: h) else {
                 continue
             }
             guard let origURL = post.file_url ?? post.large_file_url,
@@ -2703,6 +3087,11 @@ public actor RecommendationService {
             let generalTokens = Set((post.tag_string_general ?? "").split(separator: " ").map { String($0).lowercased() })
             let metaTokens = Set((post.tag_string_meta ?? "").split(separator: " ").map { String($0).lowercased() })
 
+            // 永远铁血封禁血腥猎奇 R-18G 与违规标签
+            if !generalTokens.isDisjoint(with: Self.hardBannedGoreAndAbuseTokens) ||
+               !metaTokens.isDisjoint(with: Self.hardBannedGoreAndAbuseTokens) {
+                continue
+            }
             // 硬性拦截草稿、速涂、单调白底立绘、条漫与畸形夸张身体比例（不误伤正常协调性感画作）
             if Self.isAmateurSketchOrNonWallpaperDraft(
                 title: "",
@@ -2792,20 +3181,64 @@ public actor RecommendationService {
                 popularityCount: max(favs * 3, sc * 4),
                 rawFavoritesCount: favs > 0 ? favs : (sc > 0 ? sc : nil),
                 isAIGenerated: isAI,
+                isNSFW: (rating == "e") ? true : nil,
                 reason: reason,
                 matchedClusterId: clusterId,
                 sourceSeedId: sourceSeedId,
                 craftBonusHint: craftBonus > 0 ? craftBonus : nil
             )
 
-            if favs >= minFavThreshold || sc >= max(customMinFavThreshold != nil ? 25 : 60, minFavThreshold * 2 / 3) {
+            if favs >= minFavThreshold || sc >= max(customMinFavThreshold != nil ? 25 : 80, minFavThreshold * 2 / 3) {
                 qualifiedResults.append(candidate)
             }
         }
         return qualifiedResults
     }
 
-    /// 3. Konachan 宽屏二次元桌面壁纸直搜 (自动在 Moebooru 6 词元预算内注入高分/高收藏排序、横屏分辨率门槛与 Top 2 负向 -tag)
+    /// 3A. Yande.re 商业画集无损扫图与官方超清插画直搜（复用 Moebooru 凭证，高分准入 score >= 95/55）
+    private func fetchYandereByTag(
+        booruTag: String,
+        displayTag: String,
+        profile: UserTasteProfile,
+        feedback: RecommendationFeedbackStore,
+        reason: RecommendationReason,
+        primaryHexHint: String,
+        clusterId: String?,
+        strictScreenAspect: Bool = false,
+        allowNSFW: Bool = true,
+        popularityStrategy: DiscoverPopularityStrategy = .hallOfFame,
+        customMinScoreThreshold: Int? = nil,
+        page: Int,
+        auth: SiteAuthBundle
+    ) async -> [RecommendationCandidate] {
+        let minFloor = customMinScoreThreshold ?? {
+            switch popularityStrategy {
+            case .hallOfFame: return 95
+            case .risingPopular: return 55
+            case .balanced: return 65
+            }
+        }()
+        return await fetchMoebooruSiteByTag(
+            host: "yande.re",
+            siteBadge: "Yande.re",
+            uniquePrefix: "yandere",
+            booruTag: booruTag,
+            displayTag: displayTag,
+            profile: profile,
+            feedback: feedback,
+            reason: reason,
+            primaryHexHint: primaryHexHint,
+            clusterId: clusterId,
+            strictScreenAspect: strictScreenAspect,
+            allowNSFW: allowNSFW,
+            popularityStrategy: popularityStrategy,
+            minScoreThreshold: minFloor,
+            page: page,
+            auth: auth
+        )
+    }
+
+    /// 3B. Konachan 宽屏二次元桌面壁纸直搜（在 Moebooru 6 词元预算内注入高分排序、分辨率门槛与负向排杂）
     private func fetchKonachanByTag(
         booruTag: String,
         displayTag: String,
@@ -2815,7 +3248,54 @@ public actor RecommendationService {
         primaryHexHint: String,
         clusterId: String?,
         strictScreenAspect: Bool = false,
+        allowNSFW: Bool = true,
         popularityStrategy: DiscoverPopularityStrategy = .hallOfFame,
+        customMinScoreThreshold: Int? = nil,
+        page: Int,
+        auth: SiteAuthBundle
+    ) async -> [RecommendationCandidate] {
+        let minFloor = customMinScoreThreshold ?? {
+            switch popularityStrategy {
+            case .hallOfFame: return 45
+            case .risingPopular: return 28
+            case .balanced: return 28
+            }
+        }()
+        return await fetchMoebooruSiteByTag(
+            host: "konachan.com",
+            siteBadge: "Konachan",
+            uniquePrefix: "konachan",
+            booruTag: booruTag,
+            displayTag: displayTag,
+            profile: profile,
+            feedback: feedback,
+            reason: reason,
+            primaryHexHint: primaryHexHint,
+            clusterId: clusterId,
+            strictScreenAspect: strictScreenAspect,
+            allowNSFW: allowNSFW,
+            popularityStrategy: popularityStrategy,
+            minScoreThreshold: minFloor,
+            page: page,
+            auth: auth
+        )
+    }
+
+    private func fetchMoebooruSiteByTag(
+        host: String,
+        siteBadge: String,
+        uniquePrefix: String,
+        booruTag: String,
+        displayTag: String,
+        profile: UserTasteProfile,
+        feedback: RecommendationFeedbackStore,
+        reason: RecommendationReason,
+        primaryHexHint: String,
+        clusterId: String?,
+        strictScreenAspect: Bool,
+        allowNSFW: Bool,
+        popularityStrategy: DiscoverPopularityStrategy,
+        minScoreThreshold: Int,
         page: Int,
         auth: SiteAuthBundle
     ) async -> [RecommendationCandidate] {
@@ -2839,17 +3319,30 @@ public actor RecommendationService {
             }
         }()
         let prefersLandscape = !profile.targetAspectCategories.isSubset(of: [.portrait])
-        var baseTokens = [orderToken, "rating:safe"]
+        var baseTokens = [orderToken]
+        if !allowNSFW {
+            baseTokens.append("rating:safe")
+        }
         if strictScreenAspect && prefersLandscape {
             baseTokens.append("width:>=1920")
+        } else {
+            baseTokens.append("width:>=1200")
         }
         baseTokens.append(cleanTag)
 
-        // 严守 Moebooru 6 词元硬上限 (baseTokens 最多 4 词 + negTokens 最多 2 词 = 6 词)
-        let steeredQuery = (baseTokens + negTokens.prefix(max(0, 6 - baseTokens.count))).joined(separator: " ")
-        let primaryResults = await executeKonachanPostsQuery(
+        var extraNegs = negTokens
+        if allowNSFW && !extraNegs.contains("-comic") {
+            extraNegs.insert("-comic", at: 0)
+        }
+        // 严守 Moebooru 6 词元硬上限
+        let steeredQuery = (baseTokens + extraNegs.prefix(max(0, 6 - baseTokens.count))).joined(separator: " ")
+        let primaryResults = await executeMoebooruPostsQuery(
+            host: host,
+            siteBadge: siteBadge,
+            uniquePrefix: uniquePrefix,
             tagsQuery: steeredQuery,
-            popularityStrategy: popularityStrategy,
+            allowNSFW: allowNSFW,
+            minScoreThreshold: minScoreThreshold,
             displayTag: displayTag,
             reason: reason,
             primaryHexHint: primaryHexHint,
@@ -2857,11 +3350,18 @@ public actor RecommendationService {
             page: page,
             auth: auth
         )
-        if primaryResults.count < 3 && (!negTokens.isEmpty || orderToken != "order:score") {
-            let fallbackBase = (["order:score", "rating:safe"] + ((strictScreenAspect && prefersLandscape) ? ["width:>=1920"] : []) + [cleanTag]).joined(separator: " ")
-            return await executeKonachanPostsQuery(
-                tagsQuery: fallbackBase,
-                popularityStrategy: popularityStrategy,
+        if primaryResults.count < 3 {
+            var fallbackTokens = ["order:score"]
+            if !allowNSFW { fallbackTokens.append("rating:safe") }
+            fallbackTokens.append(strictScreenAspect && prefersLandscape ? "width:>=1920" : "width:>=1200")
+            fallbackTokens.append(cleanTag)
+            return await executeMoebooruPostsQuery(
+                host: host,
+                siteBadge: siteBadge,
+                uniquePrefix: uniquePrefix,
+                tagsQuery: fallbackTokens.joined(separator: " "),
+                allowNSFW: allowNSFW,
+                minScoreThreshold: max(18, minScoreThreshold / 2),
                 displayTag: displayTag,
                 reason: reason,
                 primaryHexHint: primaryHexHint,
@@ -2873,9 +3373,13 @@ public actor RecommendationService {
         return primaryResults
     }
 
-    private func executeKonachanPostsQuery(
+    private func executeMoebooruPostsQuery(
+        host: String,
+        siteBadge: String,
+        uniquePrefix: String,
         tagsQuery: String,
-        popularityStrategy: DiscoverPopularityStrategy,
+        allowNSFW: Bool,
+        minScoreThreshold: Int,
         displayTag: String,
         reason: RecommendationReason,
         primaryHexHint: String,
@@ -2883,20 +3387,20 @@ public actor RecommendationService {
         page: Int,
         auth: SiteAuthBundle
     ) async -> [RecommendationCandidate] {
-        var comps = URLComponents(string: "https://konachan.com/post.json")
+        var comps = URLComponents(string: "https://\(host)/post.json")
         comps?.queryItems = [
-            URLQueryItem(name: "limit", value: "30"),
+            URLQueryItem(name: "limit", value: "35"),
             URLQueryItem(name: "page", value: String(max(1, page))),
             URLQueryItem(name: "tags", value: tagsQuery)
         ]
         guard let url = comps?.url else { return [] }
 
-        await waitPoliteSlot(forDomain: "konachan.com")
+        await waitPoliteSlot(forDomain: host)
         var req = URLRequest(url: url)
         req.timeoutInterval = 12.0
-        auth.applyMoebooruHeaders(to: &req, host: "konachan.com")
+        auth.applyMoebooruHeaders(to: &req, host: host)
 
-        struct KonaPost: Decodable {
+        struct MoePost: Decodable {
             let id: Int
             let md5: String?
             let author: String?
@@ -2914,17 +3418,19 @@ public actor RecommendationService {
         guard let (data, resp) = try? await URLSession.shared.data(for: req),
               let http = resp as? HTTPURLResponse,
               (200...299).contains(http.statusCode),
-              let posts = try? JSONDecoder().decode([KonaPost].self, from: data) else {
+              let posts = try? JSONDecoder().decode([MoePost].self, from: data) else {
             return []
         }
 
-        let minScoreThreshold: Int = (popularityStrategy == .hallOfFame) ? 24 : 10
         var qualified: [RecommendationCandidate] = []
 
         for post in posts {
-            guard (post.rating ?? "s").lowercased() == "s" else { continue }
+            let rating = (post.rating ?? "s").lowercased()
+            if !allowNSFW {
+                guard rating == "s" else { continue }
+            }
             guard let w = post.width, let h = post.height,
-                  max(w, h) >= 1800, min(w, h) >= 1000 else { continue }
+                  Self.meetsWallpaperResolutionGate(width: w, height: h) else { continue }
             guard let origURL = post.file_url,
                   let prevURL = post.sample_url ?? post.preview_url ?? post.file_url else {
                 continue
@@ -2932,6 +3438,9 @@ public actor RecommendationService {
 
             let rawTokens = (post.tags ?? "").split(separator: " ").map(String.init)
             let lowerSet = Set(rawTokens.map { $0.lowercased() })
+            if !lowerSet.isDisjoint(with: Self.hardBannedGoreAndAbuseTokens) {
+                continue
+            }
             if Self.isAmateurSketchOrNonWallpaperDraft(title: "", tags: [], rawGeneralTokens: lowerSet) {
                 continue
             }
@@ -2941,7 +3450,6 @@ public actor RecommendationService {
             let isAI = lowerSet.contains("ai-generated") || lowerSet.contains("ai_generated")
 
             var friendlyTags: [String] = []
-            // 优先从 Konachan 标签中识别具体角色与作品名，避免不同壁纸标题全部撞车为泛词组合
             for tok in rawTokens {
                 let lower = tok.lowercased()
                 if let cop = AnimeTagKnowledgeBase.CompressedCopyrightTranslationIfExact(lower),
@@ -2974,11 +3482,12 @@ public actor RecommendationService {
                 ?? post.source.flatMap { Self.normalizeCanonicalSourceKey($0) }
             let sc = post.score ?? 0
             let craftBonus = Self.computeBooruCraftsmanshipBonus(generalTokens: lowerSet, metaTokens: [])
+            let popScale = (host == "yande.re") ? 12 : 18
 
             let candidate = RecommendationCandidate(
-                uniqueKey: "konachan:\(postIdStr)",
+                uniqueKey: "\(uniquePrefix):\(postIdStr)",
                 platform: .konachan,
-                siteBadge: "Konachan",
+                siteBadge: siteBadge,
                 artworkId: postIdStr,
                 upstreamPixivId: upstreamPx,
                 remoteMD5: resolvedMD5,
@@ -2990,15 +3499,16 @@ public actor RecommendationService {
                 previewImageUrl: prevURL,
                 fallbackPreviewUrl: post.preview_url,
                 originalImageUrl: origURL,
-                sourcePageUrl: "https://konachan.com/post/show/\(postIdStr)",
-                refererUrl: "https://konachan.com/",
+                sourcePageUrl: "https://\(host)/post/show/\(postIdStr)",
+                refererUrl: "https://\(host)/",
                 pixelWidth: w,
                 pixelHeight: h,
                 primaryHexHint: primaryHexHint,
                 styleHint: .anime,
-                popularityCount: max(0, sc) * 18,
+                popularityCount: max(0, sc) * popScale,
                 rawFavoritesCount: sc > 0 ? sc : nil,
                 isAIGenerated: isAI,
+                isNSFW: (rating == "e") ? true : nil,
                 reason: reason,
                 matchedClusterId: clusterId,
                 craftBonusHint: craftBonus > 0 ? craftBonus : nil
@@ -3016,13 +3526,20 @@ public actor RecommendationService {
         wallhavenId: String,
         seedTitle: String,
         styleHint: WallpaperStyleCategory,
+        filterAI: Bool = true,
+        allowNSFW: Bool = true,
         page: Int = 1,
         auth: SiteAuthBundle
     ) async -> [RecommendationCandidate] {
+        let purityBits: String = {
+            guard allowNSFW else { return "100" }
+            return auth.effectiveWallhavenApiKey != nil ? "111" : "110"
+        }()
         var comps = URLComponents(string: "https://wallhaven.cc/api/v1/search")
         comps?.queryItems = [
             URLQueryItem(name: "q", value: "like:\(wallhavenId)"),
-            URLQueryItem(name: "purity", value: "100"),
+            URLQueryItem(name: "purity", value: purityBits),
+            URLQueryItem(name: "ai_art_filter", value: filterAI ? "1" : "0"),
             URLQueryItem(name: "atleast", value: "1920x1080"),
             URLQueryItem(name: "page", value: String(max(1, page)))
         ]
@@ -3046,7 +3563,7 @@ public actor RecommendationService {
         )
     }
 
-    /// 4B. Wallhaven 主题 + 屏幕比例高收藏/高浏览精准检索（支持按热度策略切换 favorites / toplist / views 及最低收藏/浏览量准入门槛）
+    /// 4B. Wallhaven 主题 + 屏幕比例高收藏/高浏览精准检索（支持官方 `ai_art_filter=1` 与分级映射）
     private func fetchWallhavenByQuery(
         keyword: String?,
         style: WallpaperStyleCategory,
@@ -3056,12 +3573,18 @@ public actor RecommendationService {
         feedback: RecommendationFeedbackStore,
         reason: RecommendationReason,
         clusterId: String?,
+        filterAI: Bool = true,
         strictScreenAspect: Bool = true,
+        allowNSFW: Bool = true,
         popularityStrategy: DiscoverPopularityStrategy = .hallOfFame,
         page: Int,
         auth: SiteAuthBundle
     ) async -> [RecommendationCandidate] {
         let categoryBits = (style == .anime) ? "010" : "100"
+        let purityBits: String = {
+            guard allowNSFW else { return "100" }
+            return auth.effectiveWallhavenApiKey != nil ? "111" : "110"
+        }()
         let ratioParam: String = {
             if !strictScreenAspect { return "16x9,16x10,21x9,9x16,10x16" }
             if targetAspects == [.ultrawide] { return "21x9,32x9" }
@@ -3095,7 +3618,8 @@ public actor RecommendationService {
             var comps = URLComponents(string: "https://wallhaven.cc/api/v1/search")
             var items: [URLQueryItem] = [
                 URLQueryItem(name: "categories", value: categoryBits),
-                URLQueryItem(name: "purity", value: "100"),
+                URLQueryItem(name: "purity", value: purityBits),
+                URLQueryItem(name: "ai_art_filter", value: filterAI ? "1" : "0"),
                 URLQueryItem(name: "ratios", value: ratioParam),
                 URLQueryItem(name: "atleast", value: "1920x1080"),
                 URLQueryItem(name: "sorting", value: sorting),
@@ -3151,15 +3675,22 @@ public actor RecommendationService {
     /// 5A. 破茧奇遇高赞 4K 视野通道
     private func fetchSerendipityCandidates(
         profile: UserTasteProfile,
+        filterAI: Bool = true,
+        allowNSFW: Bool = true,
         page: Int,
         auth: SiteAuthBundle
     ) async -> [RecommendationCandidate] {
+        let purityBits: String = {
+            guard allowNSFW else { return "100" }
+            return auth.effectiveWallhavenApiKey != nil ? "111" : "110"
+        }()
         var comps = URLComponents(string: "https://wallhaven.cc/api/v1/search")
         let categories = profile.prefersAnimeFocus ? "110" : "100"
         let ratioParam = profile.targetAspectCategories.contains(.ultrawide) ? "21x9,16x9" : "16x9,16x10"
         comps?.queryItems = [
             URLQueryItem(name: "categories", value: categories),
-            URLQueryItem(name: "purity", value: "100"),
+            URLQueryItem(name: "purity", value: purityBits),
+            URLQueryItem(name: "ai_art_filter", value: filterAI ? "1" : "0"),
             URLQueryItem(name: "atleast", value: "2560x1440"),
             URLQueryItem(name: "ratios", value: ratioParam),
             URLQueryItem(name: "sorting", value: "toplist"),
@@ -3210,6 +3741,7 @@ public actor RecommendationService {
                 let id: String
                 let url: String?
                 let path: String?
+                let purity: String?
                 let category: String?
                 let dimension_x: Int?
                 let dimension_y: Int?
@@ -3232,9 +3764,9 @@ public actor RecommendationService {
         let (minFavsFloor, minViewsFloor): (Int, Int) = {
             guard enforcePopularityFloor else { return (0, 0) }
             switch popularityStrategy {
-            case .hallOfFame: return (45, 5000)
-            case .risingPopular: return (18, 2200)
-            case .balanced: return (16, 2000)
+            case .hallOfFame: return (65, 7500)
+            case .risingPopular: return (28, 3200)
+            case .balanced: return (24, 2800)
             }
         }()
 
@@ -3251,6 +3783,7 @@ public actor RecommendationService {
             let resLabel = ResolutionTier.classify(width: w, height: h).rawValue
             let favs = item.favorites ?? 0
             let views = item.views ?? 0
+            let isWallhavenNSFW = (item.purity?.lowercased() == "nsfw")
             // 综合考量收藏数与浏览量（避免冷门搬运低质图混入）
             let combinedPopularity = max(favs * 14, views / 8)
 
@@ -3274,6 +3807,7 @@ public actor RecommendationService {
                 rawFavoritesCount: favs > 0 ? favs : nil,
                 rawViewsCount: views > 0 ? views : nil,
                 isAIGenerated: false,
+                isNSFW: isWallhavenNSFW ? true : nil,
                 reason: reason,
                 matchedClusterId: clusterId,
                 sourceSeedId: sourceSeedId
@@ -3389,6 +3923,7 @@ public actor RecommendationService {
 
     public static func parsePixivIllustSummaries(
         fromRecommendJSON data: Data,
+        allowNSFW: Bool = true,
         reason: RecommendationReason,
         primaryHexHint: String,
         clusterId: String?,
@@ -3420,6 +3955,7 @@ public actor RecommendationService {
             illusts,
             fallbackAuthorName: nil,
             fallbackAuthorId: nil,
+            allowNSFW: allowNSFW,
             reason: reason,
             primaryHexHint: primaryHexHint,
             clusterId: clusterId,
@@ -3432,6 +3968,7 @@ public actor RecommendationService {
         fromJSON data: Data,
         fallbackAuthorName: String,
         fallbackAuthorId: String,
+        allowNSFW: Bool = true,
         reason: RecommendationReason
     ) -> [RecommendationCandidate] {
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -3449,6 +3986,7 @@ public actor RecommendationService {
             sortedDicts,
             fallbackAuthorName: fallbackAuthorName,
             fallbackAuthorId: fallbackAuthorId,
+            allowNSFW: allowNSFW,
             reason: reason,
             primaryHexHint: "#2C3B59",
             clusterId: "fav_artists"
@@ -3459,6 +3997,7 @@ public actor RecommendationService {
     public static func parsePixivSearchResponse(
         fromJSON data: Data,
         milestoneHint: Int?,
+        allowNSFW: Bool = true,
         styleHint: WallpaperStyleCategory = .anime,
         reason: RecommendationReason,
         primaryHexHint: String,
@@ -3483,6 +4022,7 @@ public actor RecommendationService {
                 fallbackAuthorId: nil,
                 milestoneHint: max(milestoneHint ?? 0, 5000),
                 isOfficialPopularPick: true,
+                allowNSFW: allowNSFW,
                 styleHint: styleHint,
                 reason: reason,
                 primaryHexHint: primaryHexHint,
@@ -3503,6 +4043,7 @@ public actor RecommendationService {
                 fallbackAuthorId: nil,
                 milestoneHint: milestoneHint,
                 isOfficialPopularPick: false,
+                allowNSFW: allowNSFW,
                 styleHint: styleHint,
                 reason: reason,
                 primaryHexHint: primaryHexHint,
@@ -3542,6 +4083,7 @@ public actor RecommendationService {
         fallbackAuthorId: String?,
         milestoneHint: Int? = nil,
         isOfficialPopularPick: Bool = false,
+        allowNSFW: Bool = true,
         styleHint: WallpaperStyleCategory = .anime,
         reason: RecommendationReason,
         primaryHexHint: String,
@@ -3558,18 +4100,27 @@ public actor RecommendationService {
                   illustId.allSatisfy(\.isNumber),
                   !illustId.isEmpty else { continue }
 
-            // 仅保留纯插画 (illustType == 0) 且全年龄/常规安全 (xRestrict == 0)
+            // 仅保留纯静态插画 (illustType == 0)，永远封禁 xRestrict >= 2 (猎奇血腥 R-18G)
             let illustType = flexibleInt(dict["illustType"]) ?? 0
             let xRestrict = flexibleInt(dict["xRestrict"]) ?? 0
-            guard illustType == 0, xRestrict == 0 else { continue }
+            guard illustType == 0, xRestrict <= 1 else { continue }
+            if !allowNSFW && xRestrict != 0 {
+                continue
+            }
 
-            // 桌面高清门槛：长边 >= 1800 且短边 >= 1000（剔除 1200x834 等低清 SD 糊图）
+            // 桌面高清门槛：横图 >= 1800x1000，竖版佳作要求 >= 1440x2048
             guard let w = flexibleInt(dict["width"]),
                   let h = flexibleInt(dict["height"]),
-                  max(w, h) >= 1800, min(w, h) >= 1000 else { continue }
+                  meetsWallpaperResolutionGate(width: w, height: h) else { continue }
 
             let rawTitle = (dict["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "Pixiv #\(illustId)"
             let rawTags = (dict["tags"] as? [String]) ?? []
+
+            // 永远封禁猎奇重口标签
+            let lowerRawTagSet = Set(rawTags.map { $0.lowercased() })
+            if !lowerRawTagSet.isDisjoint(with: hardBannedGoreAndAbuseTokens) {
+                continue
+            }
 
             // 全面拦截速涂摸鱼（落書き / rkgk / ワンドロ / ラフ）、单调白底立绘及生理不适的超巨乳/巨臀畸形比例作品
             if isAmateurSketchOrNonWallpaperDraft(title: rawTitle, tags: rawTags) {
@@ -3643,7 +4194,7 @@ public actor RecommendationService {
             }()
 
             let cleanTags = rawTags
-                .filter { $0.range(of: #"\d+users入り$"#, options: .regularExpression) == nil && $0 != "R-18" }
+                .filter { $0.range(of: #"\d+users入り$"#, options: .regularExpression) == nil && $0 != "R-18" && $0 != "R-18G" }
                 .prefix(8)
                 .map { $0 }
 
@@ -3662,6 +4213,7 @@ public actor RecommendationService {
                 title = rawTitle
             }
 
+            let isPixivR18 = (xRestrict == 1) || lowerRawTagSet.contains("r-18")
             let pageUrl = "https://www.pixiv.net/artworks/\(illustId)"
             output.append(
                 RecommendationCandidate(
@@ -3690,6 +4242,7 @@ public actor RecommendationService {
                     rawViewsCount: explicitViews,
                     popularityBadgeLabel: resolvedPopBadge,
                     isAIGenerated: isAI,
+                    isNSFW: isPixivR18 ? true : nil,
                     reason: reason,
                     matchedClusterId: clusterId,
                     sourceSeedId: sourceSeedId,
@@ -3735,12 +4288,21 @@ public actor RecommendationService {
 
     // MARK: - 4. 纯函数：画功草稿/畸形人体比例精准门控、三重去重、多目标融合打分与 MMR 多样性打散
 
+    /// 统一桌面壁纸分辨率硬门槛：横屏/方图兼容标准 1080P (>= 1800×1000)，竖版作品严卡高精细度 (>= 1440×2048)
+    private static func meetsWallpaperResolutionGate(width: Int, height: Int) -> Bool {
+        if height > width {
+            return width >= 1440 && height >= 2048
+        }
+        return max(width, height) >= 1800 && min(width, height) >= 1000
+    }
+
     private static let draftAndStandeeSubstrings: [String] = [
         "落書き", "らくがき", "ラクガキ", "落書", "rkgk",
         "ラフ画", "下書き", "線画", "ワンドロ", "1ドロ", "60分一本勝負",
         "塗りの練習", "習作", "模写", "デッサン",
         "立ち絵", "フリー立ち絵", "表情差分", "三面図", "設定画", "キャラシート",
-        "漫画", "4コマ", "四格", "ログ", "講座", "メイキング", "ドット絵", "セリフ", "台詞"
+        "漫画", "4コマ", "四格", "ログ", "まとめ", "講座", "メイキング", "ドット絵", "セリフ", "台詞",
+        "限时一天", "一日一绘", "每日一涂", "摸鱼", "速涂", "练习作"
     ]
 
     private static let draftExactWords: Set<String> = [
@@ -3751,25 +4313,41 @@ public actor RecommendationService {
         "multiple_views", "turnaround", "concept_art", "comic", "4koma", "manga", "silent_comic",
         "speech_bubble", "thought_bubble", "spoken_question_mark", "spoken_ellipsis", "dialogue",
         "white_border", "framed", "photo_inset",
+        "3d", "3dcg", "realistic", "photorealistic", "semi-realistic", "mikumikudance", "mmd",
+        "koikatsu", "custom_cast", "honey_select", "daz_studio", "source_filmmaker", "vroid",
         "animated", "lowres", "jpeg_artifacts", "corrupted_file", "scan_artifacts",
         "microsoft_paint_(medium)", "tegaki_draw_and_tweet", "picrew_(medium)", "kisekae",
         "草稿", "线稿", "涂鸦", "摸鱼", "速涂", "黑白线稿", "简单背景", "白底立绘", "设定图"
     ]
 
     private static let extremeProportionSubstrings: [String] = [
-        "超乳", "爆乳", "魔乳", "奇乳", "膨乳", "複乳", "超巨乳",
+        "超乳", "爆乳", "魔乳", "奇乳", "膨乳", "複乳", "超巨乳", "ガキ巨乳", "ロリ巨乳",
         "巨尻", "爆尻", "超尻", "デカ尻すぎ",
-        "膨腹", "ボテ腹", "肥満", "肉塊"
+        "膨腹", "ボテ腹", "肥満", "肉塊",
+        "アヘ顔", "イキ顔", "ふたなり", "触手", "中出し", "フェラ", "パイズリ", "セックス", "オナニー", "レイプ"
     ]
 
     private static let extremeProportionExactTokens: Set<String> = [
         "gigantic_breasts", "hyper_breasts", "absurdly_large_breasts", "oversized_breasts",
-        "enormous_breasts", "colossal_breasts",
+        "enormous_breasts", "colossal_breasts", "oppai_loli", "loli_big_breasts",
         "huge_ass", "gigantic_ass", "hyper_ass", "oversized_ass", "enormous_ass",
         "fat_ass", "giant_ass", "extreme_proportions", "absurdly_wide_hips",
         "absurdly_fat_mons", "fat_mons", "inflation", "body_inflation", "belly_inflation",
         "stomach_bulge", "cum_inflation", "pregnant", "hyper", "hyper_muscle", "macrophilia",
-        "bad_anatomy", "bad_proportions", "bad_hands", "anatomical_nonsense", "disembodied_limb"
+        "bad_anatomy", "bad_proportions", "bad_hands", "anatomical_nonsense", "disembodied_limb",
+        "ahegao", "torogao", "rolled_eyes", "cross-eyed", "futanari",
+        "sex", "vaginal", "anal", "fellatio", "irrumatio", "paizuri", "masturbation",
+        "sex_toy", "dildo", "vibrator", "insertion", "vaginal_insertion", "anal_insertion",
+        "penis", "erection", "testicles", "cum_in_pussy", "facial", "bukkake",
+        "tentacles", "tentacle_sex", "rape", "spread_anus", "anus_focus"
+    ]
+
+    /// 任何分级开关下均永久铁血拦截的猎奇血腥（R-18G）与违规不适标签集合
+    private static let hardBannedGoreAndAbuseTokens: Set<String> = [
+        "r-18g", "guro", "gore", "scat", "feces", "coprophagia", "ryona",
+        "bestiality", "necrophilia", "amputee", "quad_amputee", "decapitation",
+        "disembowelment", "cannibalism", "torture", "snuff", "mutilation",
+        "loli", "shota", "toddlercon", "グロ", "リョナ", "スカトロ", "切断", "欠損"
     ]
 
     /// 识别稚嫩速涂、草稿、1小时限时涂鸦、纯白/单色立绘、设定三视图与漫画日志（全推荐模式统一绝对禁止）
@@ -3893,6 +4471,7 @@ public actor RecommendationService {
         feedback: RecommendationFeedbackStore,
         filterAI: Bool,
         strictScreenAspect: Bool,
+        allowNSFW: Bool = true,
         popularityStrategy: DiscoverPopularityStrategy = .hallOfFame,
         excludeRecentDailyExposures: Bool,
         maxPerArtist: Int = 2,
@@ -3920,8 +4499,11 @@ public actor RecommendationService {
         let favArtistNames = Set(profile.topArtists.map { $0.authorName.lowercased() })
 
         for var item in candidates {
-            // 1. AI 量产图过滤门控
+            // 1. AI 量产图与全年龄安全模式过滤门控
             if filterAI && item.isAIGenerated {
+                continue
+            }
+            if !allowNSFW && item.isRestrictedNSFW {
                 continue
             }
 
@@ -4277,6 +4859,9 @@ public actor RecommendationService {
         ownership: LocalLibraryOwnershipIndex,
         feedback: RecommendationFeedbackStore,
         prewarmThumbnails: Bool,
+        allowNSFW: Bool = true,
+        auth: SiteAuthBundle = .empty,
+        trustedArtistKeys: Set<String> = [],
         maxPerArtist: Int = 2,
         maxPerTag: Int = 2,
         targetCount: Int,
@@ -4292,7 +4877,10 @@ public actor RecommendationService {
             personalBaseline: personalBaseline,
             maxPerArtistPerPage: maxPerArtist,
             maxPerTagPerPage: maxPerTag,
-            prewarmThumbnails: prewarmThumbnails
+            prewarmThumbnails: prewarmThumbnails,
+            allowNSFW: allowNSFW,
+            auth: auth,
+            trustedArtistKeys: trustedArtistKeys
         )
         return await auditNextRecommendationPage(
             unverifiedPool: rankedCandidates,
@@ -4574,10 +5162,16 @@ public actor RecommendationService {
                         continue
                     }
 
-                    // 铁血门控 B：纯白/纯灰无背景单人站桩立绘与涂鸦草稿一票否决
-                    if cand.styleHint != .minimalist && !isMinimalistSeed && qr.amateurOrStandeeRisk >= 0.56 {
-                        hardRejectedKeys.insert(k)
-                        continue
+                    // 铁血门控 B：纯白/纯灰无背景单人站桩立绘、多立绘并排换装设定图与涂鸦草稿一票否决
+                    if cand.styleHint != .minimalist && !isMinimalistSeed {
+                        if qr.amateurOrStandeeRisk >= 0.56 {
+                            hardRejectedKeys.insert(k)
+                            continue
+                        }
+                        if qr.detectedFaceCount >= 4 && qr.amateurOrStandeeRisk >= 0.34 {
+                            hardRejectedKeys.insert(k)
+                            continue
+                        }
                     }
 
                     // 铁血门控 C：二次元人脸 1.35x 头肩抠图神态专审 + CaFormer 七档美学硬底线（竖屏候选门槛更严）
@@ -4624,8 +5218,13 @@ public actor RecommendationService {
                         }
                     } else if let baseline = personalBaseline,
                               let manifoldSim = baseline.bestStyleAlignment(with: qr) {
-                        if manifoldSim < 0.22 && isAnimeCand {
-                            delta -= 15.0
+                        // 人物画风严重偏离用户本地日系收藏流形（如欧美油画写实鼻嘴比例 / 异类美漫风，bestCos < 0.19）时直接熔断，无脸纯风景不受影响
+                        if isAnimeCand && qr.detectedFaceCount >= 1 && manifoldSim < 0.36 {
+                            hardRejectedKeys.insert(k)
+                            continue
+                        }
+                        if manifoldSim < 0.43 && isAnimeCand {
+                            delta -= 16.0
                         } else {
                             delta += manifoldSim * 24.0
                         }
@@ -4727,14 +5326,47 @@ public actor RecommendationService {
                         if wouldExceedTagQuota(candTagKeys, exempt: candExempt) || wouldExceedArtistQuota(cand) {
                             deferredQualifiedForNextPages.append(cand)
                         } else {
-                            accepted.append(cand)
+                            // 陌生画师 Pixiv 协同候选真实高收藏抽检护栏（排除无收藏背书的低赞新手同人，认证名家/喜爱画师豁免）
+                            var finalizedCand = cand
+                            if prewarmThumbnails,
+                               finalizedCand.platform == .pixiv,
+                               finalizedCand.rawFavoritesCount == nil,
+                               context.auth.pixivCookieHeader != nil {
+                                let isTrusted: Bool = {
+                                    if finalizedCand.reason.kind == .favoriteArtist { return true }
+                                    if let ak = finalizedCand.normalizedArtistKey?.lowercased(), context.trustedArtistKeys.contains(ak) { return true }
+                                    if let aid = finalizedCand.authorId?.lowercased(), context.trustedArtistKeys.contains(aid) { return true }
+                                    if let aname = finalizedCand.authorName?.lowercased() {
+                                        if context.trustedArtistKeys.contains(aname) ||
+                                           context.trustedArtistKeys.contains(aname.replacingOccurrences(of: " ", with: "_")) {
+                                            return true
+                                        }
+                                    }
+                                    return false
+                                }()
+                                if !isTrusted,
+                                   let metrics = await fetchPixivArtworkMetricsIfNeeded(illustId: finalizedCand.artworkId, auth: context.auth) {
+                                    let bCount = metrics.bookmarks
+                                    let vCount = metrics.views
+                                    let favRate = vCount > 0 ? (Double(bCount) / Double(vCount)) : 0.0
+                                    let passesStrangerBookmarkFloor = (bCount >= 1200) || (bCount >= 850 && favRate >= 0.05)
+                                    if !passesStrangerBookmarkFloor {
+                                        continue
+                                    }
+                                    finalizedCand.rawFavoritesCount = bCount
+                                    if vCount > 0 { finalizedCand.rawViewsCount = vCount }
+                                    finalizedCand.popularityBadgeLabel = "★ \(RecommendationCandidate.formatCompactMetric(bCount)) 收藏"
+                                }
+                            }
+
+                            accepted.append(finalizedCand)
                             acceptedAnchors.append(anchor)
-                            finalAnchorsMap[cand.uniqueKey] = anchor
-                            alreadyShownIdentityKeys.formUnion(cand.allDeduplicationIdentityKeys)
+                            finalAnchorsMap[finalizedCand.uniqueKey] = anchor
+                            alreadyShownIdentityKeys.formUnion(finalizedCand.allDeduplicationIdentityKeys)
                             for tk in candTagKeys {
                                 acceptedTagCounts[tk, default: 0] += 1
                             }
-                            if let ak = cand.normalizedArtistKey {
+                            if let ak = finalizedCand.normalizedArtistKey {
                                 acceptedArtistCounts[ak, default: 0] += 1
                             }
                         }

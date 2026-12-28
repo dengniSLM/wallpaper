@@ -496,10 +496,12 @@ public final class AppCoordinator {
         SiteAuthBundle(
             pixivRaw: pixivCookie,
             pixivMultiPagePolicy: pixivMultiPagePolicy,
+            isPixivPremium: credentialValidations[.pixiv]?.isPremiumAccount,
             wallhavenRaw: wallhavenCredential,
             wallhavenDiscoveredApiKey: wallhavenDiscoveredApiKey.isEmpty ? nil : wallhavenDiscoveredApiKey,
             sauceNAORaw: sauceNAOApiKey,
             danbooruRaw: danbooruCredential,
+            danbooruAccountTier: credentialValidations[.danbooru]?.accountTier,
             moebooruRaw: moebooruCredential,
             customUserAgent: customBrowserUserAgent.isEmpty ? nil : customBrowserUserAgent
         )
@@ -559,6 +561,20 @@ public final class AppCoordinator {
         didSet {
             savePreference(discoverMatchScreenAspect, forKey: "AuraWall.DiscoverLandscapeOnlyV2")
             if !isLoadingPreferences && selectedSection == .discover && !isInMemoryOnly {
+                refreshCurrentDiscoverFeed(forceNextBatch: false)
+            }
+        }
+    }
+    /// 是否允许召回并展示性感擦边 / R-18 分级佳作（位于应用设置中心，默认 true 平时开启；关闭时即时隐藏受限卡片并切换为全年龄安全模式，严禁猎奇 R-18G 与畸形比例）
+    public var discoverAllowNSFW: Bool = true {
+        didSet {
+            savePreference(discoverAllowNSFW, forKey: "AuraWall.DiscoverAllowNSFWV1")
+            guard !isLoadingPreferences, !isInMemoryOnly else { return }
+            let hasExistingFeed = (dailyDigestSnapshot != nil) || !forYouCandidates.isEmpty || !similarSeedCandidates.isEmpty
+            guard selectedSection == .discover || hasExistingFeed else { return }
+            if discoverAllowNSFW {
+                refreshCurrentDiscoverFeed(forceNextBatch: false)
+            } else if activeDiscoverCandidates.count < 8 {
                 refreshCurrentDiscoverFeed(forceNextBatch: false)
             }
         }
@@ -871,6 +887,9 @@ public final class AppCoordinator {
         if defaults.object(forKey: "AuraWall.DiscoverLandscapeOnlyV2") != nil {
             discoverMatchScreenAspect = defaults.bool(forKey: "AuraWall.DiscoverLandscapeOnlyV2")
         }
+        if defaults.object(forKey: "AuraWall.DiscoverAllowNSFWV1") != nil {
+            discoverAllowNSFW = defaults.bool(forKey: "AuraWall.DiscoverAllowNSFWV1")
+        }
         if let savedPopRaw = defaults.string(forKey: "AuraWall.DiscoverPopularityStrategy"),
            let parsedStrategy = DiscoverPopularityStrategy(rawValue: savedPopRaw) {
             discoverPopularityStrategy = parsedStrategy
@@ -973,6 +992,28 @@ public final class AppCoordinator {
                 credentialValidations[site] = .unconfigured
             } else if credentialValidations[site] == nil || credentialValidations[site]?.state == .checking {
                 credentialValidations[site] = buildLocalPendingStatus(for: site, rawValue: raw)
+            }
+        }
+
+        // 对旧版已验证通过但尚未探测 Pixiv Premium 会员标识或 Danbooru 账号等级的历史凭证，后台静默无感升级补齐
+        if !isInMemoryOnly {
+            let needsPixivTierRefresh = !pixivCookie.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && credentialValidations[.pixiv]?.state == .valid
+                && credentialValidations[.pixiv]?.isPremiumAccount == nil
+            let needsDanbooruTierRefresh = !danbooruCredential.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && credentialValidations[.danbooru]?.state == .valid
+                && credentialValidations[.danbooru]?.accountTier == nil
+            if needsPixivTierRefresh || needsDanbooruTierRefresh {
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 800_000_000)
+                    guard let self = self, !self.isInMemoryOnly else { return }
+                    if needsPixivTierRefresh {
+                        self.validateSiteCredential(.pixiv, silentToast: true)
+                    }
+                    if needsDanbooruTierRefresh {
+                        self.validateSiteCredential(.danbooru, silentToast: true)
+                    }
+                }
             }
         }
     }

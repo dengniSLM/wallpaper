@@ -199,6 +199,8 @@ public struct RecommendationCandidate: Codable, Identifiable, Equatable, Sendabl
     /// 原站精确热度展示短标（如 "★ 5000+ 收藏"、"🔥 热门殿堂"）
     public var popularityBadgeLabel: String?
     public var isAIGenerated: Bool
+    /// 是否属于 R-18 / Explicit 成人分级作品（向后兼容旧版 JSON 快照采用可选布尔，nil 等价于 false）
+    public var isNSFW: Bool?
 
     public var score: Double
     public var reason: RecommendationReason
@@ -239,6 +241,7 @@ public struct RecommendationCandidate: Codable, Identifiable, Equatable, Sendabl
         rawViewsCount: Int? = nil,
         popularityBadgeLabel: String? = nil,
         isAIGenerated: Bool = false,
+        isNSFW: Bool? = nil,
         score: Double = 75.0,
         reason: RecommendationReason,
         matchedClusterId: String? = nil,
@@ -271,6 +274,7 @@ public struct RecommendationCandidate: Codable, Identifiable, Equatable, Sendabl
         self.rawViewsCount = rawViewsCount
         self.popularityBadgeLabel = popularityBadgeLabel
         self.isAIGenerated = isAIGenerated
+        self.isNSFW = isNSFW
         self.score = score
         self.reason = reason
         self.matchedClusterId = matchedClusterId
@@ -298,6 +302,11 @@ public struct RecommendationCandidate: Codable, Identifiable, Equatable, Sendabl
         return "\(value)"
     }
 
+    /// 是否标记为 R-18 / Explicit 受限分级作品
+    public var isRestrictedNSFW: Bool {
+        isNSFW == true
+    }
+
     /// 供推荐卡片紧凑展示的原站热度短标签（零截断、一目了然）
     public var compactPopularityLabel: String? {
         if let badge = popularityBadgeLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !badge.isEmpty {
@@ -305,10 +314,13 @@ public struct RecommendationCandidate: Codable, Identifiable, Equatable, Sendabl
         }
         if platform == .pixiv {
             if let favs = rawFavoritesCount, favs >= 500 {
-                if favs >= 10_000 {
+                if favs >= 10_000 && favs % 5_000 == 0 {
                     return "★ \(favs / 10_000)w+ 收藏"
                 }
-                return "★ \(favs)+ 收藏"
+                if favs % 500 == 0 {
+                    return "★ \(favs)+ 收藏"
+                }
+                return "★ \(Self.formatCompactMetric(favs)) 收藏"
             }
             return nil
         }
