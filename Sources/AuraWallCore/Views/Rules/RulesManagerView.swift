@@ -138,12 +138,33 @@ public struct RulesManagerView: View {
 
                 Spacer()
 
-                // 天气模拟测试快捷切换（方便用户无需等下雨直接测试天气规则联动！）
+                // 天气位置快捷联动与模拟测试菜单（方便无需等下雨直接测试天气规则，或一键开启自动定位）
                 Menu {
                     Button {
                         coordinator.contextMonitor.simulatedWeatherOverride = nil
                     } label: {
-                        Label("使用真实实时天气", systemImage: coordinator.contextMonitor.simulatedWeatherOverride == nil ? "checkmark" : "location.fill")
+                        Label("使用真实实时天气", systemImage: coordinator.contextMonitor.simulatedWeatherOverride == nil ? "checkmark" : "cloud.sun.fill")
+                    }
+                    Button {
+                        Task {
+                            let ok = await coordinator.contextMonitor.fetchLiveWeather(force: true)
+                            if ok {
+                                coordinator.showToast("已刷新「\(coordinator.environment.weatherLocationName)」实时天气")
+                            }
+                        }
+                    } label: {
+                        Label("立即刷新实时天气", systemImage: "arrow.clockwise")
+                    }
+                    Button {
+                        coordinator.contextMonitor.requestLocationPermissionAndRefresh()
+                        coordinator.showToast("已切换为自动定位模式")
+                    } label: {
+                        Label("自动定位当前所在城市", systemImage: "location.fill")
+                    }
+                    Button {
+                        coordinator.openSettings(tab: .services)
+                    } label: {
+                        Label("天气与地理位置设置...", systemImage: "gearshape")
                     }
                     Divider()
                     ForEach(WeatherConditionType.allCases) { w in
@@ -155,8 +176,8 @@ public struct RulesManagerView: View {
                     }
                 } label: {
                     HStack(spacing: 4) {
-                        Image(systemName: "wand.and.rays")
-                        Text(coordinator.contextMonitor.simulatedWeatherOverride == nil ? "天气模拟测试" : "模拟天气中 (点击恢复)")
+                        Image(systemName: coordinator.contextMonitor.simulatedWeatherOverride == nil ? "cloud.sun.fill" : "wand.and.rays")
+                        Text(coordinator.contextMonitor.simulatedWeatherOverride == nil ? "实时天气与模拟" : "模拟天气中 (点击恢复)")
                     }
                     .font(.system(size: 11))
                 }
@@ -199,7 +220,7 @@ public struct RulesManagerView: View {
                     value: env.frontmostAppName.isEmpty ? "桌面 / Finder" : env.frontmostAppName
                 )
                 envMetricTile(
-                    icon: env.weather.iconName,
+                    icon: env.weather.liveIconName(isDaytime: env.isDaytime),
                     color: .teal,
                     title: "天气 (\(env.weatherLocationName))",
                     value: env.temperatureCelsius.map { String(format: "%@ · %.0f°C", env.weather.displayName, $0) } ?? env.weather.displayName

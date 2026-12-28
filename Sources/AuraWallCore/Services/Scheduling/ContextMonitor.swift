@@ -1,47 +1,138 @@
 import Foundation
 import AppKit
 import CoreGraphics
+import CoreLocation
+import Observation
 import IOKit.ps
+
+// MARK: - CoreLocation 异步委托桥接器
+
+private final class LocationDelegateProxy: NSObject, CLLocationManagerDelegate {
+    var onAuthorizationChanged: ((CLAuthorizationStatus) -> Void)?
+    var onLocationsUpdated: (([CLLocation]) -> Void)?
+    var onFailed: ((Error) -> Void)?
+
+    func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+        let status = manager.authorizationStatus
+        Task { @MainActor in
+            self.onAuthorizationChanged?(status)
+        }
+    }
+
+    func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
+        guard !locations.isEmpty else { return }
+        Task { @MainActor in
+            self.onLocationsUpdated?(locations)
+        }
+    }
+
+    func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
+        Task { @MainActor in
+            self.onFailed?(error)
+        }
+    }
+}
 
 // MARK: - 多维系统环境实时感知器
 
 @MainActor
+@Observable
 public final class ContextMonitor {
+    /// 常用国内外核心城市快捷候选（供手动指定城市模式一键快选）
+    public static let popularCities: [(label: String, query: String)] = [
+        ("北京", "北京"),
+        ("上海", "上海"),
+        ("广州", "广州"),
+        ("深圳", "深圳"),
+        ("杭州", "杭州"),
+        ("成都", "成都"),
+        ("南京", "南京"),
+        ("武汉", "武汉"),
+        ("西安", "西安"),
+        ("东京", "Tokyo")
+    ]
+
+    @ObservationIgnored public let isInMemoryOnly: Bool
     public private(set) var currentSnapshot: EnvironmentSnapshot
-    public var onEnvironmentChanged: ((EnvironmentSnapshot, String) -> Void)?
+    @ObservationIgnored public var onEnvironmentChanged: ((EnvironmentSnapshot, String) -> Void)?
     /// 当用户在 macOS 调度中心切换桌面空间（Spaces）时触发
-    public var onActiveSpaceChanged: (() -> Void)?
+    @ObservationIgnored public var onActiveSpaceChanged: (() -> Void)?
 
     /// 可选手动天气模拟覆盖（方便用户一键预览测试雨天/雪天等氛围规则，nil 表示使用真实天气）
     public var simulatedWeatherOverride: WeatherConditionType? {
         didSet { refreshSnapshot(reason: "天气状态更新") }
     }
 
-    /// 天气查询城市名（可在偏好设置中自定义，默认 Beijing / Shanghai）
+    /// 地理位置获取模式（默认优先自动定位，未授权前平滑使用备用城市兜底）
+    public private(set) var locationMode: WeatherLocationMode = .autoLocation
+    /// 当前 macOS 系统定位权限与服务可用状态
+    public private(set) var locationAuthState: WeatherLocationAuthState = .notDetermined
+    /// 当前实时天气拉取与定位运行状态
+    public private(set) var weatherFetchStatus: WeatherFetchStatus = .idle
+
+    private var manualCityStorage: String = "上海"
+
+    /// 手动指定或自动定位未授权时的备用天气城市名（支持中文、拼音与英文）
     public var weatherCityQuery: String {
-        get { UserDefaults.standard.string(forKey: "AuraWall.WeatherCity") ?? "Shanghai" }
+        get { manualCityStorage }
         set {
-            UserDefaults.standard.set(newValue, forKey: "AuraWall.WeatherCity")
-            Task { await fetchLiveWeather(force: true) }
+            let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
+            manualCityStorage = trimmed
+            if !isInMemoryOnly {
+                UserDefaults.standard.set(trimmed, forKey: "AuraWall.WeatherCity")
+            }
+            if locationMode == .manualCity || !locationAuthState.isAuthorized {
+                Task { _ = await fetchLiveWeather(force: true) }
+            }
         }
     }
 
-    private var lastNonSelfAppName: String = ""
-    private var lastNonSelfBundleId: String = ""
-    private var appFocusDebounceTask: Task<Void, Never>?
-    private var minuteHeartbeatTimer: Timer?
+    @ObservationIgnored private var lastNonSelfAppName: String = ""
+    @ObservationIgnored private var lastNonSelfBundleId: String = ""
+    @ObservationIgnored private var appFocusDebounceTask: Task<Void, Never>?
+    @ObservationIgnored private var minuteHeartbeatTimer: Timer?
 
     private var cachedWeather: WeatherConditionType = .clear
     private var cachedTempCelsius: Double? = nil
+    private var cachedApparentTempCelsius: Double? = nil
+    private var cachedHumidityPercent: Int? = nil
+    private var cachedIsDaytime: Bool? = true
+    private var cachedIsAutoLocated: Bool = false
     private var cachedLocationLabel: String = "上海"
-    private var lastWeatherFetchTime: Date?
+    private var cachedWeatherUpdatedAt: Date? = nil
+    @ObservationIgnored private var cachedAutoCoordinate: (lat: Double, lon: Double, label: String)? = nil
+    @ObservationIgnored private var lastWeatherFetchTime: Date?
 
-    private var observers: [NSObjectProtocol] = []
-    private var distributedObservers: [NSObjectProtocol] = []
-    private var workspaceObservers: [NSObjectProtocol] = []
+    @ObservationIgnored private var locationManager: CLLocationManager?
+    @ObservationIgnored private var locationDelegate: LocationDelegateProxy?
+    @ObservationIgnored private var activeLocationContinuation: CheckedContinuation<CLLocation, Error>?
+    @ObservationIgnored private var locationTimeoutTask: Task<Void, Never>?
+    @ObservationIgnored private var isAwaitingPermissionPrompt: Bool = false
 
-    public init() {
+    @ObservationIgnored private var observers: [NSObjectProtocol] = []
+    @ObservationIgnored private var distributedObservers: [NSObjectProtocol] = []
+    @ObservationIgnored private var workspaceObservers: [NSObjectProtocol] = []
+
+    public init(inMemoryOnly: Bool = false) {
+        self.isInMemoryOnly = inMemoryOnly
         self.currentSnapshot = EnvironmentSnapshot()
+        if inMemoryOnly {
+            self.locationMode = .autoLocation
+            self.locationAuthState = .notDetermined
+            self.manualCityStorage = "上海"
+            self.cachedLocationLabel = "上海"
+            self.cachedTempCelsius = 22.0
+            self.cachedApparentTempCelsius = 21.0
+            self.cachedHumidityPercent = 56
+            self.cachedIsDaytime = true
+            self.cachedIsAutoLocated = false
+            self.cachedWeatherUpdatedAt = Date()
+            self.weatherFetchStatus = .succeeded(Date())
+        } else {
+            self.restorePersistedWeatherPreferences()
+            self.setupLocationManagerIfNeeded()
+        }
         self.captureInitialAppFocus()
         self.currentSnapshot = buildSnapshot()
     }
@@ -136,7 +227,7 @@ public final class ContextMonitor {
 
         // 首次异步获取实时天气
         Task {
-            await fetchLiveWeather(force: true)
+            _ = await fetchLiveWeather(force: true)
         }
     }
 
@@ -145,6 +236,7 @@ public final class ContextMonitor {
         minuteHeartbeatTimer = nil
         appFocusDebounceTask?.cancel()
         appFocusDebounceTask = nil
+        finishLocationRequest(with: .failure(CancellationError()))
 
         for obs in observers { NotificationCenter.default.removeObserver(obs) }
         observers.removeAll()
@@ -249,6 +341,11 @@ public final class ContextMonitor {
             runningBundleIds: runningBundles,
             weather: effectiveWeather,
             temperatureCelsius: cachedTempCelsius,
+            apparentTemperatureCelsius: cachedApparentTempCelsius,
+            humidityPercent: cachedHumidityPercent,
+            isDaytime: cachedIsDaytime,
+            isAutoLocated: cachedIsAutoLocated,
+            weatherUpdatedAt: cachedWeatherUpdatedAt,
             weatherLocationName: simulatedWeatherOverride != nil ? "\(cachedLocationLabel) (模拟)" : cachedLocationLabel,
             powerMode: powerMode,
             batteryPercentage: batteryPct
@@ -338,59 +435,636 @@ public final class ContextMonitor {
         return (mode, percentage)
     }
 
-    // MARK: - 免 Key 轻量实时天气获取（Open-Meteo，30 分钟缓存）
+    // MARK: - CoreLocation 自动定位权限管理与双引擎天气感知（Open-Meteo + CLGeocoder，30 分钟缓存）
 
-    public func fetchLiveWeather(force: Bool) async {
-        if !force, let last = lastWeatherFetchTime, Date().timeIntervalSince(last) < 1800 {
+    private struct ResolvedWeatherPlace: Sendable {
+        let displayName: String
+        let latitude: Double
+        let longitude: Double
+        let isAutoLocated: Bool
+    }
+
+    public struct OpenMeteoGeoCandidate: Decodable, Sendable, Equatable {
+        public let name: String
+        public let latitude: Double
+        public let longitude: Double
+        public let admin1: String?
+        public let country: String?
+        public let population: Int?
+
+        public init(
+            name: String,
+            latitude: Double,
+            longitude: Double,
+            admin1: String? = nil,
+            country: String? = nil,
+            population: Int? = nil
+        ) {
+            self.name = name
+            self.latitude = latitude
+            self.longitude = longitude
+            self.admin1 = admin1
+            self.country = country
+            self.population = population
+        }
+    }
+
+    private func restorePersistedWeatherPreferences() {
+        let defaults = UserDefaults.standard
+        if let savedModeRaw = defaults.string(forKey: "AuraWall.WeatherLocationMode"),
+           let savedMode = WeatherLocationMode(rawValue: savedModeRaw) {
+            self.locationMode = savedMode
+        } else {
+            self.locationMode = .autoLocation
+        }
+
+        if let savedCity = defaults.string(forKey: "AuraWall.WeatherCity")?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !savedCity.isEmpty {
+            self.manualCityStorage = savedCity
+        } else {
+            self.manualCityStorage = "上海"
+        }
+
+        if let cachedLabel = defaults.string(forKey: "AuraWall.WeatherCachedLabel"), !cachedLabel.isEmpty {
+            self.cachedLocationLabel = cachedLabel
+        } else {
+            self.cachedLocationLabel = self.manualCityStorage
+        }
+
+        if let rawCode = defaults.string(forKey: "AuraWall.WeatherCachedCode"),
+           let cond = WeatherConditionType(rawValue: rawCode) {
+            self.cachedWeather = cond
+        }
+        if defaults.object(forKey: "AuraWall.WeatherCachedTemp") != nil {
+            self.cachedTempCelsius = defaults.double(forKey: "AuraWall.WeatherCachedTemp")
+        }
+        if defaults.object(forKey: "AuraWall.WeatherCachedApparentTemp") != nil {
+            self.cachedApparentTempCelsius = defaults.double(forKey: "AuraWall.WeatherCachedApparentTemp")
+        }
+        if defaults.object(forKey: "AuraWall.WeatherCachedHumidity") != nil {
+            self.cachedHumidityPercent = defaults.integer(forKey: "AuraWall.WeatherCachedHumidity")
+        }
+        if defaults.object(forKey: "AuraWall.WeatherCachedIsDay") != nil {
+            self.cachedIsDaytime = defaults.bool(forKey: "AuraWall.WeatherCachedIsDay")
+        }
+        if defaults.object(forKey: "AuraWall.WeatherCachedAutoFlag") != nil {
+            self.cachedIsAutoLocated = defaults.bool(forKey: "AuraWall.WeatherCachedAutoFlag")
+        }
+        if defaults.object(forKey: "AuraWall.WeatherCachedTimestamp") != nil {
+            let ts = defaults.double(forKey: "AuraWall.WeatherCachedTimestamp")
+            if ts > 0 {
+                let date = Date(timeIntervalSince1970: ts)
+                self.cachedWeatherUpdatedAt = date
+                self.weatherFetchStatus = .succeeded(date)
+            }
+        }
+        if defaults.object(forKey: "AuraWall.WeatherCachedAutoLat") != nil,
+           defaults.object(forKey: "AuraWall.WeatherCachedAutoLon") != nil,
+           let autoLabel = defaults.string(forKey: "AuraWall.WeatherCachedAutoLabel"),
+           !autoLabel.isEmpty {
+            self.cachedAutoCoordinate = (
+                lat: defaults.double(forKey: "AuraWall.WeatherCachedAutoLat"),
+                lon: defaults.double(forKey: "AuraWall.WeatherCachedAutoLon"),
+                label: autoLabel
+            )
+        }
+    }
+
+    private func persistCachedWeatherSnapshot() {
+        guard !isInMemoryOnly else { return }
+        let defaults = UserDefaults.standard
+        defaults.set(cachedLocationLabel, forKey: "AuraWall.WeatherCachedLabel")
+        defaults.set(cachedWeather.rawValue, forKey: "AuraWall.WeatherCachedCode")
+        defaults.set(cachedIsAutoLocated, forKey: "AuraWall.WeatherCachedAutoFlag")
+        if let temp = cachedTempCelsius {
+            defaults.set(temp, forKey: "AuraWall.WeatherCachedTemp")
+        }
+        if let apparent = cachedApparentTempCelsius {
+            defaults.set(apparent, forKey: "AuraWall.WeatherCachedApparentTemp")
+        }
+        if let hum = cachedHumidityPercent {
+            defaults.set(hum, forKey: "AuraWall.WeatherCachedHumidity")
+        }
+        if let isDay = cachedIsDaytime {
+            defaults.set(isDay, forKey: "AuraWall.WeatherCachedIsDay")
+        }
+        if let updated = cachedWeatherUpdatedAt {
+            defaults.set(updated.timeIntervalSince1970, forKey: "AuraWall.WeatherCachedTimestamp")
+        }
+        if let autoCoord = cachedAutoCoordinate {
+            defaults.set(autoCoord.lat, forKey: "AuraWall.WeatherCachedAutoLat")
+            defaults.set(autoCoord.lon, forKey: "AuraWall.WeatherCachedAutoLon")
+            defaults.set(autoCoord.label, forKey: "AuraWall.WeatherCachedAutoLabel")
+        }
+    }
+
+    private static var hasLocationUsageDescriptionInBundle: Bool {
+        Bundle.main.bundlePath.hasSuffix(".app") ||
+        Bundle.main.object(forInfoDictionaryKey: "NSLocationUsageDescription") != nil ||
+        Bundle.main.object(forInfoDictionaryKey: "NSLocationWhenInUseUsageDescription") != nil
+    }
+
+    private func setupLocationManagerIfNeeded() {
+        guard !isInMemoryOnly else { return }
+        let manager = CLLocationManager()
+        manager.desiredAccuracy = kCLLocationAccuracyKilometer
+        manager.distanceFilter = 1000
+
+        let proxy = LocationDelegateProxy()
+        proxy.onAuthorizationChanged = { [weak self] status in
+            guard let self else { return }
+            self.handleLocationAuthorizationChanged(status)
+        }
+        proxy.onLocationsUpdated = { [weak self] locations in
+            guard let self, let best = locations.last else { return }
+            self.finishLocationRequest(with: .success(best))
+        }
+        proxy.onFailed = { [weak self] error in
+            guard let self else { return }
+            if let clErr = error as? CLError, clErr.code == .locationUnknown {
+                // locationUnknown 为 CoreLocation 临时搜星过渡态，继续等待直到超时或拿到坐标
+                return
+            }
+            self.finishLocationRequest(with: .failure(error))
+        }
+
+        manager.delegate = proxy
+        self.locationDelegate = proxy
+        self.locationManager = manager
+        self.syncLocationAuthorizationState()
+    }
+
+    public func syncLocationAuthorizationState() {
+        guard !isInMemoryOnly else { return }
+        guard Self.hasLocationUsageDescriptionInBundle, let manager = locationManager else {
+            locationAuthState = .serviceDisabled
             return
         }
-        lastWeatherFetchTime = Date()
-        let city = weatherCityQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !city.isEmpty else { return }
+        locationAuthState = Self.mapCLAuthorizationStatus(manager.authorizationStatus)
+    }
 
-        do {
-            let encodedCity = city.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "Shanghai"
-            guard let geoURL = URL(string: "https://geocoding-api.open-meteo.com/v1/search?name=\(encodedCity)&count=1&language=zh&format=json") else {
+    public static func mapCLAuthorizationStatus(_ status: CLAuthorizationStatus) -> WeatherLocationAuthState {
+        switch status {
+        case .authorizedAlways, .authorized:
+            return .authorized
+        case .notDetermined:
+            return .notDetermined
+        case .denied:
+            return .denied
+        case .restricted:
+            return .serviceDisabled
+        @unknown default:
+            return .notDetermined
+        }
+    }
+
+    private func handleLocationAuthorizationChanged(_ status: CLAuthorizationStatus) {
+        let mapped = Self.hasLocationUsageDescriptionInBundle
+            ? Self.mapCLAuthorizationStatus(status)
+            : .serviceDisabled
+        let previous = locationAuthState
+        locationAuthState = mapped
+
+        guard isAwaitingPermissionPrompt || previous != mapped else { return }
+        if mapped == .authorized {
+            isAwaitingPermissionPrompt = false
+            if locationMode == .autoLocation {
+                Task { _ = await fetchLiveWeather(force: true) }
+            }
+        } else if mapped == .denied || mapped == .serviceDisabled {
+            isAwaitingPermissionPrompt = false
+            finishLocationRequest(with: .failure(CLError(.denied)))
+            if locationMode == .autoLocation {
+                Task { _ = await fetchLiveWeather(force: true) }
+            }
+        }
+    }
+
+    /// 切换天气地理位置模式（自动定位 vs 手动指定城市）
+    public func setLocationMode(_ mode: WeatherLocationMode, requestPermissionIfNeeded: Bool = true) {
+        locationMode = mode
+        if !isInMemoryOnly {
+            UserDefaults.standard.set(mode.rawValue, forKey: "AuraWall.WeatherLocationMode")
+        }
+        if mode == .autoLocation {
+            syncLocationAuthorizationState()
+            if locationAuthState == .notDetermined && requestPermissionIfNeeded && !isInMemoryOnly {
+                requestLocationPermissionAndRefresh()
                 return
             }
-            var geoReq = URLRequest(url: geoURL)
-            geoReq.timeoutInterval = 6.0
+        }
+        Task { _ = await fetchLiveWeather(force: true) }
+    }
 
-            let (geoData, _) = try await URLSession.shared.data(for: geoReq)
-            struct GeoResp: Decodable {
-                struct Item: Decodable {
-                    let name: String
-                    let latitude: Double
-                    let longitude: Double
+    /// 主动请求 macOS 系统定位权限并在授权后立即自动定位刷新天气
+    public func requestLocationPermissionAndRefresh() {
+        if locationMode != .autoLocation {
+            locationMode = .autoLocation
+            if !isInMemoryOnly {
+                UserDefaults.standard.set(WeatherLocationMode.autoLocation.rawValue, forKey: "AuraWall.WeatherLocationMode")
+            }
+        }
+
+        if isInMemoryOnly {
+            locationAuthState = .authorized
+            cachedIsAutoLocated = true
+            cachedWeatherUpdatedAt = Date()
+            weatherFetchStatus = .succeeded(Date())
+            refreshSnapshot(reason: "测试环境模拟开启自动定位")
+            return
+        }
+
+        syncLocationAuthorizationState()
+        guard Self.hasLocationUsageDescriptionInBundle, let manager = locationManager else {
+            locationAuthState = .serviceDisabled
+            weatherFetchStatus = .fallbackWithNotice("当前未运行于签名应用包中，暂按备用城市「\(cachedLocationLabel)」查询天气")
+            Task { _ = await fetchLiveWeather(force: true) }
+            return
+        }
+
+        switch locationAuthState {
+        case .authorized:
+            Task { _ = await fetchLiveWeather(force: true) }
+        case .notDetermined:
+            isAwaitingPermissionPrompt = true
+            weatherFetchStatus = .locating
+            manager.requestWhenInUseAuthorization()
+            // 后台检测系统全局「定位服务」总开关是否关闭（避免总开关关闭时系统不弹窗而一直悬停在定位中）
+            Task { [weak self] in
+                let servicesOn = await Self.checkSystemLocationServicesEnabled()
+                guard let self, !servicesOn else { return }
+                self.isAwaitingPermissionPrompt = false
+                self.locationAuthState = .serviceDisabled
+                _ = await self.fetchLiveWeather(force: true)
+            }
+        case .denied, .serviceDisabled:
+            Task { _ = await fetchLiveWeather(force: true) }
+        }
+    }
+
+    private nonisolated static func checkSystemLocationServicesEnabled() async -> Bool {
+        await Task.detached(priority: .utility) {
+            CLLocationManager.locationServicesEnabled()
+        }.value
+    }
+
+    /// 打开 macOS「系统设置 -> 隐私与安全性 -> 定位服务」面板
+    public func openSystemLocationPrivacySettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_LocationServices") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    /// 保存手动指定的城市并立即校验刷新实时天气（返回是否成功解析并更新）
+    @discardableResult
+    public func applyManualCityAndRefresh(_ rawCity: String) async -> Bool {
+        let trimmed = rawCity.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        manualCityStorage = trimmed
+        locationMode = .manualCity
+        if !isInMemoryOnly {
+            UserDefaults.standard.set(trimmed, forKey: "AuraWall.WeatherCity")
+            UserDefaults.standard.set(WeatherLocationMode.manualCity.rawValue, forKey: "AuraWall.WeatherLocationMode")
+        }
+        return await fetchLiveWeather(force: true)
+    }
+
+    private func finishLocationRequest(with result: Result<CLLocation, Error>) {
+        locationTimeoutTask?.cancel()
+        locationTimeoutTask = nil
+        locationManager?.stopUpdatingLocation()
+        guard let cont = activeLocationContinuation else { return }
+        activeLocationContinuation = nil
+        cont.resume(with: result)
+    }
+
+    private func obtainCurrentSystemLocation() async throws -> CLLocation {
+        guard let manager = locationManager else {
+            throw CLError(.locationUnknown)
+        }
+        // 若系统已有 10 分钟内的新鲜缓存定位点，直接零延迟复用
+        if let recent = manager.location,
+           recent.horizontalAccuracy >= 0,
+           recent.horizontalAccuracy <= 15_000,
+           abs(recent.timestamp.timeIntervalSinceNow) < 600 {
+            return recent
+        }
+
+        // 取消可能残余的上一次单次定位续体
+        finishLocationRequest(with: .failure(CancellationError()))
+
+        return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<CLLocation, Error>) in
+            self.activeLocationContinuation = continuation
+            manager.startUpdatingLocation()
+            self.locationTimeoutTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 8_000_000_000)
+                guard !Task.isCancelled, let self else { return }
+                if let fallbackLoc = self.locationManager?.location, fallbackLoc.horizontalAccuracy >= 0 {
+                    self.finishLocationRequest(with: .success(fallbackLoc))
+                } else {
+                    self.finishLocationRequest(with: .failure(CLError(.network)))
                 }
-                let results: [Item]?
             }
-            guard let geo = try? JSONDecoder().decode(GeoResp.self, from: geoData),
-                  let loc = geo.results?.first else { return }
+        }
+    }
 
-            guard let weatherURL = URL(string: "https://api.open-meteo.com/v1/forecast?latitude=\(loc.latitude)&longitude=\(loc.longitude)&current=temperature_2m,weather_code") else {
-                return
+    @discardableResult
+    public func fetchLiveWeather(force: Bool) async -> Bool {
+        if isInMemoryOnly {
+            cachedLocationLabel = (locationMode == .manualCity) ? manualCityStorage : cachedLocationLabel
+            cachedIsAutoLocated = (locationMode == .autoLocation && locationAuthState.isAuthorized)
+            let now = Date()
+            cachedWeatherUpdatedAt = now
+            weatherFetchStatus = .succeeded(now)
+            refreshSnapshot(reason: "内存模式刷新天气")
+            return true
+        }
+
+        if !force, let last = lastWeatherFetchTime, Date().timeIntervalSince(last) < 1800 {
+            return true
+        }
+        lastWeatherFetchTime = Date()
+        syncLocationAuthorizationState()
+
+        var fallbackNotice: String? = nil
+        var targetPlace: ResolvedWeatherPlace? = nil
+
+        // 1. 自动定位模式：优先走 CoreLocation 系统实时位置
+        if locationMode == .autoLocation {
+            if locationAuthState == .authorized {
+                weatherFetchStatus = .locating
+                do {
+                    let loc = try await obtainCurrentSystemLocation()
+                    let label = await reverseGeocodeLocationName(
+                        latitude: loc.coordinate.latitude,
+                        longitude: loc.coordinate.longitude
+                    )
+                    cachedAutoCoordinate = (loc.coordinate.latitude, loc.coordinate.longitude, label)
+                    targetPlace = ResolvedWeatherPlace(
+                        displayName: label,
+                        latitude: loc.coordinate.latitude,
+                        longitude: loc.coordinate.longitude,
+                        isAutoLocated: true
+                    )
+                } catch {
+                    if let lastAuto = cachedAutoCoordinate {
+                        targetPlace = ResolvedWeatherPlace(
+                            displayName: lastAuto.label,
+                            latitude: lastAuto.lat,
+                            longitude: lastAuto.lon,
+                            isAutoLocated: true
+                        )
+                        fallbackNotice = "实时定位暂时超时，已沿用上次定位位置「\(lastAuto.label)」刷新天气"
+                    } else {
+                        fallbackNotice = "暂时无法获取 Wi-Fi 定位，已按备用城市「\(manualCityStorage)」查询天气"
+                    }
+                }
+            } else if locationAuthState == .notDetermined {
+                if !isAwaitingPermissionPrompt {
+                    fallbackNotice = "尚未开启位置权限，当前暂按备用城市「\(manualCityStorage)」查询"
+                }
+            } else {
+                fallbackNotice = "系统定位权限未开启，当前暂按备用城市「\(manualCityStorage)」查询"
+            }
+        }
+
+        // 2. 手动指定城市模式或自动定位未授权兜底：支持中文、拼音与英文双通道解析
+        if targetPlace == nil {
+            let city = manualCityStorage.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !city.isEmpty else {
+                weatherFetchStatus = .failed("请输入有效的城市名称")
+                return false
+            }
+            weatherFetchStatus = .fetchingWeather(city)
+            if let resolved = await resolveManualCityCoordinate(query: city) {
+                targetPlace = resolved
+            } else {
+                weatherFetchStatus = .failed("未找到「\(city)」对应的城市位置，请尝试输入标准城市名（如 北京 / 上海 / Tokyo）")
+                return false
+            }
+        }
+
+        guard let place = targetPlace else { return false }
+        weatherFetchStatus = .fetchingWeather(place.displayName)
+
+        // 3. 根据精确经纬度拉取 Open-Meteo 实时天气、气温、体感、湿度与昼夜指标
+        do {
+            let urlStr = String(
+                format: "https://api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f&current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,is_day&timezone=auto",
+                place.latitude,
+                place.longitude
+            )
+            guard let weatherURL = URL(string: urlStr) else {
+                weatherFetchStatus = .failed("天气服务地址构造异常")
+                return false
             }
             var wReq = URLRequest(url: weatherURL)
-            wReq.timeoutInterval = 6.0
+            wReq.timeoutInterval = 7.0
             let (wData, _) = try await URLSession.shared.data(for: wReq)
 
             struct ForecastResp: Decodable {
                 struct Current: Decodable {
                     let temperature_2m: Double
+                    let apparent_temperature: Double?
+                    let relative_humidity_2m: Int?
                     let weather_code: Int
+                    let is_day: Int?
                 }
                 let current: Current
             }
-            if let forecast = try? JSONDecoder().decode(ForecastResp.self, from: wData) {
-                self.cachedLocationLabel = loc.name
-                self.cachedTempCelsius = forecast.current.temperature_2m
-                self.cachedWeather = Self.mapWMOWeatherCode(forecast.current.weather_code)
-                self.refreshSnapshot(reason: "实时天气更新 (\(loc.name))")
+
+            let forecast = try JSONDecoder().decode(ForecastResp.self, from: wData)
+            let now = Date()
+            self.cachedLocationLabel = place.displayName
+            self.cachedIsAutoLocated = place.isAutoLocated
+            self.cachedTempCelsius = forecast.current.temperature_2m
+            self.cachedApparentTempCelsius = forecast.current.apparent_temperature
+            self.cachedHumidityPercent = forecast.current.relative_humidity_2m
+            if let dayFlag = forecast.current.is_day {
+                self.cachedIsDaytime = (dayFlag == 1)
+            }
+            self.cachedWeather = Self.mapWMOWeatherCode(forecast.current.weather_code)
+            self.cachedWeatherUpdatedAt = now
+            self.persistCachedWeatherSnapshot()
+
+            if let notice = fallbackNotice {
+                self.weatherFetchStatus = .fallbackWithNotice(notice)
+            } else {
+                self.weatherFetchStatus = .succeeded(now)
+            }
+            self.refreshSnapshot(reason: "实时天气更新 (\(place.displayName))")
+            return true
+        } catch {
+            // 离线无网络环境保持上次缓存天气，并在状态栏温和提示
+            if cachedWeatherUpdatedAt != nil {
+                weatherFetchStatus = .fallbackWithNotice("当前网络连接受限，暂继续使用本地缓存的「\(cachedLocationLabel)」天气快照")
+            } else {
+                weatherFetchStatus = .failed("网络连接失败，暂时无法获取实时天气")
+            }
+            return false
+        }
+    }
+
+    /// 反向地理编码：将经纬度转换为清爽的中文「城市 · 区县」标签
+    private func reverseGeocodeLocationName(latitude: Double, longitude: Double) async -> String {
+        let geocoder = CLGeocoder()
+        let location = CLLocation(latitude: latitude, longitude: longitude)
+        do {
+            let placemarks = try await geocoder.reverseGeocodeLocation(
+                location,
+                preferredLocale: Locale(identifier: "zh_CN")
+            )
+            if let pm = placemarks.first {
+                return Self.formatPlacemarkDisplayName(
+                    city: pm.locality,
+                    district: pm.subLocality,
+                    adminArea: pm.administrativeArea,
+                    country: pm.country
+                )
             }
         } catch {
-            // 离线无网络环境静默保持上次天气，不影响任何本地功能
+            // 反向地理编码失败时回退到上次定位标签或通用文案
         }
+        return cachedAutoCoordinate?.label ?? "当前定位"
+    }
+
+    /// 双引擎城市解析：优先 Open-Meteo 多候选人口优选，无结果时回退 macOS 原生 CLGeocoder（支持中文具体区县）
+    private func resolveManualCityCoordinate(query: String) async -> ResolvedWeatherPlace? {
+        // 通道 1：Open-Meteo Geocoding API（按人口降序选核心主城）
+        if let encoded = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+           let geoURL = URL(string: "https://geocoding-api.open-meteo.com/v1/search?name=\(encoded)&count=5&language=zh&format=json") {
+            var geoReq = URLRequest(url: geoURL)
+            geoReq.timeoutInterval = 6.0
+            if let (geoData, _) = try? await URLSession.shared.data(for: geoReq) {
+                struct GeoResp: Decodable {
+                    let results: [OpenMeteoGeoCandidate]?
+                }
+                if let resp = try? JSONDecoder().decode(GeoResp.self, from: geoData),
+                   let best = Self.selectBestOpenMeteoCandidate(from: resp.results ?? [], query: query) {
+                    let cleanName = Self.cleanChineseCityName(best.name)
+                    return ResolvedWeatherPlace(
+                        displayName: cleanName,
+                        latitude: best.latitude,
+                        longitude: best.longitude,
+                        isAutoLocated: false
+                    )
+                }
+            }
+        }
+
+        // 通道 2：macOS 原生 CLGeocoder 正向地址解析（无需定位权限，可精准解析“深圳南山”、“杭州西湖区”等中文地名）
+        let geocoder = CLGeocoder()
+        if let placemarks = try? await geocoder.geocodeAddressString(
+            query,
+            in: nil,
+            preferredLocale: Locale(identifier: "zh_CN")
+        ),
+           let pm = placemarks.first,
+           let loc = pm.location {
+            let label = Self.formatPlacemarkDisplayName(
+                city: pm.locality ?? query,
+                district: pm.subLocality,
+                adminArea: pm.administrativeArea,
+                country: pm.country
+            )
+            return ResolvedWeatherPlace(
+                displayName: label,
+                latitude: loc.coordinate.latitude,
+                longitude: loc.coordinate.longitude,
+                isAutoLocated: false
+            )
+        }
+
+        return nil
+    }
+
+    /// 从 Open-Meteo 候选列表中挑选最佳城市（优先精确匹配名称，其次按人口规模降序避免命中同名偏远村镇）
+    public static func selectBestOpenMeteoCandidate(
+        from candidates: [OpenMeteoGeoCandidate],
+        query: String
+    ) -> OpenMeteoGeoCandidate? {
+        guard !candidates.isEmpty else { return nil }
+        let normalizedQuery = cleanChineseCityName(query).lowercased()
+        return candidates.max { lhs, rhs in
+            let lhsExact = cleanChineseCityName(lhs.name).lowercased() == normalizedQuery
+            let rhsExact = cleanChineseCityName(rhs.name).lowercased() == normalizedQuery
+            if lhsExact != rhsExact {
+                return !lhsExact && rhsExact
+            }
+            return (lhs.population ?? 0) < (rhs.population ?? 0)
+        }
+    }
+
+    /// 去除 3 字及以上中文城市名末尾冗余的「市」字（如「上海市」->「上海」，保留「沙市」等两字地名）
+    public static func cleanChineseCityName(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.count >= 3 && trimmed.hasSuffix("市") {
+            return String(trimmed.dropLast())
+        }
+        return trimmed
+    }
+
+    /// 将地理编码省市区字段组合为优雅的「城市 · 区县」显示标签
+    public static func formatPlacemarkDisplayName(
+        city: String?,
+        district: String?,
+        adminArea: String?,
+        country: String?
+    ) -> String {
+        let cleanCity = city.map(cleanChineseCityName)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let cleanDistrict = district?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let cleanAdmin = adminArea.map(cleanChineseCityName)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let cleanCountry = country?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+        if !cleanCity.isEmpty {
+            if !cleanDistrict.isEmpty && cleanDistrict != cleanCity && cleanDistrict != city {
+                return "\(cleanCity) · \(cleanDistrict)"
+            }
+            return cleanCity
+        }
+        if !cleanDistrict.isEmpty {
+            if !cleanAdmin.isEmpty && cleanAdmin != cleanDistrict {
+                return "\(cleanAdmin) · \(cleanDistrict)"
+            }
+            return cleanDistrict
+        }
+        if !cleanAdmin.isEmpty {
+            return cleanAdmin
+        }
+        if !cleanCountry.isEmpty {
+            return cleanCountry
+        }
+        return "当前定位"
+    }
+
+    /// 仅供单元测试与 UI 快照注入确定性天气与定位状态
+    public func configureMockWeatherForTesting(
+        locationMode: WeatherLocationMode,
+        authState: WeatherLocationAuthState,
+        locationLabel: String,
+        weather: WeatherConditionType,
+        tempCelsius: Double?,
+        apparentTempCelsius: Double? = nil,
+        humidityPercent: Int? = nil,
+        isDaytime: Bool? = true,
+        isAutoLocated: Bool? = nil,
+        status: WeatherFetchStatus = .succeeded(Date())
+    ) {
+        self.locationMode = locationMode
+        self.locationAuthState = authState
+        self.cachedLocationLabel = locationLabel
+        if locationMode == .manualCity {
+            self.manualCityStorage = locationLabel
+        }
+        self.cachedWeather = weather
+        self.cachedTempCelsius = tempCelsius
+        self.cachedApparentTempCelsius = apparentTempCelsius
+        self.cachedHumidityPercent = humidityPercent
+        self.cachedIsDaytime = isDaytime
+        self.cachedIsAutoLocated = isAutoLocated ?? (locationMode == .autoLocation && authState.isAuthorized)
+        self.cachedWeatherUpdatedAt = Date()
+        self.weatherFetchStatus = status
+        self.refreshSnapshot(reason: "测试注入模拟实时天气")
     }
 
     public static func mapWMOWeatherCode(_ code: Int) -> WeatherConditionType {

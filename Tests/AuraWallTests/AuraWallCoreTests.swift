@@ -1,5 +1,6 @@
 import XCTest
 import CoreGraphics
+import CoreLocation
 import SwiftUI
 import AppKit
 @testable import AuraWallCore
@@ -778,7 +779,33 @@ final class AuraWallCoreTests: XCTestCase {
         coord.externalMetadataCenterEnabled = false
 
         coord.openSettings(tab: .services)
-        try snapshotView(MainWindowView(coordinator: coord), width: 1240, height: 780, filename: "05d_settings_services.png")
+        try snapshotView(MainWindowView(coordinator: coord), width: 1240, height: 880, filename: "05d_settings_services.png")
+
+        // 5d2. 最小窗口宽度 (1200 x 880) 下验证「自动定位 · 已授权」雨天实况状态
+        coord.contextMonitor.configureMockWeatherForTesting(
+            locationMode: .autoLocation,
+            authState: .authorized,
+            locationLabel: "上海 · 浦东新区",
+            weather: .rainy,
+            tempCelsius: 19.0,
+            apparentTempCelsius: 18.0,
+            humidityPercent: 82,
+            isDaytime: true
+        )
+        try snapshotView(MainWindowView(coordinator: coord), width: 1200, height: 880, filename: "05d2_settings_weather_auto_authorized.png")
+
+        // 5d3. 最小窗口宽度 (1200 x 900) 下验证「手动指定城市」与热门城市快选胶囊流布局
+        coord.contextMonitor.configureMockWeatherForTesting(
+            locationMode: .manualCity,
+            authState: .denied,
+            locationLabel: "北京",
+            weather: .clear,
+            tempCelsius: 16.0,
+            apparentTempCelsius: 15.0,
+            humidityPercent: 38,
+            isDaytime: false
+        )
+        try snapshotView(MainWindowView(coordinator: coord), width: 1200, height: 900, filename: "05d3_settings_weather_manual_city.png")
 
         // 6. 顶部菜单栏快捷面板 (356 x 460)
         try snapshotView(MenuBarPopoverView(coordinator: coord, onOpenMainWindow: {}), width: 356, height: 460, filename: "06_menubar_popover.png")
@@ -3983,6 +4010,68 @@ final class AuraWallCoreTests: XCTestCase {
         XCTAssertFalse(coord.isDesktopReleasedToSystem)
         XCTAssertFalse(coord.activeScreenWallpapers.isEmpty)
         XCTAssertNotNil(coord.inspectorFallbackWallpaper)
+    }
+
+    // MARK: - 26. 实时天气自动定位权限状态机、城市人口优选与省市区格式化测试
+
+    @MainActor
+    func testWeatherLocationModesAndGeocodingFormatting() async {
+        // 1. 验证中文城市名称清理与「城市 · 区县」组合格式
+        XCTAssertEqual(ContextMonitor.cleanChineseCityName("上海市"), "上海")
+        XCTAssertEqual(ContextMonitor.cleanChineseCityName("北京市"), "北京")
+        XCTAssertEqual(ContextMonitor.cleanChineseCityName("沙市"), "沙市", "两字地名不应误删末尾市字")
+        XCTAssertEqual(
+            ContextMonitor.formatPlacemarkDisplayName(
+                city: "上海市",
+                district: "浦东新区",
+                adminArea: "上海市",
+                country: "中国"
+            ),
+            "上海 · 浦东新区"
+        )
+        XCTAssertEqual(
+            ContextMonitor.formatPlacemarkDisplayName(
+                city: "深圳市",
+                district: nil,
+                adminArea: "广东省",
+                country: "中国"
+            ),
+            "深圳"
+        )
+
+        // 2. 验证 Open-Meteo 多候选人口优选（避免命中偏远同名小村镇）
+        let candidates: [ContextMonitor.OpenMeteoGeoCandidate] = [
+            .init(name: "Beijing", latitude: 36.1, longitude: 114.2, admin1: "Hebei", country: "China", population: 1200),
+            .init(name: "北京市", latitude: 39.9042, longitude: 116.4074, admin1: "Beijing", country: "China", population: 18_960_744)
+        ]
+        let best = ContextMonitor.selectBestOpenMeteoCandidate(from: candidates, query: "北京")
+        XCTAssertEqual(best?.name, "北京市")
+        XCTAssertEqual(best?.population, 18_960_744)
+
+        // 3. 验证 CoreLocation 授权枚举映射与昼夜动态天气图标
+        XCTAssertEqual(ContextMonitor.mapCLAuthorizationStatus(.authorizedAlways), .authorized)
+        XCTAssertEqual(ContextMonitor.mapCLAuthorizationStatus(.notDetermined), .notDetermined)
+        XCTAssertEqual(ContextMonitor.mapCLAuthorizationStatus(.denied), .denied)
+        XCTAssertEqual(ContextMonitor.mapCLAuthorizationStatus(.restricted), .serviceDisabled)
+        XCTAssertEqual(WeatherConditionType.clear.liveIconName(isDaytime: true), "sun.max.fill")
+        XCTAssertEqual(WeatherConditionType.clear.liveIconName(isDaytime: false), "moon.stars.fill")
+        XCTAssertEqual(WeatherConditionType.cloudy.liveIconName(isDaytime: false), "cloud.moon.fill")
+
+        // 4. 验证内存模式下定位模式切换、请求授权模拟与快照实时响应更新
+        let monitor = ContextMonitor(inMemoryOnly: true)
+        XCTAssertEqual(monitor.locationMode, .autoLocation)
+        XCTAssertEqual(monitor.locationAuthState, .notDetermined)
+
+        monitor.requestLocationPermissionAndRefresh()
+        XCTAssertEqual(monitor.locationAuthState, .authorized)
+        XCTAssertTrue(monitor.currentSnapshot.isAutoLocated)
+
+        let manualOk = await monitor.applyManualCityAndRefresh("杭州")
+        XCTAssertTrue(manualOk)
+        XCTAssertEqual(monitor.locationMode, .manualCity)
+        XCTAssertEqual(monitor.weatherCityQuery, "杭州")
+        XCTAssertEqual(monitor.currentSnapshot.weatherLocationName, "杭州")
+        XCTAssertFalse(monitor.currentSnapshot.isAutoLocated)
     }
 }
 
