@@ -418,6 +418,28 @@ public struct WallpaperInspectorView: View {
             }
             .padding(.top, 4)
 
+            if let undoSnap = coordinator.latestOverwriteUndoSnapshot(for: item.id) {
+                let isRestoringThis = coordinator.restoringOverwriteWallpaperIds.contains(item.id)
+                let isBusyThis = coordinator.upgradingWallpaperIds.contains(item.id)
+                Button {
+                    coordinator.undoOriginalOverwrite(forWallpaperId: item.id)
+                } label: {
+                    Label(
+                        isRestoringThis
+                            ? "正在还原覆盖前原图..."
+                            : "撤回原图覆盖 (\(undoSnap.previousPixelWidth)×\(undoSnap.previousPixelHeight))",
+                        systemImage: "arrow.uturn.backward.circle.fill"
+                    )
+                    .font(.system(size: 11, weight: .semibold))
+                    .frame(maxWidth: .infinity)
+                }
+                .controlSize(.small)
+                .buttonStyle(.bordered)
+                .tint(.orange)
+                .disabled(isBusyThis)
+                .help("无损撤回上次原位覆盖，还原为《\(undoSnap.previousDisplayFileName)》(\(undoSnap.previousPixelWidth)×\(undoSnap.previousPixelHeight) · \(undoSnap.previousEncodingBadge)) 与原有标签")
+            }
+
             HStack(spacing: 6) {
                 if item.artworkId != nil {
                     Button {

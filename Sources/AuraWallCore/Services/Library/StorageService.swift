@@ -44,6 +44,144 @@ public enum ImageEncodingQuality: Codable, Equatable, Sendable {
     }
 }
 
+// MARK: - 「全网搜原图」原位覆盖无损撤回备份快照
+
+/// 原位覆盖前的完整本地原图备份与全量元数据回滚快照（支持跨弹窗关闭、跨重启与连续覆盖多步撤回）
+public struct OriginalOverwriteUndoSnapshot: Codable, Equatable, Identifiable, Sendable {
+    public let id: UUID
+    public let wallpaperId: UUID
+    public let createdAt: Date
+    public let overwrittenByTitle: String
+    public let backupFileName: String
+    public let replacedFilePath: String
+
+    // 覆盖前本地文件、指纹与存储归属
+    public let previousTitle: String
+    public let previousFilePath: String
+    public let previousFileHash: String
+    public let previousContentHash: String?
+    public let previousFileSizeBytes: Int64
+    public let previousStorageTypeRaw: String
+    public let previousSourceFolderId: UUID?
+    public let previousEncodingBadge: String
+
+    // 覆盖前尺寸、比例与色彩基因
+    public let previousPixelWidth: Int
+    public let previousPixelHeight: Int
+    public let previousAspectCategoryRaw: String
+    public let previousResolutionTierRaw: String
+    public let previousPrimaryHex: String
+    public let previousPaletteHexList: [String]
+    public let previousStandardColorRaw: String
+    public let previousBrightnessRaw: String
+    public let previousWarmthRaw: String
+
+    // 覆盖前题材、标签与原站溯源元数据
+    public let previousStyleCategoryRaw: String
+    public let previousTags: [WallpaperTagEntry]
+    public let previousIsAnalyzed: Bool
+    public let previousSourcePlatformRaw: String
+    public let previousSourcePageUrl: String?
+    public let previousOriginalImageUrl: String?
+    public let previousOriginalTitle: String?
+    public let previousAuthorName: String?
+    public let previousAuthorId: String?
+    public let previousArtworkId: String?
+    public let previousMetadataFetched: Bool
+
+    public init(
+        id: UUID = UUID(),
+        wallpaperId: UUID,
+        createdAt: Date = Date(),
+        overwrittenByTitle: String,
+        backupFileName: String,
+        replacedFilePath: String,
+        previousTitle: String,
+        previousFilePath: String,
+        previousFileHash: String,
+        previousContentHash: String?,
+        previousFileSizeBytes: Int64,
+        previousStorageTypeRaw: String,
+        previousSourceFolderId: UUID?,
+        previousEncodingBadge: String,
+        previousPixelWidth: Int,
+        previousPixelHeight: Int,
+        previousAspectCategoryRaw: String,
+        previousResolutionTierRaw: String,
+        previousPrimaryHex: String,
+        previousPaletteHexList: [String],
+        previousStandardColorRaw: String,
+        previousBrightnessRaw: String,
+        previousWarmthRaw: String,
+        previousStyleCategoryRaw: String,
+        previousTags: [WallpaperTagEntry],
+        previousIsAnalyzed: Bool,
+        previousSourcePlatformRaw: String,
+        previousSourcePageUrl: String?,
+        previousOriginalImageUrl: String?,
+        previousOriginalTitle: String?,
+        previousAuthorName: String?,
+        previousAuthorId: String?,
+        previousArtworkId: String?,
+        previousMetadataFetched: Bool
+    ) {
+        self.id = id
+        self.wallpaperId = wallpaperId
+        self.createdAt = createdAt
+        self.overwrittenByTitle = overwrittenByTitle
+        self.backupFileName = backupFileName
+        self.replacedFilePath = replacedFilePath
+        self.previousTitle = previousTitle
+        self.previousFilePath = previousFilePath
+        self.previousFileHash = previousFileHash
+        self.previousContentHash = previousContentHash
+        self.previousFileSizeBytes = previousFileSizeBytes
+        self.previousStorageTypeRaw = previousStorageTypeRaw
+        self.previousSourceFolderId = previousSourceFolderId
+        self.previousEncodingBadge = previousEncodingBadge
+        self.previousPixelWidth = previousPixelWidth
+        self.previousPixelHeight = previousPixelHeight
+        self.previousAspectCategoryRaw = previousAspectCategoryRaw
+        self.previousResolutionTierRaw = previousResolutionTierRaw
+        self.previousPrimaryHex = previousPrimaryHex
+        self.previousPaletteHexList = previousPaletteHexList
+        self.previousStandardColorRaw = previousStandardColorRaw
+        self.previousBrightnessRaw = previousBrightnessRaw
+        self.previousWarmthRaw = previousWarmthRaw
+        self.previousStyleCategoryRaw = previousStyleCategoryRaw
+        self.previousTags = previousTags
+        self.previousIsAnalyzed = previousIsAnalyzed
+        self.previousSourcePlatformRaw = previousSourcePlatformRaw
+        self.previousSourcePageUrl = previousSourcePageUrl
+        self.previousOriginalImageUrl = previousOriginalImageUrl
+        self.previousOriginalTitle = previousOriginalTitle
+        self.previousAuthorName = previousAuthorName
+        self.previousAuthorId = previousAuthorId
+        self.previousArtworkId = previousArtworkId
+        self.previousMetadataFetched = previousMetadataFetched
+    }
+
+    public var previousDisplayFileName: String {
+        let name = URL(fileURLWithPath: previousFilePath).lastPathComponent
+        return name.isEmpty ? previousTitle : name
+    }
+
+    public var previousDisplayTitle: String {
+        if let orig = previousOriginalTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !orig.isEmpty {
+            return orig
+        }
+        return previousTitle
+    }
+
+    public var formattedPreviousDimensions: String {
+        "\(previousPixelWidth) × \(previousPixelHeight)"
+    }
+
+    public var formattedPreviousFileSize: String {
+        ByteCountFormatter.string(fromByteCount: previousFileSizeBytes, countStyle: .file)
+    }
+}
+
 // MARK: - 混合存储与文件操作服务
 
 public final class StorageService: Sendable {
@@ -115,6 +253,13 @@ public final class StorageService: Sendable {
     /// 灵感推荐持久化目录（存放每日特辑快照与推荐偏好反馈）~/Library/Application Support/AuraWall/Recommendations
     public var recommendationsDirectory: URL {
         let dir = appSupportDirectory.appendingPathComponent("Recommendations", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    /// 原位覆盖原图撤回安全备份目录（独立于 Caches，防止清理缩略图缓存时误删未过期的原图撤回备份）~/Library/Application Support/AuraWall/OverwriteBackups
+    public var overwriteBackupDirectory: URL {
+        let dir = appSupportDirectory.appendingPathComponent("OverwriteBackups", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
     }
@@ -904,6 +1049,101 @@ public final class StorageService: Sendable {
                 fileExtension: cleanExt,
                 platform: fallbackPlatform
             )
+            return (managedURL, true)
+        }
+    }
+
+    /// 在执行原位覆盖前，将用户当前本地原图无损克隆备份至指定撤回目录（若备份失败则中止覆盖，100% 保护原图）
+    public func backupWallpaperBeforeOverwrite(
+        existingURL: URL,
+        backupId: UUID,
+        backupRootDirectory: URL
+    ) throws -> String {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: existingURL.path) else {
+            throw NSError(domain: "StorageService", code: -3, userInfo: [
+                NSLocalizedDescriptionKey: "当前本地原图文件不存在或尚未下载到本地，无法创建安全撤回备份"
+            ])
+        }
+
+        try fm.createDirectory(at: backupRootDirectory, withIntermediateDirectories: true)
+        let rawExt = existingURL.pathExtension.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let resolvedExt: String = {
+            if !rawExt.isEmpty { return rawExt }
+            if let headerData = try? Data(contentsOf: existingURL, options: .mappedIfSafe) {
+                return Self.detectImageExtension(from: headerData)
+            }
+            return "jpg"
+        }()
+
+        let backupFileName = "\(backupId.uuidString).\(resolvedExt)"
+        let backupDestURL = backupRootDirectory.appendingPathComponent(backupFileName)
+        if fm.fileExists(atPath: backupDestURL.path) {
+            try? fm.removeItem(at: backupDestURL)
+        }
+        try fm.copyItem(at: existingURL, to: backupDestURL)
+
+        let attrs = try fm.attributesOfItem(atPath: backupDestURL.path)
+        let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+        guard size > 0 else {
+            try? fm.removeItem(at: backupDestURL)
+            throw NSError(domain: "StorageService", code: -4, userInfo: [
+                NSLocalizedDescriptionKey: "原图安全备份校验为空，已中止覆盖以保护原文件"
+            ])
+        }
+        return backupFileName
+    }
+
+    /// 从覆盖撤回备份文件原子还原至覆盖前原路径，并按需清理覆盖产生的新后缀文件（如 .png 升级文件）
+    public func restoreWallpaperFileFromBackup(
+        backupURL: URL,
+        targetRestoreURL: URL,
+        currentOverwrittenURL: URL,
+        shouldRemoveOverwrittenFileIfDifferent: Bool,
+        fallbackTitle: String,
+        fallbackPlatform: WallpaperSourcePlatform
+    ) throws -> (finalURL: URL, switchedToManaged: Bool) {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: backupURL.path) else {
+            throw NSError(domain: "StorageService", code: -5, userInfo: [
+                NSLocalizedDescriptionKey: "覆盖前的原图备份文件已不存在或已被系统清理，无法还原"
+            ])
+        }
+
+        let backupData = try Data(contentsOf: backupURL)
+        let checkOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        guard let imgSrc = CGImageSourceCreateWithData(backupData as CFData, checkOpts as CFDictionary),
+              CGImageSourceGetCount(imgSrc) > 0 else {
+            throw NSError(domain: "StorageService", code: -6, userInfo: [
+                NSLocalizedDescriptionKey: "原图备份文件图像数据校验异常，已取消还原"
+            ])
+        }
+
+        let parentDir = targetRestoreURL.deletingLastPathComponent()
+        do {
+            try fm.createDirectory(at: parentDir, withIntermediateDirectories: true)
+            try backupData.write(to: targetRestoreURL, options: .atomic)
+            if shouldRemoveOverwrittenFileIfDifferent,
+               currentOverwrittenURL.standardizedFileURL != targetRestoreURL.standardizedFileURL,
+               fm.fileExists(atPath: currentOverwrittenURL.path) {
+                try? fm.removeItem(at: currentOverwrittenURL)
+            }
+            return (targetRestoreURL, false)
+        } catch {
+            let ext = targetRestoreURL.pathExtension.isEmpty
+                ? Self.detectImageExtension(from: backupData)
+                : targetRestoreURL.pathExtension.lowercased()
+            let managedURL = try saveDownloadedDataToManagedLibrary(
+                data: backupData,
+                suggestedName: fallbackTitle,
+                fileExtension: ext,
+                platform: fallbackPlatform
+            )
+            if shouldRemoveOverwrittenFileIfDifferent,
+               currentOverwrittenURL.standardizedFileURL != managedURL.standardizedFileURL,
+               fm.fileExists(atPath: currentOverwrittenURL.path) {
+                try? fm.removeItem(at: currentOverwrittenURL)
+            }
             return (managedURL, true)
         }
     }

@@ -478,6 +478,196 @@ final class AuraWallCoreTests: XCTestCase {
         XCTAssertTrue(tagNames.contains("我的手动标签"))
         XCTAssertTrue(tagNames.contains("横屏精选"))
         XCTAssertTrue(tagNames.contains("青空"))
+
+        // 4. 验证原位覆盖自动建立了安全撤回备份，点击撤回后 100% 无损还原为原 .jpg 文件、清理 .png 新文件并还原原始元数据
+        XCTAssertTrue(coord.canUndoOriginalOverwrite(for: originalId))
+        XCTAssertEqual(coord.overwriteUndoCount(for: originalId), 1)
+        XCTAssertEqual(coord.latestOverwriteUndoSnapshot(for: originalId)?.previousDisplayFileName, "artwork_889900.jpg")
+
+        let restored = try await coord.undoInPlaceOriginalOverwrite(forWallpaperId: originalId)
+        XCTAssertEqual(restored.id, originalId)
+        XCTAssertFalse(coord.canUndoOriginalOverwrite(for: originalId))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: oldJPGURL.path), "原 .jpg 路径必须已无损还原")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: tempDir.appendingPathComponent("artwork_889900.png").path), "覆盖产生的 .png 新后缀文件应在撤回后自动清理")
+        XCTAssertEqual(try Data(contentsOf: oldJPGURL), lowResJPG, "撤回后的物理文件字节必须与覆盖前本地原图 100% 一致")
+        XCTAssertEqual(restored.pixelWidth, 640)
+        XCTAssertEqual(restored.pixelHeight, 360)
+        XCTAssertNil(restored.originalTitle)
+        XCTAssertNil(restored.authorName)
+        XCTAssertEqual(restored.sourcePlatform, .local)
+        XCTAssertTrue(restored.isFavorite)
+        XCTAssertEqual(coord.albums.first?.wallpaperIds, [originalId])
+
+        let restoredTags = Set(restored.tags.map(\.name))
+        XCTAssertTrue(restoredTags.contains("我的手动标签"))
+        XCTAssertTrue(restoredTags.contains("横屏精选"))
+        XCTAssertFalse(restoredTags.contains("青空"), "撤回覆盖后应彻底清除覆盖引入的原站标签")
+    }
+
+    @MainActor
+    func testMultiStepOverwriteUndoPersistenceAndMetadataAdoptionUndo() async throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("AuraWallUndoPersistTest_\(UUID().uuidString)", isDirectory: true)
+        let backupDir = tempDir.appendingPathComponent("Backups", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        func makeColoredImageData(width: Int, height: Int, red: CGFloat, asPNG: Bool) -> Data {
+            let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+            let ctx = CGContext(
+                data: nil, width: width, height: height,
+                bitsPerComponent: 8, bytesPerRow: 0, space: cs,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            )!
+            ctx.setFillColor(CGColor(srgbRed: red, green: 0.35, blue: 0.75, alpha: 1.0))
+            ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+            let cg = ctx.makeImage()!
+            let rep = NSBitmapImageRep(cgImage: cg)
+            return asPNG
+                ? rep.representation(using: .png, properties: [:])!
+                : rep.representation(using: .jpeg, properties: [.compressionFactor: 0.8])!
+        }
+
+        // 1. 准备本地原始壁纸 V0 (1920x1080 JPG) 并预置搜原图缓存
+        let localURL = tempDir.appendingPathComponent("gamersky_039origin_077.jpg")
+        let v0Data = makeColoredImageData(width: 1920, height: 1080, red: 0.12, asPNG: false)
+        try v0Data.write(to: localURL)
+
+        let coordA = AppCoordinator(inMemoryOnly: true, customOverwriteBackupDirectory: backupDir)
+        let (v0Hash, v0Size) = try StorageService.shared.computeFastFileHash(for: localURL)
+        let wpId = UUID()
+        let item = WallpaperItem(
+            id: wpId,
+            title: "gamersky_039origin_077",
+            filePath: localURL.path,
+            fileHash: v0Hash,
+            fileSizeBytes: v0Size,
+            storageType: .managed,
+            pixelWidth: 1920,
+            pixelHeight: 1080,
+            tags: [WallpaperTagEntry(name: "东京塔夜景", source: .manual)]
+        )
+        coordA.modelContext.insert(item)
+        try coordA.modelContext.save()
+        coordA.reloadAllDataFromStore()
+
+        let wrongMatch = OriginalSearchMatch(
+            engineBadge: "SauceNAO · Pixiv 真原图",
+            similarityPercent: 70,
+            title: "Test",
+            authorName: "水面",
+            platform: .pixiv,
+            artworkId: "12345001",
+            sourcePageUrl: "https://www.pixiv.net/artworks/12345001",
+            hdImageUrl: "https://i.pximg.net/img-original/img/12345001_p0.jpg",
+            pixelWidth: 1920,
+            pixelHeight: 1281,
+            remoteEncoding: .lossyLegacy(formatName: "JPG"),
+            tags: ["摹写"]
+        )
+        let trueMatch = OriginalSearchMatch(
+            engineBadge: "✦ Pixiv 原始画师出处",
+            similarityPercent: 97,
+            title: "東京タワーの夜",
+            authorName: "TrueArtist",
+            platform: .pixiv,
+            artworkId: "99887766",
+            sourcePageUrl: "https://www.pixiv.net/artworks/99887766",
+            hdImageUrl: "https://i.pximg.net/img-original/img/99887766_p0.png",
+            pixelWidth: 2560,
+            pixelHeight: 1440,
+            remoteEncoding: .lossless(formatName: "PNG"),
+            tags: ["東京タワー", "夜景"]
+        )
+
+        let cacheEntry = OriginalSearchCacheEntry(
+            cacheKey: v0Hash,
+            matches: [trueMatch, wrongMatch],
+            searchedAt: Date(),
+            authFingerprint: coordA.currentSiteAuthBundle.searchCacheAuthFingerprint
+        )
+        await OriginalImageSearcher.shared.storeSearchCacheEntry(cacheEntry)
+
+        // 2. 先验证「采纳命名与标签」及通过 ToastAction 一键撤回
+        coordA.adoptSearchMatchMetadata(wrongMatch, for: item)
+        XCTAssertEqual(item.originalTitle, "Test")
+        XCTAssertTrue(item.tags.contains(where: { $0.name == "摹写" }))
+        XCTAssertEqual(coordA.toastAction?.title, "撤回")
+
+        coordA.triggerToastAction()
+        XCTAssertNil(item.originalTitle)
+        XCTAssertNil(item.authorName)
+        XCTAssertFalse(item.tags.contains(where: { $0.name == "摹写" }))
+        XCTAssertEqual(item.tags.map(\.name), ["东京塔夜景"])
+
+        // 3. 连续执行两次覆盖：V0 (1920x1080 JPG) -> V1 (1920x1281 误匹配 JPG) -> V2 (2560x1440 PNG)
+        let v1Data = makeColoredImageData(width: 1920, height: 1281, red: 0.55, asPNG: false)
+        _ = try await coordA.applyInPlaceOriginalOverwrite(
+            forWallpaperId: wpId,
+            newData: v1Data,
+            detectedExtension: "jpg",
+            match: wrongMatch
+        )
+        XCTAssertEqual(coordA.overwriteUndoCount(for: wpId), 1)
+
+        // 验证损坏数据覆盖失败时绝不破坏已有撤回栈，也不会残留孤儿备份文件
+        do {
+            _ = try await coordA.applyInPlaceOriginalOverwrite(
+                forWallpaperId: wpId,
+                newData: Data("invalid_image_bytes".utf8),
+                detectedExtension: "png",
+                match: trueMatch
+            )
+            XCTFail("损坏的图像数据应当中止覆盖")
+        } catch {
+            XCTAssertEqual(coordA.overwriteUndoCount(for: wpId), 1)
+        }
+
+        let v2Data = makeColoredImageData(width: 2560, height: 1440, red: 0.82, asPNG: true)
+        let v2Item = try await coordA.applyInPlaceOriginalOverwrite(
+            forWallpaperId: wpId,
+            newData: v2Data,
+            detectedExtension: "png",
+            match: trueMatch
+        )
+        XCTAssertEqual(coordA.overwriteUndoCount(for: wpId), 2)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: backupDir.appendingPathComponent("manifest.json").path))
+
+        // 4. 模拟应用重启：清空内存撤回栈后，从磁盘 manifest.json 重新加载并校验两步撤回栈完整恢复，再连撤两步回到最初的 V0
+        let rawManifestData = try Data(contentsOf: backupDir.appendingPathComponent("manifest.json"))
+        let manifestDecoder = JSONDecoder()
+        manifestDecoder.dateDecodingStrategy = .iso8601
+        let decodedEntries = try manifestDecoder.decode([OriginalOverwriteUndoSnapshot].self, from: rawManifestData)
+        XCTAssertEqual(decodedEntries.count, 2)
+
+        coordA.loadAndPruneOverwriteUndoManifest()
+        XCTAssertEqual(coordA.overwriteUndoCount(for: wpId), 2)
+
+        let step1Restored = try await coordA.undoInPlaceOriginalOverwrite(forWallpaperId: v2Item.id)
+        XCTAssertEqual(step1Restored.pixelWidth, 1920)
+        XCTAssertEqual(step1Restored.pixelHeight, 1281)
+        XCTAssertEqual(step1Restored.originalTitle, "Test")
+        XCTAssertEqual(coordA.overwriteUndoCount(for: wpId), 1)
+
+        // 第二次模拟重启恢复剩余的 1 步备份并撤回到底
+        coordA.loadAndPruneOverwriteUndoManifest()
+        XCTAssertEqual(coordA.overwriteUndoCount(for: wpId), 1)
+
+        let step2Restored = try await coordA.undoInPlaceOriginalOverwrite(forWallpaperId: wpId)
+        XCTAssertEqual(step2Restored.pixelWidth, 1920)
+        XCTAssertEqual(step2Restored.pixelHeight, 1080)
+        XCTAssertNil(step2Restored.originalTitle)
+        XCTAssertEqual(try Data(contentsOf: localURL), v0Data)
+        XCTAssertEqual(step2Restored.fileHash, v0Hash)
+        XCTAssertEqual(coordA.overwriteUndoCount(for: wpId), 0)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: backupDir.appendingPathComponent("manifest.json").path), "全部撤回完毕后 manifest.json 应自动清理干净")
+
+        // 验证搜原图缓存已随两次撤回无损迁回最初的 v0Hash，面板无需重新联网搜索
+        let migratedCache = await OriginalImageSearcher.shared.cachedSearchEntry(
+            cacheKey: v0Hash,
+            auth: coordA.currentSiteAuthBundle
+        )
+        XCTAssertEqual(migratedCache?.matches.count, 2)
+        await OriginalImageSearcher.shared.invalidateCache(forKey: v0Hash)
     }
 
     // MARK: - 5b. 多站点完整 Cookie / cURL / Headers / JSON / Netscape 智能解析测试
@@ -943,6 +1133,91 @@ final class AuraWallCoreTests: XCTestCase {
                 height: 720,
                 filename: "09b_original_search_crop_fallback.png"
             )
+
+            // 9c. 原位覆盖完成后的「安全备份可一键撤回」横条 + 底部带「撤回覆盖」动作按钮的全局 Toast 视觉快照
+            let undoTempDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("AuraWallSnapshotUndo_\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: undoTempDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: undoTempDir) }
+
+            let undoTargetURL = undoTempDir.appendingPathComponent("gamersky_039origin_077_2016352049A41.jpg")
+            try FileManager.default.copyItem(at: sampleWP.fileURL, to: undoTargetURL)
+            let (undoInitHash, undoInitSize) = try StorageService.shared.computeFastFileHash(for: undoTargetURL)
+            let undoSampleWP = WallpaperItem(
+                title: "gamersky_039origin_077_2016352049A41",
+                filePath: undoTargetURL.path,
+                fileHash: undoInitHash,
+                fileSizeBytes: undoInitSize,
+                storageType: .managed,
+                pixelWidth: 1920,
+                pixelHeight: 1080,
+                primaryHex: sampleWP.primaryHex,
+                paletteHexList: sampleWP.paletteHexList
+            )
+            coord.modelContext.insert(undoSampleWP)
+            try coord.modelContext.save()
+            coord.reloadAllDataFromStore()
+
+            let overwriteData = try Data(contentsOf: sampleWP.fileURL)
+            let overwrittenMatch = OriginalSearchMatch(
+                engineBadge: "SauceNAO · Pixiv 真原图",
+                similarityPercent: 70,
+                title: "Test",
+                authorName: "水面",
+                authorId: "27517",
+                platform: .pixiv,
+                artworkId: "55667788",
+                sourcePageUrl: "https://www.pixiv.net/artworks/55667788",
+                hdImageUrl: "https://i.pximg.net/img-original/img/55667788_p0.jpg",
+                previewImageUrl: previewURL1,
+                pixelWidth: sampleWP.pixelWidth,
+                pixelHeight: sampleWP.pixelHeight,
+                fileSizeBytes: undoInitSize,
+                remoteEncoding: .lossyLegacy(formatName: "JPG"),
+                tags: ["摹写"]
+            )
+            _ = try await coord.applyInPlaceOriginalOverwrite(
+                forWallpaperId: undoSampleWP.id,
+                newData: overwriteData,
+                detectedExtension: "jpg",
+                match: overwrittenMatch
+            )
+            coord.showToast(
+                "已原位覆盖原图：\(undoSampleWP.displayTitle) (\(undoSampleWP.formattedDimensions))",
+                duration: 10.0,
+                action: ToastAction(title: "撤回覆盖") {}
+            )
+
+            try snapshotView(
+                OriginalSearchSheet(
+                    coordinator: coord,
+                    wallpaper: undoSampleWP,
+                    presetMatches: [overwrittenMatch],
+                    presetChannelReports: [
+                        OriginalSearchChannelReport(id: "local_exact", channelName: "本地线索/MD5", status: .empty, message: "无精确指纹匹配"),
+                        OriginalSearchChannelReport(id: "saucenao", channelName: "SauceNAO", status: .hit, hitCount: 1, message: "命中 1 个源"),
+                        OriginalSearchChannelReport(id: "iqdb", channelName: "IQDB 多库", status: .empty, message: "无匹配")
+                    ]
+                ),
+                width: 780,
+                height: 700,
+                filename: "09c_original_search_overwrite_undo.png"
+            )
+
+            coord.dismissToast()
+            coord.selectedWallpaperId = undoSampleWP.id
+            try snapshotView(
+                WallpaperInspectorView(coordinator: coord),
+                width: 296,
+                height: 980,
+                filename: "09d_inspector_overwrite_undo.png"
+            )
+
+            // 快照生成后恢复清理该临时测试壁纸，避免影响后续编号快照计数
+            _ = try await coord.undoInPlaceOriginalOverwrite(forWallpaperId: undoSampleWP.id)
+            coord.deleteWallpaper(undoSampleWP, alsoTrashManagedFile: false)
+            coord.dismissToast()
+            coord.selectedWallpaperId = sampleWP.id
         }
 
         // 10. 顶部工具栏「壁纸自动轮播控制舱」三态视觉快照（开启轮播待启态 / 轮播运行态 / 锁定壁纸态）

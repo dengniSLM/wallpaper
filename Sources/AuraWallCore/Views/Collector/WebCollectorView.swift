@@ -297,6 +297,19 @@ public struct WebCollectorView: View {
                             .foregroundStyle(statusColor(for: task.status))
 
                         if let wpId = task.resultingWallpaperId {
+                            if task.status == .completed,
+                               task.title.hasPrefix("覆盖原图："),
+                               coordinator.canUndoOriginalOverwrite(for: wpId) {
+                                Button {
+                                    coordinator.undoOriginalOverwrite(forWallpaperId: wpId)
+                                } label: {
+                                    Label("撤回覆盖", systemImage: "arrow.uturn.backward")
+                                }
+                                .controlSize(.small)
+                                .tint(.orange)
+                                .disabled(coordinator.upgradingWallpaperIds.contains(wpId))
+                            }
+
                             Button("在图库查看") {
                                 coordinator.selectedWallpaperId = wpId
                                 coordinator.selectedSection = .allWallpapers
