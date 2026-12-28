@@ -119,7 +119,12 @@ public enum UserTasteProfileBuilder {
         var seedCandidates: [SeedArtworkAnchor] = []
         var styleBestHex: [WallpaperStyleCategory: (hex: String, weight: Double)] = [:]
 
+        // 统计本地图库中各规范概念键与画师的真实壁纸数量证据质量 M_pos (普通*1.0 + 收藏*3.0)，驱动连续贝叶斯数量惯性护盾
+        var tagPositiveEvidence: [String: Double] = [:]
+        var artistPositiveEvidence: [String: Double] = [:]
+
         for item in validItems {
+            let itemEvidenceMass: Double = item.isFavorite ? 3.0 : 1.0
             let w = computeWallpaperPreferenceWeight(
                 item: item,
                 albumMemberIds: albumMemberIds,
@@ -168,13 +173,18 @@ public enum UserTasteProfileBuilder {
                 let isBlocked = feedback.blockedArtists.contains(artistKey)
                     || feedback.blockedArtists.contains(authorName.lowercased())
                 if !isBlocked {
+                    artistPositiveEvidence[artistKey, default: 0] += itemEvidenceMass
+                    let softArtistNeg = feedback.softDislikedArtists[artistKey]?.effectiveNegativeMass(at: now) ?? 0
+                    let artistShield = DislikeSteeringEngine.bayesianPriorShield(positiveMass: artistPositiveEvidence[artistKey] ?? 1.0)
+                    let artistDamping = max(0.25, 1.0 - 0.55 * (softArtistNeg / max(0.8, artistShield)))
+
                     var acc = artistStats[artistKey] ?? ArtistAccumulator(
                         artistKey: artistKey,
                         authorName: authorName,
                         authorId: (cleanAuthorId?.isEmpty == false) ? cleanAuthorId : nil,
                         platform: platformForArtist
                     )
-                    acc.weightSum += w * (item.isFavorite ? 1.25 : 1.0)
+                    acc.weightSum += w * (item.isFavorite ? 1.25 : 1.0) * artistDamping
                     acc.count += 1
                     if item.isFavorite { acc.favCount += 1 }
                     if acc.authorId == nil, let aid = cleanAuthorId, !aid.isEmpty {
@@ -184,8 +194,9 @@ public enum UserTasteProfileBuilder {
                 }
             }
 
-            // 聚合标签统计
+            // 聚合标签统计与贝叶斯数量证据质量
             var seenTagKeysInItem = Set<String>()
+            var seenCanonicalInItem = Set<String>()
             for entry in item.tags {
                 let trimmed = entry.name.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard trimmed.count >= 2 else { continue }
@@ -193,7 +204,13 @@ public enum UserTasteProfileBuilder {
                 guard !seenTagKeysInItem.contains(key) else { continue }
                 seenTagKeysInItem.insert(key)
 
-                // 跳过用户显式降权/屏蔽的标签
+                tagPositiveEvidence[key, default: 0] += itemEvidenceMass
+                if let resolvedConcept = AnimeTagKnowledgeBase.resolveCanonicalDislikeConcept(for: trimmed),
+                   seenCanonicalInItem.insert(resolvedConcept.conceptKey).inserted {
+                    tagPositiveEvidence[resolvedConcept.conceptKey, default: 0] += itemEvidenceMass
+                }
+
+                // 跳过用户显式硬降权的旧版标签
                 if feedback.dislikedTags.contains(key) { continue }
 
                 let srcWeight = sourceConfidenceWeight(for: entry.source)
@@ -220,10 +237,18 @@ public enum UserTasteProfileBuilder {
 
             // 平滑本地 IDF：既适度压制全库刷屏泛词，又不会过度惩罚用户专一喜爱的核心角色/主题
             let idf = log(1.0 + (totalDocs + 2.0) / (Double(acc.docCount) + 1.0))
-            let finalWeight = acc.rawWeightSum * max(0.55, idf) * priorPenalty
 
             let booruTag = AnimeTagKnowledgeBase.reverseCanonicalBooruTag(for: acc.displayName)
             let wallhavenTerm = AnimeTagKnowledgeBase.reverseWallhavenQueryTerm(for: acc.displayName)
+            let conceptLookupKey = (booruTag ?? acc.displayName).lowercased()
+
+            // 融合软负向账本与贝叶斯数量惯性护盾：陌生或少量图标签被点不喜欢后权重显著收缩，大量收藏的本命词稳固抗抖动
+            let softNeg = feedback.softDislikedConcepts[conceptLookupKey]?.effectiveNegativeMass(at: now) ?? 0
+            let posMass = tagPositiveEvidence[conceptLookupKey] ?? Double(acc.docCount)
+            let shield = DislikeSteeringEngine.bayesianPriorShield(positiveMass: posMass)
+            let dislikeDamping = max(0.15, 1.0 - 0.65 * (softNeg / max(0.8, shield)))
+
+            let finalWeight = acc.rawWeightSum * max(0.55, idf) * priorPenalty * dislikeDamping
 
             let primaryStyle = acc.styleVotes.max(by: { $0.value < $1.value })?.key ?? .anime
             let affinity = TagAffinity(
@@ -351,11 +376,60 @@ public enum UserTasteProfileBuilder {
             )
         }
 
-        // 去重并排序种子作品锚点（收藏优先、权重优先）
+        // 从本地「已屏蔽 (isGlobalBlocked)」壁纸提取非核心异类标签的弱排斥先验
+        var blockedPriorConceptWeights: [String: Double] = [:]
+        for blockedItem in wallpapers where blockedItem.isGlobalBlocked {
+            for entry in blockedItem.tags {
+                guard let concept = AnimeTagKnowledgeBase.resolveCanonicalDislikeConcept(for: entry.name) else { continue }
+                let posMass = tagPositiveEvidence[concept.conceptKey] ?? 0
+                // 仅对在正常图库中几乎未出现过的异类特征提取弱排斥先验，绝不污染正常收藏标签
+                if posMass < 1.5 {
+                    blockedPriorConceptWeights[concept.conceptKey, default: 0] += 0.45
+                }
+            }
+        }
+
+        // 结合多臂老虎机转化信誉对子簇权重进行动态微调排序
+        clusters = clusters.map { cluster in
+            let mult = feedback.clusterBanditStats[cluster.id]?.trustMultiplier(at: now) ?? 1.0
+            return TasteInterestCluster(
+                id: cluster.id,
+                title: cluster.title,
+                iconName: cluster.iconName,
+                styleCategory: cluster.styleCategory,
+                weightShare: cluster.weightShare * mult,
+                coreTags: cluster.coreTags,
+                dominantColor: cluster.dominantColor,
+                dominantHex: cluster.dominantHex
+            )
+        }
+        .sorted { $0.weightShare > $1.weightShare }
+
+        // 去重并结合种子 Beta 老虎机信誉分动态排序种子作品锚点（被连续点「不喜欢」的画风种子自动退居队尾，让位给高信誉种子！）
         var seenSeedKeys = Set<String>()
         let deduplicatedSeeds = seedCandidates
+            .map { seed -> SeedArtworkAnchor in
+                let banditTrust = feedback.seedBanditStats[seed.id]?.trustMultiplier(at: now) ?? 1.0
+                return SeedArtworkAnchor(
+                    wallpaperId: seed.wallpaperId,
+                    title: seed.title,
+                    platform: seed.platform,
+                    artworkId: seed.artworkId,
+                    authorName: seed.authorName,
+                    authorId: seed.authorId,
+                    primaryHex: seed.primaryHex,
+                    styleCategory: seed.styleCategory,
+                    weight: seed.weight * banditTrust,
+                    isFavorite: seed.isFavorite
+                )
+            }
             .sorted { a, b in
-                if a.isFavorite != b.isFavorite { return a.isFavorite && !b.isFavorite }
+                let trustA = feedback.seedBanditStats[a.id]?.trustMultiplier(at: now) ?? 1.0
+                let trustB = feedback.seedBanditStats[b.id]?.trustMultiplier(at: now) ?? 1.0
+                // 若某收藏种子的推荐结果已被明显排斥 (trust < 0.72)，不再享受收藏硬置顶特权，立即向健康种子让位
+                let effectiveFavA = a.isFavorite && trustA >= 0.72
+                let effectiveFavB = b.isFavorite && trustB >= 0.72
+                if effectiveFavA != effectiveFavB { return effectiveFavA && !effectiveFavB }
                 return a.weight > b.weight
             }
             .filter { seed in
@@ -380,7 +454,10 @@ public enum UserTasteProfileBuilder {
             targetAspectCategories: targetAspects,
             maxScreenWidth: maxW,
             maxScreenHeight: maxH,
-            prefersAnimeFocus: prefersAnimeFocus
+            prefersAnimeFocus: prefersAnimeFocus,
+            tagPositiveEvidence: tagPositiveEvidence,
+            artistPositiveEvidence: artistPositiveEvidence,
+            blockedPriorConceptWeights: blockedPriorConceptWeights
         )
     }
 

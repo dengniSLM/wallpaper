@@ -107,6 +107,8 @@ public struct RecommendationCandidate: Codable, Identifiable, Equatable, Sendabl
     public var reason: RecommendationReason
     /// 所属动态兴趣簇标识（用于顶部兴趣胶囊瞬时局部筛选）
     public var matchedClusterId: String?
+    /// 产出该候选的协同裂变源种子标识（如 "pixiv:108452310" 或 "wallhaven:we7x8p"，供「不喜欢」画风血统溯源转向）
+    public var sourceSeedId: String?
 
     public var id: String { uniqueKey }
 
@@ -135,7 +137,8 @@ public struct RecommendationCandidate: Codable, Identifiable, Equatable, Sendabl
         isAIGenerated: Bool = false,
         score: Double = 75.0,
         reason: RecommendationReason,
-        matchedClusterId: String? = nil
+        matchedClusterId: String? = nil,
+        sourceSeedId: String? = nil
     ) {
         self.uniqueKey = uniqueKey
         self.platform = platform
@@ -162,6 +165,7 @@ public struct RecommendationCandidate: Codable, Identifiable, Equatable, Sendabl
         self.score = score
         self.reason = reason
         self.matchedClusterId = matchedClusterId
+        self.sourceSeedId = sourceSeedId
     }
 
     /// 提取该候选用于跨批次「换一批」与同批防重的全部同源标识键集合
@@ -391,6 +395,13 @@ public struct UserTasteProfile: Codable, Equatable, Sendable {
     public let maxScreenHeight: Int
     public let prefersAnimeFocus: Bool
 
+    /// 本地图库各规范概念键 / 小写标签名的真实正证据质量 (normal*1.0 + favorite*3.0，驱动贝叶斯数量惯性护盾)
+    public let tagPositiveEvidence: [String: Double]
+    /// 本地图库各规范化画师键的真实正证据质量
+    public let artistPositiveEvidence: [String: Double]
+    /// 从本地「已屏蔽 (isGlobalBlocked)」壁纸自动提取的弱先验排斥概念权重
+    public let blockedPriorConceptWeights: [String: Double]
+
     public init(
         builtAt: Date = Date(),
         totalLibraryCount: Int,
@@ -407,7 +418,10 @@ public struct UserTasteProfile: Codable, Equatable, Sendable {
         targetAspectCategories: Set<AspectCategory>,
         maxScreenWidth: Int,
         maxScreenHeight: Int,
-        prefersAnimeFocus: Bool
+        prefersAnimeFocus: Bool,
+        tagPositiveEvidence: [String: Double] = [:],
+        artistPositiveEvidence: [String: Double] = [:],
+        blockedPriorConceptWeights: [String: Double] = [:]
     ) {
         self.builtAt = builtAt
         self.totalLibraryCount = totalLibraryCount
@@ -425,10 +439,211 @@ public struct UserTasteProfile: Codable, Equatable, Sendable {
         self.maxScreenWidth = maxScreenWidth
         self.maxScreenHeight = maxScreenHeight
         self.prefersAnimeFocus = prefersAnimeFocus
+        self.tagPositiveEvidence = tagPositiveEvidence
+        self.artistPositiveEvidence = artistPositiveEvidence
+        self.blockedPriorConceptWeights = blockedPriorConceptWeights
     }
 }
 
-// MARK: - 推荐负反馈、历史曝光去重与冷启动偏好持久化
+// MARK: - 推荐负反馈（贝叶斯软账本 · 三维画风原型池 · 老虎机种子信誉 · 事务级无损点回撤销）
+
+/// 跨语种对齐后的软负向概念账本条目（支持 21 天半衰期遗忘与正向入库自愈）
+public struct SoftDislikeConceptEntry: Codable, Equatable, Identifiable, Sendable {
+    public let conceptKey: String
+    public var displayName: String
+    public var booruNegativeTag: String?
+    public var wallhavenNegativeTerm: String?
+    public var isArtStyleMedium: Bool
+    public var rawNegativeMass: Double
+    public var hitCount: Int
+    public var updatedAt: Date
+
+    public var id: String { conceptKey }
+
+    public init(
+        conceptKey: String,
+        displayName: String,
+        booruNegativeTag: String?,
+        wallhavenNegativeTerm: String?,
+        isArtStyleMedium: Bool,
+        rawNegativeMass: Double,
+        hitCount: Int = 1,
+        updatedAt: Date = Date()
+    ) {
+        self.conceptKey = conceptKey
+        self.displayName = displayName
+        self.booruNegativeTag = booruNegativeTag
+        self.wallhavenNegativeTerm = wallhavenNegativeTerm
+        self.isArtStyleMedium = isArtStyleMedium
+        self.rawNegativeMass = max(0, rawNegativeMass)
+        self.hitCount = max(0, hitCount)
+        self.updatedAt = updatedAt
+    }
+
+    /// 按 21 天时间半衰期衰减后的当前有效负证据质量
+    public func effectiveNegativeMass(at now: Date = Date(), halfLifeDays: Double = 21.0) -> Double {
+        guard rawNegativeMass > 0 else { return 0 }
+        let days = max(0.0, now.timeIntervalSince(updatedAt) / 86400.0)
+        return rawNegativeMass * pow(0.5, days / max(1.0, halfLifeDays))
+    }
+}
+
+/// 软负向画师降权账本条目
+public struct SoftDislikeArtistEntry: Codable, Equatable, Identifiable, Sendable {
+    public let artistKey: String
+    public var authorName: String
+    public var rawNegativeMass: Double
+    public var hitCount: Int
+    public var updatedAt: Date
+
+    public var id: String { artistKey }
+
+    public init(
+        artistKey: String,
+        authorName: String,
+        rawNegativeMass: Double,
+        hitCount: Int = 1,
+        updatedAt: Date = Date()
+    ) {
+        self.artistKey = artistKey
+        self.authorName = authorName
+        self.rawNegativeMass = max(0, rawNegativeMass)
+        self.hitCount = max(0, hitCount)
+        self.updatedAt = updatedAt
+    }
+
+    public func effectiveNegativeMass(at now: Date = Date(), halfLifeDays: Double = 21.0) -> Double {
+        guard rawNegativeMass > 0 else { return 0 }
+        let days = max(0.0, now.timeIntervalSince(updatedAt) / 86400.0)
+        return rawNegativeMass * pow(0.5, days / max(1.0, halfLifeDays))
+    }
+}
+
+/// 协同裂变种子或审美子簇的 Beta 多臂老虎机转化信誉参数
+public struct BanditArmStats: Codable, Equatable, Sendable {
+    public var alphaAccept: Double
+    public var betaDislike: Double
+    public var updatedAt: Date
+
+    public init(
+        alphaAccept: Double = 0,
+        betaDislike: Double = 0,
+        updatedAt: Date = Date()
+    ) {
+        self.alphaAccept = max(0, alphaAccept)
+        self.betaDislike = max(0, betaDislike)
+        self.updatedAt = updatedAt
+    }
+
+    /// 动态信誉乘数：初始无反馈时为 1.0；入库转化越高趋向 1.6+，连续被点不喜欢则平滑衰减至 0.15~0.6 迫使切换其他种子
+    public func trustMultiplier(at now: Date = Date(), halfLifeDays: Double = 28.0) -> Double {
+        let days = max(0.0, now.timeIntervalSince(updatedAt) / 86400.0)
+        let decay = pow(0.5, days / max(1.0, halfLifeDays))
+        let effAlpha = alphaAccept * decay
+        let effBeta = betaDislike * decay
+        let ratio = 2.0 * (effAlpha + 2.0) / (effAlpha + effBeta + 4.0)
+        return max(0.12, min(1.75, ratio))
+    }
+}
+
+/// 端侧排斥画风纯视觉原型（保存 macOS Vision 神经视觉 FeaturePrint 归档与色彩影调指纹，捕捉无标签可描述的画风排斥）
+public struct NegativeVisualStylePrototype: Codable, Equatable, Identifiable, Sendable {
+    public let id: UUID
+    public let candidateKey: String
+    public let featurePrintArchive: Data?
+    public let standardColor: StandardColorCategory
+    public let brightness: BrightnessLevel
+    public let warmth: WarmthLevel
+    public let isLowComplexityOrFlat: Bool
+    public let styleAmplification: Double
+    public let createdAt: Date
+
+    public init(
+        id: UUID = UUID(),
+        candidateKey: String,
+        featurePrintArchive: Data?,
+        standardColor: StandardColorCategory,
+        brightness: BrightnessLevel,
+        warmth: WarmthLevel,
+        isLowComplexityOrFlat: Bool,
+        styleAmplification: Double = 1.0,
+        createdAt: Date = Date()
+    ) {
+        self.id = id
+        self.candidateKey = candidateKey
+        self.featurePrintArchive = featurePrintArchive
+        self.standardColor = standardColor
+        self.brightness = brightness
+        self.warmth = warmth
+        self.isLowComplexityOrFlat = isLowComplexityOrFlat
+        self.styleAmplification = max(0.4, min(2.2, styleAmplification))
+        self.createdAt = createdAt
+    }
+
+    public func effectiveStrength(at now: Date = Date(), halfLifeDays: Double = 21.0) -> Double {
+        let days = max(0.0, now.timeIntervalSince(createdAt) / 86400.0)
+        return styleAmplification * pow(0.5, days / max(1.0, halfLifeDays))
+    }
+}
+
+/// 单次点击「不喜欢」产生的完整增量事务快照（支持用户在高斯模糊蒙版上随时再点回来时 100% 零误差逆向回滚）
+public struct DislikeReversalTransaction: Codable, Equatable, Sendable {
+    public let candidateKey: String
+    public let createdAt: Date
+    public var conceptMassDeltas: [String: Double]
+    public var conceptPreviousTimestamps: [String: Date]
+    public var newlyCreatedConceptKeys: Set<String>
+    public var artistKey: String?
+    public var artistMassDelta: Double
+    public var wasArtistNewlyCreated: Bool
+    public var seedId: String?
+    public var seedBetaDelta: Double
+    public var clusterId: String?
+    public var clusterBetaDelta: Double
+    public var colorCategory: StandardColorCategory?
+    public var colorPenaltyDelta: Double
+    public var brightnessLevel: BrightnessLevel?
+    public var brightnessPenaltyDelta: Double
+    public var visualPrototypeId: UUID?
+
+    public init(
+        candidateKey: String,
+        createdAt: Date = Date(),
+        conceptMassDeltas: [String: Double] = [:],
+        conceptPreviousTimestamps: [String: Date] = [:],
+        newlyCreatedConceptKeys: Set<String> = [],
+        artistKey: String? = nil,
+        artistMassDelta: Double = 0,
+        wasArtistNewlyCreated: Bool = false,
+        seedId: String? = nil,
+        seedBetaDelta: Double = 0,
+        clusterId: String? = nil,
+        clusterBetaDelta: Double = 0,
+        colorCategory: StandardColorCategory? = nil,
+        colorPenaltyDelta: Double = 0,
+        brightnessLevel: BrightnessLevel? = nil,
+        brightnessPenaltyDelta: Double = 0,
+        visualPrototypeId: UUID? = nil
+    ) {
+        self.candidateKey = candidateKey
+        self.createdAt = createdAt
+        self.conceptMassDeltas = conceptMassDeltas
+        self.conceptPreviousTimestamps = conceptPreviousTimestamps
+        self.newlyCreatedConceptKeys = newlyCreatedConceptKeys
+        self.artistKey = artistKey
+        self.artistMassDelta = artistMassDelta
+        self.wasArtistNewlyCreated = wasArtistNewlyCreated
+        self.seedId = seedId
+        self.seedBetaDelta = seedBetaDelta
+        self.clusterId = clusterId
+        self.clusterBetaDelta = clusterBetaDelta
+        self.colorCategory = colorCategory
+        self.colorPenaltyDelta = colorPenaltyDelta
+        self.brightnessLevel = brightnessLevel
+        self.brightnessPenaltyDelta = brightnessPenaltyDelta
+        self.visualPrototypeId = visualPrototypeId
+    }
+}
 
 public struct ExposedVisualSignatureRecord: Codable, Equatable, Sendable {
     public let candidateKey: String
@@ -462,6 +677,25 @@ public struct RecommendationFeedbackStore: Codable, Equatable, Sendable {
     /// 0 图冷启动时用户点选的明暗倾向
     public var coldStartBrightness: BrightnessLevel?
 
+    // --- V2 贝叶斯软负反馈、多臂老虎机信誉与三维画风排斥持久化账本 ---
+    /// 当前页面上已覆盖高斯模糊蒙版（标记为不喜欢，但保留在原网格位置允许随时再点回来恢复）的候选 uniqueKey 集合
+    public var softDislikedCandidateKeys: Set<String>
+    /// 跨语种对齐后的软负向概念账本（Key: conceptKey）
+    public var softDislikedConcepts: [String: SoftDislikeConceptEntry]
+    /// 软负向画师降权账本（Key: normalizedArtistKey）
+    public var softDislikedArtists: [String: SoftDislikeArtistEntry]
+    /// 协同裂变种子 Beta 老虎机转化信誉表（Key: SeedArtworkAnchor.id）
+    public var seedBanditStats: [String: BanditArmStats]
+    /// 审美兴趣子簇 Beta 老虎机转化信誉表（Key: TasteInterestCluster.id）
+    public var clusterBanditStats: [String: BanditArmStats]
+    /// 色彩与明暗影调软排斥累加分
+    public var softColorPenalties: [StandardColorCategory: Double]
+    public var softBrightnessPenalties: [BrightnessLevel: Double]
+    /// 端侧纯视觉排斥画风原型池（上限滚动保留 32 条）
+    public var negativeVisualPrototypes: [NegativeVisualStylePrototype]
+    /// 支持防手抖随时点回取消的精确回滚事务表（Key: candidate.uniqueKey）
+    public var reversalTransactions: [String: DislikeReversalTransaction]
+
     public init(
         dismissedCandidateKeys: Set<String> = [],
         dislikedTags: Set<String> = [],
@@ -469,7 +703,16 @@ public struct RecommendationFeedbackStore: Codable, Equatable, Sendable {
         recentDailyExposedAt: [String: Date] = [:],
         recentExposedVisualRecords: [ExposedVisualSignatureRecord] = [],
         coldStartPreferredStyles: Set<WallpaperStyleCategory> = [],
-        coldStartBrightness: BrightnessLevel? = nil
+        coldStartBrightness: BrightnessLevel? = nil,
+        softDislikedCandidateKeys: Set<String> = [],
+        softDislikedConcepts: [String: SoftDislikeConceptEntry] = [:],
+        softDislikedArtists: [String: SoftDislikeArtistEntry] = [:],
+        seedBanditStats: [String: BanditArmStats] = [:],
+        clusterBanditStats: [String: BanditArmStats] = [:],
+        softColorPenalties: [StandardColorCategory: Double] = [:],
+        softBrightnessPenalties: [BrightnessLevel: Double] = [:],
+        negativeVisualPrototypes: [NegativeVisualStylePrototype] = [],
+        reversalTransactions: [String: DislikeReversalTransaction] = [:]
     ) {
         self.dismissedCandidateKeys = dismissedCandidateKeys
         self.dislikedTags = dislikedTags
@@ -478,6 +721,15 @@ public struct RecommendationFeedbackStore: Codable, Equatable, Sendable {
         self.recentExposedVisualRecords = recentExposedVisualRecords
         self.coldStartPreferredStyles = coldStartPreferredStyles
         self.coldStartBrightness = coldStartBrightness
+        self.softDislikedCandidateKeys = softDislikedCandidateKeys
+        self.softDislikedConcepts = softDislikedConcepts
+        self.softDislikedArtists = softDislikedArtists
+        self.seedBanditStats = seedBanditStats
+        self.clusterBanditStats = clusterBanditStats
+        self.softColorPenalties = softColorPenalties
+        self.softBrightnessPenalties = softBrightnessPenalties
+        self.negativeVisualPrototypes = negativeVisualPrototypes
+        self.reversalTransactions = reversalTransactions
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -488,6 +740,15 @@ public struct RecommendationFeedbackStore: Codable, Equatable, Sendable {
         case recentExposedVisualRecords
         case coldStartPreferredStyles
         case coldStartBrightness
+        case softDislikedCandidateKeys
+        case softDislikedConcepts
+        case softDislikedArtists
+        case seedBanditStats
+        case clusterBanditStats
+        case softColorPenalties
+        case softBrightnessPenalties
+        case negativeVisualPrototypes
+        case reversalTransactions
     }
 
     public init(from decoder: Decoder) throws {
@@ -499,6 +760,41 @@ public struct RecommendationFeedbackStore: Codable, Equatable, Sendable {
         self.recentExposedVisualRecords = try c.decodeIfPresent([ExposedVisualSignatureRecord].self, forKey: .recentExposedVisualRecords) ?? []
         self.coldStartPreferredStyles = try c.decodeIfPresent(Set<WallpaperStyleCategory>.self, forKey: .coldStartPreferredStyles) ?? []
         self.coldStartBrightness = try c.decodeIfPresent(BrightnessLevel.self, forKey: .coldStartBrightness)
+        self.softDislikedCandidateKeys = try c.decodeIfPresent(Set<String>.self, forKey: .softDislikedCandidateKeys) ?? []
+        self.softDislikedConcepts = try c.decodeIfPresent([String: SoftDislikeConceptEntry].self, forKey: .softDislikedConcepts) ?? [:]
+        self.softDislikedArtists = try c.decodeIfPresent([String: SoftDislikeArtistEntry].self, forKey: .softDislikedArtists) ?? [:]
+        self.seedBanditStats = try c.decodeIfPresent([String: BanditArmStats].self, forKey: .seedBanditStats) ?? [:]
+        self.clusterBanditStats = try c.decodeIfPresent([String: BanditArmStats].self, forKey: .clusterBanditStats) ?? [:]
+        self.softColorPenalties = try c.decodeIfPresent([StandardColorCategory: Double].self, forKey: .softColorPenalties) ?? [:]
+        self.softBrightnessPenalties = try c.decodeIfPresent([BrightnessLevel: Double].self, forKey: .softBrightnessPenalties) ?? [:]
+        self.negativeVisualPrototypes = try c.decodeIfPresent([NegativeVisualStylePrototype].self, forKey: .negativeVisualPrototypes) ?? []
+        self.reversalTransactions = try c.decodeIfPresent([String: DislikeReversalTransaction].self, forKey: .reversalTransactions) ?? [:]
+    }
+
+    /// 当前是否有任何已学习到的软负反馈或画风排斥记录
+    public var hasActiveSoftDislikeLearning: Bool {
+        !softDislikedCandidateKeys.isEmpty ||
+        !softDislikedConcepts.isEmpty ||
+        !softDislikedArtists.isEmpty ||
+        !negativeVisualPrototypes.isEmpty ||
+        seedBanditStats.values.contains(where: { $0.betaDislike > 0 })
+    }
+
+    /// 一键清空所有软负反馈与画风排斥学习记忆（保留显式永久屏蔽画师、曝光防重与冷启动设置）
+    public mutating func resetSoftDislikeLearning() {
+        softDislikedCandidateKeys.removeAll()
+        softDislikedConcepts.removeAll()
+        softDislikedArtists.removeAll()
+        for key in seedBanditStats.keys {
+            seedBanditStats[key]?.betaDislike = 0
+        }
+        for key in clusterBanditStats.keys {
+            clusterBanditStats[key]?.betaDislike = 0
+        }
+        softColorPenalties.removeAll()
+        softBrightnessPenalties.removeAll()
+        negativeVisualPrototypes.removeAll()
+        reversalTransactions.removeAll()
     }
 
     /// 判断某个候选是否已在近期批次中推荐展示过（同时检查 uniqueKey、pixivId、MD5 与规范化来源键）
@@ -541,11 +837,21 @@ public struct RecommendationFeedbackStore: Codable, Equatable, Sendable {
         }
     }
 
-    /// 清理超过 14 天的陈旧曝光记录，防止 JSON 无限增长
+    /// 清理超过 14 天的陈旧曝光记录及过期软负反馈快照，防止 JSON 无限增长
     public mutating func pruneExpiredExposures(now: Date = Date(), retentionDays: Double = 14) {
         let cutoff = now.addingTimeInterval(-retentionDays * 86400)
         recentDailyExposedAt = recentDailyExposedAt.filter { $0.value >= cutoff }
         recentExposedVisualRecords = recentExposedVisualRecords.filter { $0.exposedAt >= cutoff }
+
+        let txCutoff = now.addingTimeInterval(-7 * 86400)
+        reversalTransactions = reversalTransactions.filter { $0.value.createdAt >= txCutoff }
+        softDislikedConcepts = softDislikedConcepts.filter { $0.value.effectiveNegativeMass(at: now) >= 0.05 }
+        softDislikedArtists = softDislikedArtists.filter { $0.value.effectiveNegativeMass(at: now) >= 0.05 }
+        negativeVisualPrototypes = Array(
+            negativeVisualPrototypes
+                .filter { $0.effectiveStrength(at: now) >= 0.08 }
+                .suffix(32)
+        )
     }
 }
 

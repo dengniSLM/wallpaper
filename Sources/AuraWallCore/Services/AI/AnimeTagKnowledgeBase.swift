@@ -420,6 +420,120 @@ public enum AnimeTagKnowledgeBase {
         return map
     }
 
+    // MARK: - 1d. 画风媒介技法词解耦与跨语种统一负向概念解析（供「不喜欢」画风方向控制引擎使用）
+
+    public struct CanonicalDislikeConcept: Equatable, Sendable {
+        public let conceptKey: String
+        public let displayName: String
+        public let booruNegativeTag: String?
+        public let wallhavenNegativeTerm: String?
+        public let isArtStyleMedium: Bool
+
+        public init(
+            conceptKey: String,
+            displayName: String,
+            booruNegativeTag: String?,
+            wallhavenNegativeTerm: String?,
+            isArtStyleMedium: Bool
+        ) {
+            self.conceptKey = conceptKey
+            self.displayName = displayName
+            self.booruNegativeTag = booruNegativeTag
+            self.wallhavenNegativeTerm = wallhavenNegativeTerm
+            self.isArtStyleMedium = isArtStyleMedium
+        }
+    }
+
+    /// 常见画风、笔触媒介与非常规构图词典（与角色/景物内容词解耦，在「不喜欢」归因中享有 1.8x 画风敏感度且不受角色护盾掩护）
+    private static let artStyleMediumAliasTable: [String: (booru: String, wallhaven: String, zh: String)] = {
+        let specs: [(aliases: [String], booru: String, wallhaven: String, zh: String)] = [
+            (["chibi", "sd", "q版", "ちび", "二头身", "デフォルメ"], "chibi", "chibi", "Q版画风"),
+            (["monochrome", "黑白", "单色", "黑白单色", "モノクロ", "白黒", "greyscale", "grayscale"], "monochrome", "monochrome", "黑白单色"),
+            (["sketch", "lineart", "线稿", "草图", "落書き", "らくがき", "doodle", "rough_sketch"], "sketch", "sketch", "草图线稿"),
+            (["3d", "3dcg", "cgi", "blender", "3d渲染", "3dモデル"], "3d", "3d", "3D渲染风"),
+            (["realistic", "photorealistic", "写实", "真人写实", "リアル"], "realistic", "realistic", "写实画风"),
+            (["pixel_art", "pixel art", "像素", "像素风", "ドット絵"], "pixel_art", "pixel art", "像素画风"),
+            (["retro_artstyle", "1990s_(style)", "1980s_(style)", "古早画风", "复古画风"], "retro_artstyle", "retro", "复古画风"),
+            (["flat_color", "flat color", "平涂", "扁平色块"], "flat_color", "flat", "扁平色块"),
+            (["impasto", "厚涂", "厚塗り"], "impasto", "impasto", "厚涂质感"),
+            (["watercolor_(medium)", "watercolor", "水彩", "水彩画风", "水彩風"], "watercolor_(medium)", "watercolor", "水彩画风"),
+            (["oil_painting_(medium)", "油画", "油画质感"], "oil_painting_(medium)", "oil painting", "油画质感"),
+            (["mecha", "机甲", "机械", "メカ"], "mecha", "mecha", "机甲元素"),
+            (["horror_(theme)", "dark_persona", "猎奇", "暗黑恐怖", "ホラー"], "horror_(theme)", "horror", "暗黑恐怖")
+        ]
+        var dict: [String: (booru: String, wallhaven: String, zh: String)] = [:]
+        for item in specs {
+            for alias in item.aliases {
+                dict[alias.lowercased()] = (item.booru, item.wallhaven, item.zh)
+            }
+        }
+        return dict
+    }()
+
+    /// 将任意候选标签（中/英/日）对齐为统一的跨平台负向概念描述（结构性泛词返回 nil 不参与负向污染）
+    public static func resolveCanonicalDislikeConcept(for rawTag: String) -> CanonicalDislikeConcept? {
+        let trimmed = rawTag.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 2 else { return nil }
+        guard structuralGenericPenaltyFactor(for: trimmed) > 0.25 else { return nil }
+
+        let lower = trimmed.lowercased()
+        let snake = lower.replacingOccurrences(of: " ", with: "_")
+
+        // 1. 优先命中显式画风技法与媒介词典
+        if let styleHit = artStyleMediumAliasTable[lower] ?? artStyleMediumAliasTable[snake] {
+            return CanonicalDislikeConcept(
+                conceptKey: styleHit.booru,
+                displayName: styleHit.zh,
+                booruNegativeTag: styleHit.booru,
+                wallhavenNegativeTerm: styleHit.wallhaven,
+                isArtStyleMedium: true
+            )
+        }
+
+        // 2. 跨语种还原为标准 Danbooru Tag 与 Wallhaven 检索词
+        let booru = reverseCanonicalBooruTag(for: trimmed)
+        let wh = reverseWallhavenQueryTerm(for: trimmed)
+
+        if let booru, let styleHit = artStyleMediumAliasTable[booru] {
+            return CanonicalDislikeConcept(
+                conceptKey: styleHit.booru,
+                displayName: styleHit.zh,
+                booruNegativeTag: styleHit.booru,
+                wallhavenNegativeTerm: styleHit.wallhaven,
+                isArtStyleMedium: true
+            )
+        }
+
+        let conceptKey = (booru ?? lower).lowercased()
+        let displayLabel: String = {
+            if let b = booru, let spec = curatedGeneralTags[b] {
+                return spec.chineseName
+            }
+            return trimmed
+        }()
+
+        return CanonicalDislikeConcept(
+            conceptKey: conceptKey,
+            displayName: displayLabel,
+            booruNegativeTag: booru,
+            wallhavenNegativeTerm: wh,
+            isArtStyleMedium: false
+        )
+    }
+
+    /// 安全格式化 Wallhaven 负向排除语法：单词输出 `-word`，含空格的多词短语严格加双引号 `-"multi word"`（防止空格后单词变成正向搜索词！）
+    public static func formatWallhavenNegativeQueryToken(_ rawTerm: String) -> String? {
+        let cleaned = rawTerm
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "\"", with: "")
+            .lowercased()
+        guard cleaned.count >= 2 else { return nil }
+        if cleaned.contains(" ") {
+            return "-\"\(cleaned)\""
+        }
+        return "-\(cleaned)"
+    }
+
     // MARK: - 2. 桌面壁纸高审美通用标签中文词典（严格剔除低俗/解剖部位与生硬机翻词）
 
     public static let curatedGeneralTags: [String: CuratedTagSpec] = [

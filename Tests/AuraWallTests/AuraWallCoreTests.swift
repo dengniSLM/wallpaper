@@ -1266,6 +1266,12 @@ final class AuraWallCoreTests: XCTestCase {
 
             coord.selectedSection = .discover
             try snapshotView(MainWindowView(coordinator: coord), width: 1200, height: 760, filename: "19b_discover_daily_and_trial_1200.png")
+
+            // 18b. 点击第 2 张推荐卡片「👎 不喜欢」后的原位局部高斯模糊暗化蒙版 +「点击恢复」防手抖交互态快照 (1200x760)
+            if mockDiscoverList.count >= 2 {
+                coord.toggleSoftDislikeCandidate(mockDiscoverList[1], silentToast: true)
+                try snapshotView(MainWindowView(coordinator: coord), width: 1200, height: 760, filename: "19c_discover_frosted_dislike_mask_1200.png")
+            }
         }
 
         // 19. 0 图新用户冷启动审美破冰引导页快照

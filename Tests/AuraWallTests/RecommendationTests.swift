@@ -735,4 +735,299 @@ final class RecommendationTests: XCTestCase {
 
         rootWin.removeChildWindow(dimmingChildWin)
     }
+
+    // MARK: - 10. 贝叶斯本地壁纸数量惯性护盾、画风词解耦与多站点负向搜索制导语法测试
+
+    func testBayesianVolumeInertiaShieldProtectsCoreFavoritesAndSteersArtStyle() {
+        var library: [WallpaperItem] = []
+        // 模拟本地图库重度拥有 22 张「芙莉莲」（其中 12 张红心收藏），0 张「Q版」或「像素风」
+        for i in 0..<22 {
+            library.append(
+                WallpaperItem(
+                    title: "Frieren_\(i)",
+                    filePath: "/tmp/frieren_\(i).png",
+                    fileHash: "hash_fr_\(i)",
+                    styleCategory: .anime,
+                    tags: [
+                        WallpaperTagEntry(name: "芙莉莲", source: .character),
+                        WallpaperTagEntry(name: "璀璨星空", source: .vision)
+                    ],
+                    isFavorite: i < 12
+                )
+            )
+        }
+
+        var feedback = RecommendationFeedbackStore()
+        let profile = UserTasteProfileBuilder.buildProfile(wallpapers: library, feedback: feedback)
+
+        // 用户在推荐流遇到一张「芙莉莲 + Q版 + 像素风」的候选图并点了 2 次同画风不喜欢
+        let reason = RecommendationReason(kind: .characterOrIP, badgeText: "测试", detailText: "测试")
+        for idx in 1...2 {
+            let dislikedCand = RecommendationCandidate(
+                uniqueKey: "danbooru:bad_style_\(idx)",
+                platform: .web,
+                siteBadge: "Danbooru",
+                artworkId: "9900\(idx)",
+                title: "粗糙画风测试 \(idx)",
+                authorName: "UnknownSketcher",
+                tags: ["芙莉莲", "Q版", "像素风"],
+                previewImageUrl: "file:///tmp/bad_\(idx).jpg",
+                originalImageUrl: "file:///tmp/bad_\(idx).png",
+                sourcePageUrl: "https://danbooru.donmai.us/posts/9900\(idx)",
+                pixelWidth: 2560,
+                pixelHeight: 1440,
+                reason: reason,
+                sourceSeedId: "pixiv:1001"
+            )
+            DislikeSteeringEngine.recordDislike(
+                into: &feedback,
+                candidate: dislikedCand,
+                profile: profile
+            )
+        }
+
+        let steered = DislikeSteeringEngine.activeSteeredConcepts(profile: profile, feedback: feedback)
+        let steeredKeys = Set(steered.map(\.entry.conceptKey))
+
+        // 1. 本地拥有 22 张（含 12 收藏）的铁杆本命「芙莉莲」稳受贝叶斯数量惯性护盾保护，绝不被误判入上游负向排除词！
+        let frierenCanonical = AnimeTagKnowledgeBase.resolveCanonicalDislikeConcept(for: "芙莉莲")?.conceptKey ?? "frieren"
+        XCTAssertFalse(steeredKeys.contains(frierenCanonical))
+
+        // 2. 本地 0 张的画风媒介词「Q版 (chibi)」与「像素风 (pixel_art)」迅速突破低先验门槛晋升为上游排除方向
+        XCTAssertTrue(steeredKeys.contains("chibi"))
+        XCTAssertTrue(steeredKeys.contains("pixel_art"))
+
+        // 3. Konachan 自动生成 Top 2 "-tag" 排除词
+        let konaNeg = DislikeSteeringEngine.buildKonachanNegativeTokens(
+            positiveBooruTag: frierenCanonical,
+            profile: profile,
+            feedback: feedback,
+            maxTokens: 2
+        )
+        XCTAssertTrue(konaNeg.contains("-chibi"))
+        XCTAssertTrue(konaNeg.contains("-pixel_art"))
+
+        // 4. Wallhaven 对带空格的多词短语严格包裹双引号 `-"pixel art"`，严防空格后单词反转成正向搜索词！
+        let whNeg = DislikeSteeringEngine.buildWallhavenNegativeTokens(
+            positiveKeyword: "frieren",
+            profile: profile,
+            feedback: feedback,
+            maxTokens: 3
+        )
+        XCTAssertTrue(whNeg.contains("-chibi"))
+        XCTAssertTrue(whNeg.contains("-\"pixel art\""))
+
+        // 5. Danbooru 匿名态严格输出空数组（严守 2-tag 上限），配置有效凭证后自动解锁注入 "-tag"
+        let anonDanNeg = DislikeSteeringEngine.buildDanbooruNegativeTokens(
+            positiveBooruTag: frierenCanonical,
+            profile: profile,
+            feedback: feedback,
+            auth: .empty
+        )
+        XCTAssertTrue(anonDanNeg.isEmpty)
+
+        let authedBundle = SiteAuthBundle(danbooruRaw: "demo_user:abcdefghijklmnop123456")
+        let authedDanNeg = DislikeSteeringEngine.buildDanbooruNegativeTokens(
+            positiveBooruTag: frierenCanonical,
+            profile: profile,
+            feedback: feedback,
+            auth: authedBundle
+        )
+        XCTAssertEqual(authedDanNeg, konaNeg)
+    }
+
+    // MARK: - 11. 原位高斯模糊蒙版保留不跳动、防手抖点回 100% 零误差回滚、21 天衰减与入库自愈测试
+
+    @MainActor
+    func testFrostedMaskToggleReversalZeroDriftAndSelfHealing() {
+        let coord = AppCoordinator(inMemoryOnly: true)
+        for i in 0..<4 {
+            coord.modelContext.insert(
+                WallpaperItem(
+                    title: "Starry_\(i)",
+                    filePath: "/tmp/st_\(i).png",
+                    fileHash: "h_st_\(i)",
+                    styleCategory: .anime,
+                    tags: [WallpaperTagEntry(name: "璀璨星空", source: .vision)],
+                    isFavorite: true
+                )
+            )
+        }
+        try? coord.modelContext.save()
+        coord.reloadAllDataFromStore()
+
+        let reason = RecommendationReason(kind: .collaborativeStyle, badgeText: "同画风", detailText: "测试")
+        let candA = RecommendationCandidate(
+            uniqueKey: "pixiv:77001",
+            platform: .pixiv,
+            siteBadge: "Pixiv",
+            artworkId: "77001",
+            title: "黑白草图测试",
+            authorName: "DraftArtist",
+            authorId: "9090",
+            tags: ["璀璨星空", "黑白单色", "草图线稿"],
+            previewImageUrl: "file:///tmp/nonexistent_a.jpg",
+            originalImageUrl: "file:///tmp/nonexistent_a.png",
+            sourcePageUrl: "https://www.pixiv.net/artworks/77001",
+            pixelWidth: 3840,
+            pixelHeight: 2160,
+            reason: reason,
+            matchedClusterId: "collab_style",
+            sourceSeedId: "pixiv:12345"
+        )
+        let candB = RecommendationCandidate(
+            uniqueKey: "pixiv:77002",
+            platform: .pixiv,
+            siteBadge: "Pixiv",
+            artworkId: "77002",
+            title: "星海彼岸",
+            authorName: "GoodArtist",
+            authorId: "9091",
+            tags: ["璀璨星空"],
+            previewImageUrl: "file:///tmp/nonexistent_b.jpg",
+            originalImageUrl: "file:///tmp/nonexistent_b.png",
+            sourcePageUrl: "https://www.pixiv.net/artworks/77002",
+            pixelWidth: 3840,
+            pixelHeight: 2160,
+            reason: reason
+        )
+
+        coord.injectDiscoverStateForTesting(dailyCandidates: [candA, candB], isRead: true)
+
+        // 1. 首次点击「不喜欢」：卡片必须保留在 activeDiscoverCandidates 原网格位置（覆盖高斯模糊蒙版，绝不突兀消失引发误触）
+        coord.toggleSoftDislikeCandidate(candA, silentToast: true)
+        XCTAssertTrue(coord.isCandidateSoftDisliked(candA))
+        XCTAssertEqual(coord.activeDiscoverCandidates.count, 2)
+        XCTAssertTrue(coord.recommendationFeedback.hasActiveSoftDislikeLearning)
+        XCTAssertNotNil(coord.recommendationFeedback.softDislikedConcepts["monochrome"])
+        XCTAssertGreaterThan(coord.recommendationFeedback.seedBanditStats["pixiv:12345"]?.betaDislike ?? 0, 0)
+
+        // 2. 手抖再次点击「点回来恢复」：蒙版解除，所有刚写入的概念账本、画师负分、种子 beta 与视觉原型 100% 精确清零回滚！
+        coord.toggleSoftDislikeCandidate(candA, silentToast: true)
+        XCTAssertFalse(coord.isCandidateSoftDisliked(candA))
+        XCTAssertTrue(coord.recommendationFeedback.softDislikedConcepts.isEmpty)
+        XCTAssertTrue(coord.recommendationFeedback.softDislikedArtists.isEmpty)
+        XCTAssertTrue(coord.recommendationFeedback.seedBanditStats.isEmpty)
+        XCTAssertTrue(coord.recommendationFeedback.negativeVisualPrototypes.isEmpty)
+        XCTAssertFalse(coord.recommendationFeedback.hasActiveSoftDislikeLearning)
+
+        // 3. 验证 21 天时间半衰期衰减与正向入库自愈
+        let t0 = Date()
+        let entry = SoftDislikeConceptEntry(
+            conceptKey: "monochrome",
+            displayName: "黑白单色",
+            booruNegativeTag: "monochrome",
+            wallhavenNegativeTerm: "monochrome",
+            isArtStyleMedium: true,
+            rawNegativeMass: 2.0,
+            updatedAt: t0
+        )
+        let after21Days = t0.addingTimeInterval(21 * 86400)
+        XCTAssertEqual(entry.effectiveNegativeMass(at: after21Days), 1.0, accuracy: 0.01)
+
+        var store = RecommendationFeedbackStore()
+        store.softDislikedConcepts["monochrome"] = entry
+        DislikeSteeringEngine.recordPositiveSaveAndSelfHeal(in: &store, candidate: candA, isFavorite: true, now: t0)
+        XCTAssertLessThan(store.softDislikedConcepts["monochrome"]?.rawNegativeMass ?? 0, 0.8)
+    }
+
+    // MARK: - 12. 协同种子多臂老虎机信誉转向与 Vision 纯视觉画风距离排斥测试
+
+    func testSeedBanditSteeringAndVisionVisualStylePrototypePenalty() {
+        let now = Date()
+        // 两个同等权重的收藏 Pixiv 种子：Seed 11111 与 Seed 22222
+        let seedWP1 = WallpaperItem(
+            title: "SeedOne",
+            filePath: "/tmp/s1.png",
+            fileHash: "hs1",
+            styleCategory: .anime,
+            isFavorite: true,
+            sourcePlatform: .pixiv,
+            artworkId: "11111",
+            createdAt: now
+        )
+        let seedWP2 = WallpaperItem(
+            title: "SeedTwo",
+            filePath: "/tmp/s2.png",
+            fileHash: "hs2",
+            styleCategory: .anime,
+            isFavorite: true,
+            sourcePlatform: .pixiv,
+            artworkId: "22222",
+            createdAt: now.addingTimeInterval(-60)
+        )
+        let dummyWP3 = WallpaperItem(
+            title: "Dummy3",
+            filePath: "/tmp/s3.png",
+            fileHash: "hs3",
+            styleCategory: .anime,
+            isFavorite: false,
+            createdAt: now.addingTimeInterval(-120)
+        )
+
+        var feedback = RecommendationFeedbackStore()
+        let initialProfile = UserTasteProfileBuilder.buildProfile(wallpapers: [seedWP1, seedWP2, dummyWP3], feedback: feedback, now: now)
+        XCTAssertEqual(initialProfile.seedAnchors.first?.artworkId, "11111")
+
+        // 当 Seed 11111 裂变出的画风连续被点 2 次不喜欢后，Seed 22222 必须在画像种子榜中自动反超跃居第一！
+        feedback.seedBanditStats["pixiv:11111"] = BanditArmStats(alphaAccept: 0, betaDislike: 3.2, updatedAt: now)
+        let steeredProfile = UserTasteProfileBuilder.buildProfile(wallpapers: [seedWP1, seedWP2, dummyWP3], feedback: feedback, now: now)
+        XCTAssertEqual(steeredProfile.seedAnchors.first?.artworkId, "22222")
+
+        // 验证 Vision 神经视觉画风特征距离：构造两类截然不同的图像纹理（高频亮白条纹网格 vs 深邃静谧暗蓝渐变）
+        func renderSyntheticCGImage(isHighFreqBrightGrid: Bool, phaseOffset: Int = 0) -> CGImage {
+            let w = 128, h = 128
+            let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+            let ctx = CGContext(
+                data: nil, width: w, height: h,
+                bitsPerComponent: 8, bytesPerRow: w * 4,
+                space: cs,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            )!
+            if isHighFreqBrightGrid {
+                ctx.setFillColor(CGColor(srgbRed: 0.96, green: 0.95, blue: 0.92, alpha: 1.0))
+                ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+                ctx.setFillColor(CGColor(srgbRed: 0.15, green: 0.15, blue: 0.15, alpha: 1.0))
+                for x in stride(from: phaseOffset, to: w, by: 12) {
+                    ctx.fill(CGRect(x: x, y: 0, width: 5, height: h))
+                }
+                for y in stride(from: phaseOffset, to: h, by: 12) {
+                    ctx.fill(CGRect(x: 0, y: y, width: w, height: 5))
+                }
+            } else {
+                let colors = [
+                    CGColor(srgbRed: 0.04, green: 0.09, blue: 0.24, alpha: 1.0),
+                    CGColor(srgbRed: 0.08, green: 0.22, blue: 0.45, alpha: 1.0)
+                ] as CFArray
+                let grad = CGGradient(colorsSpace: cs, colors: colors, locations: [0.0, 1.0])!
+                ctx.drawLinearGradient(grad, start: .zero, end: CGPoint(x: w, y: h), options: [])
+            }
+            return ctx.makeImage()!
+        }
+
+        let dislikedGridImg = renderSyntheticCGImage(isHighFreqBrightGrid: true, phaseOffset: 0)
+        let similarGridCandidateImg = renderSyntheticCGImage(isHighFreqBrightGrid: true, phaseOffset: 3)
+        let sereneNightCandidateImg = renderSyntheticCGImage(isHighFreqBrightGrid: false)
+
+        let proto = DislikeSteeringEngine.extractVisualStylePrototype(
+            candidateKey: "disliked_proto",
+            cgImage: dislikedGridImg,
+            fallbackHex: "#F2F2EC",
+            styleAmplification: 1.4,
+            now: now
+        )
+        let printObs = proto.featurePrintArchive.flatMap { DislikeSteeringEngine.unarchiveFeaturePrint(from: $0) }
+        let protoList = [(proto: proto, print: printObs, strength: proto.effectiveStrength(at: now))]
+
+        let penaltyForSimilarStyle = DislikeSteeringEngine.computeVisualStylePrototypePenalty(
+            for: similarGridCandidateImg,
+            deserializedPrototypes: protoList
+        )
+        let penaltyForSereneNight = DislikeSteeringEngine.computeVisualStylePrototypePenalty(
+            for: sereneNightCandidateImg,
+            deserializedPrototypes: protoList
+        )
+
+        XCTAssertGreaterThan(penaltyForSimilarStyle, penaltyForSereneNight + 5.0)
+    }
 }
