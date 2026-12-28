@@ -21,6 +21,7 @@ public final class AppCoordinator {
 
     // MARK: - 画廊筛选与导航状态
     public enum SidebarSection: Hashable {
+        case discover
         case allWallpapers
         case favorites
         case recentWeb
@@ -71,6 +72,9 @@ public final class AppCoordinator {
             // 当用户主动点击左侧边栏「采集入库图」时，若顶部残留与之互斥的「仅本地未关联出处」过滤，自动清除以避免空白结果
             if selectedSection == .recentWeb && galleryFilter.sourcePlatforms == [.local] {
                 galleryFilter.sourcePlatforms.removeAll()
+            }
+            if selectedSection == .discover && oldValue != .discover {
+                onEnterDiscoverSection()
             }
         }
     }
@@ -281,9 +285,9 @@ public final class AppCoordinator {
     public private(set) var activeTriggerReason: String = "初始化就绪"
     public private(set) var nextRotationDate: Date? = nil
     /// 每块屏幕 ID -> 当前应用的 WallpaperItem ID
-    public private(set) var activeScreenWallpapers: [String: UUID] = [:]
+    public internal(set) var activeScreenWallpapers: [String: UUID] = [:]
     /// 每块屏幕 ID -> 最近一次应用的缩放填充模式（用于跨桌面空间补刷时保持一致）
-    public private(set) var activeScreenScalingModes: [String: WallpaperScalingMode] = [:]
+    public internal(set) var activeScreenScalingModes: [String: WallpaperScalingMode] = [:]
 
     /// 默认兜底池与全局交互偏好配置
     public var fallbackFollowAppearance: Bool = true {
@@ -456,11 +460,50 @@ public final class AppCoordinator {
     public private(set) var thumbnailPrewarmTotalCount: Int = 0
     public private(set) var metadataSyncRemainingCount: Int = 0
     public private(set) var isCollectorServerOnline: Bool = false
-    public private(set) var downloadTasks: [CollectDownloadTaskItem] = []
+    public internal(set) var downloadTasks: [CollectDownloadTaskItem] = []
     public private(set) var upgradingWallpaperIds: Set<UUID> = []
     public private(set) var upgradingOriginalMatchIds: Set<UUID> = []
     public private(set) var detectedClipboardURL: URL? = nil
     public private(set) var toastMessage: String? = nil
+
+    // MARK: - 灵感推荐（每日特辑、二次元同画风探索、桌面试映与直存图册）状态
+    public var discoverFeedMode: DiscoverFeedMode = .dailyDigest
+    public var discoverFilterAI: Bool = true {
+        didSet {
+            savePreference(discoverFilterAI, forKey: "AuraWall.DiscoverFilterAI")
+            if !isLoadingPreferences && selectedSection == .discover {
+                refreshCurrentDiscoverFeed(forceNextBatch: false)
+            }
+        }
+    }
+    public var discoverMatchScreenAspect: Bool = true {
+        didSet {
+            savePreference(discoverMatchScreenAspect, forKey: "AuraWall.DiscoverMatchScreenAspect")
+            if !isLoadingPreferences && selectedSection == .discover {
+                refreshCurrentDiscoverFeed(forceNextBatch: false)
+            }
+        }
+    }
+    public var isDismissedPixivRecommendTip: Bool = false {
+        didSet { savePreference(isDismissedPixivRecommendTip, forKey: "AuraWall.DismissedPixivRecommendTip") }
+    }
+    public var discoverFocusedClusterId: String? = nil
+    public internal(set) var dailyDigestSnapshot: DailyDigestSnapshot? = nil
+    public internal(set) var forYouCandidates: [RecommendationCandidate] = []
+    public internal(set) var similarSeedDescriptor: SeedWallpaperDescriptor? = nil
+    public internal(set) var similarSeedCandidates: [RecommendationCandidate] = []
+    public internal(set) var discoverTasteProfile: UserTasteProfile? = nil
+    public internal(set) var recommendationFeedback: RecommendationFeedbackStore = RecommendationFeedbackStore()
+    public internal(set) var isDiscoverLoading: Bool = false
+    public internal(set) var discoverErrorMessage: String? = nil
+    public internal(set) var collectingCandidateKeys: Set<String> = []
+    public internal(set) var collectedWallpaperIdByCandidateKey: [String: UUID] = [:]
+    public internal(set) var activeTrialSession: DesktopTrialSession? = nil
+    public internal(set) var isPreparingTrialKey: String? = nil
+    public var inspectingDiscoverCandidate: RecommendationCandidate? = nil
+    @ObservationIgnored internal var discoverFetchTask: Task<Void, Never>? = nil
+    @ObservationIgnored internal var dailyRefreshPageCursor: Int = 0
+    @ObservationIgnored internal var forYouPageCursor: Int = 1
 
     // 画廊过滤、排序与侧边栏聚合统计的高速内存缓存（消除主线程近两千张壁纸的重复过滤重排）
     private var libraryContentRevision: UInt64 = 0
@@ -566,6 +609,7 @@ public final class AppCoordinator {
             self.bootstrapFirstLaunchExperienceIfNeeded()
             self.upgradeExistingLibraryPlatformInferences()
             self.bootstrapMetadataCenterIntegration()
+            self.bootstrapDiscoverRecommendations()
             self.setupAIModelsStatusSubscription()
             self.setupFolderMonitoring()
             self.setupEnvironmentAndRuleEngine()
@@ -658,6 +702,15 @@ public final class AppCoordinator {
         }
         if let savedIgnoredExt = defaults.stringArray(forKey: "AuraWall.MergedIgnoredExternalRecords") {
             mergedIgnoredExternalRecords = Set(savedIgnoredExt)
+        }
+        if defaults.object(forKey: "AuraWall.DiscoverFilterAI") != nil {
+            discoverFilterAI = defaults.bool(forKey: "AuraWall.DiscoverFilterAI")
+        }
+        if defaults.object(forKey: "AuraWall.DiscoverMatchScreenAspect") != nil {
+            discoverMatchScreenAspect = defaults.bool(forKey: "AuraWall.DiscoverMatchScreenAspect")
+        }
+        if defaults.object(forKey: "AuraWall.DismissedPixivRecommendTip") != nil {
+            isDismissedPixivRecommendTip = defaults.bool(forKey: "AuraWall.DismissedPixivRecommendTip")
         }
 
         isEnginePaused = defaults.bool(forKey: "AuraWall.EnginePaused")
@@ -855,10 +908,10 @@ public final class AppCoordinator {
         return wallpapers.first(where: { $0.id == id })
     }
 
-    /// 当前左侧导航是否处于画廊网格浏览分区（排除智能规则、网页采集、重复图片合并与设置中心）
+    /// 当前左侧导航是否处于画廊网格浏览分区（排除灵感推荐、智能规则、网页采集、重复图片合并与设置中心）
     public var isInGallerySection: Bool {
         switch selectedSection {
-        case .rulesEngine, .webCollector, .duplicateMerger, .settings:
+        case .discover, .rulesEngine, .webCollector, .duplicateMerger, .settings:
             return false
         default:
             return true
@@ -1089,7 +1142,7 @@ public final class AppCoordinator {
         activeDesktopIds: Set<UUID>
     ) -> [WallpaperItem] {
         switch section {
-        case .allWallpapers, .rulesEngine, .webCollector, .duplicateMerger, .settings:
+        case .discover, .allWallpapers, .rulesEngine, .webCollector, .duplicateMerger, .settings:
             return allItems.filter { !$0.isGlobalBlocked }
         case .favorites:
             return allItems.filter { $0.isFavorite && !$0.isGlobalBlocked }
@@ -2356,7 +2409,7 @@ public final class AppCoordinator {
             selectedWallpaperId = anchor.id
         }
         switch selectedSection {
-        case .rulesEngine, .webCollector, .duplicateMerger, .settings, .activeOnDesktop:
+        case .discover, .rulesEngine, .webCollector, .duplicateMerger, .settings, .activeOnDesktop:
             selectedSection = .allWallpapers
         default:
             break
@@ -2632,7 +2685,7 @@ public final class AppCoordinator {
     public var currentGalleryDisplayTitle: String {
         var baseName: String
         switch selectedSection {
-        case .allWallpapers, .rulesEngine, .webCollector, .duplicateMerger, .settings:
+        case .discover, .allWallpapers, .rulesEngine, .webCollector, .duplicateMerger, .settings:
             baseName = "全部壁纸"
         case .favorites:
             baseName = "我的收藏"
@@ -2680,7 +2733,7 @@ public final class AppCoordinator {
             baseSource = .folder(id)
         case .folderSubgroup(let folderId, let subName):
             baseSource = .folderSubgroup(folderId, subName)
-        case .activeOnDesktop, .blocked, .rulesEngine, .webCollector, .duplicateMerger, .settings:
+        case .discover, .activeOnDesktop, .blocked, .rulesEngine, .webCollector, .duplicateMerger, .settings:
             return nil
         }
         return CustomRotationPlaylist(
@@ -3041,7 +3094,7 @@ public final class AppCoordinator {
 
     // MARK: - 定时轮换计时器与锁定/屏蔽控制
 
-    private func scheduleRotationTimer() {
+    internal func scheduleRotationTimer() {
         stopRotationTimer()
         guard !isEnginePaused else { return }
 
@@ -3071,7 +3124,7 @@ public final class AppCoordinator {
         }
     }
 
-    private func stopRotationTimer() {
+    internal func stopRotationTimer() {
         rotationTimer?.invalidate()
         rotationTimer = nil
         nextRotationDate = nil
@@ -3352,7 +3405,7 @@ public final class AppCoordinator {
         }
     }
 
-    private func updateDownloadTask(
+    internal func updateDownloadTask(
         id: UUID,
         status: CollectDownloadTaskItem.Status,
         error: String? = nil,

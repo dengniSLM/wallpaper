@@ -1146,6 +1146,79 @@ final class AuraWallCoreTests: XCTestCase {
             }
             coord.clearMultiSelection()
         }
+
+        // 18. 灵感推荐工作台（每日特辑 + 二次元同画风推荐理由 + 桌面试映实时控制条 + 最小窗口 1200x700 防切边验证）
+        let sampleWallpapers = Array(coord.wallpapers.prefix(6))
+        if !sampleWallpapers.isEmpty {
+            coord.createAlbum(name: "二次元精选")
+            var mockDiscoverList: [RecommendationCandidate] = []
+            let demoSpecs: [(String, String, String, RecommendationReasonKind, String, String)] = [
+                ("pixiv:11920451", "Pixiv", "星降る夜の約束 · 苍穹回响", .collaborativeStyle, "同画风推荐 · 源自《夏空》", "ASK"),
+                ("pixiv:11988312", "Pixiv", "黎明前のアリア", .favoriteArtist, "喜爱画师 · @超凶の狄璐卡", "超凶の狄璐卡"),
+                ("konachan:368912", "Konachan", "葬送的芙莉莲 · 璀璨星空", .characterOrIP, "挚爱角色/IP · #芙莉莲", "FrierenArt"),
+                ("danbooru:7845120", "Danbooru", "蔚蓝档案 · 夏日海岸线", .characterOrIP, "挚爱角色/IP · #蔚蓝档案", "Nagu"),
+                ("wallhaven:we9x2p", "Wallhaven", "赛博霓虹 · 21:9 极夜都市", .aestheticCluster, "同频审美 · 暗调青蓝", "VoidVisual"),
+                ("bing:20261228", "4K 每日视野", "冰岛极光下的黑沙滩", .serendipity4K, "每日视野 · 4K 超清摄影", "NordicLens")
+            ]
+
+            for (idx, spec) in demoSpecs.enumerated() {
+                let refWP = sampleWallpapers[idx % sampleWallpapers.count]
+                let localFileStr = refWP.fileURL.absoluteString
+                _ = await ThumbnailCache.shared.remotePreviewImage(primaryURL: localFileStr, maxPixel: 720)
+                mockDiscoverList.append(
+                    RecommendationCandidate(
+                        uniqueKey: spec.0,
+                        platform: spec.1 == "Pixiv" ? .pixiv : (spec.1 == "Konachan" ? .konachan : .wallhaven),
+                        siteBadge: spec.1,
+                        artworkId: "\(10000 + idx)",
+                        title: spec.2,
+                        authorName: spec.5,
+                        authorId: "\(2000 + idx)",
+                        tags: ["璀璨星空", "芙莉莲", "4K超清"],
+                        previewImageUrl: localFileStr,
+                        originalImageUrl: localFileStr,
+                        sourcePageUrl: "https://www.pixiv.net/artworks/\(10000 + idx)",
+                        pixelWidth: idx == 4 ? 3440 : 3840,
+                        pixelHeight: idx == 4 ? 1440 : 2160,
+                        primaryHexHint: refWP.primaryHex,
+                        styleHint: .anime,
+                        popularityCount: 5200,
+                        isAIGenerated: false,
+                        reason: RecommendationReason(
+                            kind: spec.3,
+                            badgeText: spec.4,
+                            detailText: "基于端侧审美画像自动匹配"
+                        )
+                    )
+                )
+            }
+
+            let mockTrial = DesktopTrialSession(
+                candidate: mockDiscoverList[0],
+                tempFileURL: sampleWallpapers[0].fileURL,
+                savedActiveScreenWallpapers: [:],
+                savedActiveScreenScalingModes: [:],
+                savedSystemDesktopURLsByScreenId: [:],
+                wasEnginePausedBeforeTrial: false
+            )
+            coord.injectDiscoverStateForTesting(
+                dailyCandidates: mockDiscoverList,
+                isRead: false,
+                trialSession: mockTrial
+            )
+            // 先在画廊态拍一张验证左侧边栏「灵感推荐 · 今日 6」未读胶囊，再切入灵感推荐拍最小窗口 1200x700 完整布局
+            coord.selectedSection = .allWallpapers
+            try snapshotView(MainWindowView(coordinator: coord), width: 1200, height: 700, filename: "19a_sidebar_discover_unread_badge.png")
+
+            coord.selectedSection = .discover
+            try snapshotView(MainWindowView(coordinator: coord), width: 1200, height: 760, filename: "19b_discover_daily_and_trial_1200.png")
+        }
+
+        // 19. 0 图新用户冷启动审美破冰引导页快照
+        let coldCoord = AppCoordinator(inMemoryOnly: true)
+        coldCoord.rebuildDiscoverTasteProfile()
+        coldCoord.selectedSection = .discover
+        try snapshotView(MainWindowView(coordinator: coldCoord), width: 1200, height: 700, filename: "20_discover_cold_start_1200x700.png")
     }
 
     // MARK: - 视觉分类重构、零子串碰撞、二次元主体分流与角色汉化专项测试

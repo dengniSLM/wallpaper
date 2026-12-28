@@ -30,7 +30,8 @@ description: AuraWall (macOS 原生桌面壁纸管理与智能调度工具) AI A
     - `RuleDefinitions.swift`：可序列化的动态筛选条件 `SmartFilterCriteria`、模块化触发条件集 `RuleConditionSet`（含跨午夜时间窗口）、环境快照 `EnvironmentSnapshot` 与网页采集通信载荷。
     - `WallpaperModels.swift`：SwiftData `@Model` 实体（`WallpaperItem` 含解耦路径的 `contentHash`、`AlbumItem`、`SourceFolderItem`、`ScheduleRuleItem`）。
     - `MetadataCenterModels.swift`：跨设备单图附属元数据记录 `WallpaperMetadataRecord`、离线快照归档 `MetadataSnapshotArchive` 与自部署同步协议 DTO。
-  - `Services/`（按五大业务域分门别类组织）：
+    - `RecommendationModels.swift`：灵感推荐候选壁纸、可解释推荐理由、端侧分簇审美画像 `UserTasteProfile`、负反馈记忆库、每日特辑快照与零污染桌面试映会话模型。
+  - `Services/`（按六大业务域分门别类组织）：
     - `Library/`（图库存储、缓存、监听与去重）：
       - `StorageService.swift`：托管图库与外部引用路径管理、分块采样快速 SHA-256 内容指纹、外部引用元数据指纹、云盘 `SF_DATALESS` 仅在线文件跳过保护、本地文件名多平台元数据智能推断。
       - `ThumbnailCache.swift`：双级缩略图缓存（一级线程安全 `NSCache` 同步直出 + 二级磁盘缓存 + `CGImageSourceCreateThumbnailAtIndex` 硬件一步降采样）。
@@ -38,24 +39,26 @@ description: AuraWall (macOS 原生桌面壁纸管理与智能调度工具) AI A
       - `DuplicateDetectionService.swift`：三级漏斗式重复图片检测及多维画质择优评分服务。
       - `QuickLookPreviewCoordinator.swift`：原生空格键 QuickLook 大图速览桥接器。
     - `AI/`（端侧色彩聚类与多引擎视觉打标）：
-      - `ImageAnalyzer.swift`、`CamieTaggerService.swift`、`WDTaggerService.swift`、`AnimeTagKnowledgeBase.swift`、`AnimeTagCompressedLexicon.swift`：后台并发限流（8 槽位）离线分析管线，执行 **12 色系宏观汇聚投票 + 同色系代表色优选** 色彩聚类，以及 **Camie-Tagger-v2 旗舰引擎 / WD-SwinV2-Tagger-v3 轻量 CoreML 引擎 + macOS `Vision` 保底** 的多档位打标。
+      - `ImageAnalyzer.swift`、`CamieTaggerService.swift`、`WDTaggerService.swift`、`AnimeTagKnowledgeBase.swift`、`AnimeTagCompressedLexicon.swift`：后台并发限流（8 槽位）离线分析管线，执行 **12 色系宏观汇聚投票 + 同色系代表色优选** 色彩聚类，以及 **Camie-Tagger-v2 旗舰引擎 / WD-SwinV2-Tagger-v3 轻量 CoreML 引擎 + macOS `Vision` 保底** 的多档位打标与跨语种逆向检索词桥。
     - `Collector/`（网页采集、站点凭证与逆向搜原图）：
       - `LocalCollectorServer.swift`、`SiteURLParser.swift`、`SiteCredentialService.swift`：基于 `Network.framework` 的 `127.0.0.1:27182` 本地 HTTP 接收服务、多站点 Cookie/API 密钥智能解析校验与防盗链下载器。
       - `PlatformMetadataFetcher.swift`：拉取 Pixiv（`?lang=zh` 官方中文标签翻译 + 原始命名）、Wallhaven、Konachan/Yande.re 元数据。
       - `OriginalImageSearcher.swift`：全网逆向「搜原图」双层服务（内置 IQDB / Danbooru / Moebooru / SauceNAO / Trace.moe 穿透与五大外部视觉引擎直达）。
+    - `Recommendation/`（端侧审美画像与多源同画风推荐发现）：
+      - `UserTasteProfileBuilder.swift`、`RecommendationService.swift`：端侧喜爱权重 + 60 天半衰期衰减 + TF-IDF 泛词抑制分簇画像引擎，以及 Pixiv 协同相似 / 喜爱画师 / Danbooru / Konachan / Wallhaven 多图站礼貌召回、本地去重与 MMR 多样性重排服务。
     - `Scheduling/`（环境感知、规则裁决与多屏渲染）：
       - `ContextMonitor.swift`、`RuleEngine.swift`、`WallpaperApplier.swift`：多维系统环境实时监听、纯函数优先级规则裁决与 `NSWorkspace` 多屏原生渲染。
     - `Sync/`（图片元数据中心与跨设备同步）：
       - `MetadataCenterService.swift`：基于纯内容指纹 `contentHash` 的本地 O(1) 元数据记忆库、离线单文件 `.aurawallmeta.json` 导入导出，以及对接外部自部署 PostgreSQL 同步中心的 Outbox Push / `server_seq` 增量 Pull 客户端。
-  - `AppState/`：`AppCoordinator.swift` 与 `AppCoordinator+MetadataCenter.swift` 全局状态协调中枢。
-  - `Views/`：按 `Gallery/`、`Rules/`、`Collector/`、`Duplicates/`、`Settings/`、`MenuBar/`、`Theme/` 分组组织的原生 SwiftUI 视图。
+  - `AppState/`：`AppCoordinator.swift`、`AppCoordinator+MetadataCenter.swift` 与 `AppCoordinator+Discover.swift` 全局状态协调中枢。
+  - `Views/`：按 `Discover/`、`Gallery/`、`Rules/`、`Collector/`、`Duplicates/`、`Settings/`、`MenuBar/`、`Theme/` 分组组织的原生 SwiftUI 视图。
 - **`Sources/AuraWallApp`（可执行 App Target）**
   - `AuraWallApp.swift`：管理独立主窗口与 `MenuBarExtra(.window)`，实现关闭主窗口自动隐藏 Dock 图标并保持菜单栏后台常驻。
 - **`server/` 与 `deploy/`（可选自部署元数据中心服务端）**
   - Go + PostgreSQL 轻量元数据同步服务与 Docker Compose 一键编排（Bearer `API_TOKEN` 鉴权，仅存储纯图片附属元数据，不存原图文件）。
 - **`extension/`**：标准 Manifest V3 Chromium 原图采集扩展（`background.js`、`content.js`、`popup.js`）。
 - **`assets/`**：高清 Retina 应用图标 `AppIcon.icns` 与官方品牌徽标 `AppLogo.png`。
-- **`Tests/AuraWallTests/`**：核心单元测试（`AuraWallCoreTests.swift`、`MetadataCenterTests.swift`）与全界面离屏 AppKit 窗口 PNG 快照生成器。
+- **`Tests/AuraWallTests/`**：核心单元测试（`AuraWallCoreTests.swift`、`MetadataCenterTests.swift`、`RecommendationTests.swift`）与全界面离屏 AppKit 窗口 PNG 快照生成器。
 
 ---
 

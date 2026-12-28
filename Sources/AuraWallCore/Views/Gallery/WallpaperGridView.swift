@@ -760,6 +760,14 @@ struct WallpaperCardView: View, Equatable {
         }
 
         Button {
+            withAnimation(AuraWallAnimation.pillMicro) {
+                coordinator.exploreSimilarStyle(for: item)
+            }
+        } label: {
+            Label("探索相似风格壁纸...", systemImage: "wand.and.stars")
+        }
+
+        Button {
             coordinator.findDuplicatesForWallpaper(item)
         } label: {
             Label("查找此图的重复 / 相似壁纸...", systemImage: "square.on.square")

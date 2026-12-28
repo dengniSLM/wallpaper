@@ -182,7 +182,7 @@ public struct MainWindowView: View {
     private func selectSidebarSection(_ tag: AppCoordinator.SidebarSection) {
         let targetIsNonGallery: Bool = {
             switch tag {
-            case .rulesEngine, .webCollector, .duplicateMerger, .settings:
+            case .discover, .rulesEngine, .webCollector, .duplicateMerger, .settings:
                 return true
             default:
                 return false
@@ -203,9 +203,29 @@ public struct MainWindowView: View {
             // 上部：专注图库浏览与目录/相册/题材分类的可滚动区
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 14) {
-                    // 1. 图库核心概览
+                    // 1. 图库核心概览与每日灵感推荐
                     VStack(alignment: .leading, spacing: 2) {
                         sidebarGroupHeader("图库")
+
+                        sidebarCustomRow(
+                            title: "灵感推荐",
+                            icon: "sparkles",
+                            color: Color.accentColor,
+                            tag: .discover
+                        ) {
+                            let unread = coordinator.unreadDailyDiscoverBadgeCount
+                            if unread > 0 {
+                                let isSelected = (coordinator.selectedSection == .discover)
+                                Text("今日 \(unread)")
+                                    .font(.system(size: 9.5, weight: .bold, design: .rounded))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1)
+                                    .background(
+                                        Capsule().fill(isSelected ? Color.white.opacity(0.24) : Color.accentColor.opacity(0.16))
+                                    )
+                                    .foregroundStyle(isSelected ? .white : Color.accentColor)
+                            }
+                        }
 
                         sidebarRow(
                             title: "全部壁纸",
@@ -551,6 +571,8 @@ public struct MainWindowView: View {
     @ViewBuilder
     private var detailContent: some View {
         switch coordinator.selectedSection {
+        case .discover:
+            DiscoverView(coordinator: coordinator)
         case .rulesEngine:
             RulesManagerView(coordinator: coordinator)
         case .webCollector:

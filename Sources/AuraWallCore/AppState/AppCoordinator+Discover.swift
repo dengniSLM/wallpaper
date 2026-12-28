@@ -1,0 +1,799 @@
+import Foundation
+import SwiftUI
+import AppKit
+
+// MARK: - AppCoordinator 灵感推荐、二次元同画风探索、零污染「桌面一键试映」与「直存指定图册」扩展
+
+extension AppCoordinator {
+
+    // MARK: - 持久化文件路径与启动静默恢复
+
+    private var discoverFeedbackFileURL: URL {
+        StorageService.shared.recommendationsDirectory.appendingPathComponent("feedback_store.json")
+    }
+
+    private func dailyDigestFileURL(for dateKey: String) -> URL {
+        StorageService.shared.recommendationsDirectory.appendingPathComponent("daily_\(dateKey).json")
+    }
+
+    /// 应用启动时加载历史负反馈与当日已缓存的每日灵感特辑（0 网络请求）
+    internal func bootstrapDiscoverRecommendations() {
+        StorageService.shared.cleanupStaleTrialPreviewFiles(maxAgeHours: 36)
+        loadRecommendationFeedbackFromDisk()
+        loadTodayDailyDigestFromDiskIfAvailable()
+        rebuildDiscoverTasteProfile()
+    }
+
+    public func rebuildDiscoverTasteProfile() {
+        let profile = UserTasteProfileBuilder.buildProfile(
+            wallpapers: wallpapers,
+            albums: albums,
+            activeDesktopIds: activeDesktopWallpaperIds,
+            environment: environment,
+            feedback: recommendationFeedback
+        )
+        self.discoverTasteProfile = profile
+    }
+
+    /// 左侧边栏「灵感推荐」未读数量徽章（仅当今日特辑已生成且尚未点开浏览时显示）
+    public var unreadDailyDiscoverBadgeCount: Int {
+        guard let snap = dailyDigestSnapshot,
+              snap.dateKey == DailyDigestSnapshot.makeDateKey(),
+              !snap.isRead else {
+            return 0
+        }
+        return snap.candidates.count
+    }
+
+    /// 当前激活浏览模式下经过局部兴趣簇与 AI 开关过滤后的可见推荐候选列表
+    public var activeDiscoverCandidates: [RecommendationCandidate] {
+        let rawList: [RecommendationCandidate]
+        switch discoverFeedMode {
+        case .dailyDigest:
+            rawList = dailyDigestSnapshot?.candidates ?? []
+        case .forYou:
+            rawList = forYouCandidates
+        case .similarSeed:
+            rawList = similarSeedCandidates
+        }
+
+        return rawList.filter { item in
+            if discoverFilterAI && item.isAIGenerated {
+                return false
+            }
+            if recommendationFeedback.dismissedCandidateKeys.contains(item.uniqueKey) {
+                return false
+            }
+            if let ak = item.normalizedArtistKey, recommendationFeedback.blockedArtists.contains(ak) {
+                return false
+            }
+            if let focusCluster = discoverFocusedClusterId, discoverFeedMode != .similarSeed {
+                if focusCluster == "collab_style" {
+                    return item.reason.kind == .collaborativeStyle || item.matchedClusterId == "collab_style"
+                }
+                if focusCluster == "fav_artists" {
+                    return item.reason.kind == .favoriteArtist || item.matchedClusterId == "fav_artists"
+                }
+                return item.matchedClusterId == focusCluster
+            }
+            return true
+        }
+    }
+
+    /// 当用户进入左侧边栏「灵感推荐」工作台时触发
+    public func onEnterDiscoverSection() {
+        rebuildDiscoverTasteProfile()
+        let todayKey = DailyDigestSnapshot.makeDateKey()
+
+        if var snap = dailyDigestSnapshot, snap.dateKey == todayKey {
+            if !snap.isRead {
+                snap.isRead = true
+                dailyDigestSnapshot = snap
+                saveDailyDigestToDisk(snap)
+            }
+            if snap.candidates.isEmpty && !isDiscoverLoading && !isInMemoryOnly {
+                refreshCurrentDiscoverFeed(forceNextBatch: false)
+            }
+            return
+        }
+
+        if !(discoverTasteProfile?.isColdStart ?? false) && !isInMemoryOnly {
+            refreshCurrentDiscoverFeed(forceNextBatch: false)
+        }
+    }
+
+    /// 切换推荐浏览模式（每日特辑 / 猜你喜欢 / 相似画风）
+    public func selectDiscoverFeedMode(_ mode: DiscoverFeedMode) {
+        guard discoverFeedMode != mode else { return }
+        discoverFeedMode = mode
+        discoverErrorMessage = nil
+
+        switch mode {
+        case .dailyDigest:
+            if (dailyDigestSnapshot?.candidates.isEmpty ?? true) && !isDiscoverLoading && !isInMemoryOnly {
+                refreshCurrentDiscoverFeed(forceNextBatch: false)
+            }
+        case .forYou:
+            if forYouCandidates.isEmpty && !isDiscoverLoading && !isInMemoryOnly {
+                refreshCurrentDiscoverFeed(forceNextBatch: false)
+            }
+        case .similarSeed:
+            if similarSeedCandidates.isEmpty, similarSeedDescriptor != nil, !isDiscoverLoading, !isInMemoryOnly {
+                refreshCurrentDiscoverFeed(forceNextBatch: false)
+            }
+        }
+    }
+
+    /// 从画廊右键菜单或右侧检视面板对任意本地壁纸触发「探索相似风格壁纸」
+    public func exploreSimilarStyle(for item: WallpaperItem) {
+        let seed = SeedWallpaperDescriptor(from: item)
+        self.similarSeedDescriptor = seed
+        self.similarSeedCandidates = []
+        self.discoverFocusedClusterId = nil
+        self.discoverFeedMode = .similarSeed
+        if selectedSection != .discover {
+            selectedSection = .discover
+        }
+        if !isInMemoryOnly {
+            refreshCurrentDiscoverFeed(forceNextBatch: false)
+        }
+    }
+
+    /// 刷新当前激活的推荐流（forceNextBatch == true 表示用户主动点击「换一批」向后翻页）
+    public func refreshCurrentDiscoverFeed(forceNextBatch: Bool) {
+        rebuildDiscoverTasteProfile()
+        guard let profile = discoverTasteProfile else { return }
+
+        discoverFetchTask?.cancel()
+        isDiscoverLoading = true
+        discoverErrorMessage = nil
+
+        let mode = discoverFeedMode
+        let ownership = LocalLibraryOwnershipIndex(wallpapers: wallpapers)
+        var feedbackSnap = recommendationFeedback
+        feedbackSnap.pruneExpiredExposures()
+        let authSnap = currentSiteAuthBundle
+        let filterAI = discoverFilterAI
+        let strictAspect = discoverMatchScreenAspect
+        let focusCluster = discoverFocusedClusterId
+        let seedSnap = similarSeedDescriptor
+
+        if forceNextBatch {
+            if mode == .dailyDigest {
+                dailyRefreshPageCursor += 1
+            } else if mode == .forYou {
+                forYouPageCursor += 1
+            }
+        }
+        let dailyPage = dailyRefreshPageCursor
+        let fyPage = forYouPageCursor
+
+        discoverFetchTask = Task { @MainActor [weak self] in
+            guard let self = self else { return }
+
+            let fetched: [RecommendationCandidate]
+            switch mode {
+            case .dailyDigest:
+                fetched = await RecommendationService.shared.generateDailyDigest(
+                    profile: profile,
+                    ownership: ownership,
+                    feedback: feedbackSnap,
+                    auth: authSnap,
+                    filterAI: filterAI,
+                    strictScreenAspect: strictAspect,
+                    targetCount: 18,
+                    pageOffset: dailyPage
+                )
+            case .forYou:
+                fetched = await RecommendationService.shared.fetchForYouRecommendations(
+                    profile: profile,
+                    ownership: ownership,
+                    feedback: feedbackSnap,
+                    auth: authSnap,
+                    focusedClusterId: focusCluster,
+                    filterAI: filterAI,
+                    strictScreenAspect: strictAspect,
+                    page: fyPage,
+                    targetCount: 28
+                )
+            case .similarSeed:
+                if let seed = seedSnap {
+                    fetched = await RecommendationService.shared.fetchSimilarStyleRecommendations(
+                        for: seed,
+                        profile: profile,
+                        ownership: ownership,
+                        feedback: feedbackSnap,
+                        auth: authSnap,
+                        filterAI: filterAI,
+                        strictScreenAspect: strictAspect,
+                        targetCount: 24
+                    )
+                } else {
+                    fetched = []
+                }
+            }
+
+            guard !Task.isCancelled else { return }
+            self.isDiscoverLoading = false
+
+            if fetched.isEmpty {
+                self.discoverErrorMessage = "暂未找到符合当前筛选与网络环境的推荐壁纸，可尝试关闭严格比例限制或点击重试"
+                return
+            }
+
+            switch mode {
+            case .dailyDigest:
+                let todayKey = DailyDigestSnapshot.makeDateKey()
+                let snap = DailyDigestSnapshot(
+                    dateKey: todayKey,
+                    generatedAt: Date(),
+                    isRead: self.selectedSection == .discover,
+                    candidates: fetched
+                )
+                self.dailyDigestSnapshot = snap
+                self.saveDailyDigestToDisk(snap)
+                let now = Date()
+                for c in fetched.prefix(12) {
+                    self.recommendationFeedback.recentDailyExposedAt[c.uniqueKey] = now
+                }
+                self.recommendationFeedback.pruneExpiredExposures(now: now)
+                self.saveRecommendationFeedbackToDisk()
+
+            case .forYou:
+                self.forYouCandidates = fetched
+
+            case .similarSeed:
+                self.similarSeedCandidates = fetched
+            }
+        }
+    }
+
+    // MARK: - 0 图冷启动审美破冰配置
+
+    public func applyColdStartPreferences(
+        styles: Set<WallpaperStyleCategory>,
+        brightness: BrightnessLevel?
+    ) {
+        let effectiveStyles = styles.isEmpty ? Set([WallpaperStyleCategory.anime, .nightSky]) : styles
+        recommendationFeedback.coldStartPreferredStyles = effectiveStyles
+        recommendationFeedback.coldStartBrightness = brightness
+        saveRecommendationFeedbackToDisk()
+        rebuildDiscoverTasteProfile()
+        if !isInMemoryOnly {
+            refreshCurrentDiscoverFeed(forceNextBatch: false)
+        }
+    }
+
+    // MARK: - 零污染「桌面一键试映」（Live Desktop Trial）
+
+    /// 将推荐壁纸下载至临时缓存目录并直接铺上真机桌面试映（不写入 SwiftData 图库）
+    public func startDesktopTrial(for candidate: RecommendationCandidate) {
+        guard isPreparingTrialKey != candidate.uniqueKey else { return }
+        isPreparingTrialKey = candidate.uniqueKey
+        let authSnap = currentSiteAuthBundle
+
+        // 若当前已在试映另一张图，继承最初进入试映前备份的原桌面快照（确保连续试映多张后仍能一键恢复原桌面）
+        let preservedActiveWPs = activeTrialSession?.savedActiveScreenWallpapers ?? activeScreenWallpapers
+        let preservedScalingModes = activeTrialSession?.savedActiveScreenScalingModes ?? activeScreenScalingModes
+        let preservedWasPaused = activeTrialSession?.wasEnginePausedBeforeTrial ?? isEnginePaused
+        var preservedSystemURLs = activeTrialSession?.savedSystemDesktopURLsByScreenId ?? [:]
+        if activeTrialSession == nil {
+            for sc in environment.screens {
+                if let nsScreen = WallpaperApplier.shared.findNSScreen(matching: sc),
+                   let currentURL = NSWorkspace.shared.desktopImageURL(for: nsScreen) {
+                    preservedSystemURLs[sc.id] = currentURL
+                }
+            }
+        }
+
+        Task { @MainActor [weak self] in
+            guard let self = self else { return }
+            defer {
+                if self.isPreparingTrialKey == candidate.uniqueKey {
+                    self.isPreparingTrialKey = nil
+                }
+            }
+
+            do {
+                let tempURL = try await Self.prepareTrialImageFile(for: candidate, auth: authSnap)
+                // 暂停后台自动轮播计时器，避免试映期间被自动切图打断
+                self.stopRotationTimer()
+
+                let scaling = self.activeRule?.scalingMode ?? self.fallbackScalingMode
+                let preferDark = (self.environment.appearance == .dark)
+                _ = WallpaperApplier.shared.applyWallpaperToAllScreens(
+                    fileURL: tempURL,
+                    primaryHex: candidate.primaryHexHint,
+                    scalingMode: scaling,
+                    preferDarkBackdrop: preferDark
+                )
+
+                self.activeTrialSession = DesktopTrialSession(
+                    candidate: candidate,
+                    tempFileURL: tempURL,
+                    savedActiveScreenWallpapers: preservedActiveWPs,
+                    savedActiveScreenScalingModes: preservedScalingModes,
+                    savedSystemDesktopURLsByScreenId: preservedSystemURLs,
+                    wasEnginePausedBeforeTrial: preservedWasPaused
+                )
+                self.showToast("正在桌面试映《\(candidate.title)》，满意可一键存入图册")
+            } catch {
+                self.showToast("试映加载失败：\(error.localizedDescription)")
+            }
+        }
+    }
+
+    /// 在当前可见推荐列表中顺次试映下一张候选壁纸
+    public func trialNextDiscoverCandidate() {
+        let visible = activeDiscoverCandidates
+        guard !visible.isEmpty else { return }
+        if let currentKey = activeTrialSession?.candidate.uniqueKey,
+           let idx = visible.firstIndex(where: { $0.uniqueKey == currentKey }) {
+            let nextIdx = (idx + 1) % visible.count
+            startDesktopTrial(for: visible[nextIdx])
+        } else if let first = visible.first {
+            startDesktopTrial(for: first)
+        }
+    }
+
+    /// 退出桌面试映并一键恢复试映前的原始桌面壁纸与轮播状态
+    public func restoreDesktopFromTrial() {
+        guard let session = activeTrialSession else { return }
+        activeTrialSession = nil
+
+        let preferDark = (environment.appearance == .dark)
+        var restoredFromLibrary = false
+
+        for sc in environment.screens {
+            guard let nsScreen = WallpaperApplier.shared.findNSScreen(matching: sc) else { continue }
+            if let wpId = session.savedActiveScreenWallpapers[sc.id],
+               let wp = wallpapers.first(where: { $0.id == wpId }) {
+                let scale = session.savedActiveScreenScalingModes[sc.id] ?? fallbackScalingMode
+                _ = WallpaperApplier.shared.applyWallpaper(
+                    fileURL: wp.fileURL,
+                    primaryHex: wp.primaryHex,
+                    scalingMode: scale,
+                    preferDarkBackdrop: preferDark,
+                    to: nsScreen
+                )
+                restoredFromLibrary = true
+            } else if let origSysURL = session.savedSystemDesktopURLsByScreenId[sc.id] {
+                _ = WallpaperApplier.shared.applyWallpaper(
+                    fileURL: origSysURL,
+                    primaryHex: "#1E222D",
+                    scalingMode: fallbackScalingMode,
+                    preferDarkBackdrop: preferDark,
+                    to: nsScreen
+                )
+            }
+        }
+
+        if !restoredFromLibrary && session.savedSystemDesktopURLsByScreenId.isEmpty {
+            WallpaperApplier.shared.releaseDesktopOverlays()
+        }
+
+        activeScreenWallpapers = session.savedActiveScreenWallpapers
+        activeScreenScalingModes = session.savedActiveScreenScalingModes
+        if !session.wasEnginePausedBeforeTrial && !isEnginePaused {
+            scheduleRotationTimer()
+        }
+        showToast("已退出试映并恢复原桌面壁纸")
+    }
+
+    private static func prepareTrialImageFile(
+        for candidate: RecommendationCandidate,
+        auth: SiteAuthBundle
+    ) async throws -> URL {
+        let safeKey = candidate.uniqueKey
+            .replacingOccurrences(of: ":", with: "_")
+            .replacingOccurrences(of: "/", with: "_")
+        let dir = StorageService.shared.trialPreviewCacheDirectory
+
+        // 若缓存目录已存在先前试映下载好的同源图片文件，直接秒复用
+        for ext in ["png", "jpg", "webp"] {
+            let existing = dir.appendingPathComponent("trial_\(safeKey).\(ext)")
+            if FileManager.default.fileExists(atPath: existing.path) {
+                return existing
+            }
+        }
+
+        // 解析最佳下载直链（对 Pixiv 作品优先查询真原图直链，若未配 Cookie 降级回退使用 1200px 完整画幅预览图）
+        var resolvedCandidate = candidate
+        if candidate.platform == .pixiv {
+            if let pxMeta = try? await PlatformMetadataFetcher.shared.fetchPixivMetadata(
+                illustId: candidate.artworkId,
+                auth: auth
+            ), let orig = pxMeta.originalImageUrl {
+                resolvedCandidate.originalImageUrl = orig
+            } else {
+                resolvedCandidate.originalImageUrl = candidate.previewImageUrl
+            }
+        }
+
+        let payload = resolvedCandidate.toWebCollectPayload()
+        do {
+            let (data, ext) = try await LocalCollectorServer.downloadOriginalImageData(for: payload, auth: auth)
+            let dst = dir.appendingPathComponent("trial_\(safeKey).\(ext)")
+            try data.write(to: dst, options: .atomic)
+            return dst
+        } catch {
+            // 若原图直链拉取受限（如未登录 Pixiv），回退拉取高清预览图供桌面试映
+            var fallbackPayload = payload
+            fallbackPayload.imageUrl = candidate.previewImageUrl
+            let (data, ext) = try await LocalCollectorServer.downloadOriginalImageData(for: fallbackPayload, auth: auth)
+            let dst = dir.appendingPathComponent("trial_\(safeKey)_prev.\(ext)")
+            try data.write(to: dst, options: .atomic)
+            return dst
+        }
+    }
+
+    // MARK: - 「一键无损入库 / 直存指定我的相册（图册）」闭环
+
+    /// 新建固定相册并将指定推荐壁纸无损下载直接归入该新相册
+    public func createAlbumAndSaveCandidate(
+        _ candidate: RecommendationCandidate,
+        albumName: String,
+        markFavorite: Bool = false
+    ) {
+        let trimmed = albumName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let album = AlbumItem(name: trimmed, iconName: "sparkles.rectangle.stack.fill", sortOrder: albums.count)
+        modelContext.insert(album)
+        saveStore()
+        saveRecommendationCandidate(
+            candidate,
+            targetAlbum: album,
+            markFavorite: markFavorite,
+            applyToDesktop: activeTrialSession?.candidate.uniqueKey == candidate.uniqueKey
+        )
+    }
+
+    /// 将推荐候选无损下载存入本地托管图库，并按需一步归入指定的「我的相册」或点亮红心收藏
+    public func saveRecommendationCandidate(
+        _ candidate: RecommendationCandidate,
+        targetAlbum: AlbumItem? = nil,
+        markFavorite: Bool = false,
+        applyToDesktop: Bool = false
+    ) {
+        // 若本次会话已下载入库过该候选，直接执行相册挂载或设为壁纸，绝不重复消耗流量
+        if let existingId = collectedWallpaperIdByCandidateKey[candidate.uniqueKey],
+           let existingWP = wallpapers.first(where: { $0.id == existingId }) {
+            attachSavedWallpaperToDestination(
+                existingWP,
+                candidateKey: candidate.uniqueKey,
+                targetAlbum: targetAlbum,
+                markFavorite: markFavorite,
+                applyToDesktop: applyToDesktop
+            )
+            return
+        }
+
+        guard !collectingCandidateKeys.contains(candidate.uniqueKey) else { return }
+        collectingCandidateKeys.insert(candidate.uniqueKey)
+
+        let authSnap = currentSiteAuthBundle
+        let targetAlbumId = targetAlbum?.id
+        let isCurrentlyTrialingThis = (activeTrialSession?.candidate.uniqueKey == candidate.uniqueKey)
+        let shouldApply = applyToDesktop || isCurrentlyTrialingThis
+
+        let taskItem = CollectDownloadTaskItem(
+            title: candidate.title,
+            sourceUrl: candidate.sourcePageUrl,
+            platform: candidate.platform,
+            status: .downloading
+        )
+        downloadTasks.insert(taskItem, at: 0)
+        let taskId = taskItem.id
+
+        Task { @MainActor [weak self] in
+            guard let self = self else { return }
+            defer {
+                self.collectingCandidateKeys.remove(candidate.uniqueKey)
+            }
+
+            do {
+                var enriched = candidate
+                // 对 Pixiv（或含上游 Pixiv ID 的作品）自动补齐 img-original 无损原图直链与 ?lang=zh 官方中文标签
+                let lookupPxId = (candidate.platform == .pixiv) ? candidate.artworkId : candidate.upstreamPixivId
+                if let pxId = lookupPxId,
+                   let pxMeta = try? await PlatformMetadataFetcher.shared.fetchPixivMetadata(
+                       illustId: pxId,
+                       auth: authSnap
+                   ) {
+                    if let origTitle = pxMeta.originalTitle, !origTitle.isEmpty {
+                        enriched.title = origTitle
+                    }
+                    if let author = pxMeta.authorName, !author.isEmpty {
+                        enriched.authorName = author
+                    }
+                    if let aid = pxMeta.authorId, !aid.isEmpty {
+                        enriched.authorId = aid
+                    }
+                    if candidate.platform == .pixiv, let origURL = pxMeta.originalImageUrl {
+                        enriched.originalImageUrl = origURL
+                    }
+                    var mergedTags = pxMeta.tags
+                    for t in enriched.tags where !mergedTags.contains(t) && mergedTags.count < 16 {
+                        mergedTags.append(t)
+                    }
+                    enriched.tags = mergedTags
+                }
+
+                let payload = enriched.toWebCollectPayload()
+                let (data, ext) = try await LocalCollectorServer.downloadOriginalImageData(
+                    for: payload,
+                    auth: authSnap
+                )
+
+                let savedURL = try StorageService.shared.saveDownloadedDataToManagedLibrary(
+                    data: data,
+                    suggestedName: enriched.title,
+                    fileExtension: ext,
+                    platform: enriched.platform
+                )
+
+                let (hash, size) = try StorageService.shared.computeFastFileHash(for: savedURL)
+                if let duplicateWP = self.wallpapers.first(where: { $0.fileHash == hash }) {
+                    try? FileManager.default.removeItem(at: savedURL)
+                    self.updateDownloadTask(id: taskId, status: .duplicate, resultingWallpaperId: duplicateWP.id)
+                    let resolvedAlbum = targetAlbumId.flatMap { id in self.albums.first(where: { $0.id == id }) }
+                    self.attachSavedWallpaperToDestination(
+                        duplicateWP,
+                        candidateKey: candidate.uniqueKey,
+                        targetAlbum: resolvedAlbum,
+                        markFavorite: markFavorite,
+                        applyToDesktop: shouldApply
+                    )
+                    return
+                }
+
+                self.updateDownloadTask(id: taskId, status: .analyzing)
+                let analysis = await ImageAnalyzer.shared.analyzeImage(
+                    at: savedURL,
+                    sourcePlatform: enriched.platform,
+                    hintTags: enriched.tags,
+                    preferredTier: self.preferredAIModelTier,
+                    characterThreshold: self.characterConfidenceThreshold
+                )
+
+                let charAndCopTags = (analysis?.visionTags ?? []).filter { $0.source == .character || $0.source == .copyright }
+                let visTags = (analysis?.visionTags ?? []).filter { $0.source != .character && $0.source != .copyright }
+                let webTags = enriched.tags.map { WallpaperTagEntry(name: $0, source: .web) }
+                let combinedTags = charAndCopTags + webTags + visTags
+
+                let resolvedPlatform: WallpaperSourcePlatform =
+                    (enriched.upstreamPixivId != nil && enriched.platform == .web) ? .pixiv : enriched.platform
+                let dims = (analysis?.pixelWidth ?? enriched.pixelWidth, analysis?.pixelHeight ?? enriched.pixelHeight)
+
+                let wp = WallpaperItem(
+                    title: enriched.title,
+                    filePath: savedURL.path,
+                    fileHash: hash,
+                    fileSizeBytes: size,
+                    storageType: .managed,
+                    pixelWidth: dims.0,
+                    pixelHeight: dims.1,
+                    primaryHex: analysis?.primaryHex ?? enriched.primaryHexHint,
+                    paletteHexList: analysis?.paletteHexList ?? [enriched.primaryHexHint],
+                    standardColor: analysis?.standardColor ?? .blue,
+                    brightness: analysis?.brightness ?? .neutral,
+                    warmth: analysis?.warmth ?? .neutral,
+                    styleCategory: analysis?.styleCategory ?? enriched.styleHint,
+                    tags: combinedTags,
+                    isFavorite: markFavorite,
+                    isAnalyzed: true,
+                    sourcePlatform: resolvedPlatform,
+                    sourcePageUrl: enriched.sourcePageUrl,
+                    originalImageUrl: enriched.originalImageUrl,
+                    originalTitle: enriched.title,
+                    authorName: enriched.authorName,
+                    authorId: enriched.authorId,
+                    artworkId: enriched.upstreamPixivId ?? enriched.artworkId,
+                    metadataFetched: !enriched.tags.isEmpty
+                )
+
+                if let remembered = self.metadataCenter.record(forContentHash: hash) {
+                    remembered.apply(to: wp, additiveMergeWithLocal: true)
+                }
+                if markFavorite {
+                    wp.isFavorite = true
+                }
+                self.modelContext.insert(wp)
+
+                let resolvedAlbum = targetAlbumId.flatMap { id in self.albums.first(where: { $0.id == id }) }
+                if let album = resolvedAlbum, !album.wallpaperIds.contains(wp.id) {
+                    album.wallpaperIds.append(wp.id)
+                }
+                self.saveStore()
+                self.memorizeWallpaperMetadata(wp)
+                self.collectedWallpaperIdByCandidateKey[candidate.uniqueKey] = wp.id
+                self.updateDownloadTask(id: taskId, status: .completed, resultingWallpaperId: wp.id)
+                self.rebuildDiscoverTasteProfile()
+
+                if shouldApply {
+                    let wasPaused = self.activeTrialSession?.wasEnginePausedBeforeTrial ?? self.isEnginePaused
+                    self.activeTrialSession = nil
+                    self.applyWallpaperManually(wp)
+                    if !wasPaused && !self.isEnginePaused {
+                        self.scheduleRotationTimer()
+                    }
+                }
+
+                if let album = resolvedAlbum {
+                    self.showToast("已无损存入相册「\(album.name)」：\(wp.displayTitle)")
+                } else if markFavorite {
+                    self.showToast("已入库并加入我的收藏：\(wp.displayTitle)")
+                } else {
+                    self.showToast("已无损存入本地图库：\(wp.displayTitle)")
+                }
+            } catch {
+                self.updateDownloadTask(id: taskId, status: .failed, error: error.localizedDescription)
+                self.showToast("保存失败：\(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func attachSavedWallpaperToDestination(
+        _ wp: WallpaperItem,
+        candidateKey: String,
+        targetAlbum: AlbumItem?,
+        markFavorite: Bool,
+        applyToDesktop: Bool
+    ) {
+        var mutated = false
+        if markFavorite && !wp.isFavorite {
+            wp.isFavorite = true
+            mutated = true
+        }
+        if let album = targetAlbum, !album.wallpaperIds.contains(wp.id) {
+            album.wallpaperIds.append(wp.id)
+            mutated = true
+        }
+        if mutated {
+            saveStore()
+            memorizeWallpaperMetadata(wp)
+        }
+        collectedWallpaperIdByCandidateKey[candidateKey] = wp.id
+
+        if applyToDesktop {
+            let wasPaused = activeTrialSession?.wasEnginePausedBeforeTrial ?? isEnginePaused
+            activeTrialSession = nil
+            applyWallpaperManually(wp)
+            if !wasPaused && !isEnginePaused {
+                scheduleRotationTimer()
+            }
+        }
+
+        if let album = targetAlbum {
+            showToast("已归入相册「\(album.name)」：\(wp.displayTitle)")
+        } else if markFavorite {
+            showToast("已加入我的收藏：\(wp.displayTitle)")
+        } else {
+            showToast("该壁纸已在本地图库中")
+        }
+    }
+
+    // MARK: - 负反馈调节与审美基因黑名单恢复
+
+    public func dismissRecommendationCandidate(_ candidate: RecommendationCandidate) {
+        recommendationFeedback.dismissedCandidateKeys.insert(candidate.uniqueKey)
+        saveRecommendationFeedbackToDisk()
+        showToast("已隐藏该推荐壁纸")
+    }
+
+    public func dislikeRecommendationTag(_ tag: String, from candidate: RecommendationCandidate? = nil) {
+        let cleaned = tag.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !cleaned.isEmpty else { return }
+        recommendationFeedback.dislikedTags.insert(cleaned)
+        if let c = candidate {
+            recommendationFeedback.dismissedCandidateKeys.insert(c.uniqueKey)
+        }
+        saveRecommendationFeedbackToDisk()
+        rebuildDiscoverTasteProfile()
+        showToast("已减少「#\(tag)」相关推荐")
+    }
+
+    public func removeDislikedRecommendationTag(_ tag: String) {
+        recommendationFeedback.dislikedTags.remove(tag.lowercased())
+        saveRecommendationFeedbackToDisk()
+        rebuildDiscoverTasteProfile()
+    }
+
+    public func blockRecommendationArtist(from candidate: RecommendationCandidate) {
+        if let ak = candidate.normalizedArtistKey {
+            recommendationFeedback.blockedArtists.insert(ak)
+        }
+        if let name = candidate.authorName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !name.isEmpty {
+            recommendationFeedback.blockedArtists.insert(name)
+        }
+        recommendationFeedback.dismissedCandidateKeys.insert(candidate.uniqueKey)
+        saveRecommendationFeedbackToDisk()
+        rebuildDiscoverTasteProfile()
+        let label = candidate.authorName ?? "该作者"
+        showToast("已不再推荐画师「\(label)」的作品")
+    }
+
+    public func unblockRecommendationArtist(_ artistKey: String) {
+        recommendationFeedback.blockedArtists.remove(artistKey)
+        saveRecommendationFeedbackToDisk()
+        rebuildDiscoverTasteProfile()
+    }
+
+    // MARK: - 磁盘持久化读写与单元测试/快照注入支持
+
+    private func loadRecommendationFeedbackFromDisk() {
+        guard !isInMemoryOnly,
+              FileManager.default.fileExists(atPath: discoverFeedbackFileURL.path),
+              let data = try? Data(contentsOf: discoverFeedbackFileURL),
+              var decoded = try? JSONDecoder().decode(RecommendationFeedbackStore.self, from: data) else {
+            return
+        }
+        decoded.pruneExpiredExposures()
+        self.recommendationFeedback = decoded
+    }
+
+    private func saveRecommendationFeedbackToDisk() {
+        guard !isInMemoryOnly else { return }
+        if let data = try? JSONEncoder().encode(recommendationFeedback) {
+            try? data.write(to: discoverFeedbackFileURL, options: .atomic)
+        }
+    }
+
+    private func loadTodayDailyDigestFromDiskIfAvailable() {
+        guard !isInMemoryOnly else { return }
+        let todayKey = DailyDigestSnapshot.makeDateKey()
+        let url = dailyDigestFileURL(for: todayKey)
+        if FileManager.default.fileExists(atPath: url.path),
+           let data = try? Data(contentsOf: url),
+           let snap = try? JSONDecoder().decode(DailyDigestSnapshot.self, from: data) {
+            self.dailyDigestSnapshot = snap
+        }
+
+        // 顺手清理超过 10 天的过期每日快照文件
+        let dir = StorageService.shared.recommendationsDirectory
+        if let files = try? FileManager.default.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) {
+            let cutoff = Date().addingTimeInterval(-10 * 86400)
+            for f in files where f.lastPathComponent.hasPrefix("daily_") {
+                let mod = (try? f.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                if mod < cutoff {
+                    try? FileManager.default.removeItem(at: f)
+                }
+            }
+        }
+    }
+
+    private func saveDailyDigestToDisk(_ snapshot: DailyDigestSnapshot) {
+        guard !isInMemoryOnly else { return }
+        let url = dailyDigestFileURL(for: snapshot.dateKey)
+        if let data = try? JSONEncoder().encode(snapshot) {
+            try? data.write(to: url, options: .atomic)
+        }
+    }
+
+    /// 供自动化单元测试与离屏 UI 视觉快照生成器注入确定性的推荐列表与桌面试映状态
+    public func injectDiscoverStateForTesting(
+        dailyCandidates: [RecommendationCandidate],
+        isRead: Bool = false,
+        forYouCandidates: [RecommendationCandidate] = [],
+        trialSession: DesktopTrialSession? = nil
+    ) {
+        rebuildDiscoverTasteProfile()
+        self.dailyDigestSnapshot = DailyDigestSnapshot(
+            dateKey: DailyDigestSnapshot.makeDateKey(),
+            generatedAt: Date(),
+            isRead: isRead,
+            candidates: dailyCandidates
+        )
+        if !forYouCandidates.isEmpty {
+            self.forYouCandidates = forYouCandidates
+        }
+        self.activeTrialSession = trialSession
+        self.isDiscoverLoading = false
+        self.discoverErrorMessage = nil
+    }
+}
