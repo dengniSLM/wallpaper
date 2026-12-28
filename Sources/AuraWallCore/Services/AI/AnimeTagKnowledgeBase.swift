@@ -229,6 +229,197 @@ public enum AnimeTagKnowledgeBase {
         return table
     }
 
+    // MARK: - 1c. 跨语种逆向权威检索词桥接（供个性化推荐引擎将本地中文标签还原为海外图站标准查询词）
+
+    /// 中文/别名 -> 权威 Danbooru / Konachan 标准 snake_case 标签逆向索引（自动优选无换装后缀的主角色/主作品标签）
+    private static let reverseBooruLookupTable: [String: String] = buildReverseBooruLookupTable()
+
+    /// 中文/英文通用审美标签 -> Wallhaven 简洁英文搜索短语逆向索引
+    private static let reverseWallhavenLookupTable: [String: String] = buildReverseWallhavenLookupTable()
+
+    /// 结构性泛化大词集合（在图库中极高频出现但缺乏审美区分度，推荐画像中需执行 TF-IDF 先验降权）
+    private static let structuralGenericTags: Set<String> = [
+        "1girl", "1boy", "2girls", "multiple_girls", "solo", "highres", "absurdres",
+        "looking_at_viewer", "simple_background", "white_background", "grey_background",
+        "long_hair", "short_hair", "very_long_hair", "breasts", "large_breasts", "medium_breasts",
+        "smile", "open_mouth", "blush", "bangs", "hair_ornament", "shirt", "skirt", "dress",
+        "少女", "单人", "长发", "短发", "微笑", "镜头注视", "纯色背景", "壁纸", "图片", "高清",
+        "默认", "未分类", "新建文件夹", "wallpaper", "wallpapers", "image", "images", "picture"
+    ]
+
+    /// 返回给定标签在审美画像中的先验特异性权重（结构泛词降权至 0.14，正常审美/角色/IP 标签保持 1.0+）
+    public static func structuralGenericPenaltyFactor(for rawTag: String) -> Double {
+        let cleaned = rawTag.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !cleaned.isEmpty else { return 0.0 }
+        let snake = cleaned.replacingOccurrences(of: " ", with: "_")
+        if structuralGenericTags.contains(cleaned) || structuralGenericTags.contains(snake) {
+            return 0.14
+        }
+        if let mapped = reverseBooruLookupTable[cleaned], structuralGenericTags.contains(mapped) {
+            return 0.14
+        }
+        return 1.0
+    }
+
+    /// 将本地中英/日标签逆向还原为 Danbooru / Konachan 可直接检索的标准英文 snake_case 标签
+    public static func reverseCanonicalBooruTag(for rawLocalTag: String) -> String? {
+        let trimmed = rawLocalTag.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let lower = trimmed.lowercased()
+        let snake = lower.replacingOccurrences(of: " ", with: "_")
+
+        if let hit = reverseBooruLookupTable[lower] ?? reverseBooruLookupTable[snake] {
+            return hit
+        }
+
+        // 若剥离末尾作品括号（如 "光辉 (碧蓝航线)" -> "光辉"）后可命中
+        if let asciiParen = lower.range(of: " (") {
+            let base = String(lower[..<asciiParen.lowerBound]).trimmingCharacters(in: .whitespaces)
+            if let hit = reverseBooruLookupTable[base] { return hit }
+        } else if let cjkParen = lower.range(of: "（") {
+            let base = String(lower[..<cjkParen.lowerBound]).trimmingCharacters(in: .whitespaces)
+            if let hit = reverseBooruLookupTable[base] { return hit }
+        }
+
+        // 若本身已是合法的英文 ASCII 标签（非纯数字 ID 且长度合理），直接规范化为 snake_case
+        let isCleanASCII = snake.unicodeScalars.allSatisfy {
+            CharacterSet.alphanumerics.contains($0) || $0 == "_" || $0 == "-" || $0 == "(" || $0 == ")" || $0 == ":" || $0 == "'"
+        }
+        if isCleanASCII && !snake.allSatisfy(\.isNumber) && snake.count >= 2 && snake.count <= 48 {
+            return snake
+        }
+        return nil
+    }
+
+    /// 将本地中英文标签转换为适合 Wallhaven 搜索的英文关键词短语
+    public static func reverseWallhavenQueryTerm(for rawLocalTag: String) -> String? {
+        let trimmed = rawLocalTag.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let lower = trimmed.lowercased()
+        let snake = lower.replacingOccurrences(of: " ", with: "_")
+
+        if let hit = reverseWallhavenLookupTable[lower] ?? reverseWallhavenLookupTable[snake] {
+            return hit
+        }
+        if let booru = reverseCanonicalBooruTag(for: trimmed) {
+            // 剥离 Danbooru 特有的作品消歧义括号后缀（如 "frieren_(sousou_no_frieren)" -> "frieren"）以适配 Wallhaven 词表
+            let base: String
+            if let paren = booru.range(of: "_(") {
+                base = String(booru[..<paren.lowerBound])
+            } else {
+                base = booru
+            }
+            let spaced = base
+                .replacingOccurrences(of: "_", with: " ")
+                .replacingOccurrences(of: ":", with: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if spaced.count >= 2 {
+                return spaced
+            }
+        }
+        return nil
+    }
+
+    private static func buildReverseBooruLookupTable() -> [String: String] {
+        var map: [String: String] = [:]
+        map.reserveCapacity(16384)
+
+        // 优先保留括号嵌套更少、字符更紧凑的主标签（避免皮肤形态标签覆盖主角色标签）
+        func registerCandidate(zhKey: String, booruTag: String) {
+            let cleanKey = zhKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let cleanTag = booruTag.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard cleanKey.count >= 1, !cleanTag.isEmpty else { return }
+
+            if let existing = map[cleanKey] {
+                let existingParens = existing.filter { $0 == "(" }.count
+                let newParens = cleanTag.filter { $0 == "(" }.count
+                if newParens < existingParens || (newParens == existingParens && cleanTag.count < existing.count) {
+                    map[cleanKey] = cleanTag
+                }
+            } else {
+                map[cleanKey] = cleanTag
+            }
+        }
+
+        // 1. 高审美通用壁纸视觉标签
+        for (rawTag, spec) in curatedGeneralTags {
+            registerCandidate(zhKey: spec.chineseName, booruTag: rawTag)
+            registerCandidate(zhKey: rawTag, booruTag: rawTag)
+        }
+
+        // 2. 游戏/番剧作品 IP 压缩词表（1,830+ 作品）
+        for (rawTag, zhVal) in AnimeTagCompressedLexicon.copyrights {
+            for variant in zhVal.split(separator: "|") {
+                let v = variant.trimmingCharacters(in: .whitespacesAndNewlines)
+                registerCandidate(zhKey: v, booruTag: rawTag)
+            }
+            registerCandidate(zhKey: rawTag, booruTag: rawTag)
+        }
+
+        // 3. 二次元角色压缩词表 + 内置角色词表（11,000+ 角色）
+        for sourceDict in [AnimeTagCompressedLexicon.characters, characterTranslations] {
+            for (rawTag, zhVal) in sourceDict {
+                let cleanZh = stripSingleKanjiHarmonyParen(zhVal)
+                for variant in cleanZh.split(separator: "|") {
+                    let v = variant.trimmingCharacters(in: .whitespacesAndNewlines)
+                    registerCandidate(zhKey: v, booruTag: rawTag)
+                    if let asciiParen = v.range(of: " (") {
+                        let base = String(v[..<asciiParen.lowerBound]).trimmingCharacters(in: .whitespaces)
+                        if base.count >= 2 { registerCandidate(zhKey: base, booruTag: rawTag) }
+                    } else if let cjkParen = v.range(of: "（") {
+                        let base = String(v[..<cjkParen.lowerBound]).trimmingCharacters(in: .whitespaces)
+                        if base.count >= 2 { registerCandidate(zhKey: base, booruTag: rawTag) }
+                    }
+                }
+                registerCandidate(zhKey: rawTag, booruTag: rawTag)
+            }
+        }
+
+        // 4. 9 大预设题材中文名兜底映射
+        let categoryDefaults: [(String, String)] = [
+            ("动漫插画", "scenery"),
+            ("自然风景", "landscape"),
+            ("城市建筑", "cityscape"),
+            ("星空夜景", "starry_sky"),
+            ("极简抽象", "minimalism"),
+            ("人物肖像", "portrait"),
+            ("动物植物", "nature"),
+            ("科幻赛博", "cyberpunk")
+        ]
+        for (zh, en) in categoryDefaults {
+            registerCandidate(zhKey: zh, booruTag: en)
+        }
+
+        return map
+    }
+
+    private static func buildReverseWallhavenLookupTable() -> [String: String] {
+        var map: [String: String] = [:]
+        for (rawTag, spec) in curatedGeneralTags {
+            let spaced = rawTag.replacingOccurrences(of: "_", with: " ").lowercased()
+            map[spec.chineseName.lowercased()] = spaced
+            map[rawTag.lowercased()] = spaced
+        }
+        let extraHighHitTerms: [(String, String)] = [
+            ("自然风景", "landscape"),
+            ("星空夜景", "night sky"),
+            ("璀璨星空", "starry sky"),
+            ("银河星云", "milky way"),
+            ("极光夜空", "aurora"),
+            ("城市建筑", "cityscape"),
+            ("科幻赛博", "cyberpunk"),
+            ("赛博朋克", "cyberpunk"),
+            ("极简抽象", "minimalism"),
+            ("动漫插画", "anime"),
+            ("黄昏夕阳", "sunset"),
+            ("皑皑雪山", "snowy mountain")
+        ]
+        for (zh, wh) in extraHighHitTerms {
+            map[zh.lowercased()] = wh
+        }
+        return map
+    }
+
     // MARK: - 2. 桌面壁纸高审美通用标签中文词典（严格剔除低俗/解剖部位与生硬机翻词）
 
     public static let curatedGeneralTags: [String: CuratedTagSpec] = [

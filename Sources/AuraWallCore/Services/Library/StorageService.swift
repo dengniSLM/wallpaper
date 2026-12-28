@@ -112,6 +112,46 @@ public final class StorageService: Sendable {
         return dir
     }
 
+    /// 灵感推荐持久化目录（存放每日特辑快照与推荐偏好反馈）~/Library/Application Support/AuraWall/Recommendations
+    public var recommendationsDirectory: URL {
+        let dir = appSupportDirectory.appendingPathComponent("Recommendations", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    /// 零污染「桌面一键试映」临时原图缓存目录 ~/Library/Caches/AuraWall/TrialPreview
+    public var trialPreviewCacheDirectory: URL {
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
+        let dir = caches
+            .appendingPathComponent("AuraWall", isDirectory: true)
+            .appendingPathComponent("TrialPreview", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    /// 自动清理超过指定小时数的桌面试映临时图片文件（默认保留 36 小时）
+    public func cleanupStaleTrialPreviewFiles(maxAgeHours: Double = 36, excluding activeURL: URL? = nil) {
+        let dir = trialPreviewCacheDirectory
+        let fm = FileManager.default
+        guard let files = try? fm.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else { return }
+
+        let cutoff = Date().addingTimeInterval(-maxAgeHours * 3600)
+        let excludedStd = activeURL?.resolvingSymlinksInPath().standardizedFileURL
+        for file in files {
+            if let excludedStd, file.resolvingSymlinksInPath().standardizedFileURL == excludedStd {
+                continue
+            }
+            let modDate = (try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            if modDate < cutoff {
+                try? fm.removeItem(at: file)
+            }
+        }
+    }
+
     /// 独立运行 .app 时导出的包外浏览器扩展固定目录 ~/Library/Application Support/AuraWall/BrowserExtension
     public var exportedBrowserExtensionDirectory: URL {
         appSupportDirectory.appendingPathComponent("BrowserExtension", isDirectory: true)

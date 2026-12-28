@@ -390,7 +390,7 @@ public struct WallpaperInspectorView: View {
                 }
             }
 
-            // 全网搜原图、查重合并与同步原站标签快捷栏
+            // 全网搜原图、探索相似画风、查重合并与同步原站标签快捷栏
             HStack(spacing: 6) {
                 Button {
                     coordinator.searchingOriginalWallpaper = item
@@ -403,6 +403,22 @@ public struct WallpaperInspectorView: View {
                 .buttonStyle(.borderedProminent)
                 .tint(.indigo)
 
+                Button {
+                    withAnimation(AuraWallAnimation.pillMicro) {
+                        coordinator.exploreSimilarStyle(for: item)
+                    }
+                } label: {
+                    Label("相似画风推荐", systemImage: "wand.and.stars")
+                        .font(.system(size: 11, weight: .semibold))
+                        .frame(maxWidth: .infinity)
+                }
+                .controlSize(.small)
+                .buttonStyle(.bordered)
+                .help("以此壁纸的画风、画师与角色/美学标签为灵感锚点，去网上寻找更多同风格新壁纸")
+            }
+            .padding(.top, 4)
+
+            HStack(spacing: 6) {
                 if item.artworkId != nil {
                     Button {
                         coordinator.requestSyncSinglePlatformMetadata(for: item)
@@ -413,29 +429,17 @@ public struct WallpaperInspectorView: View {
                     }
                     .controlSize(.small)
                     .help("从 Pixiv / Wallhaven / Konachan 拉取作品原始命名、画师名与官方中文标签（需二次确认）")
-                } else {
-                    Button {
-                        coordinator.findDuplicatesForWallpaper(item)
-                    } label: {
-                        Label("查找重复项", systemImage: "square.on.square")
-                            .font(.system(size: 11))
-                            .frame(maxWidth: .infinity)
-                    }
-                    .controlSize(.small)
-                    .help("扫描图库中与当前壁纸完全相同或视觉相似的其他版本并无损合并")
                 }
-            }
-            .padding(.top, 4)
 
-            if item.artworkId != nil {
                 Button {
                     coordinator.findDuplicatesForWallpaper(item)
                 } label: {
-                    Label("查找此图的重复 / 相似版本并合并", systemImage: "square.on.square")
+                    Label("查找重复项", systemImage: "square.on.square")
                         .font(.system(size: 11))
                         .frame(maxWidth: .infinity)
                 }
                 .controlSize(.small)
+                .help("扫描图库中与当前壁纸完全相同或视觉相似的其他版本并无损合并")
             }
 
             HStack(spacing: 6) {
