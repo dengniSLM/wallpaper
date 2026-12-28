@@ -524,6 +524,7 @@ public actor RecommendationService {
             popularityStrategy: popularityStrategy,
             excludeRecentDailyExposures: true,
             maxPerArtist: 2,
+            maxPerTag: 2,
             maxResults: max(targetCount * 2 + 4, 36)
         )
 
@@ -532,6 +533,7 @@ public actor RecommendationService {
             ownership: ownership,
             feedback: feedback,
             prewarmThumbnails: prewarmThumbnails,
+            maxPerTag: 2,
             targetCount: targetCount
         )
     }
@@ -574,6 +576,7 @@ public actor RecommendationService {
             popularityStrategy: popularityStrategy,
             excludeRecentDailyExposures: page > 1,
             maxPerArtist: 3,
+            maxPerTag: 2,
             maxResults: max(targetCount * 2, 42)
         )
 
@@ -582,6 +585,7 @@ public actor RecommendationService {
             ownership: ownership,
             feedback: feedback,
             prewarmThumbnails: prewarmThumbnails,
+            maxPerTag: 2,
             targetCount: targetCount
         )
     }
@@ -653,13 +657,20 @@ public actor RecommendationService {
                 UserTasteProfileBuilder.sourceConfidenceWeight(for: $1.source)
             }
 
-        let topSeedTagTriples = sortedSeedTags.prefix(4).map { entry -> (display: String, booru: String?, pixiv: String?) in
+        var seenSeedQuotaKeys = Set<String>()
+        var topSeedTagTriples: [(display: String, booru: String?, pixiv: String?)] = []
+        for entry in sortedSeedTags {
+            let qKey = AnimeTagKnowledgeBase.canonicalRecommendationQuotaTagKey(for: entry.name, isExplicitAnchor: true)
+                ?? entry.name.lowercased()
+            guard seenSeedQuotaKeys.insert(qKey).inserted else { continue }
             let b = AnimeTagKnowledgeBase.reverseCanonicalBooruTag(for: entry.name)
             let px = AnimeTagKnowledgeBase.reversePixivQueryTag(for: entry.name, booruTag: b)
-            return (entry.name, b, px)
+            topSeedTagTriples.append((entry.name, b, px))
+            if topSeedTagTriples.count >= 4 { break }
         }
 
-        for triple in topSeedTagTriples.prefix(2) {
+        for (tagIdx, triple) in topSeedTagTriples.enumerated() {
+            let isPrimarySeedTag = (tagIdx < 2)
             let reason = RecommendationReason(
                 kind: .similarToSeed,
                 badgeText: "相似元素 · #\(triple.display)",
@@ -667,8 +678,8 @@ public actor RecommendationService {
                 anchorTag: triple.display
             )
 
-            // Pixiv 高收藏标签直搜（纯本地无 Pixiv ID 壁纸也能直通 Pixiv 殿堂高收藏图库）
-            if seed.styleCategory != .minimalist {
+            // Pixiv 高收藏标签直搜（前 2 个主力标签 + 奇数位补充标签，兼顾丰富度与礼貌限流）
+            if seed.styleCategory != .minimalist && (isPrimarySeedTag || tagIdx % 2 == 0) {
                 let pxByTag = await fetchPixivByTag(
                     displayName: triple.display,
                     booruTag: triple.booru,
@@ -702,19 +713,21 @@ public actor RecommendationService {
                 )
                 gathered.append(contentsOf: dan)
 
-                let kona = await fetchKonachanByTag(
-                    booruTag: bt,
-                    displayTag: triple.display,
-                    profile: profile,
-                    feedback: feedback,
-                    reason: reason,
-                    primaryHexHint: seed.primaryHex,
-                    clusterId: nil,
-                    popularityStrategy: popularityStrategy,
-                    page: page,
-                    auth: auth
-                )
-                gathered.append(contentsOf: kona)
+                if isPrimarySeedTag {
+                    let kona = await fetchKonachanByTag(
+                        booruTag: bt,
+                        displayTag: triple.display,
+                        profile: profile,
+                        feedback: feedback,
+                        reason: reason,
+                        primaryHexHint: seed.primaryHex,
+                        clusterId: nil,
+                        popularityStrategy: popularityStrategy,
+                        page: page,
+                        auth: auth
+                    )
+                    gathered.append(contentsOf: kona)
+                }
             }
         }
 
@@ -754,6 +767,7 @@ public actor RecommendationService {
             popularityStrategy: popularityStrategy,
             excludeRecentDailyExposures: pageOffset > 0,
             maxPerArtist: 4,
+            maxPerTag: 2,
             maxResults: max(targetCount * 2, 40)
         )
 
@@ -762,11 +776,23 @@ public actor RecommendationService {
             ownership: ownership,
             feedback: feedback,
             prewarmThumbnails: prewarmThumbnails,
+            maxPerTag: 2,
             targetCount: targetCount
         )
     }
 
     // MARK: - 多通道并发联邦召回调度器
+
+    private struct TagRecallPlanSlot: Sendable {
+        let tag: TagAffinity?
+        let styleCategory: WallpaperStyleCategory
+        let dominantColor: StandardColorCategory
+        let dominantHex: String
+        let clusterId: String
+        let clusterTitle: String
+        let tagPage: Int
+        let slotIndex: Int
+    }
 
     private func recallMultiChannelCandidates(
         profile: UserTasteProfile,
@@ -785,7 +811,162 @@ public actor RecommendationService {
                let matched = profile.clusters.first(where: { $0.id == focusId }) {
                 return [matched]
             }
-            return Array(profile.clusters.prefix(3))
+            return Array(profile.clusters.prefix(5))
+        }()
+
+        // 构建去重后的多标签轮换扇出槽位（确保单标签限制最多 2 张后，单次召回拥有最多 8 个互不冲突的多元喜爱标签）
+        let tagRecallSlots: [TagRecallPlanSlot] = {
+            if focusedClusterId == "collab_style" || focusedClusterId == "fav_artists" {
+                return []
+            }
+            let steeredKeys = Set(
+                DislikeSteeringEngine.activeSteeredConcepts(profile: profile, feedback: feedback)
+                    .map(\.entry.conceptKey)
+            )
+            var slots: [TagRecallPlanSlot] = []
+            var usedQuotaKeys = Set<String>()
+
+            func quotaKey(for affinity: TagAffinity) -> String {
+                AnimeTagKnowledgeBase.canonicalRecommendationQuotaTagKey(
+                    for: affinity.displayName,
+                    isExplicitAnchor: true
+                ) ?? (affinity.booruQueryTag ?? affinity.displayName).lowercased()
+            }
+
+            func isHealthy(_ affinity: TagAffinity) -> Bool {
+                let ck = (affinity.booruQueryTag ?? affinity.displayName).lowercased()
+                return !steeredKeys.contains(ck)
+            }
+
+            if let focusId = focusedClusterId,
+               let focusCluster = activeClusters.first(where: { $0.id == focusId }) {
+                // 单兴趣簇聚焦模式：优先铺开该子簇内全部健康核心标签，并补充同题材审美标签至最多 5 个不同标签槽位
+                let healthyCore = focusCluster.coreTags.filter(isHealthy)
+                let basePool = healthyCore.isEmpty ? focusCluster.coreTags : healthyCore
+                let supplemental = (profile.topAestheticTags + profile.topCharactersAndIPs).filter(isHealthy)
+                let mergedPool = basePool + supplemental
+
+                if mergedPool.isEmpty {
+                    slots.append(
+                        TagRecallPlanSlot(
+                            tag: nil,
+                            styleCategory: focusCluster.styleCategory,
+                            dominantColor: focusCluster.dominantColor,
+                            dominantHex: focusCluster.dominantHex,
+                            clusterId: focusCluster.id,
+                            clusterTitle: focusCluster.title,
+                            tagPage: pageOffset + 1,
+                            slotIndex: 0
+                        )
+                    )
+                } else {
+                    let start = (pageOffset * 2) % max(1, basePool.count)
+                    let rotatedBase = Array((basePool + basePool).dropFirst(start).prefix(basePool.count))
+                    for candTag in (rotatedBase + supplemental) {
+                        let qk = quotaKey(for: candTag)
+                        guard usedQuotaKeys.insert(qk).inserted else { continue }
+                        let effectivePage = (pageOffset / max(1, min(3, basePool.count))) + 1
+                        slots.append(
+                            TagRecallPlanSlot(
+                                tag: candTag,
+                                styleCategory: focusCluster.styleCategory,
+                                dominantColor: focusCluster.dominantColor,
+                                dominantHex: focusCluster.dominantHex,
+                                clusterId: focusCluster.id,
+                                clusterTitle: focusCluster.title,
+                                tagPage: effectivePage,
+                                slotIndex: slots.count
+                            )
+                        )
+                        if slots.count >= 5 { break }
+                    }
+                }
+                return slots
+            }
+
+            // 全局多元推荐模式：1) 先为每个活跃兴趣子簇选出互不重复的代表标签
+            for cluster in activeClusters {
+                let primaryChoice = DislikeSteeringEngine.selectSteeredPositiveTag(
+                    for: cluster,
+                    profile: profile,
+                    feedback: feedback,
+                    pageOffset: pageOffset
+                )
+                let candidatesInCluster: [TagAffinity] = {
+                    var arr: [TagAffinity] = []
+                    if let p = primaryChoice { arr.append(p) }
+                    for t in cluster.coreTags where isHealthy(t) && !arr.contains(t) {
+                        arr.append(t)
+                    }
+                    for t in cluster.coreTags where !arr.contains(t) {
+                        arr.append(t)
+                    }
+                    return arr
+                }()
+
+                var pickedTag: TagAffinity? = nil
+                for t in candidatesInCluster {
+                    let qk = quotaKey(for: t)
+                    if usedQuotaKeys.insert(qk).inserted {
+                        pickedTag = t
+                        break
+                    }
+                }
+                if pickedTag == nil && !cluster.coreTags.isEmpty {
+                    continue
+                }
+
+                let tPage = (cluster.coreTags.count > 1 && pageOffset > 0)
+                    ? ((pageOffset / min(3, cluster.coreTags.count)) + 1)
+                    : (pageOffset + 1)
+                slots.append(
+                    TagRecallPlanSlot(
+                        tag: pickedTag,
+                        styleCategory: cluster.styleCategory,
+                        dominantColor: cluster.dominantColor,
+                        dominantHex: cluster.dominantHex,
+                        clusterId: cluster.id,
+                        clusterTitle: cluster.title,
+                        tagPage: tPage,
+                        slotIndex: slots.count
+                    )
+                )
+            }
+
+            // 2) 再从全局喜爱角色/IP 与高分审美标签池中按翻页轮换补充其他未出场标签，凑齐最多 8 个不同标签槽位
+            let fallbackColor = profile.preferredColors.first ?? .blue
+            let fallbackStyle: WallpaperStyleCategory = profile.prefersAnimeFocus ? .anime : (profile.styleShares.first?.style ?? .nature)
+            let extraCandidates = (profile.topCharactersAndIPs + profile.topAestheticTags + profile.clusters.flatMap(\.coreTags))
+                .filter { isHealthy($0) && ($0.booruQueryTag != nil || $0.pixivQueryTag != nil || $0.wallhavenQueryTerm != nil) }
+
+            if !extraCandidates.isEmpty && slots.count < 8 {
+                let shift = (pageOffset * 3) % extraCandidates.count
+                let rotatedExtras = Array((extraCandidates + extraCandidates).dropFirst(shift).prefix(extraCandidates.count))
+                for extraTag in rotatedExtras {
+                    let qk = quotaKey(for: extraTag)
+                    guard usedQuotaKeys.insert(qk).inserted else { continue }
+                    let isChar = (extraTag.dominantSource == .character || extraTag.dominantSource == .copyright)
+                    let resolvedStyle: WallpaperStyleCategory = isChar ? .anime : fallbackStyle
+                    let matchedCluster = profile.clusters.first(where: { $0.coreTags.contains(where: { $0.id == extraTag.id }) })
+                        ?? profile.clusters.first(where: { $0.styleCategory == resolvedStyle })
+                    let extraPage = (pageOffset / max(1, min(4, extraCandidates.count))) + 1
+                    slots.append(
+                        TagRecallPlanSlot(
+                            tag: extraTag,
+                            styleCategory: matchedCluster?.styleCategory ?? resolvedStyle,
+                            dominantColor: matchedCluster?.dominantColor ?? fallbackColor,
+                            dominantHex: matchedCluster?.dominantHex ?? "#2F3E63",
+                            clusterId: matchedCluster?.id ?? "style_\(resolvedStyle.rawValue)",
+                            clusterTitle: matchedCluster?.title ?? "\(resolvedStyle.rawValue) · \(extraTag.displayName)",
+                            tagPage: extraPage,
+                            slotIndex: slots.count
+                        )
+                    )
+                    if slots.count >= 8 { break }
+                }
+            }
+
+            return slots
         }()
 
         let hasPixivAuth = (auth.pixivCookieHeader != nil)
@@ -879,42 +1060,44 @@ public actor RecommendationService {
                 }
             }
 
-            // 通道 C & D：按独立审美兴趣子簇分发（Pixiv 高收藏标签直搜 + Safebooru/Danbooru + Konachan + Wallhaven 高赞检索）
-            for cluster in activeClusters {
-                let chosenTag = DislikeSteeringEngine.selectSteeredPositiveTag(
-                    for: cluster,
-                    profile: profile,
-                    feedback: feedback,
-                    pageOffset: pageOffset
-                )
-                let tagPage = (cluster.coreTags.count > 1 && pageOffset > 0)
-                    ? ((pageOffset / min(3, cluster.coreTags.count)) + 1)
-                    : page
+            // 通道 C & D：按去重后的多元标签槽位跨站礼貌扇出（前 3 槽位走全通道，第 4~8 槽位跨图站交错分流，兼顾多样性与低延迟）
+            for slot in tagRecallSlots {
+                let chosenTag = slot.tag
+                let tagPage = slot.tagPage
                 let booruTag = chosenTag?.booruQueryTag
                 let whTerm = chosenTag?.wallhavenQueryTerm
                 let staticPixivTag = chosenTag?.pixivQueryTag
-                let tagLabel = chosenTag?.displayName ?? cluster.styleCategory.rawValue
+                let tagLabel = chosenTag?.displayName ?? slot.styleCategory.rawValue
 
                 let isCharacterOrIP = (chosenTag?.dominantSource == .character || chosenTag?.dominantSource == .copyright)
+                let aestheticBadgeTitle = chosenTag != nil
+                    ? "同频审美 · #\(tagLabel)"
+                    : "同频审美 · \(slot.clusterTitle)"
                 let clusterReason = RecommendationReason(
                     kind: isCharacterOrIP ? .characterOrIP : .aestheticCluster,
-                    badgeText: isCharacterOrIP ? "挚爱角色/IP · #\(tagLabel)" : "同频审美 · \(cluster.title)",
-                    detailText: "契合你偏好的「\(cluster.title)」与\(cluster.dominantColor.displayName)调特征",
+                    badgeText: isCharacterOrIP ? "挚爱角色/IP · #\(tagLabel)" : aestheticBadgeTitle,
+                    detailText: "契合你偏好的「\(slot.clusterTitle)」与\(slot.dominantColor.displayName)调特征",
                     anchorTag: chosenTag?.displayName
                 )
 
+                let isPrimarySlot = (slot.slotIndex < 3)
+                let usePixivForSlot = slot.styleCategory != .minimalist && (isPrimarySlot || slot.slotIndex % 2 == 1)
+                let useDanbooruForSlot = (slot.styleCategory == .anime || isCharacterOrIP) && (isPrimarySlot || slot.slotIndex % 2 == 0)
+                let useKonachanForSlot = (slot.styleCategory == .anime || isCharacterOrIP) && (isPrimarySlot || slot.slotIndex == 4)
+                let useWallhavenForSlot = isPrimarySlot || (!isCharacterOrIP && whTerm != nil)
+
                 // Pixiv 高收藏 (`users入り` + `popular` 殿堂榜) 标签直搜主力通道
-                if cluster.styleCategory != .minimalist {
+                if usePixivForSlot {
                     group.addTask {
                         await self.fetchPixivByTag(
                             displayName: tagLabel,
                             booruTag: booruTag,
                             staticPixivTag: staticPixivTag,
-                            styleHint: cluster.styleCategory,
+                            styleHint: slot.styleCategory,
                             profile: profile,
                             reason: clusterReason,
-                            primaryHexHint: cluster.dominantHex,
-                            clusterId: cluster.id,
+                            primaryHexHint: slot.dominantHex,
+                            clusterId: slot.clusterId,
                             filterAI: filterAI,
                             strictScreenAspect: strictScreenAspect,
                             popularityStrategy: popularityStrategy,
@@ -924,8 +1107,8 @@ public actor RecommendationService {
                     }
                 }
 
-                if cluster.styleCategory == .anime || isCharacterOrIP {
-                    if let bt = booruTag {
+                if let bt = booruTag {
+                    if useDanbooruForSlot {
                         group.addTask {
                             await self.fetchDanbooruByTag(
                                 booruTag: bt,
@@ -933,13 +1116,15 @@ public actor RecommendationService {
                                 profile: profile,
                                 feedback: feedback,
                                 reason: clusterReason,
-                                primaryHexHint: cluster.dominantHex,
-                                clusterId: cluster.id,
+                                primaryHexHint: slot.dominantHex,
+                                clusterId: slot.clusterId,
                                 popularityStrategy: popularityStrategy,
                                 page: tagPage,
                                 auth: auth
                             )
                         }
+                    }
+                    if useKonachanForSlot {
                         group.addTask {
                             await self.fetchKonachanByTag(
                                 booruTag: bt,
@@ -947,8 +1132,8 @@ public actor RecommendationService {
                                 profile: profile,
                                 feedback: feedback,
                                 reason: clusterReason,
-                                primaryHexHint: cluster.dominantHex,
-                                clusterId: cluster.id,
+                                primaryHexHint: slot.dominantHex,
+                                clusterId: slot.clusterId,
                                 popularityStrategy: popularityStrategy,
                                 page: tagPage,
                                 auth: auth
@@ -958,23 +1143,25 @@ public actor RecommendationService {
                 }
 
                 // Wallhaven 高清宽屏检索（仅当无具体关键词时才可选注入主色调，彻底避免 colors 硬锁筛空高收藏佳作）
-                let colorParam = (whTerm == nil && pageOffset % 2 == 1 && !DislikeSteeringEngine.isColorSoftPenalized(cluster.dominantColor, in: feedback))
-                    ? Self.closestWallhavenColorHex(to: cluster.dominantColor)
-                    : nil
-                group.addTask {
-                    await self.fetchWallhavenByQuery(
-                        keyword: whTerm,
-                        style: cluster.styleCategory,
-                        colorHexParam: colorParam,
-                        targetAspects: profile.targetAspectCategories,
-                        profile: profile,
-                        feedback: feedback,
-                        reason: clusterReason,
-                        clusterId: cluster.id,
-                        popularityStrategy: popularityStrategy,
-                        page: tagPage,
-                        auth: auth
-                    )
+                if useWallhavenForSlot {
+                    let colorParam = (whTerm == nil && pageOffset % 2 == 1 && !DislikeSteeringEngine.isColorSoftPenalized(slot.dominantColor, in: feedback))
+                        ? Self.closestWallhavenColorHex(to: slot.dominantColor)
+                        : nil
+                    group.addTask {
+                        await self.fetchWallhavenByQuery(
+                            keyword: whTerm,
+                            style: slot.styleCategory,
+                            colorHexParam: colorParam,
+                            targetAspects: profile.targetAspectCategories,
+                            profile: profile,
+                            feedback: feedback,
+                            reason: clusterReason,
+                            clusterId: slot.clusterId,
+                            popularityStrategy: popularityStrategy,
+                            page: tagPage,
+                            auth: auth
+                        )
+                    }
                 }
             }
 
@@ -2431,7 +2618,22 @@ public actor RecommendationService {
         }
     }
 
-    // MARK: - 4. 纯函数：端侧硬门控、三重去重、多目标融合打分与 MMR 多样性打散
+    // MARK: - 4. 纯函数：端侧硬门控、三重去重、多目标融合打分与 MMR 多样性打散（含单画师与单标签硬配额）
+
+    /// 提取单张候选壁纸用于「同一标签单次最多推荐 N 张」配额统计的跨语种规范化标签键集合
+    public static func extractQuotaTagKeys(for candidate: RecommendationCandidate) -> Set<String> {
+        var keys = Set<String>()
+        if let anchor = candidate.reason.anchorTag,
+           let anchorKey = AnimeTagKnowledgeBase.canonicalRecommendationQuotaTagKey(for: anchor, isExplicitAnchor: true) {
+            keys.insert(anchorKey)
+        }
+        for rawTag in candidate.tags {
+            if let tagKey = AnimeTagKnowledgeBase.canonicalRecommendationQuotaTagKey(for: rawTag, isExplicitAnchor: false) {
+                keys.insert(tagKey)
+            }
+        }
+        return keys
+    }
 
     public static func filterScoreAndDiversify(
         candidates: [RecommendationCandidate],
@@ -2443,6 +2645,7 @@ public actor RecommendationService {
         popularityStrategy: DiscoverPopularityStrategy = .hallOfFame,
         excludeRecentDailyExposures: Bool,
         maxPerArtist: Int = 2,
+        maxPerTag: Int = 2,
         maxResults: Int = 18
     ) -> [RecommendationCandidate] {
         var seenIdentityKeys = Set<String>()
@@ -2616,30 +2819,46 @@ public actor RecommendationService {
         let scoredPool = dedupedPool.sorted { $0.score > $1.score }
         guard !scoredPool.isEmpty else { return [] }
 
-        // 7. MMR (Maximal Marginal Relevance) 贪心多样性打散重排
+        // 7. MMR (Maximal Marginal Relevance) 贪心多样性打散重排（严格限制同画师 <= maxPerArtist 且同一标签 <= maxPerTag）
         let lambda = 0.74
         var selected: [RecommendationCandidate] = []
         var remaining = scoredPool
         var countByArtist: [String: Int] = [:]
+        var countByTag: [String: Int] = [:]
+
+        var quotaTagKeysByUniqueKey: [String: Set<String>] = [:]
+        quotaTagKeysByUniqueKey.reserveCapacity(scoredPool.count)
+        for cand in scoredPool {
+            quotaTagKeysByUniqueKey[cand.uniqueKey] = extractQuotaTagKeys(for: cand)
+        }
 
         while selected.count < maxResults && !remaining.isEmpty {
             var bestIndex: Int? = nil
             var bestMMRScore: Double = -.infinity
 
             for (idx, cand) in remaining.enumerated() {
-                if let ak = cand.normalizedArtistKey,
+                if maxPerArtist > 0,
+                   let ak = cand.normalizedArtistKey,
                    (countByArtist[ak] ?? 0) >= maxPerArtist {
                     continue
                 }
 
-                // 计算与已入选集合的最大相似度惩罚（同画师、同锚点标签、同平台连续扎堆）
+                let candTagKeys = quotaTagKeysByUniqueKey[cand.uniqueKey] ?? []
+                if maxPerTag > 0,
+                   candTagKeys.contains(where: { (countByTag[$0] ?? 0) >= maxPerTag }) {
+                    continue
+                }
+
+                // 计算与已入选集合的最大相似度惩罚（同画师、同规范标签/锚点、同平台连续扎堆）
                 var maxSimilarity: Double = 0.0
                 for picked in selected {
                     var sim: Double = 0.0
                     if let ak1 = cand.normalizedArtistKey, let ak2 = picked.normalizedArtistKey, ak1 == ak2 {
                         sim += 0.65
                     }
-                    if let t1 = cand.reason.anchorTag, let t2 = picked.reason.anchorTag, t1 == t2 {
+                    let pickedTagKeys = quotaTagKeysByUniqueKey[picked.uniqueKey] ?? []
+                    if (cand.reason.anchorTag != nil && cand.reason.anchorTag == picked.reason.anchorTag)
+                        || (!candTagKeys.isEmpty && !candTagKeys.isDisjoint(with: pickedTagKeys)) {
                         sim += 0.45
                     }
                     if cand.matchedClusterId != nil && cand.matchedClusterId == picked.matchedClusterId {
@@ -2663,6 +2882,11 @@ public actor RecommendationService {
             if let ak = winner.normalizedArtistKey {
                 countByArtist[ak, default: 0] += 1
             }
+            if let winnerTags = quotaTagKeysByUniqueKey[winner.uniqueKey] {
+                for tk in winnerTags {
+                    countByTag[tk, default: 0] += 1
+                }
+            }
             selected.append(winner)
         }
 
@@ -2676,6 +2900,7 @@ public actor RecommendationService {
         ownership: LocalLibraryOwnershipIndex,
         feedback: RecommendationFeedbackStore,
         prewarmThumbnails: Bool,
+        maxPerTag: Int = 2,
         targetCount: Int
     ) async -> FinalizedRecommendationBatch {
         guard !rankedCandidates.isEmpty else {
@@ -2772,11 +2997,26 @@ public actor RecommendationService {
                 .sorted { $0.score > $1.score }
         }
 
-        // 3. 顺序执行视觉级三重查重（对比本地图库 -> 对比已推荐历史 -> 对比本批已入选同图择优替换）
+        // 3. 顺序执行视觉级三重查重（对比本地图库 -> 对比已推荐历史 -> 对比本批已入选同图择优替换）并守护单标签上限不变式
         var accepted: [RecommendationCandidate] = []
         var acceptedAnchors: [DuplicateDetectionService.VisualDedupAnchor?] = []
+        var acceptedTagCounts: [String: Int] = [:]
+
+        func wouldExceedTagQuota(_ tagKeys: Set<String>, subtracting removedKeys: Set<String> = []) -> Bool {
+            guard maxPerTag > 0 else { return false }
+            for tk in tagKeys {
+                let base = acceptedTagCounts[tk] ?? 0
+                let effective = removedKeys.contains(tk) ? max(0, base - 1) : base
+                if effective >= maxPerTag {
+                    return true
+                }
+            }
+            return false
+        }
 
         for cand in refinedSlice {
+            let candTagKeys = Self.extractQuotaTagKeys(for: cand)
+
             if let anchor = anchorByKey[cand.uniqueKey] {
                 // (a) 与本地图库任意存量壁纸视觉相同 -> 本地已拥有，直接过滤
                 let matchesOwnedLocal = libraryAnchors.contains { lib in
@@ -2806,22 +3046,35 @@ public actor RecommendationService {
                 }) {
                     let oldPixels = accepted[dupIdx].pixelWidth * accepted[dupIdx].pixelHeight
                     let newPixels = cand.pixelWidth * cand.pixelHeight
-                    if newPixels > oldPixels {
+                    let oldTagKeys = Self.extractQuotaTagKeys(for: accepted[dupIdx])
+                    if newPixels > oldPixels && !wouldExceedTagQuota(candTagKeys, subtracting: oldTagKeys) {
+                        for tk in oldTagKeys {
+                            acceptedTagCounts[tk] = max(0, (acceptedTagCounts[tk] ?? 1) - 1)
+                        }
+                        for tk in candTagKeys {
+                            acceptedTagCounts[tk, default: 0] += 1
+                        }
                         accepted[dupIdx] = cand
                         acceptedAnchors[dupIdx] = anchor
                     }
                     continue
                 }
 
-                if accepted.count < targetCount {
+                if accepted.count < targetCount && !wouldExceedTagQuota(candTagKeys) {
                     accepted.append(cand)
                     acceptedAnchors.append(anchor)
+                    for tk in candTagKeys {
+                        acceptedTagCounts[tk, default: 0] += 1
+                    }
                 }
             } else {
                 // 离线或缩略图暂不可达时保留已通过元数据去重的候选
-                if accepted.count < targetCount {
+                if accepted.count < targetCount && !wouldExceedTagQuota(candTagKeys) {
                     accepted.append(cand)
                     acceptedAnchors.append(nil)
+                    for tk in candTagKeys {
+                        acceptedTagCounts[tk, default: 0] += 1
+                    }
                 }
             }
         }

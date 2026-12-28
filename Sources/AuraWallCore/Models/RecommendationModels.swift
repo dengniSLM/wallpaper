@@ -1032,7 +1032,7 @@ public struct RecommendationFeedbackStore: Codable, Equatable, Sendable {
 // MARK: - 每日灵感特辑本地磁盘快照
 
 public struct DailyDigestSnapshot: Codable, Equatable, Sendable {
-    public static let currentSchemaVersion: Int = 3
+    public static let currentSchemaVersion: Int = 4
 
     public let schemaVersion: Int
     public let dateKey: String
