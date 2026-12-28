@@ -320,7 +320,151 @@ public actor RecommendationService {
     private let minDomainIntervalNanoseconds: UInt64 = 400_000_000
     private var lastRequestTimeByDomain: [String: UInt64] = [:]
 
+    /// 长尾角色/作品 Danbooru Wiki `other_names` -> Pixiv 官方日文标签动态桥接持久缓存
+    private var dynamicPixivTagBridgeCache: [String: String] = [:]
+    private var hasLoadedPixivTagBridgeCache: Bool = false
+
     private init() {}
+
+    private var pixivTagBridgeCacheFileURL: URL {
+        StorageService.shared.recommendationsDirectory.appendingPathComponent("pixiv_tag_bridge_cache.json")
+    }
+
+    private func ensurePixivTagBridgeCacheLoaded() {
+        guard !hasLoadedPixivTagBridgeCache else { return }
+        hasLoadedPixivTagBridgeCache = true
+        if let data = try? Data(contentsOf: pixivTagBridgeCacheFileURL),
+           let decoded = try? JSONDecoder().decode([String: String].self, from: data) {
+            dynamicPixivTagBridgeCache = decoded
+        }
+    }
+
+    private func persistPixivTagBridgeCache() {
+        guard let data = try? JSONEncoder().encode(dynamicPixivTagBridgeCache) else { return }
+        try? data.write(to: pixivTagBridgeCacheFileURL, options: .atomic)
+    }
+
+    /// 从 Danbooru Wiki `other_names` 多语种别名列表中智能遴选最适合 Pixiv 搜索的纯净日文主标签（纯函数，可供单测检验）
+    public static func selectBestPixivJapaneseTag(fromOtherNames otherNames: [String]) -> String? {
+        let noisySubstrings = [
+            "60分一本勝負", "イラコン", "誕生祭", "生誕祭", "周年記念",
+            "フリー立ち絵", "MMD", "うごイラ", "4コマ", "漫画", "ヤンデレ", "夢女", "腐"
+        ]
+
+        func containsHangulOrExoticScript(_ text: String) -> Bool {
+            text.unicodeScalars.contains { s in
+                (0xAC00...0xD7A3).contains(s.value) ||
+                (0x3130...0x318F).contains(s.value) ||
+                (0x1100...0x11FF).contains(s.value) ||
+                (0x0E00...0x0EFF).contains(s.value)
+            }
+        }
+
+        func containsCJKIdeograph(_ text: String) -> Bool {
+            text.unicodeScalars.contains { s in
+                (0x4E00...0x9FFF).contains(s.value)
+            }
+        }
+
+        var kanaCandidates: [String] = []
+        var kanjiCandidates: [String] = []
+
+        for raw in otherNames {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed.count >= 2, trimmed.count <= 24 else { continue }
+            guard !trimmed.contains(" "), !trimmed.contains("\t") else { continue }
+            guard !containsHangulOrExoticScript(trimmed) else { continue }
+            if noisySubstrings.contains(where: { trimmed.contains($0) }) { continue }
+            if trimmed.uppercased().hasSuffix("FA") && trimmed.count > 3 { continue }
+
+            if AnimeTagKnowledgeBase.containsJapaneseKana(trimmed) {
+                kanaCandidates.append(trimmed)
+            } else if containsCJKIdeograph(trimmed) {
+                kanjiCandidates.append(trimmed)
+            }
+        }
+
+        // 优先选择不含「イラスト」泛后缀的日文假名官方原名；若同时存在超短缩略词与完整正式名（如 ブルアカ vs ブルーアーカイブ），优选完整主标签
+        let cleanKana = kanaCandidates.filter { !$0.contains("イラスト") }
+        if !cleanKana.isEmpty {
+            if cleanKana.count >= 2,
+               cleanKana[0].count <= 4,
+               cleanKana[1].count >= 5,
+               cleanKana[1].count <= 14,
+               !cleanKana[1].contains("(") {
+                return cleanKana[1]
+            }
+            return cleanKana[0]
+        }
+        if let firstKana = kanaCandidates.first {
+            return firstKana
+        }
+        if let firstKanji = kanjiCandidates.first {
+            return firstKanji
+        }
+        return nil
+    }
+
+    /// 双层解析最佳 Pixiv 检索标签：第 1 层 0ms 内置高频词表 -> 第 2 层 Danbooru Wiki `other_names` 动态反查并持久缓存 -> 第 3 层中文汉字词直通
+    private func resolveBestPixivSearchTag(
+        displayName: String,
+        booruTag: String?,
+        staticPixivTag: String?,
+        auth: SiteAuthBundle
+    ) async -> String? {
+        if let staticTag = staticPixivTag?.trimmingCharacters(in: .whitespacesAndNewlines), !staticTag.isEmpty {
+            return staticTag
+        }
+        if let directHit = AnimeTagKnowledgeBase.reversePixivQueryTag(for: displayName, booruTag: booruTag) {
+            return directHit
+        }
+
+        ensurePixivTagBridgeCacheLoaded()
+        if let bt = booruTag?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !bt.isEmpty {
+            if let cached = dynamicPixivTagBridgeCache[bt] {
+                return cached.isEmpty ? nil : cached
+            }
+
+            // 向 Danbooru Wiki 查询一次该长尾角色/作品的官方日文原名并永久缓存
+            var comps = URLComponents(string: "https://danbooru.donmai.us/wiki_pages.json")
+            comps?.queryItems = [
+                URLQueryItem(name: "search[title]", value: bt),
+                URLQueryItem(name: "only", value: "title,other_names")
+            ]
+            if let wikiURL = comps?.url {
+                await waitPoliteSlot(forDomain: "donmai.us")
+                var req = URLRequest(url: wikiURL)
+                req.timeoutInterval = 6.0
+                auth.applyDanbooruHeaders(to: &req)
+
+                struct WikiEntry: Decodable {
+                    let title: String?
+                    let other_names: [String]?
+                }
+
+                if let (data, resp) = try? await URLSession.shared.data(for: req),
+                   let http = resp as? HTTPURLResponse,
+                   (200...299).contains(http.statusCode),
+                   let entries = try? JSONDecoder().decode([WikiEntry].self, from: data),
+                   let otherNames = entries.first?.other_names,
+                   let selectedJP = Self.selectBestPixivJapaneseTag(fromOtherNames: otherNames) {
+                    dynamicPixivTagBridgeCache[bt] = selectedJP
+                    persistPixivTagBridgeCache()
+                    return selectedJP
+                }
+            }
+        }
+
+        // 兜底：若显示名本身是简练的中文/日文汉字名称（非泛化大类词），可直接在 Pixiv 检索
+        let cleanDisplay = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let genericCategoryNames = Set(WallpaperStyleCategory.allCases.map(\.rawValue))
+        if cleanDisplay.count >= 2, cleanDisplay.count <= 16,
+           !genericCategoryNames.contains(cleanDisplay),
+           cleanDisplay.unicodeScalars.contains(where: { (0x4E00...0x9FFF).contains($0.value) }) {
+            return cleanDisplay
+        }
+        return nil
+    }
 
     // MARK: - 礼貌限流门控
 
@@ -352,6 +496,7 @@ public actor RecommendationService {
         auth: SiteAuthBundle,
         filterAI: Bool,
         strictScreenAspect: Bool,
+        popularityStrategy: DiscoverPopularityStrategy = .hallOfFame,
         prewarmThumbnails: Bool = true,
         targetCount: Int = 18,
         pageOffset: Int = 0
@@ -361,6 +506,9 @@ public actor RecommendationService {
             ownership: ownership,
             feedback: feedback,
             auth: auth,
+            filterAI: filterAI,
+            strictScreenAspect: strictScreenAspect,
+            popularityStrategy: popularityStrategy,
             pageOffset: pageOffset,
             includeSerendipity: true
         )
@@ -373,6 +521,7 @@ public actor RecommendationService {
             feedback: feedback,
             filterAI: filterAI,
             strictScreenAspect: strictScreenAspect,
+            popularityStrategy: popularityStrategy,
             excludeRecentDailyExposures: true,
             maxPerArtist: 2,
             maxResults: max(targetCount * 2 + 4, 36)
@@ -397,6 +546,7 @@ public actor RecommendationService {
         focusedClusterId: String? = nil,
         filterAI: Bool,
         strictScreenAspect: Bool,
+        popularityStrategy: DiscoverPopularityStrategy = .hallOfFame,
         prewarmThumbnails: Bool = true,
         page: Int = 1,
         targetCount: Int = 24
@@ -407,6 +557,9 @@ public actor RecommendationService {
             feedback: feedback,
             auth: auth,
             focusedClusterId: focusedClusterId,
+            filterAI: filterAI,
+            strictScreenAspect: strictScreenAspect,
+            popularityStrategy: popularityStrategy,
             pageOffset: max(0, page - 1),
             includeSerendipity: focusedClusterId == nil
         )
@@ -418,6 +571,7 @@ public actor RecommendationService {
             feedback: feedback,
             filterAI: filterAI,
             strictScreenAspect: strictScreenAspect,
+            popularityStrategy: popularityStrategy,
             excludeRecentDailyExposures: page > 1,
             maxPerArtist: 3,
             maxResults: max(targetCount * 2, 42)
@@ -442,6 +596,7 @@ public actor RecommendationService {
         auth: SiteAuthBundle,
         filterAI: Bool,
         strictScreenAspect: Bool,
+        popularityStrategy: DiscoverPopularityStrategy = .hallOfFame,
         pageOffset: Int = 0,
         prewarmThumbnails: Bool = true,
         targetCount: Int = 24
@@ -490,7 +645,7 @@ public actor RecommendationService {
             gathered.append(contentsOf: whSimilar)
         }
 
-        // 3. 提取种子图的核心角色/IP/画风标签，跨源向 Danbooru + Konachan + Wallhaven 补充同风格作品
+        // 3. 提取种子图的核心角色/IP/画风标签，跨源向 Pixiv 高收藏 + Safebooru/Danbooru + Konachan 补充同风格作品
         let sortedSeedTags = seed.tags
             .filter { AnimeTagKnowledgeBase.structuralGenericPenaltyFactor(for: $0.name) > 0.3 }
             .sorted {
@@ -498,41 +653,64 @@ public actor RecommendationService {
                 UserTasteProfileBuilder.sourceConfidenceWeight(for: $1.source)
             }
 
-        let topBooruTags = sortedSeedTags
-            .compactMap { entry -> (display: String, booru: String)? in
-                guard let b = AnimeTagKnowledgeBase.reverseCanonicalBooruTag(for: entry.name) else { return nil }
-                return (entry.name, b)
+        let topSeedTagTriples = sortedSeedTags.prefix(4).map { entry -> (display: String, booru: String?, pixiv: String?) in
+            let b = AnimeTagKnowledgeBase.reverseCanonicalBooruTag(for: entry.name)
+            let px = AnimeTagKnowledgeBase.reversePixivQueryTag(for: entry.name, booruTag: b)
+            return (entry.name, b, px)
+        }
+
+        for triple in topSeedTagTriples.prefix(2) {
+            let reason = RecommendationReason(
+                kind: .similarToSeed,
+                badgeText: "相似元素 · #\(triple.display)",
+                detailText: "与《\(seed.title)》共享核心特征 #\(triple.display)",
+                anchorTag: triple.display
+            )
+
+            // Pixiv 高收藏标签直搜（纯本地无 Pixiv ID 壁纸也能直通 Pixiv 殿堂高收藏图库）
+            if seed.styleCategory != .minimalist {
+                let pxByTag = await fetchPixivByTag(
+                    displayName: triple.display,
+                    booruTag: triple.booru,
+                    staticPixivTag: triple.pixiv,
+                    styleHint: seed.styleCategory,
+                    profile: profile,
+                    reason: reason,
+                    primaryHexHint: seed.primaryHex,
+                    clusterId: nil,
+                    filterAI: filterAI,
+                    strictScreenAspect: strictScreenAspect,
+                    popularityStrategy: popularityStrategy,
+                    page: page,
+                    auth: auth
+                )
+                gathered.append(contentsOf: pxByTag)
             }
 
-        if seed.styleCategory == .anime || !topBooruTags.isEmpty {
-            for pair in topBooruTags.prefix(2) {
-                let reason = RecommendationReason(
-                    kind: .similarToSeed,
-                    badgeText: "相似元素 · #\(pair.display)",
-                    detailText: "与《\(seed.title)》共享核心特征 #\(pair.display)",
-                    anchorTag: pair.display
-                )
+            if (seed.styleCategory == .anime || triple.booru != nil), let bt = triple.booru {
                 let dan = await fetchDanbooruByTag(
-                    booruTag: pair.booru,
-                    displayTag: pair.display,
+                    booruTag: bt,
+                    displayTag: triple.display,
                     profile: profile,
                     feedback: feedback,
                     reason: reason,
                     primaryHexHint: seed.primaryHex,
                     clusterId: nil,
+                    popularityStrategy: popularityStrategy,
                     page: page,
                     auth: auth
                 )
                 gathered.append(contentsOf: dan)
 
                 let kona = await fetchKonachanByTag(
-                    booruTag: pair.booru,
-                    displayTag: pair.display,
+                    booruTag: bt,
+                    displayTag: triple.display,
                     profile: profile,
                     feedback: feedback,
                     reason: reason,
                     primaryHexHint: seed.primaryHex,
                     clusterId: nil,
+                    popularityStrategy: popularityStrategy,
                     page: page,
                     auth: auth
                 )
@@ -540,11 +718,11 @@ public actor RecommendationService {
             }
         }
 
-        // 4. Wallhaven 同题材 + 同主色调氛围检索保底（确保纯本地无出处风景/插画也一定能召回丰富相似图）
+        // 4. Wallhaven 同题材氛围检索保底（仅在无具体关键词时使用主色辅助，避免 colors 硬锁筛空高收藏作品）
         let whKeyword = sortedSeedTags.compactMap { AnimeTagKnowledgeBase.reverseWallhavenQueryTerm(for: $0.name) }.first
-        let whColor = DislikeSteeringEngine.isColorSoftPenalized(seed.standardColor, in: feedback)
-            ? nil
-            : Self.closestWallhavenColorHex(to: seed.standardColor)
+        let whColor = (whKeyword == nil && !DislikeSteeringEngine.isColorSoftPenalized(seed.standardColor, in: feedback))
+            ? Self.closestWallhavenColorHex(to: seed.standardColor)
+            : nil
         let whFallbackReason = RecommendationReason(
             kind: .similarToSeed,
             badgeText: "同氛围色调 · \(seed.styleCategory.rawValue)",
@@ -560,6 +738,7 @@ public actor RecommendationService {
             feedback: feedback,
             reason: whFallbackReason,
             clusterId: nil,
+            popularityStrategy: popularityStrategy,
             page: page,
             auth: auth
         )
@@ -572,6 +751,7 @@ public actor RecommendationService {
             feedback: feedback,
             filterAI: filterAI,
             strictScreenAspect: strictScreenAspect,
+            popularityStrategy: popularityStrategy,
             excludeRecentDailyExposures: pageOffset > 0,
             maxPerArtist: 4,
             maxResults: max(targetCount * 2, 40)
@@ -594,6 +774,9 @@ public actor RecommendationService {
         feedback: RecommendationFeedbackStore,
         auth: SiteAuthBundle,
         focusedClusterId: String? = nil,
+        filterAI: Bool = true,
+        strictScreenAspect: Bool = true,
+        popularityStrategy: DiscoverPopularityStrategy = .hallOfFame,
         pageOffset: Int = 0,
         includeSerendipity: Bool = true
     ) async -> [RecommendationCandidate] {
@@ -686,6 +869,7 @@ public actor RecommendationService {
                                     reason: reason,
                                     primaryHexHint: "#313D5A",
                                     clusterId: "fav_artists",
+                                    popularityStrategy: popularityStrategy,
                                     page: artistDeepOffset + 1,
                                     auth: auth
                                 )
@@ -695,7 +879,7 @@ public actor RecommendationService {
                 }
             }
 
-            // 通道 C & D：按独立审美兴趣子簇分发（融合负反馈锚点智能轮换 + 上游 -tag 负向制导）
+            // 通道 C & D：按独立审美兴趣子簇分发（Pixiv 高收藏标签直搜 + Safebooru/Danbooru + Konachan + Wallhaven 高赞检索）
             for cluster in activeClusters {
                 let chosenTag = DislikeSteeringEngine.selectSteeredPositiveTag(
                     for: cluster,
@@ -708,6 +892,7 @@ public actor RecommendationService {
                     : page
                 let booruTag = chosenTag?.booruQueryTag
                 let whTerm = chosenTag?.wallhavenQueryTerm
+                let staticPixivTag = chosenTag?.pixivQueryTag
                 let tagLabel = chosenTag?.displayName ?? cluster.styleCategory.rawValue
 
                 let isCharacterOrIP = (chosenTag?.dominantSource == .character || chosenTag?.dominantSource == .copyright)
@@ -717,6 +902,27 @@ public actor RecommendationService {
                     detailText: "契合你偏好的「\(cluster.title)」与\(cluster.dominantColor.displayName)调特征",
                     anchorTag: chosenTag?.displayName
                 )
+
+                // Pixiv 高收藏 (`users入り` + `popular` 殿堂榜) 标签直搜主力通道
+                if cluster.styleCategory != .minimalist {
+                    group.addTask {
+                        await self.fetchPixivByTag(
+                            displayName: tagLabel,
+                            booruTag: booruTag,
+                            staticPixivTag: staticPixivTag,
+                            styleHint: cluster.styleCategory,
+                            profile: profile,
+                            reason: clusterReason,
+                            primaryHexHint: cluster.dominantHex,
+                            clusterId: cluster.id,
+                            filterAI: filterAI,
+                            strictScreenAspect: strictScreenAspect,
+                            popularityStrategy: popularityStrategy,
+                            page: tagPage,
+                            auth: auth
+                        )
+                    }
+                }
 
                 if cluster.styleCategory == .anime || isCharacterOrIP {
                     if let bt = booruTag {
@@ -729,6 +935,7 @@ public actor RecommendationService {
                                 reason: clusterReason,
                                 primaryHexHint: cluster.dominantHex,
                                 clusterId: cluster.id,
+                                popularityStrategy: popularityStrategy,
                                 page: tagPage,
                                 auth: auth
                             )
@@ -742,6 +949,7 @@ public actor RecommendationService {
                                 reason: clusterReason,
                                 primaryHexHint: cluster.dominantHex,
                                 clusterId: cluster.id,
+                                popularityStrategy: popularityStrategy,
                                 page: tagPage,
                                 auth: auth
                             )
@@ -749,8 +957,8 @@ public actor RecommendationService {
                     }
                 }
 
-                // Wallhaven 高清宽屏检索（若该簇主色近期已被软排斥则自动放开色系锁定，允许色彩自由转向）
-                let colorParam = (pageOffset % 2 == 0 && !DislikeSteeringEngine.isColorSoftPenalized(cluster.dominantColor, in: feedback))
+                // Wallhaven 高清宽屏检索（仅当无具体关键词时才可选注入主色调，彻底避免 colors 硬锁筛空高收藏佳作）
+                let colorParam = (whTerm == nil && pageOffset % 2 == 1 && !DislikeSteeringEngine.isColorSoftPenalized(cluster.dominantColor, in: feedback))
                     ? Self.closestWallhavenColorHex(to: cluster.dominantColor)
                     : nil
                 group.addTask {
@@ -763,6 +971,7 @@ public actor RecommendationService {
                         feedback: feedback,
                         reason: clusterReason,
                         clusterId: cluster.id,
+                        popularityStrategy: popularityStrategy,
                         page: tagPage,
                         auth: auth
                     )
@@ -965,7 +1174,152 @@ public actor RecommendationService {
         )
     }
 
-    /// 2. Danbooru 角色 / 作品 IP / 视觉标签高赞直搜 (匿名严守 2-tag 上限，鉴权态自动注入 -tag 负向制导并带防搜空熔断)
+    /// 1C. Pixiv 标签高收藏直搜通道 (/ajax/search/illustrations/{word} + `users入り` 自适应阶梯 + `body.popular` 殿堂榜 + `wlt/hlt/ratio/ai_type` 原生过滤)
+    private func fetchPixivByTag(
+        displayName: String,
+        booruTag: String?,
+        staticPixivTag: String?,
+        styleHint: WallpaperStyleCategory,
+        profile: UserTasteProfile,
+        reason: RecommendationReason,
+        primaryHexHint: String,
+        clusterId: String?,
+        filterAI: Bool,
+        strictScreenAspect: Bool,
+        popularityStrategy: DiscoverPopularityStrategy,
+        page: Int,
+        auth: SiteAuthBundle
+    ) async -> [RecommendationCandidate] {
+        guard let jpTag = await resolveBestPixivSearchTag(
+            displayName: displayName,
+            booruTag: booruTag,
+            staticPixivTag: staticPixivTag,
+            auth: auth
+        ) else {
+            return []
+        }
+
+        // 按热度策略选择 Pixiv `users入り` 收藏里程碑阶梯（兼顾殿堂神作召回与小众角色防搜空自动降阶）
+        let milestoneLadder: [Int?] = {
+            switch popularityStrategy {
+            case .hallOfFame:
+                return [5000, 1000, 500]
+            case .risingPopular:
+                return [1000, 500, nil]
+            case .balanced:
+                return (page % 2 == 1) ? [1000, 500, nil] : [500, nil]
+            }
+        }()
+
+        let prefersPortraitOnly = !profile.targetAspectCategories.isEmpty
+            && profile.targetAspectCategories.isSubset(of: [.portrait])
+
+        var accumulated: [RecommendationCandidate] = []
+        var seenIds = Set<String>()
+
+        for (stepIdx, milestone) in milestoneLadder.enumerated() {
+            let queryWord: String
+            if let m = milestone {
+                queryWord = "\(jpTag) \(m)users入り"
+            } else {
+                queryWord = jpTag
+            }
+
+            let stepCandidates = await executePixivSearchQuery(
+                queryWord: queryWord,
+                milestoneHint: milestone,
+                styleHint: styleHint,
+                prefersPortraitOnly: prefersPortraitOnly,
+                filterAI: filterAI,
+                strictScreenAspect: strictScreenAspect,
+                reason: reason,
+                primaryHexHint: primaryHexHint,
+                clusterId: clusterId,
+                page: max(1, page),
+                auth: auth
+            )
+
+            for item in stepCandidates where seenIds.insert(item.artworkId).inserted {
+                accumulated.append(item)
+            }
+
+            // 首档已拿到充足高收藏高清候选（>= 6 张）或已降阶尝试 2 次时立即收手，严守礼貌请求配额
+            if accumulated.count >= 6 || stepIdx >= 1 {
+                break
+            }
+        }
+
+        return accumulated
+    }
+
+    private func executePixivSearchQuery(
+        queryWord: String,
+        milestoneHint: Int?,
+        styleHint: WallpaperStyleCategory,
+        prefersPortraitOnly: Bool,
+        filterAI: Bool,
+        strictScreenAspect: Bool,
+        reason: RecommendationReason,
+        primaryHexHint: String,
+        clusterId: String?,
+        page: Int,
+        auth: SiteAuthBundle
+    ) async -> [RecommendationCandidate] {
+        var allowedPathChars = CharacterSet.urlPathAllowed
+        allowedPathChars.remove(charactersIn: "/?#[]@!$&'()*+,;=")
+        guard let encodedWord = queryWord.addingPercentEncoding(withAllowedCharacters: allowedPathChars),
+              var comps = URLComponents(string: "https://www.pixiv.net/ajax/search/illustrations/\(encodedWord)") else {
+            return []
+        }
+
+        let sMode = (milestoneHint == nil && !queryWord.contains(" ")) ? "s_tag_full" : "s_tag"
+        var qItems: [URLQueryItem] = [
+            URLQueryItem(name: "word", value: queryWord),
+            URLQueryItem(name: "order", value: "date_d"),
+            URLQueryItem(name: "mode", value: "safe"),
+            URLQueryItem(name: "p", value: String(max(1, page))),
+            URLQueryItem(name: "s_mode", value: sMode),
+            URLQueryItem(name: "type", value: "illust"),
+            URLQueryItem(name: "wlt", value: prefersPortraitOnly ? "1080" : "1920"),
+            URLQueryItem(name: "hlt", value: prefersPortraitOnly ? "1920" : "1080"),
+            URLQueryItem(name: "lang", value: "zh")
+        ]
+        if strictScreenAspect {
+            qItems.append(URLQueryItem(name: "ratio", value: prefersPortraitOnly ? "-0.5" : "0.5"))
+        }
+        if filterAI {
+            // Pixiv 官方服务端原生过滤 AI 生成作品参数 (ai_type=1 表示仅显示非 AI 作品)
+            qItems.append(URLQueryItem(name: "ai_type", value: "1"))
+        }
+        comps.queryItems = qItems
+        guard let url = comps.url else { return [] }
+
+        await waitPoliteSlot(forDomain: "pixiv.net")
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 12.0
+        auth.applyPixivHeaders(to: &req, referer: "https://www.pixiv.net/tags/\(encodedWord)/illustrations")
+        req.setValue("zh-CN,zh;q=0.9,ja;q=0.8,en;q=0.7", forHTTPHeaderField: "Accept-Language")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              let http = resp as? HTTPURLResponse,
+              (200...299).contains(http.statusCode) else {
+            return []
+        }
+
+        return Self.parsePixivSearchResponse(
+            fromJSON: data,
+            milestoneHint: milestoneHint,
+            styleHint: styleHint,
+            reason: reason,
+            primaryHexHint: primaryHexHint,
+            clusterId: clusterId
+        )
+    }
+
+    /// 2. Danbooru / Safebooru 角色 / 作品 IP / 视觉标签高收藏直搜
+    /// - 匿名态自动路由至官方全年龄镜像域 `safebooru.donmai.us`（0 tag 配额消耗锁定安全分级，释放宝贵的 2-tag 配额给 `order:favcount` / `order:rank`）
+    /// - 鉴权态路由至 `danbooru.donmai.us`，解锁安全排除、屏幕宽高比与负向 `-tag` 制导
     private func fetchDanbooruByTag(
         booruTag: String,
         displayTag: String,
@@ -974,12 +1328,14 @@ public actor RecommendationService {
         reason: RecommendationReason,
         primaryHexHint: String,
         clusterId: String?,
+        popularityStrategy: DiscoverPopularityStrategy = .hallOfFame,
         page: Int,
         auth: SiteAuthBundle
     ) async -> [RecommendationCandidate] {
         let cleanTag = booruTag.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanTag.isEmpty, !cleanTag.contains(" ") else { return [] }
 
+        let hasAuth = auth.danbooruParsed.hasUsablePayload
         let negTokens = DislikeSteeringEngine.buildDanbooruNegativeTokens(
             positiveBooruTag: cleanTag,
             profile: profile,
@@ -988,8 +1344,27 @@ public actor RecommendationService {
             maxTokensWhenAuthenticated: 2
         )
 
+        let sortToken: String = {
+            switch popularityStrategy {
+            case .hallOfFame:
+                return "order:favcount"
+            case .risingPopular:
+                return (page == 1) ? "order:rank" : "order:favcount"
+            case .balanced:
+                return (page % 2 == 1) ? "order:favcount" : "order:score"
+            }
+        }()
+
+        let prefersLandscape = !profile.targetAspectCategories.isSubset(of: [.portrait])
+        let authExtraTokens: [String] = hasAuth
+            ? (["-rating:explicit", "-rating:questionable"] + (prefersLandscape ? ["ratio:>=1.25"] : []))
+            : []
+
+        let primaryQuery = ([cleanTag, sortToken] + authExtraTokens + negTokens).joined(separator: " ")
         let primaryResults = await executeDanbooruPostsQuery(
-            rawTags: ([cleanTag, "order:favcount"] + negTokens).joined(separator: " "),
+            rawTags: primaryQuery,
+            useSafebooruMirror: !hasAuth,
+            popularityStrategy: popularityStrategy,
             displayTag: displayTag,
             reason: reason,
             primaryHexHint: primaryHexHint,
@@ -997,10 +1372,14 @@ public actor RecommendationService {
             page: page,
             auth: auth
         )
-        // 防搜空自动降级熔断：若携带负向排除词后结果过窄 (< 3 条)，剥离软负词重试一次并在本地重排降权
-        if primaryResults.count < 3 && !negTokens.isEmpty {
+
+        // 防搜空自动降级熔断：若 `order:rank` 或携带负向排除词后结果过窄 (< 3 条)，回退 `order:favcount` 无负词查询
+        if primaryResults.count < 3 && (!negTokens.isEmpty || sortToken != "order:favcount") {
+            let fallbackQuery = ([cleanTag, "order:favcount"] + authExtraTokens).joined(separator: " ")
             return await executeDanbooruPostsQuery(
-                rawTags: "\(cleanTag) order:favcount",
+                rawTags: fallbackQuery,
+                useSafebooruMirror: !hasAuth,
+                popularityStrategy: popularityStrategy,
                 displayTag: displayTag,
                 reason: reason,
                 primaryHexHint: primaryHexHint,
@@ -1014,6 +1393,8 @@ public actor RecommendationService {
 
     private func executeDanbooruPostsQuery(
         rawTags: String,
+        useSafebooruMirror: Bool,
+        popularityStrategy: DiscoverPopularityStrategy,
         displayTag: String,
         reason: RecommendationReason,
         primaryHexHint: String,
@@ -1021,10 +1402,11 @@ public actor RecommendationService {
         page: Int,
         auth: SiteAuthBundle
     ) async -> [RecommendationCandidate] {
-        var comps = URLComponents(string: "https://danbooru.donmai.us/posts.json")
+        let hostBase = useSafebooruMirror ? "https://safebooru.donmai.us/posts.json" : "https://danbooru.donmai.us/posts.json"
+        var comps = URLComponents(string: hostBase)
         comps?.queryItems = [
             URLQueryItem(name: "tags", value: rawTags),
-            URLQueryItem(name: "limit", value: "28"),
+            URLQueryItem(name: "limit", value: "60"),
             URLQueryItem(name: "page", value: String(max(1, page)))
         ]
         guard let url = comps?.url else { return [] }
@@ -1062,7 +1444,16 @@ public actor RecommendationService {
             return []
         }
 
-        var results: [RecommendationCandidate] = []
+        let minFavThreshold: Int = {
+            switch popularityStrategy {
+            case .hallOfFame: return 25
+            case .risingPopular: return 10
+            case .balanced: return 8
+            }
+        }()
+
+        var qualifiedResults: [RecommendationCandidate] = []
+        var fallbackResults: [RecommendationCandidate] = []
         let allowedExts: Set<String> = ["jpg", "jpeg", "png", "webp"]
 
         for post in posts {
@@ -1132,40 +1523,47 @@ public actor RecommendationService {
             let canonicalSrc = upstreamPx.map { "pixiv:\($0)" }
                 ?? post.source.flatMap { Self.normalizeCanonicalSourceKey($0) }
 
+            let favs = post.fav_count ?? 0
+            let sc = post.score ?? 0
             let postIdStr = String(post.id)
-            results.append(
-                RecommendationCandidate(
-                    uniqueKey: "danbooru:\(postIdStr)",
-                    platform: .web,
-                    siteBadge: "Danbooru",
-                    artworkId: postIdStr,
-                    upstreamPixivId: upstreamPx,
-                    remoteMD5: resolvedMD5,
-                    canonicalSourceKey: canonicalSrc,
-                    title: readableTitle,
-                    authorName: cleanArtist,
-                    authorId: rawArtist,
-                    tags: friendlyTags,
-                    previewImageUrl: prevURL,
-                    fallbackPreviewUrl: post.preview_file_url,
-                    originalImageUrl: origURL,
-                    sourcePageUrl: "https://danbooru.donmai.us/posts/\(postIdStr)",
-                    refererUrl: "https://danbooru.donmai.us/",
-                    pixelWidth: w,
-                    pixelHeight: h,
-                    primaryHexHint: primaryHexHint,
-                    styleHint: .anime,
-                    popularityCount: max(post.fav_count ?? 0, post.score ?? 0),
-                    isAIGenerated: isAI,
-                    reason: reason,
-                    matchedClusterId: clusterId
-                )
+            let candidate = RecommendationCandidate(
+                uniqueKey: "danbooru:\(postIdStr)",
+                platform: .web,
+                siteBadge: "Danbooru",
+                artworkId: postIdStr,
+                upstreamPixivId: upstreamPx,
+                remoteMD5: resolvedMD5,
+                canonicalSourceKey: canonicalSrc,
+                title: readableTitle,
+                authorName: cleanArtist,
+                authorId: rawArtist,
+                tags: friendlyTags,
+                previewImageUrl: prevURL,
+                fallbackPreviewUrl: post.preview_file_url,
+                originalImageUrl: origURL,
+                sourcePageUrl: "https://danbooru.donmai.us/posts/\(postIdStr)",
+                refererUrl: "https://danbooru.donmai.us/",
+                pixelWidth: w,
+                pixelHeight: h,
+                primaryHexHint: primaryHexHint,
+                styleHint: .anime,
+                popularityCount: max(favs * 3, sc * 4),
+                rawFavoritesCount: favs > 0 ? favs : (sc > 0 ? sc : nil),
+                isAIGenerated: isAI,
+                reason: reason,
+                matchedClusterId: clusterId
             )
+
+            if favs >= minFavThreshold || sc >= max(8, minFavThreshold * 2 / 3) {
+                qualifiedResults.append(candidate)
+            } else if favs >= 5 || sc >= 5 {
+                fallbackResults.append(candidate)
+            }
         }
-        return results
+        return qualifiedResults.count >= 3 ? qualifiedResults : (qualifiedResults + fallbackResults.prefix(4))
     }
 
-    /// 3. Konachan 宽屏二次元桌面壁纸直搜 (自动在 Moebooru 6 词元预算内注入 Top 2 负向 -tag 排除词并带防搜空熔断)
+    /// 3. Konachan 宽屏二次元桌面壁纸直搜 (自动在 Moebooru 6 词元预算内注入高分/高收藏排序、横屏分辨率门槛与 Top 2 负向 -tag)
     private func fetchKonachanByTag(
         booruTag: String,
         displayTag: String,
@@ -1174,6 +1572,7 @@ public actor RecommendationService {
         reason: RecommendationReason,
         primaryHexHint: String,
         clusterId: String?,
+        popularityStrategy: DiscoverPopularityStrategy = .hallOfFame,
         page: Int,
         auth: SiteAuthBundle
     ) async -> [RecommendationCandidate] {
@@ -1186,9 +1585,28 @@ public actor RecommendationService {
             feedback: feedback,
             maxTokens: 2
         )
-        let steeredQuery = (["order:score", "rating:safe", cleanTag] + negTokens).joined(separator: " ")
+        let orderToken: String = {
+            switch popularityStrategy {
+            case .hallOfFame:
+                return "order:score"
+            case .risingPopular:
+                return "order:fav"
+            case .balanced:
+                return (page % 2 == 1) ? "order:score" : "order:fav"
+            }
+        }()
+        let prefersLandscape = !profile.targetAspectCategories.isSubset(of: [.portrait])
+        var baseTokens = [orderToken, "rating:safe"]
+        if prefersLandscape {
+            baseTokens.append("width:>=1920")
+        }
+        baseTokens.append(cleanTag)
+
+        // 严守 Moebooru 6 词元硬上限 (baseTokens 最多 4 词 + negTokens 最多 2 词 = 6 词)
+        let steeredQuery = (baseTokens + negTokens.prefix(max(0, 6 - baseTokens.count))).joined(separator: " ")
         let primaryResults = await executeKonachanPostsQuery(
             tagsQuery: steeredQuery,
+            popularityStrategy: popularityStrategy,
             displayTag: displayTag,
             reason: reason,
             primaryHexHint: primaryHexHint,
@@ -1196,9 +1614,11 @@ public actor RecommendationService {
             page: page,
             auth: auth
         )
-        if primaryResults.count < 3 && !negTokens.isEmpty {
+        if primaryResults.count < 3 && (!negTokens.isEmpty || orderToken != "order:score") {
+            let fallbackBase = (["order:score", "rating:safe"] + (prefersLandscape ? ["width:>=1920"] : []) + [cleanTag]).joined(separator: " ")
             return await executeKonachanPostsQuery(
-                tagsQuery: "order:score rating:safe \(cleanTag)",
+                tagsQuery: fallbackBase,
+                popularityStrategy: popularityStrategy,
                 displayTag: displayTag,
                 reason: reason,
                 primaryHexHint: primaryHexHint,
@@ -1212,6 +1632,7 @@ public actor RecommendationService {
 
     private func executeKonachanPostsQuery(
         tagsQuery: String,
+        popularityStrategy: DiscoverPopularityStrategy,
         displayTag: String,
         reason: RecommendationReason,
         primaryHexHint: String,
@@ -1221,7 +1642,7 @@ public actor RecommendationService {
     ) async -> [RecommendationCandidate] {
         var comps = URLComponents(string: "https://konachan.com/post.json")
         comps?.queryItems = [
-            URLQueryItem(name: "limit", value: "24"),
+            URLQueryItem(name: "limit", value: "30"),
             URLQueryItem(name: "page", value: String(max(1, page))),
             URLQueryItem(name: "tags", value: tagsQuery)
         ]
@@ -1254,7 +1675,10 @@ public actor RecommendationService {
             return []
         }
 
-        var results: [RecommendationCandidate] = []
+        let minScoreThreshold: Int = (popularityStrategy == .hallOfFame) ? 12 : 5
+        var qualified: [RecommendationCandidate] = []
+        var fallback: [RecommendationCandidate] = []
+
         for post in posts {
             guard (post.rating ?? "s").lowercased() == "s" else { continue }
             guard let w = post.width, let h = post.height,
@@ -1300,37 +1724,43 @@ public actor RecommendationService {
             let resolvedMD5 = post.md5 ?? Self.extract32HexMD5(from: origURL)
             let canonicalSrc = upstreamPx.map { "pixiv:\($0)" }
                 ?? post.source.flatMap { Self.normalizeCanonicalSourceKey($0) }
+            let sc = post.score ?? 0
 
-            results.append(
-                RecommendationCandidate(
-                    uniqueKey: "konachan:\(postIdStr)",
-                    platform: .konachan,
-                    siteBadge: "Konachan",
-                    artworkId: postIdStr,
-                    upstreamPixivId: upstreamPx,
-                    remoteMD5: resolvedMD5,
-                    canonicalSourceKey: canonicalSrc,
-                    title: readableTitle,
-                    authorName: post.author,
-                    authorId: post.author,
-                    tags: friendlyTags,
-                    previewImageUrl: prevURL,
-                    fallbackPreviewUrl: post.preview_url,
-                    originalImageUrl: origURL,
-                    sourcePageUrl: "https://konachan.com/post/show/\(postIdStr)",
-                    refererUrl: "https://konachan.com/",
-                    pixelWidth: w,
-                    pixelHeight: h,
-                    primaryHexHint: primaryHexHint,
-                    styleHint: .anime,
-                    popularityCount: (post.score ?? 0) * 15,
-                    isAIGenerated: isAI,
-                    reason: reason,
-                    matchedClusterId: clusterId
-                )
+            let candidate = RecommendationCandidate(
+                uniqueKey: "konachan:\(postIdStr)",
+                platform: .konachan,
+                siteBadge: "Konachan",
+                artworkId: postIdStr,
+                upstreamPixivId: upstreamPx,
+                remoteMD5: resolvedMD5,
+                canonicalSourceKey: canonicalSrc,
+                title: readableTitle,
+                authorName: post.author,
+                authorId: post.author,
+                tags: friendlyTags,
+                previewImageUrl: prevURL,
+                fallbackPreviewUrl: post.preview_url,
+                originalImageUrl: origURL,
+                sourcePageUrl: "https://konachan.com/post/show/\(postIdStr)",
+                refererUrl: "https://konachan.com/",
+                pixelWidth: w,
+                pixelHeight: h,
+                primaryHexHint: primaryHexHint,
+                styleHint: .anime,
+                popularityCount: max(0, sc) * 18,
+                rawFavoritesCount: sc > 0 ? sc : nil,
+                isAIGenerated: isAI,
+                reason: reason,
+                matchedClusterId: clusterId
             )
+
+            if sc >= minScoreThreshold {
+                qualified.append(candidate)
+            } else if sc >= 2 {
+                fallback.append(candidate)
+            }
         }
-        return results
+        return qualified.count >= 3 ? qualified : (qualified + fallback.prefix(3))
     }
 
     /// 4A. Wallhaven `like:<id>` 官方视觉风格相似检索
@@ -1362,11 +1792,13 @@ public actor RecommendationService {
             reason: reason,
             clusterId: "collab_style",
             sourceSeedId: "wallhaven:\(wallhavenId.lowercased())",
+            popularityStrategy: .balanced,
+            enforcePopularityFloor: false,
             auth: auth
         )
     }
 
-    /// 4B. Wallhaven 主题 + 色调 + 屏幕比例精准检索（支持双引号安全封装的负向 -tag 注入与防搜空熔断）
+    /// 4B. Wallhaven 主题 + 屏幕比例高收藏/高浏览精准检索（支持按热度策略切换 favorites / toplist / views 及最低收藏/浏览量准入门槛）
     private func fetchWallhavenByQuery(
         keyword: String?,
         style: WallpaperStyleCategory,
@@ -1376,6 +1808,7 @@ public actor RecommendationService {
         feedback: RecommendationFeedbackStore,
         reason: RecommendationReason,
         clusterId: String?,
+        popularityStrategy: DiscoverPopularityStrategy = .hallOfFame,
         page: Int,
         auth: SiteAuthBundle
     ) async -> [RecommendationCandidate] {
@@ -1394,18 +1827,35 @@ public actor RecommendationService {
             maxTokens: 3
         )
 
-        func buildURL(includeNegatives: Bool) -> URL? {
+        let cleanKeyword = keyword?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasKeyword = (cleanKeyword?.isEmpty == false)
+
+        let (primarySorting, primaryTopRange): (String, String?) = {
+            switch popularityStrategy {
+            case .hallOfFame:
+                return ("favorites", nil)
+            case .risingPopular:
+                return ("toplist", hasKeyword ? "6M" : "1M")
+            case .balanced:
+                return (page % 2 == 1) ? ("favorites", nil) : ("views", nil)
+            }
+        }()
+
+        func buildURL(sorting: String, topRange: String?, includeNegatives: Bool) -> URL? {
             var comps = URLComponents(string: "https://wallhaven.cc/api/v1/search")
             var items: [URLQueryItem] = [
                 URLQueryItem(name: "categories", value: categoryBits),
                 URLQueryItem(name: "purity", value: "100"),
                 URLQueryItem(name: "ratios", value: ratioParam),
                 URLQueryItem(name: "atleast", value: "1920x1080"),
-                URLQueryItem(name: "sorting", value: "favorites"),
+                URLQueryItem(name: "sorting", value: sorting),
                 URLQueryItem(name: "page", value: String(max(1, page)))
             ]
+            if sorting == "toplist", let tr = topRange {
+                items.append(URLQueryItem(name: "topRange", value: tr))
+            }
             var qParts: [String] = []
-            if let kw = keyword?.trimmingCharacters(in: .whitespacesAndNewlines), !kw.isEmpty {
+            if let kw = cleanKeyword, !kw.isEmpty {
                 qParts.append(kw)
             }
             if includeNegatives && !negTokens.isEmpty {
@@ -1421,21 +1871,27 @@ public actor RecommendationService {
             return comps?.url
         }
 
-        guard let primaryURL = buildURL(includeNegatives: true) else { return [] }
+        guard let primaryURL = buildURL(sorting: primarySorting, topRange: primaryTopRange, includeNegatives: true) else {
+            return []
+        }
         let primaryResults = await executeWallhavenSearch(
             url: primaryURL,
             styleHint: style,
             reason: reason,
             clusterId: clusterId,
+            popularityStrategy: popularityStrategy,
+            enforcePopularityFloor: true,
             auth: auth
         )
-        if primaryResults.count < 3 && !negTokens.isEmpty,
-           let fallbackURL = buildURL(includeNegatives: false) {
+        if primaryResults.count < 3 && (!negTokens.isEmpty || primarySorting != "favorites"),
+           let fallbackURL = buildURL(sorting: "favorites", topRange: nil, includeNegatives: false) {
             return await executeWallhavenSearch(
                 url: fallbackURL,
                 styleHint: style,
                 reason: reason,
                 clusterId: clusterId,
+                popularityStrategy: popularityStrategy,
+                enforcePopularityFloor: true,
                 auth: auth
             )
         }
@@ -1472,6 +1928,8 @@ public actor RecommendationService {
             styleHint: profile.prefersAnimeFocus ? .anime : .nature,
             reason: reason,
             clusterId: "serendipity",
+            popularityStrategy: .risingPopular,
+            enforcePopularityFloor: false,
             auth: auth
         )
         return Array(list.prefix(6))
@@ -1483,6 +1941,8 @@ public actor RecommendationService {
         reason: RecommendationReason,
         clusterId: String?,
         sourceSeedId: String? = nil,
+        popularityStrategy: DiscoverPopularityStrategy = .hallOfFame,
+        enforcePopularityFloor: Bool = true,
         auth: SiteAuthBundle
     ) async -> [RecommendationCandidate] {
         await waitPoliteSlot(forDomain: "wallhaven.cc")
@@ -1503,6 +1963,7 @@ public actor RecommendationService {
                 let category: String?
                 let dimension_x: Int?
                 let dimension_y: Int?
+                let views: Int?
                 let favorites: Int?
                 let colors: [String]?
                 let thumbs: Thumbs?
@@ -1518,7 +1979,18 @@ public actor RecommendationService {
             return []
         }
 
-        var results: [RecommendationCandidate] = []
+        let (minFavsFloor, minViewsFloor): (Int, Int) = {
+            guard enforcePopularityFloor else { return (0, 0) }
+            switch popularityStrategy {
+            case .hallOfFame: return (45, 5000)
+            case .risingPopular: return (18, 2200)
+            case .balanced: return (16, 2000)
+            }
+        }()
+
+        var qualified: [RecommendationCandidate] = []
+        var fallback: [RecommendationCandidate] = []
+
         for item in items {
             guard let origURL = item.path,
                   let w = item.dimension_x,
@@ -1527,33 +1999,43 @@ public actor RecommendationService {
             let hexHint = item.colors?.first ?? "#273347"
             let resolvedStyle: WallpaperStyleCategory = (item.category?.lowercased() == "anime") ? .anime : styleHint
             let resLabel = ResolutionTier.classify(width: w, height: h).rawValue
+            let favs = item.favorites ?? 0
+            let views = item.views ?? 0
+            // 综合考量收藏数与浏览量（避免冷门搬运低质图混入）
+            let combinedPopularity = max(favs * 14, views / 8)
 
-            results.append(
-                RecommendationCandidate(
-                    uniqueKey: "wallhaven:\(item.id.lowercased())",
-                    platform: .wallhaven,
-                    siteBadge: "Wallhaven",
-                    artworkId: item.id.lowercased(),
-                    title: "\(resolvedStyle.rawValue) · \(resLabel) (#\(item.id))",
-                    tags: [resolvedStyle.rawValue, resLabel],
-                    previewImageUrl: prev,
-                    fallbackPreviewUrl: item.thumbs?.small,
-                    originalImageUrl: origURL,
-                    sourcePageUrl: item.url ?? "https://wallhaven.cc/w/\(item.id)",
-                    refererUrl: "https://wallhaven.cc/",
-                    pixelWidth: w,
-                    pixelHeight: h,
-                    primaryHexHint: hexHint,
-                    styleHint: resolvedStyle,
-                    popularityCount: (item.favorites ?? 0) * 12,
-                    isAIGenerated: false,
-                    reason: reason,
-                    matchedClusterId: clusterId,
-                    sourceSeedId: sourceSeedId
-                )
+            let candidate = RecommendationCandidate(
+                uniqueKey: "wallhaven:\(item.id.lowercased())",
+                platform: .wallhaven,
+                siteBadge: "Wallhaven",
+                artworkId: item.id.lowercased(),
+                title: "\(resolvedStyle.rawValue) · \(resLabel) (#\(item.id))",
+                tags: [resolvedStyle.rawValue, resLabel],
+                previewImageUrl: prev,
+                fallbackPreviewUrl: item.thumbs?.small,
+                originalImageUrl: origURL,
+                sourcePageUrl: item.url ?? "https://wallhaven.cc/w/\(item.id)",
+                refererUrl: "https://wallhaven.cc/",
+                pixelWidth: w,
+                pixelHeight: h,
+                primaryHexHint: hexHint,
+                styleHint: resolvedStyle,
+                popularityCount: combinedPopularity,
+                rawFavoritesCount: favs > 0 ? favs : nil,
+                rawViewsCount: views > 0 ? views : nil,
+                isAIGenerated: false,
+                reason: reason,
+                matchedClusterId: clusterId,
+                sourceSeedId: sourceSeedId
             )
+
+            if favs >= minFavsFloor || views >= minViewsFloor {
+                qualified.append(candidate)
+            } else if favs >= 12 || views >= 1500 {
+                fallback.append(candidate)
+            }
         }
-        return results
+        return qualified.count >= 4 ? qualified : (qualified + fallback.prefix(4))
     }
 
     /// 5B. Bing 官方零鉴权每日 4K UHD 精选归档
@@ -1707,10 +2189,94 @@ public actor RecommendationService {
         )
     }
 
+    /// 解析 Pixiv `/ajax/search/illustrations/{word}` 搜索响应（融合 `body.popular` 免费热门池与 `body.illust.data` 高收藏列表）
+    public static func parsePixivSearchResponse(
+        fromJSON data: Data,
+        milestoneHint: Int?,
+        styleHint: WallpaperStyleCategory = .anime,
+        reason: RecommendationReason,
+        primaryHexHint: String,
+        clusterId: String?
+    ) -> [RecommendationCandidate] {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              (root["error"] as? Bool) == false,
+              let body = root["body"] as? [String: Any] else {
+            return []
+        }
+
+        var combined: [RecommendationCandidate] = []
+        var seenIds = Set<String>()
+
+        // 1. 优先提取 Pixiv 官方赠送的高赞热门池 (body.popular.permanent + recent)
+        if let popularObj = body["popular"] as? [String: Any] {
+            let perm = (popularObj["permanent"] as? [[String: Any]]) ?? []
+            let rec = (popularObj["recent"] as? [[String: Any]]) ?? []
+            let popCandidates = extractPixivCandidatesFromDicts(
+                perm + rec,
+                fallbackAuthorName: nil,
+                fallbackAuthorId: nil,
+                milestoneHint: max(milestoneHint ?? 0, 5000),
+                isOfficialPopularPick: true,
+                styleHint: styleHint,
+                reason: reason,
+                primaryHexHint: primaryHexHint,
+                clusterId: clusterId
+            )
+            for c in popCandidates where seenIds.insert(c.artworkId).inserted {
+                combined.append(c)
+            }
+        }
+
+        // 2. 提取主搜索列表 (body.illust.data 或 body.illustManga.data)
+        let illustContainer = (body["illust"] as? [String: Any]) ?? (body["illustManga"] as? [String: Any])
+        let dataList = (illustContainer?["data"] as? [[String: Any]]) ?? []
+        if !dataList.isEmpty {
+            let listCandidates = extractPixivCandidatesFromDicts(
+                dataList,
+                fallbackAuthorName: nil,
+                fallbackAuthorId: nil,
+                milestoneHint: milestoneHint,
+                isOfficialPopularPick: false,
+                styleHint: styleHint,
+                reason: reason,
+                primaryHexHint: primaryHexHint,
+                clusterId: clusterId
+            )
+            for c in listCandidates where seenIds.insert(c.artworkId).inserted {
+                combined.append(c)
+            }
+        }
+
+        return combined
+    }
+
+    /// 从作品标签列表中提取 Pixiv `(\d+)users入り` 收藏里程碑数值（如 "10000users入り" -> 10000）
+    public static func extractPixivUsersIriMilestone(from tags: [String], fallbackMilestone: Int? = nil) -> Int? {
+        var best: Int = fallbackMilestone ?? 0
+        let pattern = #"(\d+)users入り$"#
+        let regex = try? NSRegularExpression(pattern: pattern)
+
+        for tag in tags {
+            guard let regex,
+                  let match = regex.firstMatch(in: tag, range: NSRange(tag.startIndex..., in: tag)),
+                  let numRange = Range(match.range(at: 1), in: tag),
+                  let val = Int(tag[numRange]) else {
+                continue
+            }
+            if val > best {
+                best = val
+            }
+        }
+        return best > 0 ? best : nil
+    }
+
     private static func extractPixivCandidatesFromDicts(
         _ dicts: [[String: Any]],
         fallbackAuthorName: String?,
         fallbackAuthorId: String?,
+        milestoneHint: Int? = nil,
+        isOfficialPopularPick: Bool = false,
+        styleHint: WallpaperStyleCategory = .anime,
         reason: RecommendationReason,
         primaryHexHint: String,
         clusterId: String?,
@@ -1752,6 +2318,29 @@ public actor RecommendationService {
             let authorId = flexibleString(dict["userId"]) ?? fallbackAuthorId
             let aiType = flexibleInt(dict["aiType"]) ?? 0
             let isAI = (aiType == 2) || rawTags.contains(where: { $0.lowercased().contains("ai生成") || $0.lowercased() == "aiイラスト" })
+
+            let detectedMilestone = extractPixivUsersIriMilestone(from: rawTags, fallbackMilestone: milestoneHint)
+            let resolvedPopCount: Int = {
+                if let m = detectedMilestone {
+                    return max(2200, m * 3)
+                }
+                if isOfficialPopularPick {
+                    return 16_000
+                }
+                return 2_200
+            }()
+            let resolvedPopBadge: String? = {
+                if let m = detectedMilestone {
+                    if m >= 10_000 {
+                        return "★ \(m / 10_000)w+ 收藏"
+                    }
+                    return "★ \(m)+ 收藏"
+                }
+                if isOfficialPopularPick {
+                    return "🔥 热门殿堂"
+                }
+                return nil
+            }()
 
             let cleanTags = rawTags
                 .filter { $0.range(of: #"\d+users入り$"#, options: .regularExpression) == nil && $0 != "R-18" }
@@ -1795,8 +2384,10 @@ public actor RecommendationService {
                     pixelWidth: w,
                     pixelHeight: h,
                     primaryHexHint: primaryHexHint,
-                    styleHint: .anime,
-                    popularityCount: 1500,
+                    styleHint: styleHint,
+                    popularityCount: resolvedPopCount,
+                    rawFavoritesCount: detectedMilestone,
+                    popularityBadgeLabel: resolvedPopBadge,
                     isAIGenerated: isAI,
                     reason: reason,
                     matchedClusterId: clusterId,
@@ -1849,6 +2440,7 @@ public actor RecommendationService {
         feedback: RecommendationFeedbackStore,
         filterAI: Bool,
         strictScreenAspect: Bool,
+        popularityStrategy: DiscoverPopularityStrategy = .hallOfFame,
         excludeRecentDailyExposures: Bool,
         maxPerArtist: Int = 2,
         maxResults: Int = 18
@@ -1863,6 +2455,7 @@ public actor RecommendationService {
                 dict[t.displayName.lowercased()] = t.weight
                 if let b = t.booruQueryTag { dict[b.lowercased()] = t.weight }
                 if let w = t.wallhavenQueryTerm { dict[w.lowercased()] = t.weight }
+                if let px = t.pixivQueryTag { dict[px.lowercased()] = t.weight }
             }
             return dict
         }()
@@ -1968,7 +2561,20 @@ public actor RecommendationService {
             case .sd: screenFitScore += 0.0
             }
 
-            let popScore = min(12.0, log10(Double(max(10, item.popularityCount))) * 3.2)
+            let popCap: Double
+            let popMultiplier: Double
+            switch popularityStrategy {
+            case .hallOfFame:
+                popCap = 23.0
+                popMultiplier = 5.4
+            case .risingPopular:
+                popCap = 18.0
+                popMultiplier = 4.3
+            case .balanced:
+                popCap = 15.0
+                popMultiplier = 3.6
+            }
+            let popScore = min(popCap, log10(Double(max(10, item.popularityCount))) * popMultiplier)
             let styleMatchBonus: Double = (profile.prefersAnimeFocus && item.styleHint == .anime) ? 7.0 : 4.5
             let dislikePenalty = DislikeSteeringEngine.computeMetadataRocchioDislikePenalty(
                 for: item,

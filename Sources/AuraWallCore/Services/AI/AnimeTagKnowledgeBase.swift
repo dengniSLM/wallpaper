@@ -237,6 +237,9 @@ public enum AnimeTagKnowledgeBase {
     /// 中文/英文通用审美标签 -> Wallhaven 简洁英文搜索短语逆向索引
     private static let reverseWallhavenLookupTable: [String: String] = buildReverseWallhavenLookupTable()
 
+    /// 中文/Danbooru 英文标签 -> Pixiv 官方高命中日文主标签逆向索引（覆盖热门作品 IP、高频角色与高审美场景词）
+    private static let reversePixivLookupTable: [String: String] = buildReversePixivLookupTable()
+
     /// 结构性泛化大词集合（在图库中极高频出现但缺乏审美区分度，推荐画像中需执行 TF-IDF 先验降权）
     private static let structuralGenericTags: Set<String> = [
         "1girl", "1boy", "2girls", "multiple_girls", "solo", "highres", "absurdres",
@@ -390,6 +393,265 @@ public enum AnimeTagKnowledgeBase {
             registerCandidate(zhKey: zh, booruTag: en)
         }
 
+        return map
+    }
+
+    /// 判断字符串是否包含日文平假名或片假名（已属于原生 Pixiv 日文标签）
+    public static func containsJapaneseKana(_ text: String) -> Bool {
+        text.unicodeScalars.contains { scalar in
+            (0x3040...0x309F).contains(scalar.value) || (0x30A0...0x30FF).contains(scalar.value)
+        }
+    }
+
+    /// 将本地中/英/日标签逆向还原为适合直接检索 Pixiv 高收藏 (`users入り`) 的权威日文/官方标签
+    public static func reversePixivQueryTag(for rawLocalTag: String, booruTag: String? = nil) -> String? {
+        var trimmed = rawLocalTag.trimmingCharacters(in: .whitespacesAndNewlines)
+        while trimmed.hasPrefix("#") {
+            trimmed.removeFirst()
+            trimmed = trimmed.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard !trimmed.isEmpty, structuralGenericPenaltyFactor(for: trimmed) > 0.25 else {
+            return nil
+        }
+
+        // 1. 若原词已包含日文假名，直接作为原生 Pixiv 日文标签使用
+        if containsJapaneseKana(trimmed) {
+            return trimmed
+        }
+
+        let lower = trimmed.lowercased()
+        let snake = lower.replacingOccurrences(of: " ", with: "_")
+        if let hit = reversePixivLookupTable[lower] ?? reversePixivLookupTable[snake] {
+            return hit
+        }
+
+        // 2. 剥离中文括号消歧义（如 "芙宁娜 (原神)" -> "芙宁娜"）后查表
+        if let asciiParen = lower.range(of: " (") {
+            let base = String(lower[..<asciiParen.lowerBound]).trimmingCharacters(in: .whitespaces)
+            if let hit = reversePixivLookupTable[base] { return hit }
+        } else if let cjkParen = lower.range(of: "（") {
+            let base = String(lower[..<cjkParen.lowerBound]).trimmingCharacters(in: .whitespaces)
+            if let hit = reversePixivLookupTable[base] { return hit }
+        }
+
+        // 3. 通过标准 Danbooru snake_case 键（含剥离作品后缀的基名）查表
+        let resolvedBooru = booruTag ?? reverseCanonicalBooruTag(for: trimmed)
+        if let b = resolvedBooru?.lowercased() {
+            if let hit = reversePixivLookupTable[b] {
+                return hit
+            }
+            if let paren = b.range(of: "_(") {
+                let base = String(b[..<paren.lowerBound])
+                if let hit = reversePixivLookupTable[base] {
+                    return hit
+                }
+            }
+        }
+
+        return nil
+    }
+
+    private static func buildReversePixivLookupTable() -> [String: String] {
+        let entries: [(aliases: [String], pixivTag: String)] = [
+            // --- 核心二次元游戏与番剧作品 IP ---
+            (["touhou", "touhou_project", "东方", "东方project", "東方project"], "東方Project"),
+            (["vocaloid", "vocaloid家族"], "VOCALOID"),
+            (["genshin_impact", "genshin", "原神"], "原神"),
+            (["honkai:_star_rail", "honkai_star_rail", "崩坏：星穹铁道", "崩坏:星穹铁道", "星穹铁道"], "崩壊:スターレイル"),
+            (["honkai_impact_3rd", "honkai_impact", "崩坏3", "崩坏3rd"], "崩壊3rd"),
+            (["zenless_zone_zero", "绝区零"], "ゼンレスゾーンゼロ"),
+            (["blue_archive", "蔚蓝档案", "碧蓝档案"], "ブルーアーカイブ"),
+            (["arknights", "明日方舟"], "アークナイツ"),
+            (["azur_lane", "碧蓝航线"], "アズールレーン"),
+            (["wuthering_waves", "鸣潮"], "鳴潮"),
+            (["fate/grand_order", "fate_(series)", "fate", "fgo", "命运-冠位指定"], "Fate/GrandOrder"),
+            (["fate/stay_night"], "Fate/staynight"),
+            (["sousou_no_frieren", "葬送的芙莉莲"], "葬送のフリーレン"),
+            (["goddess_of_victory:_nikke", "nikke", "胜利女神：妮姬", "胜利女神:妮姬", "妮姬"], "勝利の女神:NIKKE"),
+            (["kantai_collection", "kancolle", "舰队collection", "舰c"], "艦これ"),
+            (["umamusume", "uma_musume_pretty_derby", "赛马娘"], "ウマ娘"),
+            (["girls'_frontline", "girls_frontline", "少女前线"], "ドールズフロントライン"),
+            (["punishing:_gray_raven", "战双帕弥什"], "パニシング:グレイレイヴン"),
+            (["reverse:1999", "重返未来：1999", "重返未来1999"], "リバース:1999"),
+            (["project_sekai", "世界计划", "初音未来：缤纷舞台"], "プロセカ"),
+            (["hololive", "hololive_english"], "ホロライブ"),
+            (["nijisanji", "彩虹社"], "にじさんじ"),
+            (["pokemon", "宝可梦", "精灵宝可梦", "口袋妖怪"], "ポケモン"),
+            (["chainsaw_man", "链锯人", "电锯人"], "チェンソーマン"),
+            (["jujutsu_kaisen", "咒术回战"], "呪術廻戦"),
+            (["kimetsu_no_yaiba", "鬼灭之刃"], "鬼滅の刃"),
+            (["spy_x_family", "间谍过家家"], "SPY×FAMILY"),
+            (["bocchi_the_rock!", "孤独摇滚", "孤独摇滚!"], "ぼっち・ざ・ろっく!"),
+            (["lycoris_recoil", "莉可丽丝"], "リコリス・リコイル"),
+            (["oshi_no_ko", "我推的孩子"], "【推しの子】"),
+            (["cyberpunk:_edgerunners", "赛博朋克：边缘行者", "边缘行者"], "サイバーパンク:エッジランナーズ"),
+            (["neon_genesis_evangelion", "evangelion", "新世纪福音战士", "eva"], "エヴァンゲリオン"),
+            (["nier:automata", "nier_(series)", "尼尔：机械纪元", "尼尔机械纪元"], "NieR:Automata"),
+            (["final_fantasy", "final_fantasy_vii", "final_fantasy_xiv", "最终幻想"], "ファイナルファンタジー"),
+            (["princess_connect!", "公主连结", "公主连结redive"], "プリコネR"),
+            (["granblue_fantasy", "碧蓝幻想"], "グランブルーファンタジー"),
+            (["idolmaster", "the_idolmaster", "偶像大师"], "アイドルマスター"),
+            (["love_live!", "lovelive"], "ラブライブ!"),
+            (["sword_art_online", "刀剑神域"], "ソードアート・オンライン"),
+            (["re:zero_kara_hajimeru_isekai_seikatsu", "re:zero", "从零开始的异世界生活"], "Re:ゼロから始める異世界生活"),
+            (["violet_evergarden", "紫罗兰永恒花园"], "ヴァイオレット・エヴァーガーデン"),
+            (["majo_no_tabitabi", "魔女之旅"], "魔女の旅々"),
+            (["dungeon_meshi", "迷宫饭"], "ダンジョン飯"),
+            (["make_heroine_ga_oosugiru!", "败犬女主太多了"], "負けヒロインが多すぎる!"),
+            (["girls_band_cry", "哭泣少女乐队"], "ガールズバンドクライ"),
+            (["ave_mujica", "mygo!!!!!", "bang_dream!"], "BanG_Dream!"),
+            (["madoka_magica", "mahou_shoujo_madoka_magica", "魔法少女小圆"], "魔法少女まどか☆マギカ"),
+            (["steins;gate", "命运石之门"], "シュタインズ・ゲート"),
+            (["kimi_no_na_wa.", "你的名字", "你的名字。"], "君の名は。"),
+            (["tenki_no_ko", "天气之子"], "天気の子"),
+            (["suzume_no_tojimari", "铃芽之旅"], "すずめの戸締まり"),
+            (["studio_ghibli", "吉卜力"], "ジブリ"),
+
+            // --- 高频顶流二次元角色 ---
+            (["hatsune_miku", "初音未来", "miku"], "初音ミク"),
+            (["hakurei_reimu", "博丽灵梦"], "博麗霊夢"),
+            (["kirisame_marisa", "雾雨魔理沙"], "霧雨魔理沙"),
+            (["remilia_scarlet", "蕾米莉亚", "蕾米莉亚·斯卡雷特"], "レミリア・スカーレット"),
+            (["flandre_scarlet", "芙兰朵露", "芙兰朵露·斯卡雷特"], "フランドール・スカーレット"),
+            (["izayoi_sakuya", "十六夜咲夜"], "十六夜咲夜"),
+            (["komeiji_koishi", "koishi_komeiji", "古明地恋"], "古明地こいし"),
+            (["komeiji_satori", "satori_komeiji", "古明地觉"], "古明地さとり"),
+            (["konpaku_youmu", "魂魄妖梦"], "魂魄妖夢"),
+            (["saigyouji_yuyuko", "西行寺幽幽子"], "西行寺幽々子"),
+            (["yakumo_yukari", "八云紫"], "八雲紫"),
+            (["alice_margatroid", "爱丽丝·玛格特洛依德"], "アリス・マーガトロイド"),
+            (["patchouli_knowledge", "帕秋莉·诺蕾姬", "帕秋莉"], "パチュリー・ノーレッジ"),
+            (["fujiwara_no_mokou", "藤原妹红"], "藤原妹紅"),
+            (["cirno", "琪露诺"], "チルノ"),
+            (["shameimaru_aya", "射命丸文"], "射命丸文"),
+            (["frieren", "芙莉莲"], "フリーレン"),
+            (["fern_(sousou_no_frieren)", "fern", "菲伦"], "フェルン"),
+            (["furina_(genshin_impact)", "furina", "芙宁娜"], "フリーナ"),
+            (["raiden_shogun", "雷电将军"], "雷電将軍"),
+            (["nahida_(genshin_impact)", "nahida", "纳西妲"], "ナヒーダ"),
+            (["hu_tao_(genshin_impact)", "hu_tao", "胡桃"], "胡桃(原神)"),
+            (["ganyu_(genshin_impact)", "ganyu", "甘雨"], "甘雨(原神)"),
+            (["kamisato_ayaka", "神里绫华"], "神里綾華"),
+            (["yae_miko", "八重神子"], "八重神子"),
+            (["arlecchino_(genshin_impact)", "阿蕾奇诺", "仆人"], "アルレッキーノ(原神)"),
+            (["navia_(genshin_impact)", "娜维娅"], "ナヴィア"),
+            (["columbina_(genshin_impact)", "哥伦比娅", "少女(原神)"], "コロンビーナ(原神)"),
+            (["firefly_(honkai:_star_rail)", "firefly_(honkai_star_rail)", "hotaru_(honkai:_star_rail)", "流萤"], "ホタル(スターレイル)"),
+            (["kafka_(honkai:_star_rail)", "卡芙卡"], "カフカ(スターレイル)"),
+            (["acheron_(honkai:_star_rail)", "黄泉"], "黄泉(スターレイル)"),
+            (["robin_(honkai:_star_rail)", "知更鸟"], "ロビン(スターレイル)"),
+            (["black_swan_(honkai:_star_rail)", "黑天鹅"], "ブラックスワン(スターレイル)"),
+            (["fu_xuan_(honkai:_star_rail)", "符玄"], "符玄(スターレイル)"),
+            (["sparkle_(honkai:_star_rail)", "花火"], "花火(スターレイル)"),
+            (["march_7th", "三月七"], "三月なのか"),
+            (["stelle_(honkai:_star_rail)", "星 (星穹铁道)"], "星(スターレイル)"),
+            (["elysia_(honkai_impact)", "爱莉希雅"], "エリシア"),
+            (["hoshino_(blue_archive)", "小鸟游星野"], "小鳥遊ホシノ"),
+            (["hina_(blue_archive)", "空崎日奈"], "空崎ヒナ"),
+            (["shiroko_(blue_archive)", "sunaookami_shiroko", "砂狼白子"], "砂狼シロコ"),
+            (["aris_(blue_archive)", "天童爱丽丝"], "天童アリス"),
+            (["yuuka_(blue_archive)", "早濑优香"], "早瀬ユウカ"),
+            (["mika_(blue_archive)", "misono_mika", "圣园未花"], "聖園ミカ"),
+            (["toki_(blue_archive)", "飞鸟马时"], "飛鳥馬トキ"),
+            (["azusa_(blue_archive)", "白洲梓"], "白洲アズサ"),
+            (["aru_(blue_archive)", "陆八魔阿露"], "陸八魔アル"),
+            (["rio_(blue_archive)", "调月莉音"], "調月リオ"),
+            (["kisaki_(blue_archive)", "龙华妃咲"], "竜華キサキ"),
+            (["amiya_(arknights)", "阿米娅"], "アーミヤ"),
+            (["skadi_(arknights)", "斯卡蒂"], "スカジ(アークナイツ)"),
+            (["texas_(arknights)", "德克萨斯"], "テキサス(アークナイツ)"),
+            (["surtr_(arknights)", "史尔特尔"], "スルト(アークナイツ)"),
+            (["w_(arknights)", "维什戴尔"], "W(アークナイツ)"),
+            (["muelsyse_(arknights)", "缪尔赛思"], "ミュルジス(アークナイツ)"),
+            (["artoria_pendragon_(fate)", "saber", "阿尔托莉雅"], "アルトリア・ペンドラゴン"),
+            (["artoria_caster_(fate)", "阿尔托莉雅·卡斯特"], "アルトリア・キャスター"),
+            (["morgan_(fate)", "摩根"], "モルガン(Fate)"),
+            (["jeanne_d'arc_(fate)", "jeanne_d'arc_(alter)_(fate)", "贞德", "黑贞德"], "ジャンヌ・ダルク"),
+            (["mash_kyrielight", "玛修"], "マシュ・キリエライト"),
+            (["ereshkigal_(fate)", "埃列什基伽勒"], "エレシュキガル"),
+            (["ishtar_(fate)", "伊什塔尔"], "イシュタル"),
+            (["elaina_(majo_no_tabitabi)", "伊蕾娜"], "イレイナ"),
+            (["chisato_nishikigi", "锦木千束"], "錦木千束"),
+            (["takina_inoue", "井之上泷奈"], "井ノ上たきな"),
+            (["gotoh_hitori", "后藤一里", "波奇酱"], "後藤ひとり"),
+            (["rem_(re:zero)", "雷姆"], "レム(リゼロ)"),
+            (["emilia_(re:zero)", "爱蜜莉雅"], "エミリア"),
+            (["asuna_(sao)", "亚丝娜"], "アスナ"),
+            (["2b_(nier:automata)", "2b (尼尔)", "2b"], "2B"),
+            (["ellen_joe", "艾莲·乔"], "エレン・ジョー"),
+            (["miyabi_(zenless_zone_zero)", "hoshimi_miyabi", "星见雅"], "星見雅"),
+            (["changli_(wuthering_waves)", "长离"], "長離"),
+            (["jinhsi_(wuthering_waves)", "今汐"], "今汐"),
+            (["shorekeeper_(wuthering_waves)", "守岸人"], "ショアキーパー"),
+            (["camellya_(wuthering_waves)", "椿 (鸣潮)"], "ツバキ(鳴潮)"),
+            (["carlotta_(wuthering_waves)", "珂莱塔"], "カルロッタ(鳴潮)"),
+            (["hoshimachi_suisei", "星街彗星"], "星街すいせい"),
+            (["gawr_gura", "噶呜·古拉"], "がうる・ぐら"),
+            (["houshou_marine", "宝钟玛琳"], "宝鐘マリン"),
+            (["usada_pekora", "兔田佩克拉"], "兎田ぺこら"),
+            (["shirakami_fubuki", "白上吹雪"], "白上フブキ"),
+            (["minato_aqua", "凑阿库娅"], "湊あくあ"),
+            (["tokoyami_towa", "常暗永远"], "常闇トワ"),
+
+            // --- 桌面壁纸高审美场景、风景、光影与视觉特征 ---
+            (["starry_sky", "night_sky", "璀璨星空", "静谧夜空", "星空夜景", "星空"], "星空"),
+            (["milky_way", "galaxy", "nebula", "银河星云", "浩瀚星系", "绚丽星云"], "天の川"),
+            (["aurora", "极光夜空"], "オーロラ"),
+            (["shooting_star", "meteor_shower", "流星夜空", "流星雨"], "流れ星"),
+            (["fireworks", "绚烂烟花"], "花火"),
+            (["full_moon", "crescent_moon", "moonlight", "满月夜色", "弦月夜色", "月光如水"], "月夜"),
+            (["landscape", "scenery", "mountainous_horizon", "自然风景", "远山天际", "山川奇景", "动漫插画"], "風景"),
+            (["snowy_mountain", "皑皑雪山"], "雪山"),
+            (["ocean", "sea", "underwater", "蔚蓝海洋", "碧海波涛", "深海秘境"], "海"),
+            (["beach", "shore", "island", "阳光海滩", "海岸潮汐", "海岛风光"], "夏空"),
+            (["sunset", "twilight", "日落晚霞", "暮色黄昏", "黄昏夕阳"], "夕焼け"),
+            (["sunrise", "破晓日出"], "朝焼け"),
+            (["cumulonimbus_cloud", "blue_sky", "cloudy_sky", "壮阔积雨云", "晴空万里", "流云天际"], "青空"),
+            (["rain", "雨景氛围"], "雨"),
+            (["snow", "snowing", "冬日雪景", "落雪纷飞"], "雪景色"),
+            (["cityscape", "city", "architecture", "skyscraper", "street", "alley", "城市天际线", "都市风光", "城市建筑", "建筑美学", "街头巷尾"], "街並み"),
+            (["city_lights", "都市华灯"], "夜景"),
+            (["ruins", "post-apocalyptic", "废墟遗迹", "末世废土"], "廃墟"),
+            (["castle", "palace", "fantasy", "magic_circle", "奇幻古堡", "奇幻冒险", "奇幻魔法阵"], "ファンタジー"),
+            (["torii", "shrine", "east_asian_architecture", "神社鸟居", "古风神社", "东方古建"], "神社"),
+            (["train_station", "railroad_tracks", "train_interior", "铁道车站", "铁道风景", "电车车厢"], "踏切"),
+            (["cyberpunk", "neon_lights", "赛博朋克", "科幻赛博", "霓虹光影"], "サイバーパンク"),
+            (["science_fiction", "spacecraft", "space_station", "space", "科幻未来", "星际飞船", "深空宇宙"], "SF"),
+            (["mecha", "robot", "cyborg", "重装机甲", "机械智造"], "メカ"),
+            (["steampunk", "蒸汽朋克"], "スチームパンク"),
+            (["cherry_blossoms", "樱花烂漫"], "桜"),
+            (["autumn_leaves", "maple_leaf", "红叶秋景", "枫叶"], "紅葉"),
+            (["flower_field", "meadow", "绚丽花海", "花海草甸"], "花畑"),
+            (["sunflower", "向日葵"], "向日葵"),
+            (["hydrangea", "绣球花"], "紫陽花"),
+            (["spider_lily", "彼岸花"], "彼岸花"),
+            (["forest", "bamboo_forest", "静谧森林", "翠竹幽林"], "森"),
+            (["cat", "black_cat", "white_cat", "calico_cat", "kitten", "喵星人", "黑猫", "白猫", "三花猫"], "猫"),
+            (["shiba_inu", "dog", "puppy", "柴犬", "汪星人"], "柴犬"),
+            (["whale", "深海巨鲸"], "鯨"),
+            (["jellyfish", "梦幻水母"], "クラゲ"),
+            (["white_hair", "silver_hair", "白发", "银发"], "白髪"),
+            (["cat_ears", "猫耳"], "猫耳"),
+            (["fox_ears", "狐耳"], "狐耳"),
+            (["kimono", "yukata", "和服", "夏日浴衣"], "着物"),
+            (["maid", "女仆装"], "メイド"),
+            (["miko", "巫女服"], "巫女"),
+            (["school_uniform", "serafuku", "校园制服", "水手服"], "セーラー服"),
+            (["gothic_lolita", "哥特萝莉"], "ゴスロリ"),
+            (["wings", "angel_wings", "羽翼翅膀", "天使羽翼"], "翼"),
+            (["watercolor_(medium)", "水彩手绘"], "透明水彩")
+        ]
+
+        var map: [String: String] = [:]
+        map.reserveCapacity(entries.count * 4)
+        for item in entries {
+            for alias in item.aliases {
+                let lower = alias.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                guard !lower.isEmpty else { continue }
+                map[lower] = item.pixivTag
+                map[lower.replacingOccurrences(of: " ", with: "_")] = item.pixivTag
+            }
+        }
         return map
     }
 

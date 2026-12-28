@@ -1241,4 +1241,151 @@ final class RecommendationTests: XCTestCase {
         XCTAssertEqual(scores.count, 48)
         XCTAssertTrue(scores.allSatisfy { $0 > 0.0 && $0 <= 28.0 })
     }
+
+    // MARK: - 15. Pixiv 高收藏日文标签桥、搜索响应解析、多平台热度徽章与轻提示点击关闭测试
+
+    @MainActor
+    func testPixivHighBookmarkTagBridgePopularityBadgesAndToastDismissal() throws {
+        // 1. 验证本地中/英/日标签 -> Pixiv 权威日文主标签映射桥
+        XCTAssertEqual(AnimeTagKnowledgeBase.reversePixivQueryTag(for: "东方Project"), "東方Project")
+        XCTAssertEqual(AnimeTagKnowledgeBase.reversePixivQueryTag(for: "touhou"), "東方Project")
+        XCTAssertEqual(AnimeTagKnowledgeBase.reversePixivQueryTag(for: "蔚蓝档案"), "ブルーアーカイブ")
+        XCTAssertEqual(AnimeTagKnowledgeBase.reversePixivQueryTag(for: "芙莉莲"), "フリーレン")
+        XCTAssertEqual(AnimeTagKnowledgeBase.reversePixivQueryTag(for: "初音未来"), "初音ミク")
+        XCTAssertEqual(AnimeTagKnowledgeBase.reversePixivQueryTag(for: "璀璨星空"), "星空")
+        XCTAssertEqual(AnimeTagKnowledgeBase.reversePixivQueryTag(for: "ブルーアーカイブ"), "ブルーアーカイブ")
+
+        // 2. 验证 Danbooru Wiki other_names 动态遴选纯净日文主名（剔除韩文、生诞祭噪音与超短缩略词干扰）
+        let baNames = ["ブルアカ", "ブルーアーカイブ", "블루아카이브", "BlueArchive", "ブルアカイラスト部"]
+        XCTAssertEqual(RecommendationService.selectBestPixivJapaneseTag(fromOtherNames: baNames), "ブルーアーカイブ")
+
+        let furinaNames = ["芙宁娜", "Furina", "푸리나", "フリーナ", "フリーナ生誕祭2025"]
+        XCTAssertEqual(RecommendationService.selectBestPixivJapaneseTag(fromOtherNames: furinaNames), "フリーナ")
+
+        // 3. 验证 Pixiv `/ajax/search/illustrations` 响应解析（合并 body.popular 殿堂榜 + body.illust.data 与 users入り 里程碑提取）
+        let rawThumb = "https://i.pximg.net/c/250x250_80_a2/img-master/img/2026/08/10/00/00/00/12345001_p0_square1200.jpg"
+        let searchJSON = """
+        {
+          "error": false,
+          "body": {
+            "popular": {
+              "permanent": [
+                {
+                  "id": "12345001",
+                  "title": "幻想郷の夜空",
+                  "illustType": 0,
+                  "xRestrict": 0,
+                  "url": "\(rawThumb)",
+                  "tags": ["東方Project", "博麗霊夢", "10000users入り"],
+                  "userId": "1001",
+                  "userName": "TohoMaster",
+                  "width": 3840,
+                  "height": 2160,
+                  "aiType": 1
+                }
+              ],
+              "recent": []
+            },
+            "illust": {
+              "total": 93,
+              "data": [
+                {
+                  "id": "12345002",
+                  "title": "星降るミク",
+                  "illustType": 0,
+                  "xRestrict": 0,
+                  "url": "\(rawThumb)",
+                  "tags": ["VOCALOID", "初音ミク", "5000users入り"],
+                  "userId": "1002",
+                  "userName": "MikuPainter",
+                  "width": 2560,
+                  "height": 1440,
+                  "aiType": 1
+                }
+              ]
+            }
+          }
+        }
+        """.data(using: .utf8)!
+
+        let reason = RecommendationReason(kind: .characterOrIP, badgeText: "挚爱角色/IP", detailText: "测试")
+        let parsedSearch = RecommendationService.parsePixivSearchResponse(
+            fromJSON: searchJSON,
+            milestoneHint: 5000,
+            reason: reason,
+            primaryHexHint: "#203050",
+            clusterId: "char_touhou"
+        )
+        XCTAssertEqual(parsedSearch.count, 2)
+        XCTAssertEqual(parsedSearch[0].rawFavoritesCount, 10_000)
+        XCTAssertEqual(parsedSearch[0].compactPopularityLabel, "★ 1w+ 收藏")
+        XCTAssertEqual(parsedSearch[1].rawFavoritesCount, 5_000)
+        XCTAssertEqual(parsedSearch[1].compactPopularityLabel, "★ 5000+ 收藏")
+
+        // 4. 验证 Wallhaven / Danbooru / Konachan 原站热度徽章格式化与殿堂高赞打分区分度
+        let highPopWH = RecommendationCandidate(
+            uniqueKey: "wallhaven:high01",
+            platform: .wallhaven,
+            siteBadge: "Wallhaven",
+            artworkId: "high01",
+            title: "高赞风景",
+            previewImageUrl: "https://example.com/h1.jpg",
+            originalImageUrl: "https://example.com/h1.png",
+            sourcePageUrl: "https://wallhaven.cc/w/high01",
+            pixelWidth: 3840,
+            pixelHeight: 2160,
+            popularityCount: 344 * 14,
+            rawFavoritesCount: 344,
+            rawViewsCount: 22_885,
+            reason: reason
+        )
+        XCTAssertEqual(highPopWH.compactPopularityLabel, "♥ 344 · 2.3w")
+        XCTAssertEqual(highPopWH.detailedPopularityLabel, "♥ 344 收藏 · 👁 2.3w 浏览")
+
+        let lowPopWH = RecommendationCandidate(
+            uniqueKey: "wallhaven:low02",
+            platform: .wallhaven,
+            siteBadge: "Wallhaven",
+            artworkId: "low02",
+            title: "冷门旧图",
+            previewImageUrl: "https://example.com/l2.jpg",
+            originalImageUrl: "https://example.com/l2.png",
+            sourcePageUrl: "https://wallhaven.cc/w/low02",
+            pixelWidth: 3840,
+            pixelHeight: 2160,
+            popularityCount: 15,
+            rawFavoritesCount: 12,
+            rawViewsCount: 300,
+            reason: reason
+        )
+
+        let profile = UserTasteProfileBuilder.buildProfile(wallpapers: [])
+        let ranked = RecommendationService.filterScoreAndDiversify(
+            candidates: [lowPopWH, parsedSearch[0], highPopWH],
+            profile: profile,
+            ownership: LocalLibraryOwnershipIndex(wallpapers: []),
+            feedback: RecommendationFeedbackStore(),
+            filterAI: true,
+            strictScreenAspect: false,
+            popularityStrategy: .hallOfFame,
+            excludeRecentDailyExposures: false
+        )
+        XCTAssertEqual(ranked.first?.uniqueKey, "pixiv:12345001")
+        XCTAssertEqual(ranked.last?.uniqueKey, "wallhaven:low02")
+        XCTAssertGreaterThan((ranked.first?.score ?? 0) - (ranked.last?.score ?? 0), 12.0)
+
+        // 5. 验证轻提示 Toast 单击即刻关闭 & 单卡点「👎 不喜欢 / 恢复」默认零重复底部提示条遮挡
+        let coord = AppCoordinator(inMemoryOnly: true)
+        coord.injectDiscoverStateForTesting(dailyCandidates: parsedSearch, isRead: true)
+        XCTAssertNil(coord.toastMessage)
+
+        coord.toggleSoftDislikeCandidate(parsedSearch[0])
+        XCTAssertTrue(coord.isCandidateSoftDisliked(parsedSearch[0]))
+        XCTAssertNil(coord.toastMessage, "单卡已显示原位毛玻璃蒙版，默认不应重复弹出底部 Toast 阻挡连点")
+
+        coord.showToast("已无损存入本地图库")
+        XCTAssertEqual(coord.toastMessage, "已无损存入本地图库")
+        coord.dismissToast()
+        XCTAssertNil(coord.toastMessage, "点击提示条后应立即收起消失")
+    }
 }

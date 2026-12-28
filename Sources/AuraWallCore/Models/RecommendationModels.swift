@@ -26,6 +26,40 @@ public enum DiscoverFeedMode: String, Codable, CaseIterable, Identifiable, Senda
     }
 }
 
+// MARK: - 灵感推荐原站热度与品质召回策略
+
+public enum DiscoverPopularityStrategy: String, Codable, CaseIterable, Identifiable, Sendable {
+    case hallOfFame = "hallOfFame"       // 殿堂高赞（默认）：优先万藏/五千藏、全站高收藏与高评分经典佳作
+    case risingPopular = "risingPopular" // 近期热门：优先近期突破千藏/高赞的飙升新作，翻页新鲜感更强
+    case balanced = "balanced"           // 均衡探索：高赞精选为主，兼顾潜力画师与高浏览壁纸
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .hallOfFame: return "殿堂高赞"
+        case .risingPopular: return "近期热门"
+        case .balanced: return "均衡探索"
+        }
+    }
+
+    public var subtitle: String {
+        switch self {
+        case .hallOfFame: return "优先高收藏、万藏殿堂与社区高分经典"
+        case .risingPopular: return "侧重近期高人气飙升佳作，新鲜感更强"
+        case .balanced: return "兼顾高收藏精品与高浏览潜力作品"
+        }
+    }
+
+    public var iconName: String {
+        switch self {
+        case .hallOfFame: return "flame.fill"
+        case .risingPopular: return "chart.line.uptrend.xyaxis"
+        case .balanced: return "safari"
+        }
+    }
+}
+
 // MARK: - 可解释推荐理由模型
 
 public enum RecommendationReasonKind: String, Codable, Equatable, Sendable {
@@ -101,6 +135,12 @@ public struct RecommendationCandidate: Codable, Identifiable, Equatable, Sendabl
     public var primaryHexHint: String
     public var styleHint: WallpaperStyleCategory
     public var popularityCount: Int
+    /// 原站真实收藏数 / 红心数 / 评分里程碑（如 Pixiv users入り 档位、Danbooru fav_count、Wallhaven favorites、Konachan score）
+    public var rawFavoritesCount: Int?
+    /// 原站真实浏览量（如 Wallhaven views）
+    public var rawViewsCount: Int?
+    /// 原站精确热度展示短标（如 "★ 5000+ 收藏"、"🔥 热门殿堂"）
+    public var popularityBadgeLabel: String?
     public var isAIGenerated: Bool
 
     public var score: Double
@@ -134,6 +174,9 @@ public struct RecommendationCandidate: Codable, Identifiable, Equatable, Sendabl
         primaryHexHint: String = "#273147",
         styleHint: WallpaperStyleCategory = .anime,
         popularityCount: Int = 0,
+        rawFavoritesCount: Int? = nil,
+        rawViewsCount: Int? = nil,
+        popularityBadgeLabel: String? = nil,
         isAIGenerated: Bool = false,
         score: Double = 75.0,
         reason: RecommendationReason,
@@ -161,11 +204,97 @@ public struct RecommendationCandidate: Codable, Identifiable, Equatable, Sendabl
         self.primaryHexHint = primaryHexHint
         self.styleHint = styleHint
         self.popularityCount = max(0, popularityCount)
+        self.rawFavoritesCount = rawFavoritesCount
+        self.rawViewsCount = rawViewsCount
+        self.popularityBadgeLabel = popularityBadgeLabel
         self.isAIGenerated = isAIGenerated
         self.score = score
         self.reason = reason
         self.matchedClusterId = matchedClusterId
         self.sourceSeedId = sourceSeedId
+    }
+
+    /// 格式化紧凑数字（如 850 -> "850", 2450 -> "2.5k", 23800 -> "2.4w"）
+    public static func formatCompactMetric(_ value: Int) -> String {
+        if value >= 10_000 {
+            let wan = Double(value) / 10_000.0
+            if wan >= 10.0 || abs(wan.rounded() - wan) < 0.06 {
+                return "\(Int(wan.rounded()))w"
+            }
+            return String(format: "%.1fw", wan)
+        }
+        if value >= 1_000 {
+            let k = Double(value) / 1_000.0
+            if abs(k.rounded() - k) < 0.06 {
+                return "\(Int(k.rounded()))k"
+            }
+            return String(format: "%.1fk", k)
+        }
+        return "\(value)"
+    }
+
+    /// 供推荐卡片紧凑展示的原站热度短标签（零截断、一目了然）
+    public var compactPopularityLabel: String? {
+        if let badge = popularityBadgeLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !badge.isEmpty {
+            return badge
+        }
+        if platform == .pixiv {
+            if let favs = rawFavoritesCount, favs >= 500 {
+                if favs >= 10_000 {
+                    return "★ \(favs / 10_000)w+ 收藏"
+                }
+                return "★ \(favs)+ 收藏"
+            }
+            return nil
+        }
+        if platform == .konachan {
+            if let score = rawFavoritesCount, score >= 8 {
+                return "★ \(Self.formatCompactMetric(score)) 赞"
+            }
+            return nil
+        }
+        if platform == .wallhaven {
+            if let favs = rawFavoritesCount, favs > 0, let views = rawViewsCount, views >= 1_000 {
+                return "♥ \(Self.formatCompactMetric(favs)) · \(Self.formatCompactMetric(views))"
+            }
+            if let favs = rawFavoritesCount, favs > 0 {
+                return "♥ \(Self.formatCompactMetric(favs))"
+            }
+            if let views = rawViewsCount, views >= 1_000 {
+                return "👁 \(Self.formatCompactMetric(views))"
+            }
+            return nil
+        }
+        if let favs = rawFavoritesCount, favs > 0 {
+            return "♥ \(Self.formatCompactMetric(favs))"
+        }
+        return nil
+    }
+
+    /// 供高清详情弹窗与悬停提示展示的完整原站热度说明
+    public var detailedPopularityLabel: String? {
+        if platform == .wallhaven {
+            var parts: [String] = []
+            if let favs = rawFavoritesCount, favs > 0 {
+                parts.append("♥ \(Self.formatCompactMetric(favs)) 收藏")
+            }
+            if let views = rawViewsCount, views > 0 {
+                parts.append("👁 \(Self.formatCompactMetric(views)) 浏览")
+            }
+            if !parts.isEmpty {
+                return parts.joined(separator: " · ")
+            }
+        }
+        if let badge = popularityBadgeLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !badge.isEmpty {
+            return badge
+        }
+        if platform == .konachan, let score = rawFavoritesCount, score > 0 {
+            return "★ 原站评分 \(score)"
+        }
+        if let favs = rawFavoritesCount, favs > 0 {
+            return "♥ \(Self.formatCompactMetric(favs)) 收藏"
+        }
+        return compactPopularityLabel
     }
 
     /// 提取该候选用于跨批次「换一批」与同批防重的全部同源标识键集合
@@ -278,6 +407,7 @@ public struct TagAffinity: Codable, Equatable, Identifiable, Sendable {
     public let displayName: String
     public let booruQueryTag: String?
     public let wallhavenQueryTerm: String?
+    public let pixivQueryTag: String?
     public let dominantSource: TagSourceType
     public let weight: Double
     public let wallpaperCount: Int
@@ -288,6 +418,7 @@ public struct TagAffinity: Codable, Equatable, Identifiable, Sendable {
         displayName: String,
         booruQueryTag: String?,
         wallhavenQueryTerm: String?,
+        pixivQueryTag: String? = nil,
         dominantSource: TagSourceType,
         weight: Double,
         wallpaperCount: Int
@@ -295,6 +426,7 @@ public struct TagAffinity: Codable, Equatable, Identifiable, Sendable {
         self.displayName = displayName
         self.booruQueryTag = booruQueryTag
         self.wallhavenQueryTerm = wallhavenQueryTerm
+        self.pixivQueryTag = pixivQueryTag
         self.dominantSource = dominantSource
         self.weight = weight
         self.wallpaperCount = wallpaperCount
@@ -900,7 +1032,7 @@ public struct RecommendationFeedbackStore: Codable, Equatable, Sendable {
 // MARK: - 每日灵感特辑本地磁盘快照
 
 public struct DailyDigestSnapshot: Codable, Equatable, Sendable {
-    public static let currentSchemaVersion: Int = 2
+    public static let currentSchemaVersion: Int = 3
 
     public let schemaVersion: Int
     public let dateKey: String

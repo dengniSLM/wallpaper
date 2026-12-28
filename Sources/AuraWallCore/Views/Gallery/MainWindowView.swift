@@ -105,13 +105,15 @@ public struct MainWindowView: View {
             }
         }
         .overlay(alignment: .bottom) {
-            // 底部全局轻提示胶囊（当画廊底部存在多选合并浮栏时自动上移避让，零重叠遮挡）
+            // 底部全局轻提示胶囊（支持单击即刻关闭；当画廊底部存在多选合并浮栏时自动上移避让）
             if let message = coordinator.toastMessage {
                 let hasBottomSelectionBar = isGalleryMode && coordinator.multiSelectedWallpaperIds.count >= 2
-                ToastBannerView(message: message)
-                    .padding(.bottom, hasBottomSelectionBar ? 68 : 22)
-                    .animation(AuraWallAnimation.pillMicro, value: hasBottomSelectionBar)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                ToastBannerView(message: message) {
+                    coordinator.dismissToast()
+                }
+                .padding(.bottom, hasBottomSelectionBar ? 68 : 18)
+                .animation(AuraWallAnimation.pillMicro, value: hasBottomSelectionBar)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
         .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
