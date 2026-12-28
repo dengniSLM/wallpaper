@@ -196,6 +196,8 @@ extension AppCoordinator {
         discoverErrorMessage = nil
 
         let ownership = LocalLibraryOwnershipIndex(wallpapers: wallpapers)
+        let anchorRefs = LocalAestheticAnchorRef.makeRefs(from: wallpapers)
+        let isMemOnly = isInMemoryOnly
         var feedbackSnap = recommendationFeedback
         feedbackSnap.pruneExpiredExposures()
         let authSnap = currentSiteAuthBundle
@@ -208,6 +210,10 @@ extension AppCoordinator {
 
         discoverFetchTask = Task { @MainActor [weak self] in
             guard let self = self else { return }
+            await AnimeQualityAndStyleService.shared.ensureAutoSilentInstallIfNeeded(isInMemoryOnly: isMemOnly)
+            let baseline = prewarm
+                ? await AnimeQualityAndStyleService.shared.buildOrRefreshPersonalBaseline(from: anchorRefs)
+                : nil
             let batch = await RecommendationService.shared.generateDailyDigest(
                 profile: profile,
                 ownership: ownership,
@@ -218,7 +224,8 @@ extension AppCoordinator {
                 popularityStrategy: popStrategy,
                 prewarmThumbnails: prewarm,
                 targetCount: targetCount,
-                pageOffset: pageCursor
+                pageOffset: pageCursor,
+                personalBaseline: baseline
             )
             guard !Task.isCancelled else { return }
             self.isDiscoverLoading = false
@@ -846,9 +853,15 @@ extension AppCoordinator {
         let dailyPage = dailyRefreshPageCursor
         let fyPage = forYouPageCursor
         let simPage = similarSeedPageCursor
+        let anchorRefs = LocalAestheticAnchorRef.makeRefs(from: wallpapers)
+        let isMemOnly = isInMemoryOnly
 
         discoverFetchTask = Task { @MainActor [weak self] in
             guard let self = self else { return }
+            await AnimeQualityAndStyleService.shared.ensureAutoSilentInstallIfNeeded(isInMemoryOnly: isMemOnly)
+            let baseline = prewarm
+                ? await AnimeQualityAndStyleService.shared.buildOrRefreshPersonalBaseline(from: anchorRefs)
+                : nil
 
             var batch = await Self.executeDiscoverRecall(
                 mode: mode,
@@ -867,7 +880,8 @@ extension AppCoordinator {
                 simActiveTags: simActiveTags,
                 dailyPage: dailyPage,
                 fyPage: fyPage,
-                simPage: simPage
+                simPage: simPage,
+                personalBaseline: baseline
             )
 
             // 若用户连续多次点击「换一批」已耗尽某细分方向近期未见库存，自动清理最早一半曝光历史并回绕页码重新洗牌，避免空屏死锁
@@ -903,7 +917,8 @@ extension AppCoordinator {
                     simActiveTags: simActiveTags,
                     dailyPage: 0,
                     fyPage: 1,
-                    simPage: 0
+                    simPage: 0,
+                    personalBaseline: baseline
                 )
             }
 
@@ -963,7 +978,8 @@ extension AppCoordinator {
         simActiveTags: Set<String>? = nil,
         dailyPage: Int,
         fyPage: Int,
-        simPage: Int
+        simPage: Int,
+        personalBaseline: PersonalAestheticBaseline? = nil
     ) async -> RecommendationService.FinalizedRecommendationBatch {
         switch mode {
         case .dailyDigest:
@@ -977,7 +993,8 @@ extension AppCoordinator {
                 popularityStrategy: popularityStrategy,
                 prewarmThumbnails: prewarm,
                 targetCount: dailyTarget,
-                pageOffset: dailyPage
+                pageOffset: dailyPage,
+                personalBaseline: personalBaseline
             )
         case .forYou:
             return await RecommendationService.shared.fetchForYouRecommendations(
@@ -991,7 +1008,8 @@ extension AppCoordinator {
                 popularityStrategy: popularityStrategy,
                 prewarmThumbnails: prewarm,
                 page: fyPage,
-                targetCount: 24
+                targetCount: 24,
+                personalBaseline: personalBaseline
             )
         case .similarSeed:
             guard let seed = seedSnap else {
@@ -1010,7 +1028,8 @@ extension AppCoordinator {
                 popularityStrategy: popularityStrategy,
                 pageOffset: simPage,
                 prewarmThumbnails: prewarm,
-                targetCount: targetCountFallback(24)
+                targetCount: targetCountFallback(24),
+                personalBaseline: personalBaseline
             )
         }
     }

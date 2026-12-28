@@ -402,6 +402,7 @@ public final class AppCoordinator {
     }
     public private(set) var camieTaggerStatus: WDTaggerModelStatus = .notInstalled
     public private(set) var wdTaggerStatus: WDTaggerModelStatus = .notInstalled
+    public private(set) var aestheticStyleStatus: WDTaggerModelStatus = .notInstalled
     public private(set) var batchReanalyzeTotalCount: Int = 0
     private var batchAnalysisTask: Task<Void, Never>?
     private var pendingAutoReanalyzeOnCamieInstall: Bool = false
@@ -757,6 +758,9 @@ public final class AppCoordinator {
                 : .notInstalled
             self.wdTaggerStatus = WDTaggerService.isModelInstalledOnDisk
                 ? .ready(diskSizeBytes: 286_600_000, isLoadedInMemory: false)
+                : .notInstalled
+            self.aestheticStyleStatus = AnimeQualityAndStyleService.isSuiteInstalledOnDisk
+                ? .ready(diskSizeBytes: 281_270_000, isLoadedInMemory: false)
                 : .notInstalled
         }
     }
@@ -5334,7 +5338,33 @@ public final class AppCoordinator {
                     }
                 }
             }
+
+            await AnimeQualityAndStyleService.shared.addStatusListener { [weak self] newStatus in
+                Task { @MainActor [weak self] in
+                    self?.aestheticStyleStatus = newStatus
+                }
+            }
         }
+    }
+
+    public func startAestheticStyleModelDownload() {
+        Task {
+            await AnimeQualityAndStyleService.shared.startDownloadAndInstall()
+        }
+    }
+
+    public func cancelAestheticStyleModelDownload() {
+        Task {
+            await AnimeQualityAndStyleService.shared.cancelDownload()
+        }
+        showToast("已取消画功质检与纯画风引擎下载")
+    }
+
+    public func uninstallAestheticStyleModel() {
+        Task {
+            await AnimeQualityAndStyleService.shared.uninstallModel()
+        }
+        showToast("已清理推荐画功质检与纯画风引擎模型")
     }
 
     public func startCamieModelDownload() {

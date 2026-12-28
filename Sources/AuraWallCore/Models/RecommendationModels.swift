@@ -206,6 +206,10 @@ public struct RecommendationCandidate: Codable, Identifiable, Equatable, Sendabl
     public var matchedClusterId: String?
     /// 产出该候选的协同裂变源种子标识（如 "pixiv:108452310" 或 "wallhaven:we7x8p"，供「不喜欢」画风血统溯源转向）
     public var sourceSeedId: String?
+    /// 原站协同图谱内部亲和度得分（如 Pixiv `recommend/init` 返回的 `body.details[id].score`）
+    public var collaborativeAffinityScore: Double?
+    /// 原站精细场景/官方原画/景深光影等画功构图先验奖励提示分
+    public var craftBonusHint: Double?
 
     public var id: String { uniqueKey }
 
@@ -238,7 +242,9 @@ public struct RecommendationCandidate: Codable, Identifiable, Equatable, Sendabl
         score: Double = 75.0,
         reason: RecommendationReason,
         matchedClusterId: String? = nil,
-        sourceSeedId: String? = nil
+        sourceSeedId: String? = nil,
+        collaborativeAffinityScore: Double? = nil,
+        craftBonusHint: Double? = nil
     ) {
         self.uniqueKey = uniqueKey
         self.platform = platform
@@ -269,6 +275,8 @@ public struct RecommendationCandidate: Codable, Identifiable, Equatable, Sendabl
         self.reason = reason
         self.matchedClusterId = matchedClusterId
         self.sourceSeedId = sourceSeedId
+        self.collaborativeAffinityScore = collaborativeAffinityScore
+        self.craftBonusHint = craftBonusHint
     }
 
     /// 格式化紧凑数字（如 850 -> "850", 2450 -> "2.5k", 23800 -> "2.4w"）
@@ -1089,7 +1097,7 @@ public struct RecommendationFeedbackStore: Codable, Equatable, Sendable {
 // MARK: - 每日灵感特辑本地磁盘快照
 
 public struct DailyDigestSnapshot: Codable, Equatable, Sendable {
-    public static let currentSchemaVersion: Int = 4
+    public static let currentSchemaVersion: Int = 5
 
     public let schemaVersion: Int
     public let dateKey: String

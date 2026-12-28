@@ -35,6 +35,28 @@ int aura_ort_run_camie_512(
     size_t err_buf_len
 );
 
+/// 动态加载 libonnxruntime.dylib 并按指定输出节点名初始化通用视觉模型会话
+/// - preferred_output_name: 例如 Kaloscope 3.0 传 "style"（自动剪枝大分类头仅算 256 维画风向量），anime-aesthetic 传 "score"；传 NULL 则默认绑定第 0 个输出
+AuraOrtRunner* aura_ort_create_named_runner(
+    const char* dylib_path,
+    const char* model_path,
+    const char* preferred_output_name,
+    int intra_op_threads,
+    char* err_buf,
+    size_t err_buf_len
+);
+
+/// 执行任意正方形分辨率 [1, 3, input_dim, input_dim] NCHW float32 单帧推理，写出实际输出元素并返回 0（失败返回非 0）
+int aura_ort_run_square_nchw(
+    AuraOrtRunner* runner,
+    int32_t input_dim,
+    const float* input_nchw,
+    float* out_values,
+    size_t out_capacity,
+    char* err_buf,
+    size_t err_buf_len
+);
+
 /// 销毁会话与环境对象，立即向操作系统归还模型占用的内存
 void aura_ort_destroy_runner(AuraOrtRunner* runner);
 

@@ -231,6 +231,227 @@ int aura_ort_run_camie_512(
     return 0;
 }
 
+AuraOrtRunner* aura_ort_create_named_runner(
+    const char* dylib_path,
+    const char* model_path,
+    const char* preferred_output_name,
+    int intra_op_threads,
+    char* err_buf,
+    size_t err_buf_len
+) {
+    if (!dylib_path || !model_path) {
+        write_err(err_buf, err_buf_len, "Invalid dylib_path or model_path");
+        return NULL;
+    }
+
+    void* handle = dlopen(dylib_path, RTLD_NOW | RTLD_LOCAL);
+    if (!handle) {
+        const char* dl_err = dlerror();
+        write_err(err_buf, err_buf_len, dl_err ? dl_err : "dlopen failed for libonnxruntime");
+        return NULL;
+    }
+
+    typedef const OrtApiBase* (*OrtGetApiBaseFn)(void);
+    OrtGetApiBaseFn get_api_base = (OrtGetApiBaseFn)dlsym(handle, "OrtGetApiBase");
+    if (!get_api_base) {
+        write_err(err_buf, err_buf_len, "Symbol OrtGetApiBase not found in dylib");
+        dlclose(handle);
+        return NULL;
+    }
+
+    const OrtApiBase* api_base = get_api_base();
+    const OrtApi* api = api_base ? api_base->GetApi(17) : NULL;
+    if (!api && api_base) {
+        api = api_base->GetApi(ORT_API_VERSION);
+    }
+    if (!api) {
+        write_err(err_buf, err_buf_len, "Incompatible ONNX Runtime API version");
+        dlclose(handle);
+        return NULL;
+    }
+
+    AuraOrtRunner* runner = (AuraOrtRunner*)calloc(1, sizeof(AuraOrtRunner));
+    if (!runner) {
+        write_err(err_buf, err_buf_len, "Out of memory allocating runner");
+        dlclose(handle);
+        return NULL;
+    }
+    runner->dylib_handle = handle;
+    runner->api = api;
+
+    if (check_ort_status(api, api->CreateEnv(ORT_LOGGING_LEVEL_ERROR, "AuraWallVision", &runner->env), err_buf, err_buf_len) != 0) {
+        aura_ort_destroy_runner(runner);
+        return NULL;
+    }
+
+    if (check_ort_status(api, api->CreateSessionOptions(&runner->session_opts), err_buf, err_buf_len) != 0) {
+        aura_ort_destroy_runner(runner);
+        return NULL;
+    }
+
+    (void)api->SetSessionGraphOptimizationLevel(runner->session_opts, ORT_ENABLE_ALL);
+    if (intra_op_threads > 0) {
+        OrtStatus* st = api->SetIntraOpNumThreads(runner->session_opts, intra_op_threads);
+        if (st) api->ReleaseStatus(st);
+    }
+
+    if (check_ort_status(api, api->CreateSession(runner->env, model_path, runner->session_opts, &runner->session), err_buf, err_buf_len) != 0) {
+        aura_ort_destroy_runner(runner);
+        return NULL;
+    }
+
+    if (check_ort_status(api, api->CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &runner->memory_info), err_buf, err_buf_len) != 0) {
+        aura_ort_destroy_runner(runner);
+        return NULL;
+    }
+
+    OrtAllocator* allocator = NULL;
+    if (check_ort_status(api, api->GetAllocatorWithDefaultOptions(&allocator), err_buf, err_buf_len) != 0) {
+        aura_ort_destroy_runner(runner);
+        return NULL;
+    }
+
+    char* in_name_ort = NULL;
+    if (check_ort_status(api, api->SessionGetInputName(runner->session, 0, allocator, &in_name_ort), err_buf, err_buf_len) != 0) {
+        aura_ort_destroy_runner(runner);
+        return NULL;
+    }
+    runner->input_name = strdup(in_name_ort);
+    (void)api->AllocatorFree(allocator, in_name_ort);
+
+    size_t out_count = 0;
+    if (check_ort_status(api, api->SessionGetOutputCount(runner->session, &out_count), err_buf, err_buf_len) != 0 || out_count == 0) {
+        write_err(err_buf, err_buf_len, "Model has no outputs");
+        aura_ort_destroy_runner(runner);
+        return NULL;
+    }
+
+    size_t target_out_idx = 0;
+    if (preferred_output_name && preferred_output_name[0] != '\0') {
+        for (size_t i = 0; i < out_count; i++) {
+            char* candidate_name = NULL;
+            if (api->SessionGetOutputName(runner->session, i, allocator, &candidate_name) == NULL && candidate_name != NULL) {
+                int matched = (strcmp(candidate_name, preferred_output_name) == 0);
+                (void)api->AllocatorFree(allocator, candidate_name);
+                if (matched) {
+                    target_out_idx = i;
+                    break;
+                }
+            }
+        }
+    }
+
+    char* out_name_ort = NULL;
+    if (check_ort_status(api, api->SessionGetOutputName(runner->session, target_out_idx, allocator, &out_name_ort), err_buf, err_buf_len) != 0) {
+        aura_ort_destroy_runner(runner);
+        return NULL;
+    }
+    runner->target_output_name = strdup(out_name_ort);
+    (void)api->AllocatorFree(allocator, out_name_ort);
+
+    runner->num_classes = 1;
+    OrtTypeInfo* type_info = NULL;
+    if (api->SessionGetOutputTypeInfo(runner->session, target_out_idx, &type_info) == NULL && type_info != NULL) {
+        const OrtTensorTypeAndShapeInfo* shape_info = NULL;
+        if (api->CastTypeInfoToTensorInfo(type_info, &shape_info) == NULL && shape_info != NULL) {
+            size_t dim_count = 0;
+            if (api->GetDimensionsCount(shape_info, &dim_count) == NULL && dim_count >= 1 && dim_count <= 4) {
+                int64_t dims[4] = {0};
+                if (api->GetDimensions(shape_info, dims, dim_count) == NULL) {
+                    int64_t last_dim = dims[dim_count - 1];
+                    if (last_dim > 0) {
+                        runner->num_classes = (size_t)last_dim;
+                    }
+                }
+            }
+        }
+        api->ReleaseTypeInfo(type_info);
+    }
+
+    return runner;
+}
+
+int aura_ort_run_square_nchw(
+    AuraOrtRunner* runner,
+    int32_t input_dim,
+    const float* input_nchw,
+    float* out_values,
+    size_t out_capacity,
+    char* err_buf,
+    size_t err_buf_len
+) {
+    if (!runner || !runner->api || !runner->session || input_dim <= 0 || !input_nchw || !out_values || out_capacity == 0) {
+        write_err(err_buf, err_buf_len, "Invalid runner, input_dim, or buffers");
+        return -1;
+    }
+
+    const OrtApi* api = runner->api;
+    int64_t dim64 = (int64_t)input_dim;
+    int64_t input_shape[4] = {1, 3, dim64, dim64};
+    size_t input_byte_len = (size_t)(3 * dim64 * dim64) * sizeof(float);
+
+    OrtValue* input_tensor = NULL;
+    if (check_ort_status(
+            api,
+            api->CreateTensorWithDataAsOrtValue(
+                runner->memory_info,
+                (void*)input_nchw,
+                input_byte_len,
+                input_shape,
+                4,
+                ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+                &input_tensor
+            ),
+            err_buf,
+            err_buf_len) != 0) {
+        return -1;
+    }
+
+    const char* input_names[1] = {runner->input_name};
+    const OrtValue* input_values[1] = {input_tensor};
+    const char* output_names[1] = {runner->target_output_name};
+    OrtValue* output_tensor = NULL;
+
+    OrtStatus* run_status = api->Run(
+        runner->session,
+        NULL,
+        input_names,
+        input_values,
+        1,
+        output_names,
+        1,
+        &output_tensor
+    );
+
+    api->ReleaseValue(input_tensor);
+
+    if (check_ort_status(api, run_status, err_buf, err_buf_len) != 0) {
+        if (output_tensor) api->ReleaseValue(output_tensor);
+        return -1;
+    }
+
+    float* tensor_data = NULL;
+    if (check_ort_status(api, api->GetTensorMutableData(output_tensor, (void**)&tensor_data), err_buf, err_buf_len) != 0 || !tensor_data) {
+        api->ReleaseValue(output_tensor);
+        return -1;
+    }
+
+    size_t actual_elems = runner->num_classes;
+    OrtTensorTypeAndShapeInfo* out_info = NULL;
+    if (api->GetTensorTypeAndShape(output_tensor, &out_info) == NULL && out_info != NULL) {
+        size_t elem_cnt = 0;
+        if (api->GetTensorShapeElementCount(out_info, &elem_cnt) == NULL && elem_cnt > 0) {
+            actual_elems = elem_cnt;
+        }
+        api->ReleaseTensorTypeAndShapeInfo(out_info);
+    }
+
+    size_t copy_count = actual_elems < out_capacity ? actual_elems : out_capacity;
+    memcpy(out_values, tensor_data, copy_count * sizeof(float));
+    api->ReleaseValue(output_tensor);
+    return 0;
+}
+
 void aura_ort_destroy_runner(AuraOrtRunner* runner) {
     if (!runner) return;
     const OrtApi* api = runner->api;

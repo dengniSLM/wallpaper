@@ -1862,4 +1862,362 @@ final class RecommendationTests: XCTestCase {
         XCTAssertEqual(moodMatches.first?.wallpaperId, colorTwinWP.id, "同色调搭子模式应将深蓝冷调星空副屏壁纸排在榜首")
         XCTAssertFalse(moodMatches.contains(where: { $0.wallpaperId == unrelatedWP.id }))
     }
+
+    // MARK: - 13. 反稚嫩草稿门控、畸形人体比例精准拦截（不误伤协调性感）与端侧纯画风流形测试
+
+    func testCraftsmanshipGatesExtremeProportionFilterAndPureStyleManifold() throws {
+        // 1. 验证畸形夸张身体比例精准拦截，且绝不误伤正常协调的游戏原生性感比例
+        XCTAssertTrue(
+            RecommendationService.containsDiscomfortingExtremeProportion(
+                title: "Atago Hyper",
+                tags: ["アズールレーン", "超乳"]
+            )
+        )
+        XCTAssertTrue(
+            RecommendationService.containsDiscomfortingExtremeProportion(
+                title: "Overblown",
+                tags: [],
+                rawGeneralTokens: ["1girl", "gigantic_breasts", "bikini"]
+            )
+        )
+        XCTAssertTrue(
+            RecommendationService.containsDiscomfortingExtremeProportion(
+                title: "Headless Closeup",
+                tags: [],
+                rawGeneralTokens: ["ass_focus", "close-up", "out_of_frame"]
+            )
+        )
+        XCTAssertTrue(
+            RecommendationService.containsDiscomfortingExtremeProportion(
+                title: "Broken Pose",
+                tags: [],
+                rawGeneralTokens: ["1girl", "bad_proportions"]
+            )
+        )
+
+        // 协调唯美性感元素（如光辉原生丰满身材、泳装、丝袜、乳沟）必须 100% 正常放行，零误伤！
+        XCTAssertFalse(
+            RecommendationService.containsDiscomfortingExtremeProportion(
+                title: "光辉大师姐",
+                tags: ["碧蓝航线", "光辉", "水着", "巨乳", "魅惑の谷間"],
+                rawGeneralTokens: ["1girl", "large_breasts", "cleavage", "swimsuit", "thighhighs", "looking_at_viewer", "smile"]
+            )
+        )
+
+        // 2. 验证稚嫩速涂、1小时限时草稿、白底立绘与练习稿全链路封杀
+        for noisyTitleOrTag in ["夜空落書き", "光辉 rkgk", "ワンドロ練習", "ラフ画", "フリー立ち絵"] {
+            XCTAssertTrue(
+                RecommendationService.isAmateurSketchOrNonWallpaperDraft(title: noisyTitleOrTag, tags: []),
+                "应当拦截草稿或白底立绘标识: \(noisyTitleOrTag)"
+            )
+        }
+        XCTAssertTrue(
+            RecommendationService.isAmateurSketchOrNonWallpaperDraft(
+                title: "Alabama",
+                tags: [],
+                rawGeneralTokens: ["1girl", "simple_background", "grey_background"]
+            )
+        )
+        XCTAssertFalse(
+            RecommendationService.isAmateurSketchOrNonWallpaperDraft(
+                title: "星降る夜のイラストリアス",
+                tags: ["アズールレーン", "イラストリアス", "風景"],
+                rawGeneralTokens: ["1girl", "scenery", "detailed_background", "depth_of_field"]
+            )
+        )
+
+        // 3. 验证 Pixiv `/recommend/init` 真实 bookmarkCount、details.score 解析与低收藏新手作淘汰，以及「以图寻觅」原站协同防泛标签配额误杀
+        let rawSquare = "https://i.pximg.net/c/250x250_80_a2/img-master/img/2026/08/01/00/00/00/130000001_p0_square1200.jpg"
+        let recommendJSON = """
+        {
+          "error": false,
+          "body": {
+            "illusts": [
+              {
+                "id": "130000001",
+                "title": "清透光影协同佳作 A",
+                "illustType": 0,
+                "xRestrict": 0,
+                "url": "\(rawSquare)",
+                "tags": ["アズールレーン", "イラストリアス"],
+                "userId": "2001",
+                "userName": "MasterA",
+                "width": 3840,
+                "height": 2160,
+                "bookmarkCount": 6400,
+                "viewCount": 42000,
+                "aiType": 1
+              },
+              {
+                "id": "130000002",
+                "title": "清透光影协同佳作 B",
+                "illustType": 0,
+                "xRestrict": 0,
+                "url": "\(rawSquare)",
+                "tags": ["アズールレーン", "フォーミダブル"],
+                "userId": "2002",
+                "userName": "MasterB",
+                "width": 3840,
+                "height": 2160,
+                "bookmarkCount": 5100,
+                "viewCount": 36000,
+                "aiType": 1
+              },
+              {
+                "id": "130000003",
+                "title": "清透光影协同佳作 C",
+                "illustType": 0,
+                "xRestrict": 0,
+                "url": "\(rawSquare)",
+                "tags": ["アズールレーン", "ユニコーン"],
+                "userId": "2003",
+                "userName": "MasterC",
+                "width": 3840,
+                "height": 2160,
+                "bookmarkCount": 4800,
+                "viewCount": 31000,
+                "aiType": 1
+              },
+              {
+                "id": "130000004",
+                "title": "新手冷门涂鸦",
+                "illustType": 0,
+                "xRestrict": 0,
+                "url": "\(rawSquare)",
+                "tags": ["アズールレーン"],
+                "userId": "2004",
+                "userName": "Newbie",
+                "width": 2400,
+                "height": 1400,
+                "bookmarkCount": 28,
+                "viewCount": 900,
+                "aiType": 1
+              },
+              {
+                "id": "130000005",
+                "title": "畸形比例测试",
+                "illustType": 0,
+                "xRestrict": 0,
+                "url": "\(rawSquare)",
+                "tags": ["アズールレーン", "超乳"],
+                "userId": "2005",
+                "userName": "FetishBot",
+                "width": 3840,
+                "height": 2160,
+                "bookmarkCount": 8200,
+                "viewCount": 95000,
+                "aiType": 1
+              }
+            ],
+            "details": {
+              "130000001": { "score": 18.6, "methods": "user_collaborative" },
+              "130000002": { "score": 15.2, "methods": "user_collaborative" },
+              "130000003": { "score": 13.9, "methods": "user_collaborative" }
+            }
+          }
+        }
+        """.data(using: .utf8)!
+
+        let collabReason = RecommendationReason(kind: .similarToSeed, badgeText: "同画风推荐", detailText: "协同")
+        let parsedCollab = RecommendationService.parsePixivIllustSummaries(
+            fromRecommendJSON: recommendJSON,
+            reason: collabReason,
+            primaryHexHint: "#2C4270",
+            clusterId: "collab_style",
+            sourceSeedId: "pixiv:132303364"
+        )
+        // 低收藏新手作 (#130000004) 与超乳畸形比例作 (#130000005) 必须被直接剔除，仅保留 3 张高画功协同佳作
+        XCTAssertEqual(parsedCollab.map(\.artworkId), ["130000001", "130000002", "130000003"])
+        XCTAssertEqual(parsedCollab[0].rawFavoritesCount, 6400)
+        XCTAssertEqual(parsedCollab[0].collaborativeAffinityScore ?? 0, 18.6, accuracy: 0.01)
+
+        // 当以《碧蓝航线》图片作种子寻觅相似时，上述 3 张原站协同佳作不应被 #碧蓝航线 的 maxPerTag=2 截断误杀，而泛标签直搜最多仅补 2 张
+        let tagReason = RecommendationReason(kind: .similarToSeed, badgeText: "相似元素 · #碧蓝航线", detailText: "标签", anchorTag: "碧蓝航线")
+        let tagFallbacks: [RecommendationCandidate] = (1...4).map { idx in
+            RecommendationCandidate(
+                uniqueKey: "pixiv:9900\(idx)",
+                platform: .pixiv,
+                siteBadge: "Pixiv",
+                artworkId: "9900\(idx)",
+                title: "泛标签作品 \(idx)",
+                authorName: "TagArtist\(idx)",
+                authorId: "80\(idx)",
+                tags: ["碧蓝航线"],
+                previewImageUrl: rawSquare,
+                originalImageUrl: "https://www.pixiv.net/artworks/9900\(idx)",
+                sourcePageUrl: "https://www.pixiv.net/artworks/9900\(idx)",
+                pixelWidth: 2560,
+                pixelHeight: 1440,
+                popularityCount: 15_000,
+                reason: tagReason
+            )
+        }
+
+        let seedWP = WallpaperItem(
+            title: "光辉大师姐",
+            filePath: "/tmp/illustrious_seed.png",
+            fileHash: "seed_illustrious",
+            pixelWidth: 3840,
+            pixelHeight: 2160,
+            primaryHex: "#2C4270",
+            standardColor: .blue,
+            styleCategory: .anime,
+            tags: [
+                WallpaperTagEntry(name: "碧蓝航线", source: .copyright),
+                WallpaperTagEntry(name: "光辉", source: .character)
+            ],
+            sourcePlatform: .pixiv,
+            authorName: "Banshuel",
+            authorId: "777",
+            artworkId: "132303364"
+        )
+        let seedDesc = SeedWallpaperDescriptor(from: seedWP)
+        let seedCtx = SeedScoringContext(seed: seedDesc, focusMode: .comprehensive, activeAnchorTags: nil)
+        let profile = UserTasteProfileBuilder.buildProfile(wallpapers: [seedWP])
+
+        let diversified = RecommendationService.filterScoreAndDiversify(
+            candidates: tagFallbacks + parsedCollab,
+            profile: profile,
+            ownership: LocalLibraryOwnershipIndex(wallpapers: [seedWP]),
+            feedback: RecommendationFeedbackStore(),
+            filterAI: true,
+            strictScreenAspect: true,
+            excludeRecentDailyExposures: false,
+            maxPerArtist: 2,
+            maxPerTag: 2,
+            maxResults: 10,
+            seedContext: seedCtx
+        )
+        let keptCollabIds = diversified.filter { $0.sourceSeedId != nil }.map(\.artworkId)
+        let keptTagFallbackIds = diversified.filter { $0.sourceSeedId == nil }.map(\.artworkId)
+        XCTAssertEqual(keptCollabIds.count, 3, "原站协同相似产出的 3 张同画风佳作应全部保留，不被种子自身 IP 标签配额误杀")
+        XCTAssertLessThanOrEqual(keptTagFallbackIds.count, 2, "泛标签直搜通道产出的候选仍须严格遵守单标签最多 2 张上限")
+
+        // 4. 验证像素级纯白背景单人立绘检测 vs 全幅细腻渐变场景，以及 256 维纯画风流形余弦对齐
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
+        func makeStandeeImage() -> CGImage? {
+            let w = 128, h = 128
+            guard let ctx = CGContext(
+                data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                space: colorSpace, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else { return nil }
+            // 四周死白纯色背景 + 中央孤立深色人物块
+            ctx.setFillColor(red: 0.98, green: 0.98, blue: 0.98, alpha: 1.0)
+            ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+            ctx.setFillColor(red: 0.18, green: 0.22, blue: 0.35, alpha: 1.0)
+            ctx.fill(CGRect(x: 42, y: 20, width: 44, height: 88))
+            return ctx.makeImage()
+        }
+
+        func makeRichShadedSceneImage() -> CGImage? {
+            let w = 128, h = 128
+            var pixels = [UInt8](repeating: 255, count: w * h * 4)
+            for y in 0..<h {
+                for x in 0..<w {
+                    let fx = Double(x) / Double(w - 1)
+                    let fy = Double(y) / Double(h - 1)
+                    let wave = 0.14 * sin(fx * 6.28) * cos(fy * 4.71)
+                    let r = max(0, min(1, 0.16 + 0.52 * fx + wave))
+                    let g = max(0, min(1, 0.24 + 0.48 * fy - wave * 0.5))
+                    let b = max(0, min(1, 0.42 + 0.45 * (1.0 - fy * 0.6) + wave * 0.4))
+                    let off = (y * w + x) * 4
+                    pixels[off] = UInt8(r * 255)
+                    pixels[off + 1] = UInt8(g * 255)
+                    pixels[off + 2] = UInt8(b * 255)
+                    pixels[off + 3] = 255
+                }
+            }
+            guard let ctx = CGContext(
+                data: &pixels, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                space: colorSpace, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else { return nil }
+            return ctx.makeImage()
+        }
+
+        let standeeCG = try XCTUnwrap(makeStandeeImage())
+        let richSceneCG = try XCTUnwrap(makeRichShadedSceneImage())
+        let standeeMetrics = AnimeQualityAndStyleService.analyzePixelCraftAndStandee(from: standeeCG)
+        let richMetrics = AnimeQualityAndStyleService.analyzePixelCraftAndStandee(from: richSceneCG)
+
+        XCTAssertGreaterThan(standeeMetrics.standeeMonotoneRisk, 0.65, "白底孤立人物立绘应被检出高单调立绘风险")
+        XCTAssertLessThan(richMetrics.standeeMonotoneRisk, 0.15, "全幅丰富渐变光影插画不应误判为白底立绘")
+        XCTAssertGreaterThan(richMetrics.pixelRichnessScore, standeeMetrics.pixelRichnessScore)
+
+        // 验证 256 维 Kaloscope 纯画风向量余弦点积与自体审美流形对齐
+        var rawStyleA = [Float](repeating: 0, count: 256)
+        var rawStyleAClose = [Float](repeating: 0, count: 256)
+        var rawStyleOpposite = [Float](repeating: 0, count: 256)
+        for i in 0..<256 {
+            rawStyleA[i] = (i < 64) ? 1.0 : 0.05
+            rawStyleAClose[i] = (i < 64) ? 0.95 : 0.08
+            rawStyleOpposite[i] = (i >= 192) ? 1.0 : -0.12
+        }
+        let vecA = try XCTUnwrap(AnimeQualityAndStyleService.l2Normalize(rawStyleA))
+        let vecClose = try XCTUnwrap(AnimeQualityAndStyleService.l2Normalize(rawStyleAClose))
+        let vecOpp = try XCTUnwrap(AnimeQualityAndStyleService.l2Normalize(rawStyleOpposite))
+
+        XCTAssertGreaterThan(AnimeQualityAndStyleService.cosineSimilarity256(vecA, vecClose), 0.95)
+        XCTAssertLessThan(AnimeQualityAndStyleService.cosineSimilarity256(vecA, vecOpp), 0.05)
+
+        let baseline = PersonalAestheticBaseline(
+            animeCraftHardFloor: 0.54,
+            libraryMedianAesthetic: 0.72,
+            styleCentroids256: AnimeQualityAndStyleService.selectDiverseStyleCentroids(from: [vecA], maxCentroids: 4),
+            sampledCount: 12
+        )
+        let matchingRec = VisualQualityAndStyleRecord(
+            aestheticScore: 0.78,
+            hasDedicatedAestheticModel: true,
+            amateurOrStandeeRisk: 0.05,
+            extremeProportionRisk: 0.02,
+            styleVector256: vecClose
+        )
+        let alienRec = VisualQualityAndStyleRecord(
+            aestheticScore: 0.36,
+            hasDedicatedAestheticModel: true,
+            amateurOrStandeeRisk: 0.45,
+            extremeProportionRisk: 0.05,
+            styleVector256: vecOpp
+        )
+        XCTAssertGreaterThan(try XCTUnwrap(baseline.bestStyleAlignment(with: matchingRec)), 0.90)
+        XCTAssertLessThan(try XCTUnwrap(baseline.bestStyleAlignment(with: alienRec)), 0.25)
+        XCTAssertLessThan(alienRec.effectiveCraftQuality, baseline.animeCraftHardFloor)
+    }
+
+    func testLiveONNXAestheticAndKaloscopeStyleInferenceIfInstalled() async throws {
+        guard AnimeQualityAndStyleService.isSuiteInstalledOnDisk else { return }
+
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
+        let w = 256, h = 256
+        var pixels = [UInt8](repeating: 255, count: w * h * 4)
+        for y in 0..<h {
+            for x in 0..<w {
+                let fx = Double(x) / Double(w - 1)
+                let fy = Double(y) / Double(h - 1)
+                let off = (y * w + x) * 4
+                pixels[off] = UInt8(max(0, min(255, (0.25 + 0.55 * fx) * 255)))
+                pixels[off + 1] = UInt8(max(0, min(255, (0.30 + 0.45 * fy) * 255)))
+                pixels[off + 2] = UInt8(max(0, min(255, (0.55 + 0.35 * (1.0 - fy)) * 255)))
+                pixels[off + 3] = 255
+            }
+        }
+        let ctx = try XCTUnwrap(CGContext(
+            data: &pixels, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+            space: colorSpace, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        let testCG = try XCTUnwrap(ctx.makeImage())
+
+        let eval = await AnimeQualityAndStyleService.shared.evaluateImage(
+            cgImage: testCG,
+            cacheKey: nil,
+            runCamieProportionCheck: false
+        )
+        XCTAssertTrue(eval.hasDedicatedAestheticModel, "已安装的 ConvNeXt-V2 画功模型必须成功加载并产出真实分数")
+        XCTAssertTrue(eval.aestheticScore.isFinite && eval.aestheticScore >= 0.0 && eval.aestheticScore <= 1.0)
+
+        let styleVec = try XCTUnwrap(eval.styleVector256, "已安装的 Kaloscope 3.0 ONNX 模型必须成功产出 256 维纯画风向量")
+        XCTAssertEqual(styleVec.count, 256)
+        let normSelf = AnimeQualityAndStyleService.cosineSimilarity256(styleVec, styleVec)
+        XCTAssertEqual(normSelf, 1.0, accuracy: 0.002, "256 维纯画风嵌入必须为 L2 单位向量")
+    }
 }
