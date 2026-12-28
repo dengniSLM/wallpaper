@@ -1,6 +1,7 @@
 import SwiftUI
 import AppKit
 import CoreImage
+import UniformTypeIdentifiers
 
 // MARK: - 灵感推荐工作台主视图（每日特辑 · 二次元同画风探索 · 零污染桌面试映 · 直存指定相册）
 
@@ -13,6 +14,7 @@ public struct DiscoverView: View {
     @State private var newAlbumNameForSave: String = ""
     @State private var coldStartSelectedStyles: Set<WallpaperStyleCategory> = [.anime, .nightSky]
     @State private var coldStartBrightness: BrightnessLevel = .dark
+    @State private var isSeedDropTargeted: Bool = false
 
     public init(coordinator: AppCoordinator) {
         self.coordinator = coordinator
@@ -40,6 +42,18 @@ public struct DiscoverView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(AuraWallSurfaceColors.canvasBackground)
+        .overlay {
+            if isSeedDropTargeted {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 2.5, dash: [8, 5]))
+                    .background(Color.accentColor.opacity(0.08).clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous)))
+                    .padding(8)
+                    .allowsHitTesting(false)
+            }
+        }
+        .onDrop(of: [.fileURL, .image], isTargeted: $isSeedDropTargeted) { providers in
+            handleDroppedSeedProviders(providers)
+        }
         .onAppear {
             if coordinator.discoverTasteProfile == nil {
                 coordinator.onEnterDiscoverSection()
@@ -66,13 +80,9 @@ public struct DiscoverView: View {
     private var topHeaderBar: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
-                // 左侧模式分段切换器（锁定单行水平测量，严防最小窗口宽度下文字折行）
+                // 左侧模式分段切换器（常驻开放「每日特辑 / 猜你喜欢 / 以图寻觅」，锁定单行水平测量严防折行）
                 HStack(spacing: 4) {
-                    let modes: [DiscoverFeedMode] = coordinator.similarSeedDescriptor != nil
-                        ? [.dailyDigest, .forYou, .similarSeed]
-                        : [.dailyDigest, .forYou]
-
-                    ForEach(modes) { mode in
+                    ForEach(DiscoverFeedMode.allCases) { mode in
                         let isSelected = (coordinator.discoverFeedMode == mode)
                         Button {
                             withAnimation(AuraWallAnimation.pillMicro) {
@@ -211,13 +221,17 @@ public struct DiscoverView: View {
                 }
                 .buttonStyle(.plain)
                 .fixedSize()
-                .disabled(coordinator.isDiscoverLoading)
+                .disabled(
+                    coordinator.isDiscoverLoading ||
+                    (coordinator.discoverFeedMode == .similarSeed && coordinator.similarSeedDescriptor == nil)
+                )
             }
 
-            // 第二行：单图种子溯源提示条 或 动态兴趣簇流式换行胶囊栏
-            if coordinator.discoverFeedMode == .similarSeed,
-               let seed = coordinator.similarSeedDescriptor {
-                similarSeedContextBar(seed: seed)
+            // 第二行：单图种子交互控制台 或 动态兴趣簇流式换行胶囊栏
+            if coordinator.discoverFeedMode == .similarSeed {
+                if let seed = coordinator.similarSeedDescriptor {
+                    similarSeedConsoleCard(seed: seed)
+                }
             } else if let profile = coordinator.discoverTasteProfile, !profile.isColdStart {
                 clusterFilterFlowRow(profile: profile)
             }
@@ -234,37 +248,328 @@ public struct DiscoverView: View {
         .background(AuraWallSurfaceColors.toolbarBackground)
     }
 
-    private func similarSeedContextBar(seed: SeedWallpaperDescriptor) -> some View {
-        HStack(spacing: 8) {
-            Circle()
-                .fill(Color(hex: seed.primaryHex))
-                .frame(width: 10, height: 10)
-                .overlay(Circle().strokeBorder(Color.primary.opacity(0.2), lineWidth: 0.8))
+    // MARK: - 1B. 「以图寻觅」交互式种子控制台（支持历史接力回退、探索视角切换与特征标签芯片开关）
 
-            Text("正在以《\(seed.title)》为灵感锚点，探索同画风、同画师与相近元素的壁纸")
-                .font(.system(size: 11.5, weight: .medium))
+    private func similarSeedConsoleCard(seed: SeedWallpaperDescriptor) -> some View {
+        let selectableTags = seed.selectableAnchorTags(maxCount: 6)
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                if coordinator.canGoBackSimilarSeedHistory {
+                    Button {
+                        withAnimation(AuraWallAnimation.pillMicro) {
+                            coordinator.popPreviousSimilarSeed()
+                        }
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "chevron.left")
+                                .font(.system(size: 10, weight: .bold))
+                            Text("上一张")
+                                .font(.system(size: 11, weight: .semibold))
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(Capsule().fill(Color.primary.opacity(0.07)))
+                    }
+                    .buttonStyle(.plain)
+                    .fixedSize()
+                    .help("回退至上一张接力探索的种子图片")
+                }
+
+                // 严格锁定边界的种子缩略图微缩预览框
+                Color.clear
+                    .frame(width: 66, height: 42)
+                    .overlay {
+                        seedMiniaturePreview(for: seed)
+                    }
+                    .clipped()
+                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.8)
+                    )
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(Color(hex: seed.primaryHex))
+                            .frame(width: 8.5, height: 8.5)
+                            .overlay(Circle().strokeBorder(Color.primary.opacity(0.22), lineWidth: 0.6))
+
+                        Text("《\(seed.title)》")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .lineLimit(1)
+
+                        Text(seed.originKind.badgeLabel)
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1.5)
+                            .background(Capsule().fill(Color.accentColor.opacity(0.13)))
+                            .foregroundStyle(Color.accentColor)
+                            .fixedSize()
+
+                        if let author = seed.authorName, !author.isEmpty {
+                            Text("@\(author)")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+
+                    seedBridgeStatusLine(for: seed)
+                }
+
+                Spacer(minLength: 8)
+
+                HStack(spacing: 6) {
+                    pasteSeedToolbarButton(compact: true)
+
+                    Button {
+                        openExternalSeedFilePicker()
+                    } label: {
+                        Label("选图", systemImage: "folder")
+                            .font(.system(size: 11, weight: .medium))
+                            .padding(.horizontal, 8.5)
+                            .padding(.vertical, 4.5)
+                            .background(Capsule().fill(Color.primary.opacity(0.06)))
+                    }
+                    .buttonStyle(.plain)
+                    .fixedSize()
+                    .help("从访达选择任意外部图片文件作为种子（零污染本地图库）")
+
+                    Button {
+                        withAnimation(AuraWallAnimation.pillMicro) {
+                            coordinator.clearSimilarSeedToDropzone()
+                        }
+                    } label: {
+                        Label("换种子", systemImage: "photo.on.rectangle.angled")
+                            .font(.system(size: 11, weight: .medium))
+                            .padding(.horizontal, 8.5)
+                            .padding(.vertical, 4.5)
+                            .background(Capsule().fill(Color.primary.opacity(0.06)))
+                    }
+                    .buttonStyle(.plain)
+                    .fixedSize()
+                    .help("返回种子投放台，重新拖拽图片或从本地收藏挑选新种子")
+                }
+            }
+
+            // 第二排：流式探索视角胶囊 + 可开关特征标签芯片（严守 FlowTagLayout 自动换行防裁切）
+            FlowTagLayout(spacing: 6) {
+                ForEach(SimilarExploreFocusMode.allCases) { focus in
+                    let isSelected = (coordinator.similarExploreFocusMode == focus)
+                    let isDisabled = (focus == .sameArtist && !seed.hasArtistIdentity)
+                    Button {
+                        withAnimation(AuraWallAnimation.pillMicro) {
+                            coordinator.setSimilarExploreFocusMode(focus)
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: focus.iconName)
+                                .font(.system(size: 10, weight: .semibold))
+                            Text(focus.displayName)
+                                .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(
+                            Capsule().fill(
+                                isSelected
+                                    ? Color.accentColor
+                                    : Color.primary.opacity(isDisabled ? 0.03 : 0.065)
+                            )
+                        )
+                        .foregroundStyle(
+                            isSelected
+                                ? Color.white
+                                : (isDisabled ? Color.secondary.opacity(0.45) : Color.primary)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isDisabled)
+                    .help(isDisabled ? "当前种子暂未识别出画师信息（若后台逆向识图关联原作成功将自动解锁）" : focus.subtitle)
+                }
+
+                if !selectableTags.isEmpty && coordinator.similarExploreFocusMode != .sameArtist {
+                    ForEach(selectableTags) { entry in
+                        let isActive = coordinator.isSeedAnchorTagActive(entry.name)
+                        let isMoodFiltered = (coordinator.similarExploreFocusMode == .colorAndMood)
+                            && (entry.source == .character || entry.source == .copyright)
+                        Button {
+                            withAnimation(AuraWallAnimation.pillMicro) {
+                                coordinator.toggleSeedAnchorTag(entry.name)
+                            }
+                        } label: {
+                            HStack(spacing: 3.5) {
+                                Image(systemName: (isActive && !isMoodFiltered) ? "checkmark.circle.fill" : "circle")
+                                    .font(.system(size: 9.5, weight: .semibold))
+                                Text("#\(entry.name)")
+                                    .font(.system(size: 11, weight: (isActive && !isMoodFiltered) ? .medium : .regular))
+                                    .lineLimit(1)
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3.5)
+                            .background(
+                                Capsule().fill(
+                                    (isActive && !isMoodFiltered)
+                                        ? Color.indigo.opacity(0.14)
+                                        : Color.primary.opacity(0.04)
+                                )
+                            )
+                            .overlay(
+                                Capsule().strokeBorder(
+                                    (isActive && !isMoodFiltered)
+                                        ? Color.indigo.opacity(0.32)
+                                        : Color.primary.opacity(0.08),
+                                    lineWidth: 0.8
+                                )
+                            )
+                            .foregroundStyle((isActive && !isMoodFiltered) ? Color.indigo : Color.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isMoodFiltered)
+                        .help(
+                            isMoodFiltered
+                                ? "「同色调搭子」模式下已自动豁免具体角色/IP 绑定以拓宽同色系搭配"
+                                : (isActive ? "点击排除特征 #\(entry.name)" : "点击启用特征 #\(entry.name) 参与相似寻觅")
+                        )
+                    }
+
+                    if coordinator.similarActiveAnchorTags != nil {
+                        Button {
+                            withAnimation(AuraWallAnimation.pillMicro) {
+                                coordinator.resetSeedAnchorTagsToAll()
+                            }
+                        } label: {
+                            Text("恢复全选")
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(Color.accentColor)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3.5)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 11)
+        .padding(.vertical, 8.5)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(Color.accentColor.opacity(0.065))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(Color.accentColor.opacity(0.16), lineWidth: 0.8)
+        )
+    }
+
+    @ViewBuilder
+    private func seedMiniaturePreview(for seed: SeedWallpaperDescriptor) -> some View {
+        if let localURL = seed.localFileURL {
+            AsyncThumbnailView(
+                fileURL: localURL,
+                fileHash: seed.localFileHash ?? seed.seedKey,
+                primaryHex: seed.primaryHex,
+                tier: .grid,
+                contentMode: .fill
+            )
+        } else if let remoteURL = seed.remotePreviewURL {
+            RemoteDiscoverThumbnailView(
+                primaryURL: remoteURL,
+                fallbackURL: seed.remoteFallbackPreviewURL,
+                referer: seed.remoteRefererURL,
+                primaryHex: seed.primaryHex,
+                maxPixel: 360,
+                contentMode: .fill
+            )
+        } else {
+            Color(hex: seed.primaryHex)
+        }
+    }
+
+    @ViewBuilder
+    private func seedBridgeStatusLine(for seed: SeedWallpaperDescriptor) -> some View {
+        switch seed.bridgeStatus {
+        case .bridging:
+            HStack(spacing: 5) {
+                ProgressView()
+                    .controlSize(.mini)
+                    .scaleEffect(0.68)
+                    .frame(width: 11, height: 11)
+                Text("正在静默逆向识别原站画师与 Pixiv/Booru 协同图谱...")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+        case .bridged(let summary):
+            HStack(spacing: 4) {
+                Image(systemName: "sparkles")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(Color.accentColor)
+                Text("\(summary) · 已融合原站协同推荐与端侧视觉精排")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(Color.accentColor)
+                    .lineLimit(1)
+            }
+        case .notNeeded:
+            let originNote: String = {
+                if let px = seed.resolvedPixivId {
+                    return "Pixiv #\(px) 原站协同图谱 + 端侧 Vision 神经视觉精排"
+                }
+                if let wh = seed.resolvedWallhavenId {
+                    return "Wallhaven #\(wh) 视觉相似图谱 + 端侧色调精排"
+                }
+                return "已绑定原站元数据 + 端侧 Vision 神经视觉精排"
+            }()
+            Text(originNote)
+                .font(.system(size: 10.5))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
+        case .localFeaturesOnly:
+            Text("端侧 \(seed.standardColor.displayName)调色板 + AI 特征标签 + Vision 神经视觉相似度精排")
+                .font(.system(size: 10.5))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+    }
 
-            Spacer()
+    @ViewBuilder
+    private func pasteSeedToolbarButton(compact: Bool) -> some View {
+        let canBindShortcut = (coordinator.discoverFeedMode == .similarSeed)
+            && (pendingAlbumSaveCandidate == nil)
+            && (coordinator.inspectingDiscoverCandidate == nil)
 
+        if canBindShortcut {
             Button {
-                withAnimation(AuraWallAnimation.pillMicro) {
-                    coordinator.selectDiscoverFeedMode(.dailyDigest)
-                }
+                coordinator.exploreSimilarFromPasteboard()
             } label: {
-                Label("返回每日特辑", systemImage: "chevron.left")
-                    .font(.system(size: 11, weight: .medium))
+                Label(compact ? "粘贴 ⌘V" : "粘贴剪贴板图片 (⌘V)", systemImage: "doc.on.clipboard")
+                    .font(.system(size: compact ? 11 : 12.5, weight: compact ? .medium : .semibold))
+                    .padding(.horizontal, compact ? 8.5 : 14)
+                    .padding(.vertical, compact ? 4.5 : 8)
+                    .background(Capsule().fill(compact ? Color.primary.opacity(0.06) : Color.accentColor.opacity(0.14)))
+                    .foregroundStyle(compact ? Color.primary : Color.accentColor)
             }
             .buttonStyle(.plain)
-            .foregroundStyle(Color.accentColor)
+            .fixedSize()
+            .keyboardShortcut("v", modifiers: [.command])
+            .help("直接粘贴剪贴板中的截图、网页复制图片或本地图片文件作为种子 (⌘V)")
+        } else {
+            Button {
+                coordinator.exploreSimilarFromPasteboard()
+            } label: {
+                Label(compact ? "粘贴 ⌘V" : "粘贴剪贴板图片 (⌘V)", systemImage: "doc.on.clipboard")
+                    .font(.system(size: compact ? 11 : 12.5, weight: compact ? .medium : .semibold))
+                    .padding(.horizontal, compact ? 8.5 : 14)
+                    .padding(.vertical, compact ? 4.5 : 8)
+                    .background(Capsule().fill(compact ? Color.primary.opacity(0.06) : Color.accentColor.opacity(0.14)))
+                    .foregroundStyle(compact ? Color.primary : Color.accentColor)
+            }
+            .buttonStyle(.plain)
+            .fixedSize()
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(Color.accentColor.opacity(0.08))
-        )
     }
 
     private func clusterFilterFlowRow(profile: UserTasteProfile) -> some View {
@@ -493,46 +798,460 @@ public struct DiscoverView: View {
         .background(Color.green.opacity(0.08))
     }
 
-    // MARK: - 3. 主内容画布（冷启动引导 / 加载态 / 高刷推荐卡片网格）
+    // MARK: - 3. 主内容画布（以图寻觅投放台 / 冷启动引导 / 加载态 / 本地相似栏 + 高刷推荐卡片网格）
 
     @ViewBuilder
     private var mainCanvasContent: some View {
-        if let profile = coordinator.discoverTasteProfile,
-           profile.isColdStart,
-           visibleCandidates.isEmpty,
-           !coordinator.isDiscoverLoading {
+        if coordinator.discoverFeedMode == .similarSeed && coordinator.similarSeedDescriptor == nil {
+            similarSeedDropzoneView
+        } else if coordinator.discoverFeedMode != .similarSeed,
+                  let profile = coordinator.discoverTasteProfile,
+                  profile.isColdStart,
+                  visibleCandidates.isEmpty,
+                  !coordinator.isDiscoverLoading {
             coldStartOnboardingView
         } else if coordinator.isDiscoverLoading && visibleCandidates.isEmpty {
-            VStack(spacing: 12) {
-                ProgressView()
-                    .controlSize(.regular)
-                Text("正在结合你的本地标签、色彩基因与喜爱画师寻觅同画风壁纸...")
+            let localSimilar = (coordinator.discoverFeedMode == .similarSeed)
+                ? coordinator.localSimilarMatchesForCurrentSeed
+                : []
+            VStack(spacing: 0) {
+                if !localSimilar.isEmpty {
+                    localSimilarMatchesSection(matches: localSimilar)
+                        .padding(.horizontal, 18)
+                        .padding(.top, 14)
+                }
+                VStack(spacing: 12) {
+                    ProgressView()
+                        .controlSize(.regular)
+                    Text(
+                        coordinator.discoverFeedMode == .similarSeed
+                            ? "正在围绕所选种子图的视觉风格、核心元素与画师寻觅相似壁纸..."
+                            : "正在结合你的本地标签、色彩基因与喜爱画师寻觅同画风壁纸..."
+                    )
                     .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if visibleCandidates.isEmpty {
-            emptyOrErrorView
+            let localSimilar = (coordinator.discoverFeedMode == .similarSeed)
+                ? coordinator.localSimilarMatchesForCurrentSeed
+                : []
+            VStack(spacing: 0) {
+                if !localSimilar.isEmpty {
+                    localSimilarMatchesSection(matches: localSimilar)
+                        .padding(.horizontal, 18)
+                        .padding(.top, 14)
+                }
+                emptyOrErrorView
+            }
         } else {
+            let localSimilar = (coordinator.discoverFeedMode == .similarSeed)
+                ? coordinator.localSimilarMatchesForCurrentSeed
+                : []
             ScrollView(.vertical) {
-                LazyVGrid(
-                    columns: [GridItem(.adaptive(minimum: 274, maximum: 380), spacing: 14)],
-                    spacing: 14
-                ) {
-                    ForEach(visibleCandidates) { candidate in
-                        DiscoverCandidateCardView(
-                            coordinator: coordinator,
-                            candidate: candidate,
-                            onRequestNewAlbumSave: { target in
-                                newAlbumNameForSave = ""
-                                pendingAlbumSaveCandidate = target
-                            }
-                        )
+                VStack(alignment: .leading, spacing: 14) {
+                    if !localSimilar.isEmpty {
+                        localSimilarMatchesSection(matches: localSimilar)
+                    }
+
+                    LazyVGrid(
+                        columns: [GridItem(.adaptive(minimum: 274, maximum: 380), spacing: 14)],
+                        spacing: 14
+                    ) {
+                        ForEach(visibleCandidates) { candidate in
+                            DiscoverCandidateCardView(
+                                coordinator: coordinator,
+                                candidate: candidate,
+                                onRequestNewAlbumSave: { target in
+                                    newAlbumNameForSave = ""
+                                    pendingAlbumSaveCandidate = target
+                                }
+                            )
+                        }
                     }
                 }
                 .padding(18)
             }
         }
+    }
+
+    // MARK: - 3B. 「以图寻觅」未选图时的零污染灵感种子投放台 + 本地图库快选网格
+
+    private var quickPickLibrarySeeds: [WallpaperItem] {
+        let active = coordinator.wallpapers.filter { !$0.isGlobalBlocked }
+        let favs = active.filter(\.isFavorite)
+        let others = active.filter { !$0.isFavorite }
+        return Array((favs + others).prefix(8))
+    }
+
+    private var similarSeedDropzoneView: some View {
+        ScrollView(.vertical) {
+            VStack(spacing: 22) {
+                // 1. 拖拽 / 粘贴 / 访达选图投放框
+                VStack(spacing: 14) {
+                    ZStack {
+                        Circle()
+                            .fill(Color.accentColor.opacity(0.12))
+                            .frame(width: 62, height: 62)
+                        if coordinator.isAnalyzingExternalSeed {
+                            ProgressView()
+                                .controlSize(.regular)
+                        } else {
+                            Image(systemName: "point.3.connected.trianglepath.dotted")
+                                .font(.system(size: 26, weight: .semibold))
+                                .foregroundStyle(Color.accentColor)
+                        }
+                    }
+
+                    VStack(spacing: 5) {
+                        Text(coordinator.isAnalyzingExternalSeed ? "正在端侧提取图像色彩、标签与视觉特征..." : "拖入任意图片，或粘贴截图寻觅相似壁纸")
+                            .font(.system(size: 16.5, weight: .bold))
+
+                        Text("支持外部图片文件与 ⌘V 剪贴板截图（零污染本地图库） · 自动静默反查 Pixiv/Booru 原站协同图谱与端侧视觉精排")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                            .frame(maxWidth: 580)
+                    }
+
+                    HStack(spacing: 10) {
+                        Button {
+                            openExternalSeedFilePicker()
+                        } label: {
+                            Label("选择外部图片文件...", systemImage: "folder.badge.plus")
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 8)
+                                .background(Capsule().fill(Color.accentColor))
+                                .foregroundStyle(.white)
+                        }
+                        .buttonStyle(.plain)
+
+                        pasteSeedToolbarButton(compact: false)
+
+                        if coordinator.canGoBackSimilarSeedHistory {
+                            Button {
+                                withAnimation(AuraWallAnimation.pillMicro) {
+                                    coordinator.popPreviousSimilarSeed()
+                                }
+                            } label: {
+                                Label("恢复上一张种子", systemImage: "clock.arrow.circlepath")
+                                    .font(.system(size: 12.5, weight: .medium))
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 8)
+                                    .background(Capsule().fill(Color.primary.opacity(0.06)))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.top, 2)
+                }
+                .padding(.vertical, 28)
+                .padding(.horizontal, 24)
+                .frame(maxWidth: 760)
+                .background(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .fill(Color.primary.opacity(0.025))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .strokeBorder(
+                            isSeedDropTargeted ? Color.accentColor : Color.primary.opacity(0.14),
+                            style: StrokeStyle(lineWidth: isSeedDropTargeted ? 2.0 : 1.2, dash: [7, 5])
+                        )
+                )
+
+                // 2. 从本地图库（优先红心收藏）一键点选灵感种子
+                let quickSeeds = quickPickLibrarySeeds
+                if !quickSeeds.isEmpty {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Label("或从本地图库一键点选灵感种子", systemImage: "heart.text.square.fill")
+                                .font(.system(size: 13, weight: .semibold))
+                            Spacer()
+                            Text("也可在画廊任意壁纸右键或灵感推荐卡片上点击「以此图找相似」")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                        }
+
+                        LazyVGrid(
+                            columns: [GridItem(.adaptive(minimum: 170, maximum: 230), spacing: 12)],
+                            spacing: 12
+                        ) {
+                            ForEach(quickSeeds, id: \.id) { item in
+                                Button {
+                                    withAnimation(AuraWallAnimation.pillMicro) {
+                                        coordinator.exploreSimilarStyle(for: item)
+                                    }
+                                } label: {
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        Color.clear
+                                            .frame(height: 104)
+                                            .overlay {
+                                                AsyncThumbnailView(
+                                                    fileURL: item.fileURL,
+                                                    fileHash: item.fileHash,
+                                                    primaryHex: item.primaryHex,
+                                                    tier: .grid,
+                                                    contentMode: .fill
+                                                )
+                                            }
+                                            .clipped()
+                                            .overlay(alignment: .topTrailing) {
+                                                if item.isFavorite {
+                                                    Image(systemName: "heart.fill")
+                                                        .font(.system(size: 10))
+                                                        .foregroundStyle(.pink)
+                                                        .padding(5)
+                                                        .background(Circle().fill(.black.opacity(0.5)))
+                                                        .padding(6)
+                                                }
+                                            }
+                                            .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+
+                                        HStack(spacing: 4) {
+                                            Circle()
+                                                .fill(Color(hex: item.primaryHex))
+                                                .frame(width: 7.5, height: 7.5)
+                                            Text(item.displayTitle)
+                                                .font(.system(size: 11.5, weight: .medium))
+                                                .foregroundStyle(.primary)
+                                                .lineLimit(1)
+                                        }
+                                        .padding(.horizontal, 2)
+                                    }
+                                    .padding(7)
+                                    .glassCard(cornerRadius: 11)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                    .frame(maxWidth: 920)
+                }
+            }
+            .padding(24)
+            .frame(maxWidth: .infinity)
+        }
+    }
+
+    // MARK: - 3C. 顶部可折叠/可切换「本地图库相似存量壁纸（双屏配对）」快捷栏
+
+    private func localSimilarMatchesSection(matches: [(item: WallpaperItem, reasonBadge: String)]) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "display.2")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Color.accentColor)
+
+                Text("本地图库相似存量（\(matches.count) 张 · 适合双屏画风/色调搭配）")
+                    .font(.system(size: 12, weight: .semibold))
+                    .lineLimit(1)
+
+                Spacer()
+
+                Button {
+                    withAnimation(AuraWallAnimation.pillMicro) {
+                        coordinator.isShowingLocalSimilarStrip.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(coordinator.isShowingLocalSimilarStrip ? "收起本地相似" : "展开查看")
+                            .font(.system(size: 11, weight: .medium))
+                        Image(systemName: coordinator.isShowingLocalSimilarStrip ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 9.5, weight: .bold))
+                    }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 3.5)
+                    .background(Capsule().fill(Color.primary.opacity(0.06)))
+                    .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .fixedSize()
+            }
+
+            if coordinator.isShowingLocalSimilarStrip {
+                LazyVGrid(
+                    columns: [GridItem(.adaptive(minimum: 182, maximum: 256), spacing: 10)],
+                    spacing: 10
+                ) {
+                    ForEach(matches, id: \.item.id) { pair in
+                        let wp = pair.item
+                        VStack(alignment: .leading, spacing: 6) {
+                            Color.clear
+                                .frame(height: 96)
+                                .overlay {
+                                    AsyncThumbnailView(
+                                        fileURL: wp.fileURL,
+                                        fileHash: wp.fileHash,
+                                        primaryHex: wp.primaryHex,
+                                        tier: .grid,
+                                        contentMode: .fill
+                                    )
+                                }
+                                .clipped()
+                                .overlay(alignment: .topLeading) {
+                                    Text(pair.reasonBadge)
+                                        .font(.system(size: 9.5, weight: .semibold))
+                                        .lineLimit(1)
+                                        .padding(.horizontal, 6.5)
+                                        .padding(.vertical, 2.5)
+                                        .background(Capsule().fill(.black.opacity(0.62)))
+                                        .foregroundStyle(.white)
+                                        .padding(6)
+                                }
+                                .overlay(alignment: .topTrailing) {
+                                    Text(wp.resolutionTier.rawValue)
+                                        .font(.system(size: 9, weight: .bold, design: .rounded))
+                                        .padding(.horizontal, 5.5)
+                                        .padding(.vertical, 2)
+                                        .background(Capsule().fill(.black.opacity(0.5)))
+                                        .foregroundStyle(.white.opacity(0.92))
+                                        .padding(6)
+                                }
+                                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                .contentShape(Rectangle())
+                                .onTapGesture(count: 2) {
+                                    coordinator.selectedWallpaperId = wp.id
+                                    coordinator.selectedSection = .allWallpapers
+                                }
+                                .help("双击前往画廊定位查看《\(wp.displayTitle)》")
+
+                            HStack(spacing: 5) {
+                                Text(wp.displayTitle)
+                                    .font(.system(size: 11, weight: .medium))
+                                    .lineLimit(1)
+
+                                Spacer(minLength: 3)
+
+                                // 一键以此本地图继续接力找相似
+                                Button {
+                                    withAnimation(AuraWallAnimation.pillMicro) {
+                                        coordinator.exploreSimilarStyle(for: wp)
+                                    }
+                                } label: {
+                                    Image(systemName: "point.3.connected.trianglepath.dotted")
+                                        .font(.system(size: 10, weight: .semibold))
+                                        .frame(width: 22, height: 20)
+                                        .background(RoundedRectangle(cornerRadius: 5).fill(Color.primary.opacity(0.06)))
+                                }
+                                .buttonStyle(.plain)
+                                .help("切换以此图为新种子继续寻觅相似推荐")
+
+                                // 多显示器支持单屏精准配对，单显示器一键设为桌面
+                                if coordinator.environment.screens.count >= 2 {
+                                    Menu {
+                                        ForEach(Array(coordinator.environment.screens.enumerated()), id: \.element.id) { idx, sc in
+                                            Button("应用到屏幕 \(idx + 1): \(sc.localizedName)") {
+                                                coordinator.applyWallpaperManually(wp, toScreen: sc)
+                                            }
+                                        }
+                                        Divider()
+                                        Button("应用到全部显示器") {
+                                            coordinator.applyWallpaperManually(wp)
+                                        }
+                                        Button("在画廊中定位查看") {
+                                            coordinator.selectedWallpaperId = wp.id
+                                            coordinator.selectedSection = .allWallpapers
+                                        }
+                                    } label: {
+                                        HStack(spacing: 2.5) {
+                                            Image(systemName: "display.2")
+                                                .font(.system(size: 9.5, weight: .semibold))
+                                            Text("配屏")
+                                                .font(.system(size: 10, weight: .semibold))
+                                        }
+                                        .padding(.horizontal, 6.5)
+                                        .frame(height: 20)
+                                        .background(RoundedRectangle(cornerRadius: 5).fill(Color.accentColor.opacity(0.14)))
+                                        .foregroundStyle(Color.accentColor)
+                                    }
+                                    .menuIndicator(.hidden)
+                                    .buttonStyle(.plain)
+                                    .fixedSize()
+                                } else {
+                                    Button {
+                                        coordinator.applyWallpaperManually(wp)
+                                    } label: {
+                                        Text("设壁纸")
+                                            .font(.system(size: 10, weight: .semibold))
+                                            .padding(.horizontal, 6.5)
+                                            .frame(height: 20)
+                                            .background(RoundedRectangle(cornerRadius: 5).fill(Color.accentColor.opacity(0.14)))
+                                            .foregroundStyle(Color.accentColor)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                        .padding(7)
+                        .background(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(AuraWallSurfaceColors.elevatedCardBackground)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.8)
+                        )
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9.5)
+        .glassCard(cornerRadius: 12)
+    }
+
+    private func openExternalSeedFilePicker() {
+        let panel = NSOpenPanel()
+        panel.title = "选择作为推荐种子的图片"
+        panel.message = "所选图片仅用于提取视觉风格与协同推荐特征，不会自动导入或污染你的本地壁纸库"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [.image]
+        if panel.runModal() == .OK, let url = panel.url {
+            coordinator.exploreSimilarFromExternalFile(url: url)
+        }
+    }
+
+    private func handleDroppedSeedProviders(_ providers: [NSItemProvider]) -> Bool {
+        if let fileProvider = providers.first(where: { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }) {
+            fileProvider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                let resolvedURL: URL? = {
+                    if let data = item as? Data {
+                        return URL(dataRepresentation: data, relativeTo: nil)
+                    }
+                    return item as? URL
+                }()
+                if let url = resolvedURL {
+                    Task { @MainActor in
+                        coordinator.exploreSimilarFromExternalFile(url: url)
+                    }
+                }
+            }
+            return true
+        }
+
+        if let imgProvider = providers.first(where: { $0.canLoadObject(ofClass: NSImage.self) }) {
+            imgProvider.loadObject(ofClass: NSImage.self) { object, _ in
+                guard let nsImg = object as? NSImage,
+                      let tiff = nsImg.tiffRepresentation,
+                      let rep = NSBitmapImageRep(data: tiff),
+                      let jpeg = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.92]) else {
+                    return
+                }
+                let tempURL = StorageService.shared.trialPreviewCacheDirectory
+                    .appendingPathComponent("drop_seed_\(UUID().uuidString.prefix(12)).jpg")
+                try? jpeg.write(to: tempURL, options: .atomic)
+                Task { @MainActor in
+                    coordinator.exploreSimilarFromExternalFile(url: tempURL)
+                }
+            }
+            return true
+        }
+        return false
     }
 
     private var coldStartOnboardingView: some View {
@@ -912,6 +1631,16 @@ private struct DiscoverCandidateCardView: View {
                     Menu {
                         Button {
                             withAnimation(AuraWallAnimation.pillMicro) {
+                                coordinator.exploreSimilarStyle(for: candidate)
+                            }
+                        } label: {
+                            Label("以此图找相似推荐", systemImage: "point.3.connected.trianglepath.dotted")
+                        }
+
+                        Divider()
+
+                        Button {
+                            withAnimation(AuraWallAnimation.pillMicro) {
                                 coordinator.toggleSoftDislikeCandidate(candidate)
                             }
                         } label: {
@@ -1065,6 +1794,26 @@ private struct DiscoverCandidateCardView: View {
                     .opacity(isSoftDisliked ? 0.45 : 1.0)
                     .help("不污染本地图库，先临时铺上桌面预览真实视觉效果")
 
+                    // 一键接力「以此图找相似」快捷按钮
+                    Button {
+                        withAnimation(AuraWallAnimation.pillMicro) {
+                            coordinator.exploreSimilarStyle(for: candidate)
+                        }
+                    } label: {
+                        Image(systemName: "point.3.connected.trianglepath.dotted")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .frame(width: 25, height: 24)
+                            .background(
+                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                    .fill(Color.primary.opacity(0.055))
+                            )
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isSoftDisliked)
+                    .opacity(isSoftDisliked ? 0.45 : 1.0)
+                    .help("以此图为新灵感种子，顺藤摸瓜继续寻觅相似画风壁纸")
+
                     Spacer(minLength: 4)
 
                     // 一键「👎 不喜欢 / 点回恢复」开关按钮
@@ -1203,6 +1952,14 @@ private struct DiscoverCandidateCardView: View {
                             Divider()
 
                             Button {
+                                withAnimation(AuraWallAnimation.pillMicro) {
+                                    coordinator.exploreSimilarStyle(for: candidate)
+                                }
+                            } label: {
+                                Label("以此图找相似推荐", systemImage: "point.3.connected.trianglepath.dotted")
+                            }
+
+                            Button {
                                 coordinator.inspectingDiscoverCandidate = candidate
                             } label: {
                                 Label("查看高清预览与完整标签...", systemImage: "magnifyingglass")
@@ -1245,6 +2002,41 @@ private struct DiscoverCandidateCardView: View {
             }
         }
         .onHover { isHovering = $0 }
+        .contextMenu {
+            Button {
+                withAnimation(AuraWallAnimation.pillMicro) {
+                    coordinator.exploreSimilarStyle(for: candidate)
+                }
+            } label: {
+                Label("以此图找相似推荐", systemImage: "point.3.connected.trianglepath.dotted")
+            }
+
+            Button {
+                coordinator.inspectingDiscoverCandidate = candidate
+            } label: {
+                Label("查看高清预览大图", systemImage: "magnifyingglass")
+            }
+
+            Button {
+                coordinator.startDesktopTrial(for: candidate)
+            } label: {
+                Label("桌面一键试映", systemImage: "desktopcomputer")
+            }
+
+            Divider()
+
+            Button {
+                coordinator.saveRecommendationCandidate(candidate, markFavorite: false)
+            } label: {
+                Label("下载无损原图入库", systemImage: "arrow.down.circle")
+            }
+
+            Button {
+                coordinator.saveRecommendationCandidate(candidate, markFavorite: true)
+            } label: {
+                Label("入库并加入「我的收藏」", systemImage: "heart")
+            }
+        }
     }
 }
 
@@ -1694,6 +2486,15 @@ private struct DiscoverCandidateDetailSheet: View {
                     }
 
                     Spacer()
+
+                    Button {
+                        withAnimation(AuraWallAnimation.pillMicro) {
+                            coordinator.exploreSimilarStyle(for: candidate)
+                        }
+                        dismiss()
+                    } label: {
+                        Label("以此图找相似", systemImage: "point.3.connected.trianglepath.dotted")
+                    }
 
                     Button {
                         coordinator.startDesktopTrial(for: candidate)

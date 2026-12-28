@@ -1513,4 +1513,353 @@ final class RecommendationTests: XCTestCase {
         XCTAssertTrue(pickedIds.contains("w2"))
         XCTAssertTrue(pickedIds.contains("w3"))
     }
+
+    // MARK: - 17. 「以图寻觅」全源种子构建、接力历史回退栈、静默逆向溯源融合与显式标签锁定配额豁免测试
+
+    @MainActor
+    func testAllSourceSeedDescriptorsHistoryChainAndBridgeProvenanceMerge() async throws {
+        let coord = AppCoordinator(inMemoryOnly: true)
+
+        // 1. 纯本地无 ID 壁纸作为初始种子 -> 模拟后台逆向识图命中 Pixiv 原作后无损融合血统
+        let rawLocalWP = WallpaperItem(
+            title: "IMG_9021",
+            filePath: "/tmp/img_9021.png",
+            fileHash: "hash_local_9021",
+            fileSizeBytes: 5_200_000,
+            storageType: .managed,
+            pixelWidth: 3840,
+            pixelHeight: 2160,
+            primaryHex: "#243B6B",
+            standardColor: .blue,
+            brightness: .dark,
+            warmth: .cool,
+            styleCategory: .anime,
+            tags: [
+                WallpaperTagEntry(name: "璀璨星空", source: .vision),
+                WallpaperTagEntry(name: "4K", source: .manual)
+            ],
+            isAnalyzed: true,
+            sourcePlatform: .local
+        )
+        let initialSeed = SeedWallpaperDescriptor(from: rawLocalWP)
+        XCTAssertFalse(initialSeed.hasUpstreamPlatformIdentity)
+        XCTAssertFalse(initialSeed.hasArtistIdentity)
+        // 分辨率伪标签 "4K" 自动从可交互特征芯片中剔除
+        XCTAssertEqual(initialSeed.selectableAnchorTags().map(\.name), ["璀璨星空"])
+
+        let bridgedMatch = OriginalSearchMatch(
+            engineBadge: "Pixiv 原始出处",
+            similarityPercent: 96,
+            title: "葬送の星空",
+            authorName: "星海画师",
+            authorId: "889900",
+            platform: .pixiv,
+            artworkId: "11882233",
+            sourcePageUrl: "https://www.pixiv.net/artworks/11882233",
+            tags: ["frieren", "sousou_no_frieren", "starry_sky"]
+        )
+        let enrichedSeed = initialSeed.mergingBridgedProvenance(
+            from: bridgedMatch,
+            extraTags: ["魔法少女"],
+            bridgedTitle: "葬送の星空"
+        )
+        XCTAssertEqual(enrichedSeed.resolvedPixivId, "11882233")
+        XCTAssertEqual(enrichedSeed.authorName, "星海画师")
+        XCTAssertEqual(enrichedSeed.authorId, "889900")
+        XCTAssertEqual(enrichedSeed.title, "葬送の星空")
+        XCTAssertTrue(enrichedSeed.hasUpstreamPlatformIdentity)
+        XCTAssertTrue(enrichedSeed.hasArtistIdentity)
+        XCTAssertEqual(enrichedSeed.bridgeStatus, .bridged("已自动关联 Pixiv #11882233"))
+        let enrichedChipNames = enrichedSeed.selectableAnchorTags().map(\.name)
+        XCTAssertTrue(enrichedChipNames.contains("芙莉莲"))
+
+        // 2. 验证推荐卡片「顺藤摸瓜」连续接力探索与历史栈回退
+        coord.activateSimilarSeed(enrichedSeed, pushCurrentToHistory: false)
+        XCTAssertEqual(coord.discoverFeedMode, .similarSeed)
+        XCTAssertFalse(coord.canGoBackSimilarSeedHistory)
+
+        let relayCandidate = RecommendationCandidate(
+            uniqueKey: "pixiv:22334455",
+            platform: .pixiv,
+            siteBadge: "Pixiv",
+            artworkId: "22334455",
+            title: "苍月下的旅途",
+            authorName: "月影画师",
+            authorId: "776655",
+            tags: ["芙莉莲", "璀璨星空", "水彩"],
+            previewImageUrl: "https://example.com/22334455_p.jpg",
+            originalImageUrl: "https://example.com/22334455_o.png",
+            sourcePageUrl: "https://www.pixiv.net/artworks/22334455",
+            pixelWidth: 3840,
+            pixelHeight: 2160,
+            primaryHexHint: "#1E3058",
+            reason: RecommendationReason(kind: .similarToSeed, badgeText: "同画风", detailText: "测试")
+        )
+        coord.exploreSimilarStyle(for: relayCandidate)
+        XCTAssertTrue(coord.canGoBackSimilarSeedHistory)
+        XCTAssertEqual(coord.similarSeedDescriptor?.resolvedPixivId, "22334455")
+        XCTAssertEqual(coord.similarSeedDescriptor?.originKind, .discoverCandidate("pixiv:22334455"))
+
+        // 切换特征标签胶囊开关与恢复全选
+        XCTAssertTrue(coord.isSeedAnchorTagActive("芙莉莲"))
+        coord.toggleSeedAnchorTag("芙莉莲")
+        XCTAssertFalse(coord.isSeedAnchorTagActive("芙莉莲"))
+        XCTAssertTrue(coord.isSeedAnchorTagActive("璀璨星空"))
+        coord.resetSeedAnchorTagsToAll()
+        XCTAssertNil(coord.similarActiveAnchorTags)
+
+        // 回退至上一张种子
+        coord.popPreviousSimilarSeed()
+        XCTAssertEqual(coord.similarSeedDescriptor?.resolvedPixivId, "11882233")
+        XCTAssertFalse(coord.canGoBackSimilarSeedHistory)
+
+        // 3. 验证剪贴板位图粘贴生成零污染外部种子
+        let testPB = NSPasteboard.withUniqueName()
+        testPB.clearContents()
+        let testImg = NSImage(size: NSSize(width: 160, height: 90), flipped: false) { rect in
+            NSColor(calibratedRed: 0.14, green: 0.28, blue: 0.62, alpha: 1.0).setFill()
+            rect.fill()
+            return true
+        }
+        if let tiff = testImg.tiffRepresentation,
+           let rep = NSBitmapImageRep(data: tiff),
+           let png = rep.representation(using: .png, properties: [:]) {
+            testPB.setData(png, forType: .png)
+        }
+        let pasted = coord.exploreSimilarFromPasteboard(testPB)
+        XCTAssertTrue(pasted)
+        for _ in 0..<25 {
+            if coord.similarSeedDescriptor?.originKind == .externalImage { break }
+            try? await Task.sleep(nanoseconds: 40_000_000)
+        }
+        XCTAssertEqual(coord.similarSeedDescriptor?.originKind, .externalImage)
+        XCTAssertEqual(coord.wallpapers.count, 0, "粘贴外部图片寻觅相似推荐绝不能污染本地图库")
+
+        // 4. 验证当用户显式锁定唯一角色锚点芯片时，豁免该显式锚点自身 2 张上限，同时其余伴随子标签继续严格限制 <= 2 张
+        let profile = UserTasteProfileBuilder.buildProfile(wallpapers: [])
+        let ownership = LocalLibraryOwnershipIndex(wallpapers: [])
+        let feedback = RecommendationFeedbackStore()
+        let reason = RecommendationReason(kind: .similarToSeed, badgeText: "相似元素", detailText: "测试", anchorTag: "芙莉莲")
+        let explicitKey = try XCTUnwrap(AnimeTagKnowledgeBase.canonicalRecommendationQuotaTagKey(for: "芙莉莲", isExplicitAnchor: true))
+
+        let lockedPool: [RecommendationCandidate] = (1...5).map { idx in
+            // 前 3 张同时带伴随子标签「璀璨星空」，后 2 张带伴随子标签「花海」
+            let subTag = idx <= 3 ? "璀璨星空" : "花海"
+            return RecommendationCandidate(
+                uniqueKey: "pixiv:lock_\(idx)",
+                platform: .pixiv,
+                siteBadge: "Pixiv",
+                artworkId: "9000\(idx)",
+                title: "Locked_\(idx)",
+                authorName: "Artist_\(idx)",
+                authorId: "u\(idx)",
+                tags: ["芙莉莲", subTag],
+                previewImageUrl: "https://example.com/\(idx).jpg",
+                originalImageUrl: "https://example.com/\(idx).png",
+                sourcePageUrl: "https://www.pixiv.net/artworks/9000\(idx)",
+                pixelWidth: 3840,
+                pixelHeight: 2160,
+                popularityCount: 10_000 - idx * 500,
+                reason: reason
+            )
+        }
+
+        let seedCtx = SeedScoringContext(seed: enrichedSeed, focusMode: .comprehensive, activeAnchorTags: ["芙莉莲"])
+        let rankedLocked = RecommendationService.filterScoreAndDiversify(
+            candidates: lockedPool,
+            profile: profile,
+            ownership: ownership,
+            feedback: feedback,
+            filterAI: true,
+            strictScreenAspect: false,
+            excludeRecentDailyExposures: false,
+            maxPerArtist: 3,
+            maxPerTag: 2,
+            maxResults: 10,
+            seedContext: seedCtx,
+            exemptQuotaTagKeys: [explicitKey]
+        )
+        // 主锁定词「芙莉莲」突破 2 张（共入选 4 张），而伴随子标签「璀璨星空」（3 张候选）严格被卡在最多 2 张！
+        XCTAssertEqual(rankedLocked.count, 4)
+        let starryCount = rankedLocked.filter { $0.tags.contains("璀璨星空") }.count
+        XCTAssertEqual(starryCount, 2)
+    }
+
+    // MARK: - 18. 端侧 Vision 神经视觉与色板精排评估 + 本地图库相似存量壁纸多视角配对测试
+
+    @MainActor
+    func testSeedCentricVisualEvaluationAndLocalSimilarWallpaperMatching() async throws {
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
+        func makeTestCGImage(r: CGFloat, g: CGFloat, b: CGFloat, drawGrid: Bool) -> CGImage? {
+            guard let ctx = CGContext(
+                data: nil,
+                width: 128,
+                height: 128,
+                bitsPerComponent: 8,
+                bytesPerRow: 128 * 4,
+                space: colorSpace,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else { return nil }
+            ctx.setFillColor(red: r, green: g, blue: b, alpha: 1.0)
+            ctx.fill(CGRect(x: 0, y: 0, width: 128, height: 128))
+            if drawGrid {
+                ctx.setFillColor(red: min(1.0, r + 0.35), green: min(1.0, g + 0.35), blue: min(1.0, b + 0.25), alpha: 1.0)
+                for i in stride(from: 8, to: 120, by: 24) {
+                    ctx.fillEllipse(in: CGRect(x: i, y: i, width: 18, height: 18))
+                }
+            } else {
+                ctx.setFillColor(red: 0.95, green: 0.85, blue: 0.15, alpha: 1.0)
+                ctx.fill(CGRect(x: 4, y: 56, width: 120, height: 16))
+            }
+            return ctx.makeImage()
+        }
+
+        let seedCG = try XCTUnwrap(makeTestCGImage(r: 0.12, g: 0.25, b: 0.58, drawGrid: true))
+        let closeBlueCG = try XCTUnwrap(makeTestCGImage(r: 0.14, g: 0.27, b: 0.60, drawGrid: true))
+        let distantRedCG = try XCTUnwrap(makeTestCGImage(r: 0.78, g: 0.15, b: 0.12, drawGrid: false))
+
+        let rawSeedArchive = await DislikeSteeringEngine.computeArchivedFeaturePrintAsync(from: seedCG)
+        let unwrappedArchive = try XCTUnwrap(rawSeedArchive)
+        let seedPrint = try XCTUnwrap(DislikeSteeringEngine.unarchiveFeaturePrint(from: unwrappedArchive))
+
+        let closeEval = await DislikeSteeringEngine.evaluateCandidateVisualsAsync(
+            for: closeBlueCG,
+            resolvedPrototypes: [],
+            seedPrint: seedPrint,
+            seedColor: .blue,
+            seedBrightness: .dark,
+            seedWarmth: .cool,
+            seedPrimaryHex: "#1F4094"
+        )
+        let distantEval = await DislikeSteeringEngine.evaluateCandidateVisualsAsync(
+            for: distantRedCG,
+            resolvedPrototypes: [],
+            seedPrint: seedPrint,
+            seedColor: .blue,
+            seedBrightness: .dark,
+            seedWarmth: .cool,
+            seedPrimaryHex: "#1F4094"
+        )
+
+        XCTAssertGreaterThan(closeEval.seedVisualSimilarity, distantEval.seedVisualSimilarity)
+        XCTAssertGreaterThan(closeEval.colorMoodSimilarity, 0.80)
+        XCTAssertLessThan(distantEval.colorMoodSimilarity, 0.35)
+
+        // 验证本地图库相似存量匹配器（排除种子自身及同源副本，支持综合/同画师/同色调三视角切换）
+        let seedWP = WallpaperItem(
+            title: "夜空基准图",
+            filePath: "/tmp/seed.png",
+            fileHash: "seed_hash_01",
+            fileSizeBytes: 4_000_000,
+            storageType: .managed,
+            pixelWidth: 3840,
+            pixelHeight: 2160,
+            primaryHex: "#1E3A7A",
+            standardColor: .blue,
+            brightness: .dark,
+            warmth: .cool,
+            styleCategory: .anime,
+            tags: [
+                WallpaperTagEntry(name: "芙莉莲", source: .character),
+                WallpaperTagEntry(name: "璀璨星空", source: .vision)
+            ],
+            isAnalyzed: true,
+            sourcePlatform: .pixiv,
+            authorName: "画师A",
+            authorId: "501",
+            artworkId: "100001"
+        )
+        let dupCopyWP = WallpaperItem(
+            title: "同源重复副本",
+            filePath: "/tmp/seed_dup.png",
+            fileHash: "seed_hash_dup",
+            fileSizeBytes: 3_000_000,
+            storageType: .external,
+            pixelWidth: 1920,
+            pixelHeight: 1080,
+            primaryHex: "#1E3A7A",
+            standardColor: .blue,
+            brightness: .dark,
+            warmth: .cool,
+            styleCategory: .anime,
+            isAnalyzed: true,
+            sourcePlatform: .pixiv,
+            authorName: "画师A",
+            authorId: "501",
+            artworkId: "100001"
+        )
+        let sameArtistWP = WallpaperItem(
+            title: "画师A的暖阳新作",
+            filePath: "/tmp/artist_a2.png",
+            fileHash: "hash_a2",
+            fileSizeBytes: 5_000_000,
+            storageType: .managed,
+            pixelWidth: 3840,
+            pixelHeight: 2160,
+            primaryHex: "#D97A36",
+            standardColor: .orange,
+            brightness: .light,
+            warmth: .warm,
+            styleCategory: .anime,
+            tags: [WallpaperTagEntry(name: "夕阳", source: .vision)],
+            isAnalyzed: true,
+            sourcePlatform: .pixiv,
+            authorName: "画师A",
+            authorId: "501",
+            artworkId: "100002"
+        )
+        let colorTwinWP = WallpaperItem(
+            title: "深蓝星海双屏副图",
+            filePath: "/tmp/blue_twin.png",
+            fileHash: "hash_blue",
+            fileSizeBytes: 5_000_000,
+            storageType: .managed,
+            pixelWidth: 3840,
+            pixelHeight: 2160,
+            primaryHex: "#203D7E",
+            standardColor: .blue,
+            brightness: .dark,
+            warmth: .cool,
+            styleCategory: .anime,
+            tags: [WallpaperTagEntry(name: "璀璨星空", source: .vision)],
+            isAnalyzed: true,
+            sourcePlatform: .pixiv,
+            authorName: "画师B",
+            authorId: "602",
+            artworkId: "200099"
+        )
+        let unrelatedWP = WallpaperItem(
+            title: "极简纯白几何",
+            filePath: "/tmp/white_min.png",
+            fileHash: "hash_white",
+            fileSizeBytes: 1_000_000,
+            storageType: .managed,
+            pixelWidth: 2560,
+            pixelHeight: 1440,
+            primaryHex: "#F5F5F5",
+            standardColor: .white,
+            brightness: .light,
+            warmth: .neutral,
+            styleCategory: .minimalist,
+            isAnalyzed: true
+        )
+
+        let seedDesc = SeedWallpaperDescriptor(from: seedWP)
+        let library = [seedWP, dupCopyWP, sameArtistWP, colorTwinWP, unrelatedWP]
+
+        let artistMatches = RecommendationService.findLocalSimilarWallpapers(
+            for: seedDesc,
+            in: library,
+            focusMode: .sameArtist
+        )
+        XCTAssertEqual(artistMatches.map(\.wallpaperId), [sameArtistWP.id], "同画师模式应排除种子自身与同 Pixiv ID 重复副本，仅命中同画师其他作品")
+
+        let moodMatches = RecommendationService.findLocalSimilarWallpapers(
+            for: seedDesc,
+            in: library,
+            focusMode: .colorAndMood
+        )
+        XCTAssertEqual(moodMatches.first?.wallpaperId, colorTwinWP.id, "同色调搭子模式应将深蓝冷调星空副屏壁纸排在榜首")
+        XCTAssertFalse(moodMatches.contains(where: { $0.wallpaperId == unrelatedWP.id }))
+    }
 }

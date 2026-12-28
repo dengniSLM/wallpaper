@@ -1,6 +1,8 @@
 import Foundation
 import SwiftUI
 import AppKit
+import ImageIO
+import CryptoKit
 
 // MARK: - AppCoordinator 灵感推荐、二次元同画风探索、零污染「桌面一键试映」与「直存指定图册」扩展
 
@@ -355,16 +357,455 @@ extension AppCoordinator {
     /// 从画廊右键菜单或右侧检视面板对任意本地壁纸触发「探索相似风格壁纸」
     public func exploreSimilarStyle(for item: WallpaperItem) {
         let seed = SeedWallpaperDescriptor(from: item)
-        self.similarSeedDescriptor = seed
+        activateSimilarSeed(seed, pushCurrentToHistory: discoverFeedMode == .similarSeed)
+    }
+
+    /// 从灵感推荐卡片或高清详情弹窗一键接力触发「以此图找相似」（无需先下载入库）
+    public func exploreSimilarStyle(for candidate: RecommendationCandidate) {
+        if inspectingDiscoverCandidate != nil {
+            inspectingDiscoverCandidate = nil
+        }
+        let seed = SeedWallpaperDescriptor(from: candidate)
+        activateSimilarSeed(seed, pushCurrentToHistory: true)
+    }
+
+    /// 从「全网搜原图」命中记录一键顺延探索相似壁纸
+    public func exploreSimilarStyle(from match: OriginalSearchMatch, fallbackWallpaper: WallpaperItem? = nil) {
+        if searchingOriginalWallpaper != nil {
+            searchingOriginalWallpaper = nil
+        }
+        let seed = SeedWallpaperDescriptor(from: match, fallbackItem: fallbackWallpaper)
+        activateSimilarSeed(seed, pushCurrentToHistory: discoverFeedMode == .similarSeed)
+    }
+
+    /// 统一激活「以图寻觅」种子，自动维护接力历史栈、端侧 Vision 视觉特征提取与无 ID 静默逆向识图桥接
+    public func activateSimilarSeed(_ newSeed: SeedWallpaperDescriptor, pushCurrentToHistory: Bool = true) {
+        similarSeedBridgeTask?.cancel()
+        similarSeedBridgeTask = nil
+
+        if pushCurrentToHistory,
+           let current = similarSeedDescriptor,
+           current.seedKey != newSeed.seedKey {
+            similarSeedHistoryStack.removeAll { $0.seedKey == newSeed.seedKey }
+            similarSeedHistoryStack.append(current)
+            if similarSeedHistoryStack.count > 12 {
+                similarSeedHistoryStack.removeFirst(similarSeedHistoryStack.count - 12)
+            }
+        }
+
+        var initialSeed = newSeed
+        if !initialSeed.hasUpstreamPlatformIdentity,
+           initialSeed.localFileURL != nil,
+           !isInMemoryOnly {
+            initialSeed.bridgeStatus = .bridging
+        }
+
+        self.similarSeedDescriptor = initialSeed
         self.similarSeedCandidates = []
         self.similarSeedPageCursor = 0
+        self.similarExploreFocusMode = .comprehensive
+        self.similarActiveAnchorTags = nil
         self.discoverFocusedClusterId = nil
         self.discoverFeedMode = .similarSeed
         if selectedSection != .discover {
             selectedSection = .discover
         }
+
+        prepareSeedFeaturesAndBridgeIfNeeded(for: initialSeed)
         if !isInMemoryOnly {
             refreshCurrentDiscoverFeed(forceNextBatch: false)
+        }
+    }
+
+    public var canGoBackSimilarSeedHistory: Bool {
+        !similarSeedHistoryStack.isEmpty
+    }
+
+    /// 回退至上一张接力探索的种子图片
+    public func popPreviousSimilarSeed() {
+        guard let previous = similarSeedHistoryStack.popLast() else { return }
+        activateSimilarSeed(previous, pushCurrentToHistory: false)
+    }
+
+    /// 清空当前选定种子，回到「以图寻觅」灵感投放台以便重新拖图、粘贴或挑选新种子
+    public func clearSimilarSeedToDropzone() {
+        similarSeedBridgeTask?.cancel()
+        similarSeedBridgeTask = nil
+        discoverFetchTask?.cancel()
+        isDiscoverLoading = false
+        discoverErrorMessage = nil
+        similarSeedDescriptor = nil
+        similarSeedCandidates = []
+        similarSeedPageCursor = 0
+        similarActiveAnchorTags = nil
+    }
+
+    /// 切换「以图寻觅」探索维度（综合同画风 / 同画师佳作 / 同色调搭子）
+    public func setSimilarExploreFocusMode(_ mode: SimilarExploreFocusMode) {
+        guard similarExploreFocusMode != mode else { return }
+        similarExploreFocusMode = mode
+        similarSeedPageCursor = 0
+        if !isInMemoryOnly, similarSeedDescriptor != nil {
+            refreshCurrentDiscoverFeed(forceNextBatch: false)
+        }
+    }
+
+    /// 判断某个种子特征标签胶囊当前是否处于参与召回的激活态
+    public func isSeedAnchorTagActive(_ tagName: String) -> Bool {
+        guard let explicit = similarActiveAnchorTags else {
+            return true
+        }
+        let lower = tagName.lowercased()
+        return explicit.contains(where: { $0.lowercased() == lower })
+    }
+
+    /// 点击切换种子控制台上的单个特征标签胶囊开关，并实时重搜相似推荐
+    public func toggleSeedAnchorTag(_ tagName: String) {
+        guard let seed = similarSeedDescriptor else { return }
+        let selectableNames = seed.selectableAnchorTags(maxCount: 6).map(\.name)
+        guard !selectableNames.isEmpty else { return }
+
+        var currentSet: Set<String> = similarActiveAnchorTags ?? Set(selectableNames)
+        if let hit = currentSet.first(where: { $0.lowercased() == tagName.lowercased() }) {
+            currentSet.remove(hit)
+        } else {
+            currentSet.insert(tagName)
+        }
+
+        if currentSet.count == selectableNames.count {
+            similarActiveAnchorTags = nil
+        } else {
+            similarActiveAnchorTags = currentSet
+        }
+
+        similarSeedPageCursor = 0
+        if !isInMemoryOnly {
+            refreshCurrentDiscoverFeed(forceNextBatch: false)
+        }
+    }
+
+    /// 重置恢复当前种子的全部核心特征标签胶囊为全选激活态
+    public func resetSeedAnchorTagsToAll() {
+        guard similarActiveAnchorTags != nil else { return }
+        similarActiveAnchorTags = nil
+        similarSeedPageCursor = 0
+        if !isInMemoryOnly, similarSeedDescriptor != nil {
+            refreshCurrentDiscoverFeed(forceNextBatch: false)
+        }
+    }
+
+    /// 当前种子在本地图库中匹配到的高契合度存量壁纸列表（供顶部可折叠「本地相似壁纸」双屏配对栏实时展示）
+    public var localSimilarMatchesForCurrentSeed: [(item: WallpaperItem, reasonBadge: String)] {
+        guard let seed = similarSeedDescriptor else { return [] }
+        let targetAspects = discoverTasteProfile?.targetAspectCategories ?? []
+        let matches = RecommendationService.findLocalSimilarWallpapers(
+            for: seed,
+            in: wallpapers,
+            focusMode: similarExploreFocusMode,
+            activeAnchorTags: similarActiveAnchorTags,
+            targetAspectCategories: targetAspects,
+            maxCount: 6
+        )
+        guard !matches.isEmpty else { return [] }
+        let byId = Dictionary(uniqueKeysWithValues: wallpapers.map { ($0.id, $0) })
+        return matches.compactMap { m in
+            guard let wp = byId[m.wallpaperId] else { return nil }
+            return (wp, m.reasonBadge)
+        }
+    }
+
+    // MARK: - 外部拖拽图片文件与 `⌘V` 剪贴板粘贴截图零污染种子解析
+
+    /// 从外部拖入或访达选择的任意图片文件创建零污染临时种子（若该文件已在本地图库中则直接命中原壁纸种子）
+    public func exploreSimilarFromExternalFile(url: URL) {
+        let standardized = url.standardizedFileURL
+        if let existing = wallpapers.first(where: { !$0.isGlobalBlocked && $0.fileURL.standardizedFileURL == standardized }) {
+            exploreSimilarStyle(for: existing)
+            return
+        }
+
+        guard StorageService.shared.isSupportedImageFile(standardized) else {
+            showToast("所选文件不是受支持的图片格式（支持 PNG / JPG / WebP / HEIC）")
+            return
+        }
+
+        isAnalyzingExternalSeed = true
+        let stemTitle = standardized.deletingPathExtension().lastPathComponent
+        let inferredPlatform = StorageService.inferPlatformMetadataFromFilename(stemTitle)
+        let preferredTier = self.preferredAIModelTier
+        let charThresh = self.characterConfidenceThreshold
+
+        Task { @MainActor [weak self] in
+            guard let self = self else { return }
+            defer { self.isAnalyzingExternalSeed = false }
+
+            let prepared: (tempURL: URL, hash: String, analysis: ImageAnalysisResult, fpArchive: Data?)? = await Task.detached(priority: .userInitiated) {
+                let dir = StorageService.shared.trialPreviewCacheDirectory
+                let fastHash = (try? StorageService.shared.computeFastFileHash(for: standardized).hash)
+                    ?? UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+                let shortHash = String(fastHash.prefix(20))
+                let ext = standardized.pathExtension.lowercased().isEmpty ? "png" : standardized.pathExtension.lowercased()
+                let dst = dir.appendingPathComponent("ext_seed_\(shortHash).\(ext)")
+                if !FileManager.default.fileExists(atPath: dst.path) {
+                    try? FileManager.default.copyItem(at: standardized, to: dst)
+                }
+                let targetURL = FileManager.default.fileExists(atPath: dst.path) ? dst : standardized
+                guard let analysis = await ImageAnalyzer.shared.analyzeImage(
+                    at: targetURL,
+                    sourcePlatform: inferredPlatform?.platform ?? .local,
+                    preferredTier: preferredTier,
+                    characterThreshold: charThresh
+                ) else {
+                    return nil
+                }
+                let fpData = await Self.extractHardwareDownsampledFeaturePrint(at: targetURL)
+                return (targetURL, fastHash, analysis, fpData)
+            }.value
+
+            guard let prep = prepared else {
+                self.showToast("无法读取或解析该外部图片")
+                return
+            }
+
+            let seed = SeedWallpaperDescriptor.fromExternalImage(
+                tempURL: prep.tempURL,
+                fileHash: prep.hash,
+                displayTitle: stemTitle.isEmpty ? "外部选定图片" : stemTitle,
+                analysis: prep.analysis,
+                inferredPlatform: inferredPlatform,
+                featurePrintArchive: prep.fpArchive
+            )
+            self.activateSimilarSeed(seed, pushCurrentToHistory: self.similarSeedDescriptor != nil)
+        }
+    }
+
+    /// 从系统剪贴板（`⌘V` 粘贴截图、浏览器右键复制图片或复制的本地图片文件）创建零污染种子并立即寻觅相似推荐
+    @discardableResult
+    public func exploreSimilarFromPasteboard(_ pasteboard: NSPasteboard = .general) -> Bool {
+        // 1. 优先检查剪贴板中是否为访达复制的本地图片文件 URL
+        if let fileURLs = pasteboard.readObjects(
+            forClasses: [NSURL.self],
+            options: [.urlReadingFileURLsOnly: true]
+        ) as? [URL],
+           let firstImageURL = fileURLs.first(where: { StorageService.shared.isSupportedImageFile($0) }) {
+            exploreSimilarFromExternalFile(url: firstImageURL)
+            return true
+        }
+
+        // 2. 检查剪贴板中是否包含截图或网页复制的图像位图数据
+        let rawImageData: Data? = {
+            if let png = pasteboard.data(forType: .png), !png.isEmpty {
+                return png
+            }
+            if let tiff = pasteboard.data(forType: .tiff),
+               let rep = NSBitmapImageRep(data: tiff),
+               let jpeg = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.92]) {
+                return jpeg
+            }
+            if let images = pasteboard.readObjects(forClasses: [NSImage.self], options: nil) as? [NSImage],
+               let firstImg = images.first,
+               let tiff = firstImg.tiffRepresentation,
+               let rep = NSBitmapImageRep(data: tiff),
+               let jpeg = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.92]) {
+                return jpeg
+            }
+            return nil
+        }()
+
+        guard let imgData = rawImageData else {
+            showToast("剪贴板中未检测到图片，可先截图或复制任意图片再按 ⌘V")
+            return false
+        }
+
+        isAnalyzingExternalSeed = true
+        let preferredTier = self.preferredAIModelTier
+        let charThresh = self.characterConfidenceThreshold
+
+        Task { @MainActor [weak self] in
+            guard let self = self else { return }
+            defer { self.isAnalyzingExternalSeed = false }
+
+            let prepared: (tempURL: URL, hash: String, analysis: ImageAnalysisResult, fpArchive: Data?)? = await Task.detached(priority: .userInitiated) {
+                let digest = SHA256.hash(data: imgData)
+                let hex = digest.map { String(format: "%02x", $0) }.joined()
+                let shortHash = String(hex.prefix(20))
+                let isPNG = imgData.starts(with: [0x89, 0x50, 0x4E, 0x47])
+                let ext = isPNG ? "png" : "jpg"
+                let dst = StorageService.shared.trialPreviewCacheDirectory
+                    .appendingPathComponent("clip_seed_\(shortHash).\(ext)")
+                if !FileManager.default.fileExists(atPath: dst.path) {
+                    try? imgData.write(to: dst, options: .atomic)
+                }
+                guard FileManager.default.fileExists(atPath: dst.path),
+                      let analysis = await ImageAnalyzer.shared.analyzeImage(
+                          at: dst,
+                          sourcePlatform: .local,
+                          preferredTier: preferredTier,
+                          characterThreshold: charThresh
+                      ) else {
+                    return nil
+                }
+                let fpData = await Self.extractHardwareDownsampledFeaturePrint(at: dst)
+                return (dst, hex, analysis, fpData)
+            }.value
+
+            guard let prep = prepared else {
+                self.showToast("无法解析剪贴板图片内容")
+                return
+            }
+
+            let timeFormatter = DateFormatter()
+            timeFormatter.dateFormat = "HH:mm:ss"
+            let clipTitle = "剪贴板图片 (\(timeFormatter.string(from: Date())))"
+
+            let seed = SeedWallpaperDescriptor.fromExternalImage(
+                tempURL: prep.tempURL,
+                fileHash: prep.hash,
+                displayTitle: clipTitle,
+                analysis: prep.analysis,
+                inferredPlatform: nil,
+                featurePrintArchive: prep.fpArchive
+            )
+            self.activateSimilarSeed(seed, pushCurrentToHistory: self.similarSeedDescriptor != nil)
+        }
+        return true
+    }
+
+    // MARK: - 种子端侧 Vision 特征补齐与无 ID 图片后台自动逆向识图桥接（Auto Source-Bridge）
+
+    private nonisolated static func extractHardwareDownsampledFeaturePrint(at url: URL) async -> Data? {
+        let sourceOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        guard let imgSource = CGImageSourceCreateWithURL(url as CFURL, sourceOpts as CFDictionary) else {
+            return nil
+        }
+        let thumbOpts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: 512
+        ]
+        guard let cg = CGImageSourceCreateThumbnailAtIndex(imgSource, 0, thumbOpts as CFDictionary) else {
+            return nil
+        }
+        return await DislikeSteeringEngine.computeArchivedFeaturePrintAsync(from: cg)
+    }
+
+    private func prepareSeedFeaturesAndBridgeIfNeeded(for seed: SeedWallpaperDescriptor) {
+        let targetSeedKey = seed.seedKey
+        let authSnap = currentSiteAuthBundle
+        let shouldNetworkBridge = !isInMemoryOnly && !seed.hasUpstreamPlatformIdentity && seed.localFileURL != nil
+
+        similarSeedBridgeTask = Task { @MainActor [weak self] in
+            guard let self = self else { return }
+
+            // 1. 补齐种子的端侧 Vision VNFeaturePrintObservation 归档（供候选 720px 缩略图精排比对）
+            if seed.featurePrintArchive == nil {
+                var extractedArchive: Data? = nil
+                if let localURL = seed.localFileURL {
+                    extractedArchive = await Self.extractHardwareDownsampledFeaturePrint(at: localURL)
+                } else if let remotePrev = seed.remotePreviewURL, !self.isInMemoryOnly {
+                    if let nsImg = await ThumbnailCache.shared.remotePreviewImage(
+                        primaryURL: remotePrev,
+                        fallbackURL: seed.remoteFallbackPreviewURL,
+                        referer: seed.remoteRefererURL,
+                        maxPixel: 720
+                    ), let cg = nsImg.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+                        extractedArchive = await DislikeSteeringEngine.computeArchivedFeaturePrintAsync(from: cg)
+                    }
+                }
+
+                guard !Task.isCancelled, self.similarSeedDescriptor?.seedKey == targetSeedKey else { return }
+                if let fp = extractedArchive {
+                    self.similarSeedDescriptor = self.similarSeedDescriptor?.withFeaturePrintArchive(fp)
+                }
+            }
+
+            // 2. 若种子为无平台 ID 的纯本地图片或外部拖图/截图，自动静默执行逆向识图桥接原站 Pixiv/Booru 协同血统
+            guard shouldNetworkBridge,
+                  let localURL = seed.localFileURL,
+                  !Task.isCancelled else {
+                return
+            }
+
+            let hints = OriginalSearchLocalHints(
+                knownPlatform: seed.platform == .local ? nil : seed.platform,
+                knownArtworkId: seed.artworkId,
+                styleCategory: seed.styleCategory
+            )
+
+            let matches = (try? await OriginalImageSearcher.shared.searchOriginalSources(
+                for: localURL,
+                cacheKey: seed.localFileHash,
+                forceRefresh: false,
+                auth: authSnap,
+                hints: hints
+            )) ?? []
+
+            guard !Task.isCancelled,
+                  let currentSeed = self.similarSeedDescriptor,
+                  currentSeed.seedKey == targetSeedKey else {
+                return
+            }
+
+            let highConfMatches = matches.filter { !$0.isLowConfidenceCandidate && $0.similarityPercent >= 80 }
+            let bestMatch: OriginalSearchMatch? = highConfMatches.first(where: {
+                $0.platform == .pixiv || PlatformMetadataFetcher.extractPixivIdFromSourceURL($0.sourcePageUrl) != nil
+            }) ?? highConfMatches.first(where: {
+                $0.platform == .wallhaven
+            }) ?? highConfMatches.first
+
+            guard let match = bestMatch else {
+                self.similarSeedDescriptor = currentSeed.withBridgeStatus(.localFeaturesOnly)
+                return
+            }
+
+            // 若反查出 Pixiv ID，尝试通过公开接口顺手拉取官方中文标签与数字画师 UID，使协同与同画师通道完整解锁
+            var extraTags: [String] = []
+            var fetchedTitle: String? = nil
+            var fetchedAuthorName: String? = nil
+            var fetchedAuthorId: String? = nil
+
+            let resolvedPxId: String? = {
+                if match.platform == .pixiv, let aid = match.artworkId, aid.allSatisfy(\.isNumber), !aid.isEmpty {
+                    return aid
+                }
+                return PlatformMetadataFetcher.extractPixivIdFromSourceURL(match.sourcePageUrl)
+            }()
+
+            if let pxId = resolvedPxId,
+               let pxMeta = try? await PlatformMetadataFetcher.shared.fetchPixivMetadata(illustId: pxId, auth: authSnap) {
+                extraTags = pxMeta.tags
+                fetchedTitle = pxMeta.originalTitle
+                fetchedAuthorName = pxMeta.authorName
+                fetchedAuthorId = pxMeta.authorId
+            }
+
+            guard !Task.isCancelled,
+                  let latestSeed = self.similarSeedDescriptor,
+                  latestSeed.seedKey == targetSeedKey else {
+                return
+            }
+
+            let enriched = latestSeed.mergingBridgedProvenance(
+                from: match,
+                extraTags: extraTags,
+                bridgedTitle: fetchedTitle,
+                bridgedAuthorName: fetchedAuthorName,
+                bridgedAuthorId: fetchedAuthorId
+            )
+
+            let unlockedNewIdentity = (latestSeed.resolvedPixivId == nil && enriched.resolvedPixivId != nil)
+                || (latestSeed.resolvedWallhavenId == nil && enriched.resolvedWallhavenId != nil)
+                || (latestSeed.authorId == nil && enriched.authorId != nil)
+                || (enriched.selectableAnchorTags().count > latestSeed.selectableAnchorTags().count)
+
+            self.similarSeedDescriptor = enriched
+
+            // 若用户在桥接完成前尚未手动自定义标签过滤，保持全选最新融合标签并无感触发一次协同增强重召回
+            if unlockedNewIdentity && self.discoverFeedMode == .similarSeed {
+                self.similarSeedPageCursor = 0
+                self.refreshCurrentDiscoverFeed(forceNextBatch: false)
+            }
         }
     }
 
@@ -389,6 +830,8 @@ extension AppCoordinator {
         let dailyTarget = discoverDailyTargetCount
         let focusCluster = discoverFocusedClusterId
         let seedSnap = similarSeedDescriptor
+        let simFocusMode = similarExploreFocusMode
+        let simActiveTags = similarActiveAnchorTags
 
         if forceNextBatch {
             switch mode {
@@ -420,6 +863,8 @@ extension AppCoordinator {
                 dailyTarget: dailyTarget,
                 focusCluster: focusCluster,
                 seedSnap: seedSnap,
+                simFocusMode: simFocusMode,
+                simActiveTags: simActiveTags,
                 dailyPage: dailyPage,
                 fyPage: fyPage,
                 simPage: simPage
@@ -454,6 +899,8 @@ extension AppCoordinator {
                     dailyTarget: dailyTarget,
                     focusCluster: focusCluster,
                     seedSnap: seedSnap,
+                    simFocusMode: simFocusMode,
+                    simActiveTags: simActiveTags,
                     dailyPage: 0,
                     fyPage: 1,
                     simPage: 0
@@ -512,6 +959,8 @@ extension AppCoordinator {
         dailyTarget: Int,
         focusCluster: String?,
         seedSnap: SeedWallpaperDescriptor?,
+        simFocusMode: SimilarExploreFocusMode = .comprehensive,
+        simActiveTags: Set<String>? = nil,
         dailyPage: Int,
         fyPage: Int,
         simPage: Int
@@ -554,6 +1003,8 @@ extension AppCoordinator {
                 ownership: ownership,
                 feedback: feedback,
                 auth: auth,
+                focusMode: simFocusMode,
+                activeAnchorTags: simActiveTags,
                 filterAI: filterAI,
                 strictScreenAspect: strictAspect,
                 popularityStrategy: popularityStrategy,
@@ -1301,6 +1752,8 @@ extension AppCoordinator {
         dailyCandidates: [RecommendationCandidate],
         isRead: Bool = false,
         forYouCandidates: [RecommendationCandidate] = [],
+        similarSeed: SeedWallpaperDescriptor? = nil,
+        similarCandidates: [RecommendationCandidate] = [],
         trialSession: DesktopTrialSession? = nil
     ) {
         rebuildDiscoverTasteProfile()
@@ -1312,6 +1765,12 @@ extension AppCoordinator {
         )
         if !forYouCandidates.isEmpty {
             self.forYouCandidates = forYouCandidates
+        }
+        if let seed = similarSeed {
+            self.similarSeedDescriptor = seed
+        }
+        if !similarCandidates.isEmpty {
+            self.similarSeedCandidates = similarCandidates
         }
         self.activeTrialSession = trialSession
         self.isDiscoverLoading = false

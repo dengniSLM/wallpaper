@@ -13,7 +13,7 @@ public enum DiscoverFeedMode: String, Codable, CaseIterable, Identifiable, Senda
         switch self {
         case .dailyDigest: return "每日特辑"
         case .forYou: return "猜你喜欢"
-        case .similarSeed: return "相似画风"
+        case .similarSeed: return "以图寻觅"
         }
     }
 
@@ -24,6 +24,63 @@ public enum DiscoverFeedMode: String, Codable, CaseIterable, Identifiable, Senda
         case .similarSeed: return "point.3.connected.trianglepath.dotted"
         }
     }
+}
+
+// MARK: - 「以图寻觅」单图探索维度与种子溯源状态模型
+
+public enum SimilarExploreFocusMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case comprehensive = "comprehensive" // 综合同画风（默认）：协同图谱 + 核心角色/美学标签 + Vision 视觉重排
+    case sameArtist = "sameArtist"       // 同画师佳作：聚焦种子画师未入库高收藏桌面壁纸
+    case colorAndMood = "colorAndMood"   // 同色调搭子：弱化角色限制，匹配主色系、明暗冷暖与构图氛围（适合双屏配对）
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .comprehensive: return "综合同画风"
+        case .sameArtist: return "同画师佳作"
+        case .colorAndMood: return "同色调搭子"
+        }
+    }
+
+    public var subtitle: String {
+        switch self {
+        case .comprehensive: return "融合原站协同图谱、核心元素标签与端侧神经视觉相似度综合寻觅"
+        case .sameArtist: return "专注挖掘该作品画师的其他高分辨率、高收藏桌面壁纸"
+        case .colorAndMood: return "弱化具体角色绑定，重点匹配相近主色、光影明暗与氛围（适合双屏搭配）"
+        }
+    }
+
+    public var iconName: String {
+        switch self {
+        case .comprehensive: return "sparkles"
+        case .sameArtist: return "paintbrush.pointed.fill"
+        case .colorAndMood: return "swatchpalette.fill"
+        }
+    }
+}
+
+public enum SeedOriginKind: Equatable, Sendable {
+    case libraryWallpaper(UUID)
+    case discoverCandidate(String)
+    case externalImage
+    case originalSearchMatch
+
+    public var badgeLabel: String {
+        switch self {
+        case .libraryWallpaper: return "图库种子"
+        case .discoverCandidate: return "推荐接力"
+        case .externalImage: return "外部识图"
+        case .originalSearchMatch: return "原图衍生"
+        }
+    }
+}
+
+public enum SeedSourceBridgeStatus: Equatable, Sendable {
+    case notNeeded
+    case bridging
+    case bridged(String)
+    case localFeaturesOnly
 }
 
 // MARK: - 灵感推荐原站热度与品质召回策略
