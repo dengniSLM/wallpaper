@@ -1042,6 +1042,11 @@ public struct DiscoverView: View {
                                 .id("discover_card_\(candidate.uniqueKey)")
                             }
                         }
+                        .background {
+                            GridContainerWidthProbe { width in
+                                coordinator.measuredDiscoverGridInnerWidth = width
+                            }
+                        }
 
                         if coordinator.shouldShowDiscoverPaginationControls {
                             discoverPaginationFooterBar
@@ -1055,10 +1060,17 @@ public struct DiscoverView: View {
                     }
                 }
                 .onChange(of: coordinator.discoverKeyboardScrollToken) { _, _ in
-                    if case .candidate(let key) = coordinator.discoverPreviewSelection {
+                    switch coordinator.discoverPreviewSelection {
+                    case .candidate(let key):
                         withAnimation(AuraWallAnimation.pillMicro) {
                             scrollProxy.scrollTo("discover_card_\(key)")
                         }
+                    case .localSimilar(let wpId):
+                        withAnimation(AuraWallAnimation.pillMicro) {
+                            scrollProxy.scrollTo("discover_local_sim_\(wpId.uuidString)")
+                        }
+                    default:
+                        break
                     }
                 }
             }
@@ -1368,7 +1380,8 @@ public struct DiscoverView: View {
     }
 
     private var similarSeedDropzoneView: some View {
-        ScrollView(.vertical) {
+        ScrollViewReader { scrollProxy in
+            ScrollView(.vertical) {
             VStack(spacing: 22) {
                 // 1. 拖拽 / 粘贴 / 访达选图投放框
                 VStack(spacing: 14) {
@@ -1655,6 +1668,12 @@ public struct DiscoverView: View {
                                         Label("快速查看原图预览 (空格)", systemImage: "eye")
                                     }
                                 }
+                                .id("discover_quick_seed_\(item.id.uuidString)")
+                            }
+                        }
+                        .background {
+                            GridContainerWidthProbe { width in
+                                coordinator.measuredDiscoverQuickSeedGridWidth = width
                             }
                         }
                     }
@@ -1663,6 +1682,14 @@ public struct DiscoverView: View {
             }
             .padding(24)
             .frame(maxWidth: .infinity)
+            }
+            .onChange(of: coordinator.discoverKeyboardScrollToken) { _, _ in
+                if case .dropzoneQuickSeed(let wpId) = coordinator.discoverPreviewSelection {
+                    withAnimation(AuraWallAnimation.pillMicro) {
+                        scrollProxy.scrollTo("discover_quick_seed_\(wpId.uuidString)")
+                    }
+                }
+            }
         }
     }
 
@@ -1877,6 +1904,12 @@ public struct DiscoverView: View {
                                 Label("在壁纸画廊中定位查看", systemImage: "photo.on.rectangle.angled")
                             }
                         }
+                        .id("discover_local_sim_\(wp.id.uuidString)")
+                    }
+                }
+                .background {
+                    GridContainerWidthProbe { width in
+                        coordinator.measuredDiscoverLocalSimilarGridWidth = width
                     }
                 }
             }

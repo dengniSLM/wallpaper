@@ -130,6 +130,11 @@ public struct WallpaperGridView: View {
                                 }
                             }
                         }
+                        .background {
+                            GridContainerWidthProbe { width in
+                                coordinator.measuredGalleryGridInnerWidth = width
+                            }
+                        }
                         .padding(.horizontal, 18)
                         .padding(.top, 18)
                         .padding(.bottom, multiSelectedIds.count >= 2 ? 76 : 18)

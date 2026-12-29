@@ -6825,5 +6825,216 @@ final class AuraWallCoreTests: XCTestCase {
 
         coord.cancelInspectorFocalPointEditing()
     }
+
+    // MARK: - 34. 列表与多列自适应网格二维方向键（↑/↓ 上下跨行同列框选 + ←/→ 左右相邻框选）验证
+
+    @MainActor
+    func testTwoDimensionalGridArrowKeyNavigationAndColumnProbe() throws {
+        // 1. 自适应列数纯函数解算校验
+        // 4 列典型画廊：4 * 240 + 3 * 16 = 1008 <= 1024 < 5 * 240 + 4 * 16 = 1264
+        XCTAssertEqual(
+            QuickLookPreviewCoordinator.adaptiveGridColumnCount(
+                containerWidth: 1024,
+                minItemWidth: 240,
+                spacing: 16
+            ),
+            4
+        )
+        // 放大卡片至 320pt：3 * 320 + 2 * 16 = 992 <= 1024 < 4 * 320 + 3 * 16 = 1328 -> 3 列
+        XCTAssertEqual(
+            QuickLookPreviewCoordinator.adaptiveGridColumnCount(
+                containerWidth: 1024,
+                minItemWidth: 320,
+                spacing: 16
+            ),
+            3
+        )
+        // 筛选竖屏壁纸（effectiveMinW = 240 * 0.72 = 172.8）：5 * 172.8 + 4 * 16 = 928 <= 1024 < 1116.8 -> 5 列
+        XCTAssertEqual(
+            QuickLookPreviewCoordinator.adaptiveGridColumnCount(
+                containerWidth: 1024,
+                minItemWidth: 240 * 0.72,
+                spacing: 16
+            ),
+            5
+        )
+
+        // 2. 二维网格目标索引纯函数校验（10 项、每行 4 列：[0,1,2,3], [4,5,6,7], [8,9]）
+        // 首行按 ↑ 必须严格停驻原位（nil），绝不误变成向左框选！
+        XCTAssertNil(
+            QuickLookPreviewCoordinator.computeGridNavigationIndex(
+                currentIndex: 2,
+                itemCount: 10,
+                columns: 4,
+                direction: .up
+            ),
+            "位于首行按上箭头必须停驻原位，不得误变成向左框选"
+        )
+        // 末行第 1 列（index 8）按 ↓ 必须严格停驻原位（nil），绝不误变成向右框选 index 9！
+        XCTAssertNil(
+            QuickLookPreviewCoordinator.computeGridNavigationIndex(
+                currentIndex: 8,
+                itemCount: 10,
+                columns: 4,
+                direction: .down
+            ),
+            "位于最后一行按下箭头必须停驻原位，不得误变成向右框选"
+        )
+        // 中间行同列上下框选：index 5 (第2行第2列) ↑ -> index 1 (第1行第2列)，↓ -> index 9 (第3行第2列)
+        XCTAssertEqual(
+            QuickLookPreviewCoordinator.computeGridNavigationIndex(
+                currentIndex: 5,
+                itemCount: 10,
+                columns: 4,
+                direction: .up
+            ),
+            1
+        )
+        XCTAssertEqual(
+            QuickLookPreviewCoordinator.computeGridNavigationIndex(
+                currentIndex: 5,
+                itemCount: 10,
+                columns: 4,
+                direction: .down
+            ),
+            9
+        )
+        // 倒数第二行右侧（index 7，第2行第4列）按下箭头落入不满列短尾末行 [8, 9] -> 自动吸附至末行最后一项 index 9
+        XCTAssertEqual(
+            QuickLookPreviewCoordinator.computeGridNavigationIndex(
+                currentIndex: 7,
+                itemCount: 10,
+                columns: 4,
+                direction: .down
+            ),
+            9
+        )
+
+        // 3. 画廊协调器与 QuickLookPreviewCoordinator 四方向键联动、输入框避让及动态变列验证
+        let coord = AppCoordinator(inMemoryOnly: true)
+        let ql = QuickLookPreviewCoordinator()
+        ql.attach(to: coord)
+        defer { ql.detach() }
+
+        let baseDate = Date()
+        var items: [WallpaperItem] = []
+        for idx in 0..<10 {
+            let wp = WallpaperItem(
+                title: "GridNav_\(idx)",
+                filePath: "/tmp/grid_nav_\(idx).png",
+                fileHash: "grid_nav_hash_\(idx)_\(UUID().uuidString)",
+                pixelWidth: 3840,
+                pixelHeight: 2160,
+                styleCategory: .anime,
+                isAnalyzed: true
+            )
+            // 确保按 newest 排序顺序严格为 items[0]...items[9]
+            wp.createdAt = baseDate.addingTimeInterval(TimeInterval(-idx * 10))
+            coord.modelContext.insert(wp)
+            items.append(wp)
+        }
+        try coord.modelContext.save()
+        coord.reloadAllDataFromStore()
+        coord.selectedSection = .allWallpapers
+        coord.sortOrder = .newest
+        coord.gridCardMinWidth = 240
+        coord.measuredGalleryGridInnerWidth = 1024 // 4 列布局
+
+        XCTAssertEqual(coord.filteredWallpapers.map(\.id), items.map(\.id))
+        XCTAssertEqual(coord.activeGalleryGridColumnCount, 4)
+
+        let hostWin = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1280, height: 800),
+            styleMask: [.titled, .closable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        hostWin.isReleasedWhenClosed = false
+        defer { hostWin.close() }
+
+        let searchField = NSTextField(frame: NSRect(x: 0, y: 0, width: 200, height: 28))
+        searchField.isEditable = true
+        hostWin.contentView?.addSubview(searchField)
+
+        // 未选中任何卡片时，上下左右方向键均不拦截（保留原生滚动）
+        coord.selectedWallpaperId = nil
+        XCTAssertFalse(ql.canNavigateSelectionWithArrows(keyCode: QuickLookPreviewCoordinator.KeyCode.downArrow, in: hostWin))
+        XCTAssertFalse(ql.canNavigateSelectionWithArrows(keyCode: QuickLookPreviewCoordinator.KeyCode.upArrow, in: hostWin))
+
+        // 选中第 1 行第 2 列（items[1]）后，四方向键均允许响应；但当搜索框聚焦时立即避让
+        coord.selectedWallpaperId = items[1].id
+        XCTAssertTrue(ql.canNavigateSelectionWithArrows(keyCode: QuickLookPreviewCoordinator.KeyCode.downArrow, in: hostWin))
+        XCTAssertTrue(ql.canNavigateSelectionWithArrows(keyCode: QuickLookPreviewCoordinator.KeyCode.upArrow, in: hostWin))
+        XCTAssertTrue(hostWin.makeFirstResponder(searchField))
+        XCTAssertFalse(ql.canNavigateSelectionWithArrows(keyCode: QuickLookPreviewCoordinator.KeyCode.downArrow, in: hostWin))
+        hostWin.makeFirstResponder(nil)
+
+        let baseScrollToken = coord.keyboardScrollTargetToken
+        // 首行按 ↑ 不移动
+        XCTAssertFalse(ql.navigatePreviewSelection(direction: .up))
+        XCTAssertEqual(coord.selectedWallpaperId, items[1].id)
+        XCTAssertEqual(coord.keyboardScrollTargetToken, baseScrollToken)
+
+        // 按 ↓ 向下跨 1 行（+4）精准框选第 2 行第 2 列 items[5]
+        XCTAssertTrue(ql.navigatePreviewSelection(direction: .down))
+        XCTAssertEqual(coord.selectedWallpaperId, items[5].id)
+        XCTAssertEqual(coord.keyboardScrollTargetToken, baseScrollToken + 1)
+
+        // 按 → 向右框选第 2 行第 3 列 items[6]
+        XCTAssertTrue(ql.navigatePreviewSelection(direction: .right))
+        XCTAssertEqual(coord.selectedWallpaperId, items[6].id)
+
+        // 按 ↓ 落向短尾第 3 行 [items[8], items[9]] -> 吸附至 items[9]
+        XCTAssertTrue(ql.navigatePreviewSelection(direction: .down))
+        XCTAssertEqual(coord.selectedWallpaperId, items[9].id)
+
+        // 已在末行再按 ↓ -> 保持不动，绝不跨列乱跳
+        XCTAssertFalse(ql.navigatePreviewSelection(direction: .down))
+        XCTAssertEqual(coord.selectedWallpaperId, items[9].id)
+
+        // 模拟用户点击顶栏「+」将卡片放大至 320pt（同一窗口宽度下自动变为 3 列：[0,1,2], [3,4,5], [6,7,8], [9]）
+        coord.gridCardMinWidth = 320
+        XCTAssertEqual(coord.activeGalleryGridColumnCount, 3)
+        // 从 items[9]（第 4 行第 1 列）按 ↑ 应跳至第 3 行第 1 列 items[6]（9 - 3 = 6）
+        XCTAssertTrue(ql.navigatePreviewSelection(direction: .up))
+        XCTAssertEqual(coord.selectedWallpaperId, items[6].id)
+        // 再按 ↑ 应跳至第 2 行第 1 列 items[3]（6 - 3 = 3）
+        XCTAssertTrue(ql.navigatePreviewSelection(direction: .up))
+        XCTAssertEqual(coord.selectedWallpaperId, items[3].id)
+
+        // 4. 验证真实 NSHostingView 挂载 WallpaperGridView 时 GridContainerWidthProbe 自动回填实测网格内宽
+        coord.measuredGalleryGridInnerWidth = 0
+        coord.gridCardMinWidth = 240
+        let hosting = NSHostingView(
+            rootView: WallpaperGridView(
+                coordinator: coord,
+                onRequestImportFiles: {},
+                onRequestBindFolder: {}
+            )
+        )
+        hosting.frame = NSRect(x: 0, y: 0, width: 1060, height: 720)
+        hostWin.contentView = hosting
+        hosting.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertGreaterThan(coord.measuredGalleryGridInnerWidth, 950, "GridContainerWidthProbe 应在网格挂载后自动回填真实内部可用宽度")
+        XCTAssertEqual(coord.activeGalleryGridColumnCount, 4)
+
+        // 5. 验证重复图片合并多组列表按 ↓ / ↑ 在上下相邻重复组同一列之间精准框选
+        let pref = coord.duplicateStoragePreference
+        let eval0 = DuplicateDetectionService.evaluateMember(from: DuplicateCandidateSnapshot.from(items[0]), storagePreference: pref)
+        let eval1 = DuplicateDetectionService.evaluateMember(from: DuplicateCandidateSnapshot.from(items[1]), storagePreference: pref)
+        let eval2 = DuplicateDetectionService.evaluateMember(from: DuplicateCandidateSnapshot.from(items[2]), storagePreference: pref)
+        let eval3 = DuplicateDetectionService.evaluateMember(from: DuplicateCandidateSnapshot.from(items[3]), storagePreference: pref)
+        coord.duplicateGroups = [
+            DuplicateGroup(id: "g1", matchKind: .exactContent, similarityPercent: 100, members: [eval0, eval1], recommendedMasterId: items[0].id),
+            DuplicateGroup(id: "g2", matchKind: .exactContent, similarityPercent: 100, members: [eval2, eval3], recommendedMasterId: items[2].id)
+        ]
+        coord.selectedSection = .duplicateMerger
+        coord.focusedDuplicateWallpaperId = items[1].id // 第 1 组右列
+        XCTAssertTrue(ql.navigatePreviewSelection(direction: .down), "重复合并页按下箭头应框选下一组同一列图片")
+        XCTAssertEqual(coord.focusedDuplicateWallpaperId, items[3].id) // 第 2 组右列
+        XCTAssertTrue(ql.navigatePreviewSelection(direction: .up), "重复合并页按上箭头应回到上一组同一列图片")
+        XCTAssertEqual(coord.focusedDuplicateWallpaperId, items[1].id)
+    }
 }
 

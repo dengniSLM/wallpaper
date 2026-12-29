@@ -594,7 +594,7 @@ struct DuplicateGroupCardView: View {
                 .background(Capsule().fill(kindTintColor.opacity(0.14)))
                 .foregroundStyle(kindTintColor)
 
-                Text("共 \(group.members.count) 个版本（单击选主图 · 空格预览 · ←/→ 切图）")
+                Text("共 \(group.members.count) 个版本（单击选主图 · 空格预览 · 方向键切图）")
                     .font(.system(size: 11.5))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -663,6 +663,11 @@ struct DuplicateGroupCardView: View {
                             isHighestResInGroup: member.quality.totalPixels >= maxPixelsInGroup
                         )
                     }
+                }
+            }
+            .background {
+                GridContainerWidthProbe { width in
+                    coordinator.measuredDuplicateGroupGridInnerWidth = width
                 }
             }
         }
@@ -1819,20 +1824,35 @@ public struct DuplicateMultiZoomComparisonSheet: View {
                     guard let wp = lookup[resolvedId] else { return nil }
                     return .localWallpaper(wp, anchorKey: "dup_zoom:\(wp.id.uuidString)")
                 },
-                stepSelection: { step in
+                navigateSelection: { direction in
                     let lookup = wallpapersById
                     let group = activeGroup
                     let validMembers = group.members.filter { lookup[$0.wallpaperId] != nil }
                     let masterId = coordinator.effectiveMasterId(for: group)
+                    let isMulti = validMembers.count >= 3
                     let visibleIds = visibleOrderedZoomIds(
                         members: validMembers,
                         masterId: masterId,
-                        isMultiGroup: validMembers.count >= 3
+                        isMultiGroup: isMulti
                     )
                     guard !visibleIds.isEmpty else { return false }
                     let curIdx = visibleIds.firstIndex(of: focusedZoomWallpaperId) ?? 0
-                    let nextIdx = curIdx + step
-                    guard visibleIds.indices.contains(nextIdx) else { return false }
+                    let columns: Int
+                    if !isMulti || layoutMode == .pairFocus || visibleIds.count <= 3 {
+                        columns = visibleIds.count
+                    } else if visibleIds.count == 4 {
+                        columns = 2
+                    } else {
+                        columns = 3
+                    }
+                    guard let nextIdx = QuickLookPreviewCoordinator.computeGridNavigationIndex(
+                        currentIndex: curIdx,
+                        itemCount: visibleIds.count,
+                        columns: columns,
+                        direction: direction
+                    ) else {
+                        return false
+                    }
                     focusedZoomWallpaperId = visibleIds[nextIdx]
                     return true
                 }

@@ -263,6 +263,8 @@ public final class AppCoordinator {
     public internal(set) var duplicateKeyboardScrollToken: UInt64 = 0
     /// 网页原图采集中心「采集与原图下载记录」中用户单击选中的已入库壁纸 ID（支持空格键快速预览刚入库原图）
     public var selectedCollectorWallpaperId: UUID? = nil
+    /// 网页采集中心键盘方向键切换选中记录时递增的视口跟随滚动信号
+    public internal(set) var collectorKeyboardScrollToken: UInt64 = 0
     private var duplicateScanTask: Task<Void, Never>? = nil
     /// 题材与标签变更控件同步序列号（用于取消变更时强制回滚 NSPopUpButton 选中项）
     public private(set) var metadataMutationRevision: UInt64 = 0
@@ -270,6 +272,12 @@ public final class AppCoordinator {
     public private(set) var manualTagAddedToken: UInt64 = 0
     /// 键盘方向键切换画廊选中项时递增的滚动定位信号（仅在键盘导航切换时通知画廊按需滚入可见视口，不影响鼠标点击）
     public private(set) var keyboardScrollTargetToken: UInt64 = 0
+    /// 各自适应网格视图实测内部可用宽度（`@ObservationIgnored` 仅在按键时读取以实时解算列数，零额外视图重绘开销）
+    @ObservationIgnored public var measuredGalleryGridInnerWidth: CGFloat = 0
+    @ObservationIgnored public var measuredDiscoverGridInnerWidth: CGFloat = 0
+    @ObservationIgnored public var measuredDiscoverLocalSimilarGridWidth: CGFloat = 0
+    @ObservationIgnored public var measuredDiscoverQuickSeedGridWidth: CGFloat = 0
+    @ObservationIgnored public var measuredDuplicateGroupGridInnerWidth: CGFloat = 0
     private var inFlightAnalysisIds = Set<UUID>()
     private var inFlightMetadataIds = Set<UUID>()
     private var batchMetadataSyncTask: Task<Void, Never>?
@@ -1455,6 +1463,40 @@ public final class AppCoordinator {
     public var activeGallerySelectedWallpaper: WallpaperItem? {
         guard isInGallerySection, let selectedId = selectedWallpaperId else { return nil }
         return filteredWallpapers.first(where: { $0.id == selectedId })
+    }
+
+    /// 当前画廊 `LazyVGrid` 实时生效的每行列数（随窗口宽度、检视栏显隐、`− / +` 卡片缩放与画幅筛选即时同步）
+    public var activeGalleryGridColumnCount: Int {
+        let width = measuredGalleryGridInnerWidth > 1 ? measuredGalleryGridInnerWidth : 1024
+        return QuickLookPreviewCoordinator.adaptiveGridColumnCount(
+            containerWidth: width,
+            minItemWidth: CGFloat(effectiveGridCardMinWidth),
+            spacing: 16
+        )
+    }
+
+    /// 在当前画廊可见网格中按二维方向（↑ 上一行同列 / ↓ 下一行同列 / ← 左一张 / → 右一张）框选壁纸并触发视口跟随滚动
+    @discardableResult
+    public func navigateGallerySelection(
+        direction: QuickLookPreviewCoordinator.ArrowNavigationDirection
+    ) -> WallpaperItem? {
+        guard isInGallerySection else { return nil }
+        let list = filteredWallpapers
+        guard !list.isEmpty,
+              let currentId = selectedWallpaperId,
+              let currentIndex = list.firstIndex(where: { $0.id == currentId }),
+              let targetIndex = QuickLookPreviewCoordinator.computeGridNavigationIndex(
+                  currentIndex: currentIndex,
+                  itemCount: list.count,
+                  columns: activeGalleryGridColumnCount,
+                  direction: direction
+              ) else {
+            return nil
+        }
+        let nextItem = list[targetIndex]
+        selectedWallpaperId = nextItem.id
+        keyboardScrollTargetToken &+= 1
+        return nextItem
     }
 
     /// 在当前画廊可见列表中按步长（-1 上一张 / +1 下一张）移动选中壁纸并触发视口跟随信号
@@ -7138,6 +7180,86 @@ public final class AppCoordinator {
         return ordered.first
     }
 
+    /// 按视觉网格行结构提取重复图片合并页面（或指定手动合并组）的二维行序列，供上下方向键跨行/跨组同列框选
+    private func visualDuplicatePreviewRows(in groupOverride: DuplicateGroup? = nil) -> [[WallpaperItem]] {
+        let groups: [DuplicateGroup]
+        if let groupOverride {
+            groups = [groupOverride]
+        } else {
+            guard !isScanningDuplicates, !duplicateGroups.isEmpty else { return [] }
+            groups = duplicateGroups
+        }
+        let lookup = Dictionary(wallpapers.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let multiGroupWidth = measuredDuplicateGroupGridInnerWidth > 1 ? measuredDuplicateGroupGridInnerWidth : 860
+        let multiCols = QuickLookPreviewCoordinator.adaptiveGridColumnCount(
+            containerWidth: multiGroupWidth,
+            minItemWidth: 256,
+            spacing: 12
+        )
+
+        var rows: [[WallpaperItem]] = []
+        var seen = Set<UUID>()
+        for group in groups {
+            var groupItems: [WallpaperItem] = []
+            for member in group.members {
+                if let wp = lookup[member.wallpaperId], seen.insert(wp.id).inserted {
+                    groupItems.append(wp)
+                }
+            }
+            guard !groupItems.isEmpty else { continue }
+            let cols = group.members.count == 2 ? 2 : max(1, multiCols)
+            var offset = 0
+            while offset < groupItems.count {
+                let end = min(offset + cols, groupItems.count)
+                rows.append(Array(groupItems[offset..<end]))
+                offset = end
+            }
+        }
+        return rows
+    }
+
+    /// 在重复图片合并列表（或手动合并弹窗）中按二维方向移动预览焦点（←/→ 前后相邻切换，↑/↓ 在组内多行或上下相邻重复组同列之间框选）
+    @discardableResult
+    public func navigateDuplicatePreviewFocus(
+        direction: QuickLookPreviewCoordinator.ArrowNavigationDirection,
+        in groupOverride: DuplicateGroup? = nil
+    ) -> WallpaperItem? {
+        switch direction {
+        case .left:
+            return stepDuplicatePreviewFocus(by: -1, in: groupOverride)
+        case .right:
+            return stepDuplicatePreviewFocus(by: 1, in: groupOverride)
+        case .up, .down:
+            let rows = visualDuplicatePreviewRows(in: groupOverride)
+            guard !rows.isEmpty else { return nil }
+            let currentId = activeDuplicatePreviewWallpaper(in: groupOverride)?.id
+
+            var foundRow = 0
+            var foundCol = 0
+            if let currentId {
+                outer: for (rIdx, row) in rows.enumerated() {
+                    if let cIdx = row.firstIndex(where: { $0.id == currentId }) {
+                        foundRow = rIdx
+                        foundCol = cIdx
+                        break outer
+                    }
+                }
+            }
+
+            let targetRow = (direction == .up) ? (foundRow - 1) : (foundRow + 1)
+            guard rows.indices.contains(targetRow), !rows[targetRow].isEmpty else {
+                return nil
+            }
+            let targetCol = min(foundCol, rows[targetRow].count - 1)
+            let target = rows[targetRow][targetCol]
+            focusedDuplicateWallpaperId = target.id
+            if groupOverride == nil {
+                duplicateKeyboardScrollToken &+= 1
+            }
+            return target
+        }
+    }
+
     /// 在重复图片合并列表（或手动合并组）中按步长（-1 上一张 / +1 下一张）移动空格预览焦点（绝不篡改每组已选定的保留主图）
     @discardableResult
     public func stepDuplicatePreviewFocus(by step: Int, in groupOverride: DuplicateGroup? = nil) -> WallpaperItem? {
@@ -7179,6 +7301,18 @@ public final class AppCoordinator {
     public var activeCollectorPreviewWallpaper: WallpaperItem? {
         guard let selectedId = selectedCollectorWallpaperId else { return nil }
         return orderedCollectorResultWallpapers.first(where: { $0.id == selectedId })
+    }
+
+    /// 在网页采集中心单列垂直记录列表中按二维方向键（↑/← 上一条、↓/→ 下一条）框选已入库壁纸并触发滚动跟随
+    @discardableResult
+    public func navigateCollectorPreviewSelection(
+        direction: QuickLookPreviewCoordinator.ArrowNavigationDirection
+    ) -> WallpaperItem? {
+        guard let next = stepCollectorPreviewSelection(by: direction.linearStep) else {
+            return nil
+        }
+        collectorKeyboardScrollToken &+= 1
+        return next
     }
 
     /// 在网页采集中心已入库记录之间通过左右/上下方向键切换选中预览壁纸

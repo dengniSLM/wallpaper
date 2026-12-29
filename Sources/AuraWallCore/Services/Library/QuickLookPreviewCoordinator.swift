@@ -225,11 +225,104 @@ public final class QuickLookPreviewCoordinator: NSResponder, QLPreviewPanelDataS
         public static let upArrow: UInt16 = 126
     }
 
+    /// 列表与多列网格键盘方向键二维框选方向
+    public enum ArrowNavigationDirection: Equatable, Sendable {
+        case left
+        case right
+        case up
+        case down
+
+        public init?(keyCode: UInt16) {
+            switch keyCode {
+            case KeyCode.leftArrow:
+                self = .left
+            case KeyCode.rightArrow:
+                self = .right
+            case KeyCode.upArrow:
+                self = .up
+            case KeyCode.downArrow:
+                self = .down
+            default:
+                return nil
+            }
+        }
+
+        /// 单列垂直列表或一维线性序列的等价步长（↑ / ← 为 -1，↓ / → 为 +1）
+        public var linearStep: Int {
+            switch self {
+            case .left, .up:
+                return -1
+            case .right, .down:
+                return 1
+            }
+        }
+    }
+
+    /// 根据 SwiftUI `LazyVGrid` 容器真实内部宽度、`GridItem(.adaptive(minimum: ...))` 最小列宽与列间距，精确解算当前每行实际列数
+    public nonisolated static func adaptiveGridColumnCount(
+        containerWidth: CGFloat,
+        minItemWidth: CGFloat,
+        spacing: CGFloat
+    ) -> Int {
+        guard containerWidth > 0, minItemWidth > 0 else { return 1 }
+        let safeSpacing = max(0, spacing)
+        let rawCount = Int(floor((containerWidth + safeSpacing + 0.001) / (minItemWidth + safeSpacing)))
+        return max(1, rawCount)
+    }
+
+    /// 二维多列网格方向键框选目标索引纯函数：
+    /// - `← / →`：按流式顺序左右移动 1 格，抵达首尾停驻；
+    /// - `↑`：移动至正上方上一行同列（`currentIndex - columns`），位于首行时严格停驻原位，绝不误变成向左框选；
+    /// - `↓`：移动至正下方下一行同列（若下方存在短尾末行但列数不足则吸附至末行末尾项），位于末行时严格停驻原位，绝不误变成向右框选。
+    public nonisolated static func computeGridNavigationIndex(
+        currentIndex: Int,
+        itemCount: Int,
+        columns: Int,
+        direction: ArrowNavigationDirection
+    ) -> Int? {
+        guard itemCount > 0, (0..<itemCount).contains(currentIndex) else { return nil }
+        let cols = max(1, columns)
+
+        switch direction {
+        case .left:
+            return currentIndex > 0 ? (currentIndex - 1) : nil
+
+        case .right:
+            return (currentIndex + 1 < itemCount) ? (currentIndex + 1) : nil
+
+        case .up:
+            let currentRow = currentIndex / cols
+            guard currentRow > 0 else { return nil }
+            return currentIndex - cols
+
+        case .down:
+            let currentRow = currentIndex / cols
+            let lastRow = (itemCount - 1) / cols
+            guard currentRow < lastRow else { return nil }
+            return min(currentIndex + cols, itemCount - 1)
+        }
+    }
+
     /// 图片浏览/对比类 Sheet 弹窗注册的独立空格预览与方向键导航会话（按后进先出栈顶优先响应，支持嵌套二级 Sheet）
     public struct SheetPreviewSession {
         public let id: UUID
         public let resolveSubject: @MainActor () -> QuickLookPreviewSubject?
         public let stepSelection: @MainActor (Int) -> Bool
+        public let navigateSelection: @MainActor (ArrowNavigationDirection) -> Bool
+
+        public init(
+            id: UUID = UUID(),
+            resolveSubject: @escaping @MainActor () -> QuickLookPreviewSubject?,
+            navigateSelection: @escaping @MainActor (ArrowNavigationDirection) -> Bool
+        ) {
+            self.id = id
+            self.resolveSubject = resolveSubject
+            self.navigateSelection = navigateSelection
+            self.stepSelection = { step in
+                guard step != 0 else { return false }
+                return navigateSelection(step < 0 ? .left : .right)
+            }
+        }
 
         public init(
             id: UUID = UUID(),
@@ -239,6 +332,9 @@ public final class QuickLookPreviewCoordinator: NSResponder, QLPreviewPanelDataS
             self.id = id
             self.resolveSubject = resolveSubject
             self.stepSelection = stepSelection
+            self.navigateSelection = { direction in
+                stepSelection(direction.linearStep)
+            }
         }
     }
 
@@ -517,13 +613,13 @@ public final class QuickLookPreviewCoordinator: NSResponder, QLPreviewPanelDataS
         return resolveActivePreviewSubject() != nil
     }
 
-    /// 校验当前页面或图片对比弹窗中是否允许通过左右方向键切换相邻图片焦点
+    /// 校验当前页面或图片对比弹窗中是否允许通过上下左右方向键移动图片框选焦点
     public func canNavigateSelectionWithArrows(
         keyCode: UInt16,
         modifierFlags: NSEvent.ModifierFlags = [],
         in window: NSWindow?
     ) -> Bool {
-        guard keyCode == KeyCode.leftArrow || keyCode == KeyCode.rightArrow else { return false }
+        guard ArrowNavigationDirection(keyCode: keyCode) != nil else { return false }
         let disallowedModifiers: NSEvent.ModifierFlags = [.command, .control, .option, .shift]
         guard modifierFlags.intersection(disallowedModifiers).isEmpty else { return false }
 
@@ -683,14 +779,13 @@ public final class QuickLookPreviewCoordinator: NSResponder, QLPreviewPanelDataS
             return nil
         }
 
-        // 左右方向键：在当前页面或对比弹窗已聚焦图片且非输入框聚焦时丝滑切换上一张/下一张（若预览面板打开则同步刷新大图）
+        // 上下左右方向键：在当前列表/多列网格或对比弹窗已聚焦图片且非输入框聚焦时，按二维布局上下跨行或左右相邻框选（若预览面板打开则同步刷新大图）
         if canNavigateSelectionWithArrows(
             keyCode: event.keyCode,
             modifierFlags: event.modifierFlags,
             in: targetWindow
-        ) {
-            let step = (event.keyCode == KeyCode.leftArrow) ? -1 : 1
-            _ = stepPreviewSelection(by: step)
+        ), let direction = ArrowNavigationDirection(keyCode: event.keyCode) {
+            _ = navigatePreviewSelection(direction: direction)
             return nil
         }
 
@@ -1096,10 +1191,55 @@ public final class QuickLookPreviewCoordinator: NSResponder, QLPreviewPanelDataS
         presentQuickLook(subject: activeSubject, openPanel: false)
     }
 
-    /// 按步长在当前活跃上下文（顶层对比弹窗 / 推荐列表 / 合并列表 / 画廊网格）中切换选中图片，并在预览面板开启时即时刷新预览大图
+    /// 按二维方向（↑ 上一行同列 / ↓ 下一行同列 / ← 左一张 / → 右一张）在当前活跃上下文中移动选中焦点，并在预览面板开启时即时刷新预览大图
+    @discardableResult
+    public func navigatePreviewSelection(direction: ArrowNavigationDirection) -> Bool {
+        guard blockingModalSheetIds.isEmpty else { return false }
+
+        let didNavigate: Bool
+        if let topSession = sheetSessionStack.last {
+            didNavigate = topSession.navigateSelection(direction)
+        } else if let coordinator {
+            if coordinator.inspectingDiscoverCandidate != nil {
+                didNavigate = coordinator.navigateDiscoverPreviewSelection(direction: direction)
+            } else if let manualGroup = coordinator.manualMergeSheetGroup {
+                didNavigate = coordinator.navigateDuplicatePreviewFocus(direction: direction, in: manualGroup) != nil
+            } else if coordinator.searchingOriginalWallpaper != nil {
+                didNavigate = false
+            } else if coordinator.isInGallerySection {
+                didNavigate = coordinator.navigateGallerySelection(direction: direction) != nil
+            } else {
+                switch coordinator.selectedSection {
+                case .discover:
+                    didNavigate = coordinator.navigateDiscoverPreviewSelection(direction: direction)
+                case .duplicateMerger:
+                    didNavigate = coordinator.navigateDuplicatePreviewFocus(direction: direction) != nil
+                case .webCollector:
+                    didNavigate = coordinator.navigateCollectorPreviewSelection(direction: direction) != nil
+                default:
+                    didNavigate = false
+                }
+            }
+        } else {
+            didNavigate = false
+        }
+
+        if didNavigate, isPreviewPanelVisible, let nextSubject = resolveActivePreviewSubject() {
+            presentQuickLook(subject: nextSubject, openPanel: false)
+        }
+        return didNavigate
+    }
+
+    /// 按线性步长在当前活跃上下文（顶层对比弹窗 / 推荐列表 / 合并列表 / 画廊网格）中切换选中图片，并在预览面板开启时即时刷新预览大图
     @discardableResult
     public func stepPreviewSelection(by step: Int) -> Bool {
         guard step != 0, blockingModalSheetIds.isEmpty else { return false }
+        if step == -1 {
+            return navigatePreviewSelection(direction: .left)
+        }
+        if step == 1 {
+            return navigatePreviewSelection(direction: .right)
+        }
 
         let didStep: Bool
         if let topSession = sheetSessionStack.last {
@@ -1427,20 +1567,13 @@ public final class QuickLookPreviewCoordinator: NSResponder, QLPreviewPanelDataS
 
     public nonisolated func previewPanel(_ panel: QLPreviewPanel!, handle event: NSEvent!) -> Bool {
         guard let event, event.type == .keyDown else { return false }
-        let code = event.keyCode
-        let step: Int
-        switch code {
-        case KeyCode.leftArrow, KeyCode.upArrow:
-            step = -1
-        case KeyCode.rightArrow, KeyCode.downArrow:
-            step = 1
-        default:
+        guard let direction = ArrowNavigationDirection(keyCode: event.keyCode) else {
             return false
         }
 
         if Thread.isMainThread {
             return MainActor.assumeIsolated {
-                self.stepPreviewSelection(by: step)
+                self.navigatePreviewSelection(direction: direction)
             }
         }
         return false
