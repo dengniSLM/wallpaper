@@ -68,6 +68,18 @@ public final class ContextMonitor {
         didSet { refreshSnapshot(reason: "天气状态更新") }
     }
 
+    /// 可选测试/模拟用显示器列表覆盖（nil 表示实时探测真实连接的 NSScreen）
+    public var simulatedScreensOverride: [ConnectedScreenInfo]? {
+        didSet { refreshSnapshot(reason: "模拟显示器拓扑变更", forceCallback: true) }
+    }
+
+    /// 可选测试/模拟用各显示器桌面空间（Spaces）拓扑覆盖（Key: ConnectedScreenInfo.id）
+    public var simulatedSpacesOverride: [String: [DesktopSpaceInfo]]? {
+        didSet {
+            currentSnapshot = buildSnapshot()
+        }
+    }
+
     /// 地理位置获取模式（默认优先自动定位，未授权前平滑使用备用城市兜底）
     public private(set) var locationMode: WeatherLocationMode = .autoLocation
     /// 当前 macOS 系统定位权限与服务可用状态
@@ -211,23 +223,31 @@ public final class ContextMonitor {
             workspaceObservers.append(obs)
         }
 
-        // 6. 监听 macOS 多桌面空间（Spaces）切换，在未开启系统「在所有空间中显示」时自动同步接管壁纸
+        // 6. 监听 macOS 多桌面空间（Spaces）切换，实时刷新当前激活空间快照并通知协调器
         let spaceObs = wsCenter.addObserver(
             forName: NSWorkspace.activeSpaceDidChangeNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor in
-                self?.onActiveSpaceChanged?()
+                guard let self = self else { return }
+                self.refreshSpacesTopologyOnly()
+                self.onActiveSpaceChanged?()
             }
         }
         workspaceObservers.append(spaceObs)
 
-        // 7. 每 30 秒轻量心跳：检测时间段跨界、电源切换与定期天气更新
+        // 7. 每 30 秒轻量心跳：检测时间段跨界、桌面空间增删、电源切换与定期天气更新
         minuteHeartbeatTimer = Timer.scheduledTimer(withTimeInterval: 30.0, repeats: true) { [weak self] _ in
             Task { @MainActor in
-                self?.refreshSnapshot(reason: "定时环境巡检", alwaysNotifyOnMinuteChange: true)
-                await self?.fetchLiveWeather(force: false)
+                guard let self = self else { return }
+                let prevSpaceIdsByScreen = self.currentSnapshot.spacesByScreenId.mapValues { $0.map(\.spaceNumber) }
+                self.refreshSnapshot(reason: "定时环境巡检", alwaysNotifyOnMinuteChange: true)
+                let newSpaceIdsByScreen = self.currentSnapshot.spacesByScreenId.mapValues { $0.map(\.spaceNumber) }
+                if prevSpaceIdsByScreen != newSpaceIdsByScreen {
+                    self.onActiveSpaceChanged?()
+                }
+                await self.fetchLiveWeather(force: false)
             }
         }
 
@@ -321,9 +341,19 @@ public final class ContextMonitor {
         }
     }
 
+    /// 仅轻量刷新各显示器的 macOS 桌面空间（Spaces）拓扑与当前激活空间（零规则重抽副作用）
+    public func refreshSpacesTopologyOnly() {
+        var snap = currentSnapshot
+        let screens = simulatedScreensOverride ?? Self.detectConnectedScreens()
+        snap.screens = screens
+        snap.spacesByScreenId = simulatedSpacesOverride ?? Self.detectSpacesByScreen(for: screens)
+        currentSnapshot = snap
+    }
+
     private func buildSnapshot() -> EnvironmentSnapshot {
         let appearance = Self.detectSystemAppearance()
-        let screens = Self.detectConnectedScreens()
+        let screens = simulatedScreensOverride ?? Self.detectConnectedScreens()
+        let spacesByScreen = simulatedSpacesOverride ?? Self.detectSpacesByScreen(for: screens)
         let topologies = Self.deriveTopologies(from: screens)
         let (powerMode, batteryPct) = Self.detectPowerState()
 
@@ -340,6 +370,7 @@ public final class ContextMonitor {
             timestamp: Date(),
             appearance: appearance,
             screens: screens,
+            spacesByScreenId: spacesByScreen,
             activeTopologies: topologies,
             frontmostAppName: lastNonSelfAppName,
             frontmostBundleId: lastNonSelfBundleId,
@@ -390,6 +421,262 @@ public final class ContextMonitor {
             ))
         }
         return list
+    }
+
+    // MARK: - macOS 多桌面空间（Spaces）双通道实时拓扑探测
+
+    /// 为当前连接的每台显示器探测其桌面空间（桌面 1 / 桌面 2 / 桌面 3…）列表及当前激活空间
+    nonisolated public static func detectSpacesByScreen(
+        for screens: [ConnectedScreenInfo]
+    ) -> [String: [DesktopSpaceInfo]] {
+        guard !screens.isEmpty else { return [:] }
+
+        let mainDisplayId = CGMainDisplayID()
+        var metaByScreenId: [String: (displayUUID: String?, isMain: Bool)] = [:]
+        for (idx, sc) in screens.enumerated() {
+            let num = extractScreenNumber(fromScreenId: sc.id)
+            let uuidStr: String? = num.flatMap { n in
+                guard let cfUUID = CGDisplayCreateUUIDFromDisplayID(n)?.takeRetainedValue(),
+                      let str = CFUUIDCreateString(nil, cfUUID) as String? else {
+                    return nil
+                }
+                return str.uppercased()
+            }
+            let isMain = (num != nil && num == mainDisplayId) || idx == 0
+            metaByScreenId[sc.id] = (displayUUID: uuidStr, isMain: isMain)
+        }
+
+        let rawMonitors = queryCGSManagedDisplaySpaces() ?? queryPreferencesDisplaySpaces() ?? []
+        return parseSpacesByScreen(
+            fromRawMonitors: rawMonitors,
+            screens: screens,
+            screenMetaById: metaByScreenId
+        )
+    }
+
+    /// 实时查询指定 NSScreen 当前正处于激活态的常规桌面空间编号（若当前切在全屏应用空间或不可判定则返回 nil）
+    nonisolated public static func liveActiveNormalSpaceNumber(for screen: NSScreen) -> UInt64? {
+        guard let screenNum = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value else {
+            return nil
+        }
+        let uuidStr: String? = {
+            guard let cfUUID = CGDisplayCreateUUIDFromDisplayID(screenNum)?.takeRetainedValue(),
+                  let str = CFUUIDCreateString(nil, cfUUID) as String? else {
+                return nil
+            }
+            return str.uppercased()
+        }()
+        let isMain = (screenNum == CGMainDisplayID())
+        let dummyInfo = ConnectedScreenInfo(
+            id: "\(screenNum)_\(screen.localizedName)",
+            localizedName: screen.localizedName,
+            pixelWidth: Int(max(1, screen.frame.width)),
+            pixelHeight: Int(max(1, screen.frame.height)),
+            isBuiltIn: CGDisplayIsBuiltin(screenNum) != 0
+        )
+        let rawMonitors = queryCGSManagedDisplaySpaces() ?? queryPreferencesDisplaySpaces() ?? []
+        let parsed = parseSpacesByScreen(
+            fromRawMonitors: rawMonitors,
+            screens: [dummyInfo],
+            screenMetaById: [dummyInfo.id: (displayUUID: uuidStr, isMain: isMain)]
+        )
+        guard let list = parsed[dummyInfo.id] else { return nil }
+        // 若该显示器此刻正激活在一个全屏应用空间上，返回 nil 以避免在全屏应用内误触发桌面壁纸 XPC
+        if list.contains(where: { $0.isFullScreenApp && $0.isActive }) {
+            return nil
+        }
+        return list.first(where: { !$0.isFullScreenApp && $0.isActive })?.spaceNumber
+    }
+
+    /// 纯函数：将 WindowServer / com.apple.spaces 原始 Monitor 字典数组对齐解析为各显示器的结构化桌面空间列表
+    nonisolated public static func parseSpacesByScreen(
+        fromRawMonitors rawMonitors: [[String: Any]],
+        screens: [ConnectedScreenInfo],
+        screenMetaById: [String: (displayUUID: String?, isMain: Bool)]
+    ) -> [String: [DesktopSpaceInfo]] {
+        // 过滤出真正承载活跃 Spaces 数组的在线显示器条目（跳过仅含 "Collapsed Space" 的历史离线屏幕记录）
+        let activeMonitors = rawMonitors.filter { dict in
+            if let spaces = dict["Spaces"] as? [[String: Any]], !spaces.isEmpty {
+                return true
+            }
+            return false
+        }
+
+        var usedMonitorIndices = Set<Int>()
+        var matchedMonitorByScreenId: [String: [String: Any]] = [:]
+
+        // 第 1 轮：按硬件 Display UUID 精确匹配
+        for sc in screens {
+            guard let targetUUID = screenMetaById[sc.id]?.displayUUID?.uppercased(),
+                  !targetUUID.isEmpty else { continue }
+            if let idx = activeMonitors.indices.first(where: { i in
+                !usedMonitorIndices.contains(i) &&
+                ((activeMonitors[i]["Display Identifier"] as? String)?.uppercased() == targetUUID)
+            }) {
+                usedMonitorIndices.insert(idx)
+                matchedMonitorByScreenId[sc.id] = activeMonitors[idx]
+            }
+        }
+
+        // 第 2 轮：兼容 com.apple.spaces 将主屏幕标记为 "Main" 的情况
+        for sc in screens where matchedMonitorByScreenId[sc.id] == nil {
+            guard screenMetaById[sc.id]?.isMain == true else { continue }
+            if let idx = activeMonitors.indices.first(where: { i in
+                !usedMonitorIndices.contains(i) &&
+                ((activeMonitors[i]["Display Identifier"] as? String)?.caseInsensitiveCompare("Main") == .orderedSame)
+            }) {
+                usedMonitorIndices.insert(idx)
+                matchedMonitorByScreenId[sc.id] = activeMonitors[idx]
+            }
+        }
+
+        // 第 3 轮：对剩余未匹配屏幕按顺序兜底配对剩余在线 Monitor
+        for sc in screens where matchedMonitorByScreenId[sc.id] == nil {
+            if let idx = activeMonitors.indices.first(where: { !usedMonitorIndices.contains($0) }) {
+                usedMonitorIndices.insert(idx)
+                matchedMonitorByScreenId[sc.id] = activeMonitors[idx]
+            }
+        }
+
+        var result: [String: [DesktopSpaceInfo]] = [:]
+        for (screenIdx, sc) in screens.enumerated() {
+            guard let monitor = matchedMonitorByScreenId[sc.id],
+                  let rawSpaces = monitor["Spaces"] as? [[String: Any]],
+                  !rawSpaces.isEmpty else {
+                let fallbackSpaceNum = UInt64(10_000 + screenIdx + 1)
+                result[sc.id] = [
+                    DesktopSpaceInfo(
+                        spaceNumber: fallbackSpaceNum,
+                        spaceUUID: "",
+                        ordinalIndex: 1,
+                        isActive: true,
+                        isFullScreenApp: false
+                    )
+                ]
+                continue
+            }
+
+            let currentDict = monitor["Current Space"] as? [String: Any]
+            let currentSpaceNum = extractUInt64(from: currentDict?["ManagedSpaceID"] ?? currentDict?["id64"])
+
+            var parsedList: [DesktopSpaceInfo] = []
+            var normalOrdinal = 0
+            var fullScreenOrdinal = 0
+
+            for spDict in rawSpaces {
+                guard let spNum = extractUInt64(from: spDict["ManagedSpaceID"] ?? spDict["id64"]),
+                      spNum > 0 else { continue }
+                let uuid = (spDict["uuid"] as? String) ?? ""
+                let typeVal = extractInt(from: spDict["type"]) ?? 0
+                let isFullScreen = (typeVal == 4)
+                let ordinal: Int
+                if isFullScreen {
+                    fullScreenOrdinal += 1
+                    ordinal = fullScreenOrdinal
+                } else {
+                    normalOrdinal += 1
+                    ordinal = normalOrdinal
+                }
+                let isActive = (currentSpaceNum != nil && spNum == currentSpaceNum)
+                parsedList.append(
+                    DesktopSpaceInfo(
+                        spaceNumber: spNum,
+                        spaceUUID: uuid,
+                        ordinalIndex: ordinal,
+                        isActive: isActive,
+                        isFullScreenApp: isFullScreen
+                    )
+                )
+            }
+
+            // 确保至少存在 1 个常规桌面记录；若无任何激活标记且不在全屏空间，默认将第 1 个常规桌面置为激活
+            if !parsedList.contains(where: { !$0.isFullScreenApp }) {
+                let fallbackNum = currentSpaceNum ?? UInt64(10_000 + screenIdx + 1)
+                parsedList.insert(
+                    DesktopSpaceInfo(
+                        spaceNumber: fallbackNum,
+                        spaceUUID: "",
+                        ordinalIndex: 1,
+                        isActive: true,
+                        isFullScreenApp: false
+                    ),
+                    at: 0
+                )
+            } else if !parsedList.contains(where: \.isActive),
+                      let firstNormalIdx = parsedList.firstIndex(where: { !$0.isFullScreenApp }) {
+                let first = parsedList[firstNormalIdx]
+                parsedList[firstNormalIdx] = DesktopSpaceInfo(
+                    spaceNumber: first.spaceNumber,
+                    spaceUUID: first.spaceUUID,
+                    ordinalIndex: first.ordinalIndex,
+                    isActive: true,
+                    isFullScreenApp: false
+                )
+            }
+
+            result[sc.id] = parsedList
+        }
+
+        return result
+    }
+
+    nonisolated private static func extractScreenNumber(fromScreenId screenId: String) -> UInt32? {
+        guard let underscore = screenId.firstIndex(of: "_") else {
+            return UInt32(screenId)
+        }
+        return UInt32(screenId[..<underscore])
+    }
+
+    nonisolated private static func extractUInt64(from raw: Any?) -> UInt64? {
+        if let num = raw as? NSNumber {
+            return num.uint64Value
+        }
+        if let u = raw as? UInt64 { return u }
+        if let i = raw as? Int, i >= 0 { return UInt64(i) }
+        if let i64 = raw as? Int64, i64 >= 0 { return UInt64(i64) }
+        if let str = raw as? String, let parsed = UInt64(str) { return parsed }
+        return nil
+    }
+
+    nonisolated private static func extractInt(from raw: Any?) -> Int? {
+        if let num = raw as? NSNumber { return num.intValue }
+        if let i = raw as? Int { return i }
+        if let str = raw as? String, let parsed = Int(str) { return parsed }
+        return nil
+    }
+
+    /// 通道 1（首选 0ms 实时内存直读）：从 WindowServer 动态查询当前各显示器的 Spaces 列表
+    nonisolated private static func queryCGSManagedDisplaySpaces() -> [[String: Any]]? {
+        typealias MainConnFn = @convention(c) () -> Int32
+        typealias CopySpacesFn = @convention(c) (Int32) -> CFArray?
+
+        guard let handle = dlopen(nil, RTLD_LAZY),
+              let mainSym = dlsym(handle, "CGSMainConnectionID"),
+              let copySym = dlsym(handle, "CGSCopyManagedDisplaySpaces") else {
+            return nil
+        }
+        let mainFn = unsafeBitCast(mainSym, to: MainConnFn.self)
+        let copyFn = unsafeBitCast(copySym, to: CopySpacesFn.self)
+        let cid = mainFn()
+        guard cid != 0, let cfArr = copyFn(cid) as? [[String: Any]], !cfArr.isEmpty else {
+            return nil
+        }
+        return cfArr
+    }
+
+    /// 通道 2（公开偏好设置兜底）：从 com.apple.spaces 读取显示器空间配置
+    nonisolated private static func queryPreferencesDisplaySpaces() -> [[String: Any]]? {
+        CFPreferencesAppSynchronize("com.apple.spaces" as CFString)
+        guard let config = CFPreferencesCopyAppValue(
+            "SpacesDisplayConfiguration" as CFString,
+            "com.apple.spaces" as CFString
+        ) as? [String: Any],
+              let mgmt = config["Management Data"] as? [String: Any],
+              let monitors = mgmt["Monitors"] as? [[String: Any]],
+              !monitors.isEmpty else {
+            return nil
+        }
+        return monitors
     }
 
     public static func deriveTopologies(from screens: [ConnectedScreenInfo]) -> Set<DisplayTopologyMode> {

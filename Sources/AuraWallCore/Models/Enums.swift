@@ -422,6 +422,44 @@ public enum MultiScreenDispatchMode: String, Codable, CaseIterable, Identifiable
     }
 }
 
+/// 同一显示器下多桌面空间（macOS Spaces）壁纸策略
+public enum DesktopSpaceWallpaperMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case unifiedAcrossSpaces = "unifiedAcrossSpaces" // 同一屏幕的所有桌面空间统一展示同一张壁纸
+    case independentPerSpace = "independentPerSpace" // 同一屏幕的每个桌面空间（桌面 1 / 2 / 3…）拥有独立壁纸
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .unifiedAcrossSpaces: return "所有桌面统一壁纸"
+        case .independentPerSpace: return "每个桌面独立壁纸"
+        }
+    }
+
+    public var shortName: String {
+        switch self {
+        case .unifiedAcrossSpaces: return "全桌面统一"
+        case .independentPerSpace: return "多桌面独立"
+        }
+    }
+
+    public var subtitle: String {
+        switch self {
+        case .unifiedAcrossSpaces:
+            return "同一显示器的多个桌面空间保持相同壁纸"
+        case .independentPerSpace:
+            return "同一显示器的桌面 1、桌面 2、桌面 3 等各自设置与轮换不同壁纸"
+        }
+    }
+
+    public var iconName: String {
+        switch self {
+        case .unifiedAcrossSpaces: return "rectangle.fill.on.rectangle.fill"
+        case .independentPerSpace: return "squares.leading.rectangle"
+        }
+    }
+}
+
 /// 桌面壁纸切换视觉过渡动画档位
 public enum WallpaperTransitionStyle: String, Codable, CaseIterable, Identifiable, Sendable {
     case none = "none"       // 无过渡动画（立即切换）

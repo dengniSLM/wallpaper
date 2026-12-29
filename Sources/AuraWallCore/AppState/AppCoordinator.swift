@@ -330,7 +330,7 @@ public final class AppCoordinator {
     public private(set) var activeRuleId: UUID? = nil
     public private(set) var activeTriggerReason: String = "初始化就绪"
     public private(set) var nextRotationDate: Date? = nil
-    /// 每块屏幕 ID -> 当前应用的 WallpaperItem ID（自动持久化，确保重启与唤醒后第 0 秒即刻恢复桌面托底层）
+    /// 每块屏幕 ID -> 当前应用的 WallpaperItem ID（统一模式下为全屏壁纸；多桌面独立模式下实时映射该屏幕当前激活桌面的壁纸）
     public internal(set) var activeScreenWallpapers: [String: UUID] = [:] {
         didSet { persistActiveScreenDesktopState() }
     }
@@ -338,9 +338,21 @@ public final class AppCoordinator {
     public internal(set) var activeScreenScalingModes: [String: WallpaperScalingMode] = [:] {
         didSet { persistActiveScreenDesktopState() }
     }
+    /// 多桌面空间独立模式下："<screenId>::<spaceNumber>" -> 当前分配给该桌面空间的 WallpaperItem ID
+    public internal(set) var activeSpaceWallpapers: [String: UUID] = [:] {
+        didSet { persistActiveScreenDesktopState() }
+    }
+    /// 多桌面空间独立模式下："<screenId>::<spaceNumber>" -> 该桌面空间的缩放填充模式
+    public internal(set) var activeSpaceScalingModes: [String: WallpaperScalingMode] = [:] {
+        didSet { persistActiveScreenDesktopState() }
+    }
     /// 按显示器可读名称归档的最近壁纸与缩放模式（应对外接显示器/虚拟屏重启或重连后 NSScreenNumber 漂移）
     @ObservationIgnored internal var persistedWallpapersByScreenName: [String: UUID] = [:]
     @ObservationIgnored internal var persistedScalingByScreenName: [String: WallpaperScalingMode] = [:]
+    /// 按 "<screenName>::<spaceStableKey>" 归档的多桌面空间独立壁纸映射（跨应用重启与显示器编号漂移稳定恢复）
+    @ObservationIgnored internal var persistedSpaceWallpapersBySlot: [String: UUID] = [:]
+    @ObservationIgnored internal var persistedSpaceScalingBySlot: [String: WallpaperScalingMode] = [:]
+    @ObservationIgnored private var isBatchUpdatingDesktopState: Bool = false
     /// 用户是否主动点击了「恢复系统原生壁纸」（为 true 时启动与唤醒不自动挂载 AuraWall 桌面托底层，直至用户再次切图或开启轮播）
     public internal(set) var isDesktopReleasedToSystem: Bool = false {
         didSet { savePreference(isDesktopReleasedToSystem, forKey: "AuraWall.DesktopReleasedToSystem") }
@@ -366,7 +378,20 @@ public final class AppCoordinator {
             WallpaperApplier.shared.transitionStyle = transitionStyle
         }
     }
-    /// 切换 macOS 多桌面空间（Spaces）时自动检测并同步当前壁纸（防止未开启系统「在所有空间中显示」时壁纸不一致或残留系统轮播）
+    /// 同一显示器下多个 macOS 桌面空间（Spaces）的壁纸管理策略（默认全空间统一，可开启每个桌面独立不同壁纸）
+    public var desktopSpaceMode: DesktopSpaceWallpaperMode = .unifiedAcrossSpaces {
+        didSet {
+            guard desktopSpaceMode != oldValue else { return }
+            savePreference(desktopSpaceMode.rawValue, forKey: "AuraWall.DesktopSpaceWallpaperMode")
+            if !isLoadingPreferences {
+                handleDesktopSpaceModeChanged(from: oldValue, to: desktopSpaceMode)
+            }
+        }
+    }
+    public var isIndependentSpaceWallpaperMode: Bool {
+        desktopSpaceMode == .independentPerSpace
+    }
+    /// 切换 macOS 多桌面空间（Spaces）时自动检测并同步当前壁纸（统一模式下防止残留旧壁纸；独立模式下用于补刷各桌面调度中心缩略图）
     public var syncWallpaperAcrossSpaces: Bool = true {
         didSet {
             savePreference(syncWallpaperAcrossSpaces, forKey: "AuraWall.SyncWallpaperAcrossSpaces")
@@ -883,6 +908,10 @@ public final class AppCoordinator {
             transitionStyle = style
         }
         WallpaperApplier.shared.transitionStyle = transitionStyle
+        if let rawSpaceMode = defaults.string(forKey: "AuraWall.DesktopSpaceWallpaperMode"),
+           let parsedSpaceMode = DesktopSpaceWallpaperMode(rawValue: rawSpaceMode) {
+            desktopSpaceMode = parsedSpaceMode
+        }
         if defaults.object(forKey: "AuraWall.SyncWallpaperAcrossSpaces") != nil {
             syncWallpaperAcrossSpaces = defaults.bool(forKey: "AuraWall.SyncWallpaperAcrossSpaces")
         }
@@ -1005,6 +1034,22 @@ public final class AppCoordinator {
                 if let mode = WallpaperScalingMode(rawValue: v) { restoredScalesByName[k] = mode }
             }
             persistedScalingByScreenName = restoredScalesByName
+        }
+        if let spaceWpData = defaults.data(forKey: "AuraWall.ActiveSpaceWallpapersBySlotJSON"),
+           let rawSpaceWpMap = try? JSONDecoder().decode([String: String].self, from: spaceWpData) {
+            var restoredSpaceWps: [String: UUID] = [:]
+            for (k, v) in rawSpaceWpMap {
+                if let id = UUID(uuidString: v) { restoredSpaceWps[k] = id }
+            }
+            persistedSpaceWallpapersBySlot = restoredSpaceWps
+        }
+        if let spaceScaleData = defaults.data(forKey: "AuraWall.ActiveSpaceScalingBySlotJSON"),
+           let rawSpaceScaleMap = try? JSONDecoder().decode([String: String].self, from: spaceScaleData) {
+            var restoredSpaceScales: [String: WallpaperScalingMode] = [:]
+            for (k, v) in rawSpaceScaleMap {
+                if let mode = WallpaperScalingMode(rawValue: v) { restoredSpaceScales[k] = mode }
+            }
+            persistedSpaceScalingBySlot = restoredSpaceScales
         }
         if let rawRotMode = defaults.string(forKey: "AuraWall.RotationSourceMode"),
            let rotMode = RotationSourceMode(rawValue: rawRotMode) {
@@ -1202,7 +1247,10 @@ public final class AppCoordinator {
     }
 
     public var activeDesktopWallpaperIds: Set<UUID> {
-        Set(activeScreenWallpapers.values)
+        if isIndependentSpaceWallpaperMode {
+            return Set(activeScreenWallpapers.values).union(activeSpaceWallpapers.values)
+        }
+        return Set(activeScreenWallpapers.values)
     }
 
     /// 当前正在主屏幕或第一块屏幕上使用的壁纸对象（未解锁显示本地 R-18 且未允许轮播 R-18 时自动回避受限壁纸）
@@ -2486,6 +2534,22 @@ public final class AppCoordinator {
                 activeScreenScalingModes.removeValue(forKey: screenId)
             }
         }
+        for (slotKey, activeId) in activeSpaceWallpapers where deletedIds.contains(activeId) {
+            if let replacement = replacementByVictimId[activeId] {
+                activeSpaceWallpapers[slotKey] = replacement.id
+            } else {
+                activeSpaceWallpapers.removeValue(forKey: slotKey)
+                activeSpaceScalingModes.removeValue(forKey: slotKey)
+            }
+        }
+        for (persistKey, activeId) in persistedSpaceWallpapersBySlot where deletedIds.contains(activeId) {
+            if let replacement = replacementByVictimId[activeId] {
+                persistedSpaceWallpapersBySlot[persistKey] = replacement.id
+            } else {
+                persistedSpaceWallpapersBySlot.removeValue(forKey: persistKey)
+                persistedSpaceScalingBySlot.removeValue(forKey: persistKey)
+            }
+        }
 
         pruneDuplicateGroupsContainingDeletedIds(deletedIds)
     }
@@ -2918,7 +2982,85 @@ public final class AppCoordinator {
         return screenId
     }
 
+    /// 构造运行时屏幕 + 桌面空间复合槽位键（形如 "4_GX321UR::3"）
+    public static func makeSpaceSlotKey(screenId: String, spaceNumber: UInt64) -> String {
+        "\(screenId)::\(spaceNumber)"
+    }
+
+    internal static func parseSpaceSlotKey(_ slotKey: String) -> (screenId: String, spaceNumber: UInt64)? {
+        guard let range = slotKey.range(of: "::", options: .backwards) else { return nil }
+        let screenId = String(slotKey[..<range.lowerBound])
+        let numStr = String(slotKey[range.upperBound...])
+        guard !screenId.isEmpty, let spNum = UInt64(numStr) else { return nil }
+        return (screenId, spNum)
+    }
+
+    internal static func makePersistentSpaceSlotKey(screenName: String, spaceStableKey: String) -> String {
+        "\(screenName)::\(spaceStableKey)"
+    }
+
+    internal static func makePersistentSpaceOrdinalKey(screenName: String, ordinalIndex: Int) -> String {
+        "\(screenName)::ordinal_\(ordinalIndex)"
+    }
+
+    /// 获取指定显示器下的常规桌面空间列表（按桌面 1、桌面 2… 顺序排列，保底至少 1 个桌面）
+    public func spaces(for screen: ConnectedScreenInfo) -> [DesktopSpaceInfo] {
+        let detected = environment.spaces(forScreenId: screen.id)
+        if !detected.isEmpty {
+            return detected
+        }
+        return [DesktopSpaceInfo(spaceNumber: 1, spaceUUID: "", ordinalIndex: 1, isActive: true)]
+    }
+
+    /// 获取指定显示器当前正处于激活态的常规桌面空间
+    public func activeSpace(for screen: ConnectedScreenInfo) -> DesktopSpaceInfo {
+        let list = spaces(for: screen)
+        return list.first(where: \.isActive) ?? list[0]
+    }
+
+    /// 主显示器下的所有常规桌面空间列表
+    public var primaryScreenSpaces: [DesktopSpaceInfo] {
+        guard let first = environment.screens.first else { return [] }
+        return spaces(for: first)
+    }
+
+    /// 主显示器当前激活的常规桌面空间
+    public var primaryActiveSpace: DesktopSpaceInfo? {
+        guard let first = environment.screens.first else { return nil }
+        return activeSpace(for: first)
+    }
+
+    /// 查询指定显示器与特定桌面空间当前分配的壁纸 ID
+    public func activeWallpaperId(for screen: ConnectedScreenInfo, space: DesktopSpaceInfo) -> UUID? {
+        if isIndependentSpaceWallpaperMode {
+            let slotKey = Self.makeSpaceSlotKey(screenId: screen.id, spaceNumber: space.spaceNumber)
+            if let spWp = activeSpaceWallpapers[slotKey] {
+                return spWp
+            }
+            if space.isActive {
+                return activeScreenWallpapers[screen.id]
+            }
+            return nil
+        }
+        return activeScreenWallpapers[screen.id]
+    }
+
+    /// 查询指定显示器与特定桌面空间当前分配的壁纸实体
+    public func activeWallpaper(for screen: ConnectedScreenInfo, space: DesktopSpaceInfo) -> WallpaperItem? {
+        guard let wpId = activeWallpaperId(for: screen, space: space) else { return nil }
+        return wallpapers.first(where: { $0.id == wpId && !$0.isGlobalBlocked })
+    }
+
+    /// 当前 macOS「系统设置 -> 墙纸」是否开启了「在所有空间中显示」
+    public var isMacOSSystemShowOnAllSpacesEnabled: Bool {
+        guard !isInMemoryOnly else { return false }
+        return WallpaperApplier.isSystemShowOnAllSpacesEnabled()
+    }
+
+    @ObservationIgnored private var isSuppressingSpaceModeSideEffects: Bool = false
+
     private func persistActiveScreenDesktopState() {
+        guard !isBatchUpdatingDesktopState else { return }
         for (screenId, wpId) in activeScreenWallpapers {
             let name = Self.extractScreenName(fromScreenId: screenId)
             persistedWallpapersByScreenName[name] = wpId
@@ -2926,6 +3068,31 @@ public final class AppCoordinator {
         for (screenId, mode) in activeScreenScalingModes {
             let name = Self.extractScreenName(fromScreenId: screenId)
             persistedScalingByScreenName[name] = mode
+        }
+
+        // 将当前各桌面空间壁纸同步归档至按屏幕名 + 稳定空间键 / 桌面序号索引的持久化映射
+        let screensById = Dictionary(environment.screens.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        for (slotKey, wpId) in activeSpaceWallpapers {
+            guard let parsed = Self.parseSpaceSlotKey(slotKey) else { continue }
+            let screenName = screensById[parsed.screenId]?.localizedName ?? Self.extractScreenName(fromScreenId: parsed.screenId)
+            if let scInfo = screensById[parsed.screenId],
+               let spInfo = spaces(for: scInfo).first(where: { $0.spaceNumber == parsed.spaceNumber }) {
+                persistedSpaceWallpapersBySlot[Self.makePersistentSpaceSlotKey(screenName: screenName, spaceStableKey: spInfo.stableSlotKey)] = wpId
+                persistedSpaceWallpapersBySlot[Self.makePersistentSpaceOrdinalKey(screenName: screenName, ordinalIndex: spInfo.ordinalIndex)] = wpId
+            } else {
+                persistedSpaceWallpapersBySlot["\(screenName)::space_\(parsed.spaceNumber)"] = wpId
+            }
+        }
+        for (slotKey, mode) in activeSpaceScalingModes {
+            guard let parsed = Self.parseSpaceSlotKey(slotKey) else { continue }
+            let screenName = screensById[parsed.screenId]?.localizedName ?? Self.extractScreenName(fromScreenId: parsed.screenId)
+            if let scInfo = screensById[parsed.screenId],
+               let spInfo = spaces(for: scInfo).first(where: { $0.spaceNumber == parsed.spaceNumber }) {
+                persistedSpaceScalingBySlot[Self.makePersistentSpaceSlotKey(screenName: screenName, spaceStableKey: spInfo.stableSlotKey)] = mode
+                persistedSpaceScalingBySlot[Self.makePersistentSpaceOrdinalKey(screenName: screenName, ordinalIndex: spInfo.ordinalIndex)] = mode
+            } else {
+                persistedSpaceScalingBySlot["\(screenName)::space_\(parsed.spaceNumber)"] = mode
+            }
         }
 
         guard !isInMemoryOnly, !isLoadingPreferences else { return }
@@ -2946,6 +3113,155 @@ public final class AppCoordinator {
         let rawScaleNameMap = persistedScalingByScreenName.mapValues(\.rawValue)
         if let data = try? JSONEncoder().encode(rawScaleNameMap) {
             defaults.set(data, forKey: "AuraWall.ActiveScreenScalingByNameJSON")
+        }
+        let rawSpaceWpMap = persistedSpaceWallpapersBySlot.mapValues(\.uuidString)
+        if let data = try? JSONEncoder().encode(rawSpaceWpMap) {
+            defaults.set(data, forKey: "AuraWall.ActiveSpaceWallpapersBySlotJSON")
+        }
+        let rawSpaceScaleMap = persistedSpaceScalingBySlot.mapValues(\.rawValue)
+        if let data = try? JSONEncoder().encode(rawSpaceScaleMap) {
+            defaults.set(data, forKey: "AuraWall.ActiveSpaceScalingBySlotJSON")
+        }
+    }
+
+    /// 内部统一桌面渲染派发器：对真实物理 NSScreen 调用 WallpaperApplier，在模拟屏幕/无头测试环境下校验文件可用性后落状态
+    @discardableResult
+    private func applyWallpaperToDesktopSurface(
+        item: WallpaperItem,
+        screen: ConnectedScreenInfo,
+        space: DesktopSpaceInfo?,
+        allScreenSpaces: [DesktopSpaceInfo] = [],
+        scalingMode: WallpaperScalingMode,
+        preferDark: Bool,
+        transition: WallpaperTransitionStyle? = nil,
+        syncToSystem: Bool = true
+    ) -> Bool {
+        if let nsScreen = WallpaperApplier.shared.findNSScreen(matching: screen) {
+            return WallpaperApplier.shared.applyWallpaper(
+                fileURL: item.fileURL,
+                primaryHex: item.primaryHex,
+                scalingMode: scalingMode,
+                preferDarkBackdrop: preferDark,
+                to: nsScreen,
+                targetSpaceNumber: space?.spaceNumber,
+                isTargetSpaceCurrentlyActive: space?.isActive ?? true,
+                siblingSpaceNumbersOnScreen: allScreenSpaces.map(\.spaceNumber),
+                transition: transition,
+                syncToSystem: syncToSystem
+            )
+        }
+        if isInMemoryOnly || WallpaperApplier.shared.isRunningTests {
+            if FileManager.default.fileExists(atPath: item.filePath) {
+                return WallpaperApplier.isLocalRegularImageFileAvailable(at: item.fileURL)
+            }
+            return isInMemoryOnly
+        }
+        return false
+    }
+
+    /// 从持久化槽位中查找某屏幕特定桌面空间上次记忆的壁纸与缩放模式
+    private func lookupPersistedSpaceAssignment(
+        screenName: String,
+        space: DesktopSpaceInfo
+    ) -> (wallpaperId: UUID?, scalingMode: WallpaperScalingMode?) {
+        let stableKey = Self.makePersistentSpaceSlotKey(screenName: screenName, spaceStableKey: space.stableSlotKey)
+        let ordinalKey = Self.makePersistentSpaceOrdinalKey(screenName: screenName, ordinalIndex: space.ordinalIndex)
+        let wpId = persistedSpaceWallpapersBySlot[stableKey] ?? persistedSpaceWallpapersBySlot[ordinalKey]
+        let scale = persistedSpaceScalingBySlot[stableKey] ?? persistedSpaceScalingBySlot[ordinalKey]
+        return (wpId, scale)
+    }
+
+    /// 构建指定屏幕当前生效模式下的可用候选壁纸池
+    private func currentCandidatesForScreen(_ sc: ConnectedScreenInfo) -> [WallpaperItem] {
+        let checkFiles = !isInMemoryOnly
+        if rotationSourceMode == .smartRules {
+            return RuleEngine.candidateWallpapers(
+                for: activeRule,
+                screen: sc,
+                allWallpapers: wallpapers,
+                albums: albums,
+                fallbackFollowAppearance: fallbackFollowAppearance,
+                currentAppearance: environment.appearance,
+                allowR18: allowLocalR18InRotation,
+                checkFileExistence: checkFiles
+            )
+        } else {
+            let scale = fallbackScalingMode
+            return RuleEngine.candidateWallpapersForDirectRotation(
+                mode: rotationSourceMode,
+                customPlaylist: customRotationPlaylist,
+                screen: sc,
+                allWallpapers: wallpapers,
+                albums: albums,
+                scalingMode: scale,
+                followAppearance: fallbackFollowAppearance,
+                currentAppearance: environment.appearance,
+                allowR18: allowLocalR18InRotation,
+                checkFileExistence: checkFiles
+            )
+        }
+    }
+
+    /// 响应用户在 UI 中切换「所有桌面统一壁纸」与「每个桌面独立壁纸」模式
+    private func handleDesktopSpaceModeChanged(
+        from oldMode: DesktopSpaceWallpaperMode,
+        to newMode: DesktopSpaceWallpaperMode
+    ) {
+        guard !isSuppressingSpaceModeSideEffects else { return }
+        contextMonitor.refreshSpacesTopologyOnly()
+
+        guard !environment.screens.isEmpty, !wallpapers.isEmpty else { return }
+
+        switch newMode {
+        case .independentPerSpace:
+            isDesktopReleasedToSystem = false
+            // 当前激活桌面优先继承当前屏幕正在显示的壁纸以保持眼前画面平稳，其他尚未拥有独立不重复壁纸的桌面自动抽取不同壁纸
+            for sc in environment.screens {
+                let curActSpace = activeSpace(for: sc)
+                let curSlot = Self.makeSpaceSlotKey(screenId: sc.id, spaceNumber: curActSpace.spaceNumber)
+                if activeSpaceWallpapers[curSlot] == nil, let curScreenWp = activeScreenWallpapers[sc.id] {
+                    activeSpaceWallpapers[curSlot] = curScreenWp
+                    if let curScale = activeScreenScalingModes[sc.id] {
+                        activeSpaceScalingModes[curSlot] = curScale
+                    }
+                }
+            }
+            _ = reconcileConnectedScreensAndRestoreOverlays(allowDispatchForUncoveredScreens: true)
+            let totalSpaces = environment.totalDesktopSpaceCount
+            if totalSpaces >= 2 {
+                showToast("已开启多桌面独立壁纸（已为 \(totalSpaces) 个桌面空间分配不同壁纸）")
+            } else {
+                showToast("已开启多桌面独立壁纸（新增桌面空间后将自动分配不同壁纸）")
+            }
+
+        case .unifiedAcrossSpaces:
+            guard !isDesktopReleasedToSystem, activeTrialSession == nil else {
+                showToast("已恢复所有桌面空间统一壁纸")
+                return
+            }
+            let preferDark = (environment.appearance == .dark)
+            for sc in environment.screens {
+                let curAct = activeSpace(for: sc)
+                let curSlot = Self.makeSpaceSlotKey(screenId: sc.id, spaceNumber: curAct.spaceNumber)
+                let targetId = activeSpaceWallpapers[curSlot] ?? activeScreenWallpapers[sc.id]
+                let scale = activeSpaceScalingModes[curSlot] ?? activeScreenScalingModes[sc.id] ?? activeRule?.scalingMode ?? fallbackScalingMode
+                if let wpId = targetId,
+                   let item = wallpapers.first(where: { $0.id == wpId && !$0.isGlobalBlocked }) {
+                    if applyWallpaperToDesktopSurface(
+                        item: item,
+                        screen: sc,
+                        space: nil,
+                        scalingMode: scale,
+                        preferDark: preferDark,
+                        transition: WallpaperTransitionStyle.none,
+                        syncToSystem: true
+                    ) {
+                        activeScreenWallpapers[sc.id] = item.id
+                        activeScreenScalingModes[sc.id] = scale
+                    }
+                }
+            }
+            showToast("已恢复所有桌面空间统一壁纸")
         }
     }
 
@@ -2991,6 +3307,29 @@ public final class AppCoordinator {
                 activeScreenWallpapers[sc.id] = matchedId
             }
         }
+
+        // 恢复各桌面空间的持久化独立壁纸映射
+        for (slotKey, wpId) in activeSpaceWallpapers {
+            if let item = validItemsById[wpId], FileManager.default.fileExists(atPath: item.filePath) {
+                continue
+            }
+            activeSpaceWallpapers.removeValue(forKey: slotKey)
+        }
+        for sc in environment.screens {
+            for sp in spaces(for: sc) {
+                let slotKey = Self.makeSpaceSlotKey(screenId: sc.id, spaceNumber: sp.spaceNumber)
+                guard activeSpaceWallpapers[slotKey] == nil else { continue }
+                let persisted = lookupPersistedSpaceAssignment(screenName: sc.localizedName, space: sp)
+                if let savedId = persisted.wallpaperId,
+                   let item = validItemsById[savedId],
+                   FileManager.default.fileExists(atPath: item.filePath) {
+                    activeSpaceWallpapers[slotKey] = savedId
+                    if let savedScale = persisted.scalingMode {
+                        activeSpaceScalingModes[slotKey] = savedScale
+                    }
+                }
+            }
+        }
     }
 
     /// 启动时立即为所有在线显示器挂载原生桌面托底层（并在未暂停时为尚无壁纸的屏幕派发首张壁纸）
@@ -3001,7 +3340,7 @@ public final class AppCoordinator {
         )
     }
 
-    /// 对齐所有当前在线显示器的壁纸映射与原生桌面托底层（全模式通用：覆盖启动、显示器热插拔、虚拟屏重连与合盖休眠唤醒）
+    /// 对齐所有当前在线显示器的壁纸映射与原生桌面托底层（全模式通用：覆盖启动、多桌面空间增删、显示器热插拔、虚拟屏重连与合盖休眠唤醒）
     @discardableResult
     public func reconcileConnectedScreensAndRestoreOverlays(allowDispatchForUncoveredScreens: Bool) -> Int {
         guard !isDesktopReleasedToSystem, activeTrialSession == nil else { return 0 }
@@ -3021,6 +3360,13 @@ public final class AppCoordinator {
             }
         }
 
+        if isIndependentSpaceWallpaperMode {
+            return reconcileIndependentSpaceOverlays(
+                screens: screens,
+                allowDispatchForUncoveredSpaces: allowDispatchForUncoveredScreens
+            )
+        }
+
         let preferDark = (environment.appearance == .dark)
         var restoredOrDispatchedCount = 0
         var usedIds = Set(activeScreenWallpapers.values)
@@ -3029,7 +3375,7 @@ public final class AppCoordinator {
             if activeScreenWallpapers[sc.id] == nil,
                let byNameId = persistedWallpapersByScreenName[sc.localizedName],
                let item = wallpapers.first(where: { $0.id == byNameId && !$0.isGlobalBlocked && (allowLocalR18InRotation || !$0.isR18) }),
-               FileManager.default.fileExists(atPath: item.filePath) {
+               (isInMemoryOnly || FileManager.default.fileExists(atPath: item.filePath)) {
                 activeScreenWallpapers[sc.id] = byNameId
                 if activeScreenScalingModes[sc.id] == nil,
                    let savedScale = persistedScalingByScreenName[sc.localizedName] {
@@ -3038,7 +3384,8 @@ public final class AppCoordinator {
                 usedIds.insert(byNameId)
             }
 
-            guard let nsScreen = WallpaperApplier.shared.findNSScreen(matching: sc) else { continue }
+            let liveNSScreen = WallpaperApplier.shared.findNSScreen(matching: sc)
+            guard liveNSScreen != nil || isInMemoryOnly || WallpaperApplier.shared.isRunningTests else { continue }
 
             // 1. 该显示器已有目标壁纸：若已被禁止轮播 R-18 且该图属于 R-18，清除残留映射以便下方安全重抽；否则零动画补挂
             if let targetId = activeScreenWallpapers[sc.id],
@@ -3046,15 +3393,16 @@ public final class AppCoordinator {
                 if item.isR18 && !allowLocalR18InRotation && !showLocalR18InGallery {
                     activeScreenWallpapers.removeValue(forKey: sc.id)
                     usedIds.remove(targetId)
-                } else if FileManager.default.fileExists(atPath: item.filePath) {
-                    if !WallpaperApplier.shared.hasVisibleOverlay(for: nsScreen) {
+                } else if isInMemoryOnly || FileManager.default.fileExists(atPath: item.filePath) {
+                    let alreadyVisible = liveNSScreen.map { WallpaperApplier.shared.hasVisibleOverlay(for: $0) } ?? false
+                    if !alreadyVisible {
                         let scaling = activeScreenScalingModes[sc.id] ?? activeRule?.scalingMode ?? fallbackScalingMode
-                        if WallpaperApplier.shared.applyWallpaper(
-                            fileURL: item.fileURL,
-                            primaryHex: item.primaryHex,
+                        if applyWallpaperToDesktopSurface(
+                            item: item,
+                            screen: sc,
+                            space: nil,
                             scalingMode: scaling,
-                            preferDarkBackdrop: preferDark,
-                            to: nsScreen,
+                            preferDark: preferDark,
                             transition: WallpaperTransitionStyle.none,
                             syncToSystem: true
                         ) {
@@ -3071,30 +3419,7 @@ public final class AppCoordinator {
             let scalingMode = (rotationSourceMode == .smartRules ? rule?.scalingMode : nil) ?? fallbackScalingMode
             let shuffle = rotationSourceMode == .smartRules ? (rule?.shuffleOrder ?? true) : directRotationShuffle
 
-            var candidates: [WallpaperItem]
-            if rotationSourceMode == .smartRules {
-                candidates = RuleEngine.candidateWallpapers(
-                    for: rule,
-                    screen: sc,
-                    allWallpapers: wallpapers,
-                    albums: albums,
-                    fallbackFollowAppearance: fallbackFollowAppearance,
-                    currentAppearance: environment.appearance,
-                    allowR18: allowLocalR18InRotation
-                )
-            } else {
-                candidates = RuleEngine.candidateWallpapersForDirectRotation(
-                    mode: rotationSourceMode,
-                    customPlaylist: customRotationPlaylist,
-                    screen: sc,
-                    allWallpapers: wallpapers,
-                    albums: albums,
-                    scalingMode: scalingMode,
-                    followAppearance: fallbackFollowAppearance,
-                    currentAppearance: environment.appearance,
-                    allowR18: allowLocalR18InRotation
-                )
-            }
+            var candidates = currentCandidatesForScreen(sc)
             let nonDup = candidates.filter { !usedIds.contains($0.id) }
             if !nonDup.isEmpty { candidates = nonDup }
 
@@ -3105,12 +3430,12 @@ public final class AppCoordinator {
                 sequentialCursor: &sequentialCursor
             ) else { continue }
 
-            if WallpaperApplier.shared.applyWallpaper(
-                fileURL: chosen.fileURL,
-                primaryHex: chosen.primaryHex,
+            if applyWallpaperToDesktopSurface(
+                item: chosen,
+                screen: sc,
+                space: nil,
                 scalingMode: scalingMode,
-                preferDarkBackdrop: preferDark,
-                to: nsScreen,
+                preferDark: preferDark,
                 transition: WallpaperTransitionStyle.none,
                 syncToSystem: true
             ) {
@@ -3128,16 +3453,219 @@ public final class AppCoordinator {
         return restoredOrDispatchedCount
     }
 
+    /// 多桌面空间独立模式下：对齐每块屏幕下每个常规桌面空间的独立壁纸映射、清理已关闭空间并为未覆盖桌面自动抽取不重复壁纸
+    private func reconcileIndependentSpaceOverlays(
+        screens: [ConnectedScreenInfo],
+        allowDispatchForUncoveredSpaces: Bool
+    ) -> Int {
+        var validSlotKeys = Set<String>()
+        var validSpacesForApplier: [(screen: NSScreen, spaceNumbers: Set<UInt64>)] = []
+
+        for sc in screens {
+            let scSpaces = spaces(for: sc)
+            for sp in scSpaces {
+                validSlotKeys.insert(Self.makeSpaceSlotKey(screenId: sc.id, spaceNumber: sp.spaceNumber))
+            }
+            if let nsScreen = WallpaperApplier.shared.findNSScreen(matching: sc) {
+                validSpacesForApplier.append((nsScreen, Set(scSpaces.map(\.spaceNumber))))
+            }
+        }
+
+        // 清理已关闭空间与离线屏幕的陈旧运行时槽位及原生窗口
+        for staleSlot in activeSpaceWallpapers.keys where !validSlotKeys.contains(staleSlot) {
+            activeSpaceWallpapers.removeValue(forKey: staleSlot)
+            activeSpaceScalingModes.removeValue(forKey: staleSlot)
+        }
+        if !validSpacesForApplier.isEmpty {
+            WallpaperApplier.shared.pruneStaleSpaceOverlays(validSpacesByScreen: validSpacesForApplier)
+        }
+
+        let preferDark = (environment.appearance == .dark)
+        let rule = activeRule
+        let defaultScaling = (rotationSourceMode == .smartRules ? rule?.scalingMode : nil) ?? fallbackScalingMode
+        let shuffle = rotationSourceMode == .smartRules ? (rule?.shuffleOrder ?? true) : directRotationShuffle
+        var restoredOrDispatchedCount = 0
+        var usedIds = Set<UUID>()
+
+        // 第一遍：先恢复各屏幕各桌面空间已有的有效壁纸（优先处理当前激活桌面，保证当前所见画面稳固）
+        for sc in screens {
+            let scSpaces = spaces(for: sc)
+            let orderedSpaces = scSpaces.sorted { lhs, rhs in
+                if lhs.isActive != rhs.isActive { return lhs.isActive }
+                return lhs.ordinalIndex < rhs.ordinalIndex
+            }
+            let liveNSScreen = WallpaperApplier.shared.findNSScreen(matching: sc)
+            guard liveNSScreen != nil || isInMemoryOnly || WallpaperApplier.shared.isRunningTests else { continue }
+
+            for sp in orderedSpaces {
+                let slotKey = Self.makeSpaceSlotKey(screenId: sc.id, spaceNumber: sp.spaceNumber)
+                if activeSpaceWallpapers[slotKey] == nil {
+                    let persisted = lookupPersistedSpaceAssignment(screenName: sc.localizedName, space: sp)
+                    if let savedId = persisted.wallpaperId,
+                       let item = wallpapers.first(where: { $0.id == savedId && !$0.isGlobalBlocked && (allowLocalR18InRotation || !$0.isR18) }),
+                       (isInMemoryOnly || FileManager.default.fileExists(atPath: item.filePath)) {
+                        // 若该持久化壁纸与同一屏幕已占用的其他桌面重复且允许自动重抽，则留给第二遍抽取不重复的新壁纸
+                        if !usedIds.contains(savedId) || !allowDispatchForUncoveredSpaces {
+                            activeSpaceWallpapers[slotKey] = savedId
+                            if activeSpaceScalingModes[slotKey] == nil, let savedScale = persisted.scalingMode {
+                                activeSpaceScalingModes[slotKey] = savedScale
+                            }
+                        }
+                    }
+                }
+
+                if let targetId = activeSpaceWallpapers[slotKey],
+                   let item = wallpapers.first(where: { $0.id == targetId && !$0.isGlobalBlocked }) {
+                    if item.isR18 && !allowLocalR18InRotation && !showLocalR18InGallery {
+                        activeSpaceWallpapers.removeValue(forKey: slotKey)
+                    } else if isInMemoryOnly || FileManager.default.fileExists(atPath: item.filePath) {
+                        usedIds.insert(targetId)
+                        let alreadyVisible = liveNSScreen.map {
+                            WallpaperApplier.shared.hasVisibleOverlay(for: $0, spaceNumber: sp.spaceNumber)
+                        } ?? false
+                        let scaling = activeSpaceScalingModes[slotKey] ?? defaultScaling
+                        if !alreadyVisible {
+                            if applyWallpaperToDesktopSurface(
+                                item: item,
+                                screen: sc,
+                                space: sp,
+                                allScreenSpaces: scSpaces,
+                                scalingMode: scaling,
+                                preferDark: preferDark,
+                                transition: WallpaperTransitionStyle.none,
+                                syncToSystem: sp.isActive
+                            ) {
+                                restoredOrDispatchedCount += 1
+                            }
+                        }
+                        if sp.isActive {
+                            activeScreenWallpapers[sc.id] = item.id
+                            activeScreenScalingModes[sc.id] = scaling
+                        }
+                    } else {
+                        activeSpaceWallpapers.removeValue(forKey: slotKey)
+                    }
+                }
+            }
+        }
+
+        // 第二遍：为所有尚未分配壁纸的桌面空间（如桌面 2、桌面 3 或新创建的桌面 4）自动抽取互不重复的匹配壁纸
+        if allowDispatchForUncoveredSpaces {
+            for sc in screens {
+                let scSpaces = spaces(for: sc)
+                let liveNSScreen = WallpaperApplier.shared.findNSScreen(matching: sc)
+                guard liveNSScreen != nil || isInMemoryOnly || WallpaperApplier.shared.isRunningTests else { continue }
+                let baseCandidates = currentCandidatesForScreen(sc)
+                guard !baseCandidates.isEmpty else { continue }
+
+                var lastNeighborId = activeScreenWallpapers[sc.id]
+                for sp in scSpaces {
+                    let slotKey = Self.makeSpaceSlotKey(screenId: sc.id, spaceNumber: sp.spaceNumber)
+                    if let existingId = activeSpaceWallpapers[slotKey] {
+                        lastNeighborId = existingId
+                        continue
+                    }
+
+                    var pool = baseCandidates.filter { !usedIds.contains($0.id) }
+                    if pool.isEmpty {
+                        pool = baseCandidates
+                    }
+                    guard let chosen = RuleEngine.pickNextWallpaper(
+                        from: pool,
+                        currentWallpaperId: lastNeighborId,
+                        shuffle: shuffle,
+                        sequentialCursor: &sequentialCursor
+                    ) else { continue }
+                    lastNeighborId = chosen.id
+
+                    if applyWallpaperToDesktopSurface(
+                        item: chosen,
+                        screen: sc,
+                        space: sp,
+                        allScreenSpaces: scSpaces,
+                        scalingMode: defaultScaling,
+                        preferDark: preferDark,
+                        transition: WallpaperTransitionStyle.none,
+                        syncToSystem: sp.isActive
+                    ) {
+                        activeSpaceWallpapers[slotKey] = chosen.id
+                        activeSpaceScalingModes[slotKey] = defaultScaling
+                        if sp.isActive {
+                            activeScreenWallpapers[sc.id] = chosen.id
+                            activeScreenScalingModes[sc.id] = defaultScaling
+                        }
+                        usedIds.insert(chosen.id)
+                        chosen.lastUsedAt = Date()
+                        restoredOrDispatchedCount += 1
+                    }
+                }
+            }
+        }
+
+        if restoredOrDispatchedCount > 0 {
+            try? modelContext.save()
+        }
+        return restoredOrDispatchedCount
+    }
+
     /// 当用户切换 macOS 桌面空间（Spaces）时：
-    /// 1. 第 0ms 零闪烁守护原生桌面层可见性（不重新解码、不闪动桌面画面）；
-    /// 2. 后台防抖通知系统将当前新空间的系统壁纸配置也覆盖为当前壁纸（清除历史空间残留的系统文件夹轮播并同步调度中心缩略图）。
+    /// 1. 第 0ms 零闪烁守护原生桌面层可见性；
+    /// 2. 在多桌面独立模式下：同步更新当前激活桌面壁纸摘要、为新增桌面空间自动补齐独立壁纸、清理已关闭空间，并按需补刷该空间的调度中心缩略图；
+    /// 3. 在全空间统一模式下：后台防抖通知系统将新空间的系统壁纸同步为当前统一壁纸。
     @discardableResult
     public func synchronizeActiveWallpapersForCurrentSpaceIfNeeded() -> Int {
         guard !isDesktopReleasedToSystem, activeTrialSession == nil else { return 0 }
+        contextMonitor.refreshSpacesTopologyOnly()
         WallpaperApplier.shared.ensureDesktopOverlaysVisible()
 
-        guard syncWallpaperAcrossSpaces, !activeScreenWallpapers.isEmpty else { return 0 }
         let preferDark = (environment.appearance == .dark)
+
+        if isIndependentSpaceWallpaperMode {
+            // 对齐可能刚刚新增或关闭的桌面空间，并将各屏幕 activeScreenWallpapers 对齐到此刻激活的桌面空间
+            _ = reconcileIndependentSpaceOverlays(
+                screens: environment.screens,
+                allowDispatchForUncoveredSpaces: !wallpapers.isEmpty
+            )
+            var perSpaceTargets: [(screen: NSScreen, spaceNumber: UInt64?, fileURL: URL, primaryHex: String, scalingMode: WallpaperScalingMode)] = []
+            var matchedCount = 0
+
+            for sc in environment.screens {
+                let curSpace = activeSpace(for: sc)
+                let slotKey = Self.makeSpaceSlotKey(screenId: sc.id, spaceNumber: curSpace.spaceNumber)
+                guard let targetId = activeSpaceWallpapers[slotKey],
+                      let item = wallpapers.first(where: { $0.id == targetId && !$0.isGlobalBlocked }) else {
+                    continue
+                }
+                let scaling = activeSpaceScalingModes[slotKey] ?? activeScreenScalingModes[sc.id] ?? activeRule?.scalingMode ?? fallbackScalingMode
+                if activeScreenWallpapers[sc.id] != item.id {
+                    activeScreenWallpapers[sc.id] = item.id
+                }
+                if activeScreenScalingModes[sc.id] != scaling {
+                    activeScreenScalingModes[sc.id] = scaling
+                }
+                matchedCount += 1
+
+                if let nsScreen = WallpaperApplier.shared.findNSScreen(matching: sc) {
+                    perSpaceTargets.append((
+                        screen: nsScreen,
+                        spaceNumber: curSpace.spaceNumber,
+                        fileURL: item.fileURL,
+                        primaryHex: item.primaryHex,
+                        scalingMode: scaling
+                    ))
+                }
+            }
+
+            if !perSpaceTargets.isEmpty {
+                WallpaperApplier.shared.scheduleCurrentSpaceSystemSync(
+                    targets: perSpaceTargets,
+                    preferDarkBackdrop: preferDark
+                )
+            }
+            return matchedCount
+        }
+
+        guard syncWallpaperAcrossSpaces, !activeScreenWallpapers.isEmpty else { return 0 }
         var targets: [(screen: NSScreen, fileURL: URL, primaryHex: String, scalingMode: WallpaperScalingMode)] = []
 
         for sc in environment.screens {
@@ -3212,6 +3740,7 @@ public final class AppCoordinator {
 
     /// 一键在当前生效轮播源（直连列表或智能规则）下立即换下一张壁纸
     public func switchNextWallpaper(reason: String = "手动切换下一张") {
+        contextMonitor.refreshSpacesTopologyOnly()
         isDesktopReleasedToSystem = false
         let winner = RuleEngine.evaluateWinningRule(rules: rules, snapshot: environment)
         activeRuleId = winner?.id
@@ -3222,6 +3751,115 @@ public final class AppCoordinator {
             dispatchCurrentRotationPool()
         }
         scheduleRotationTimer()
+    }
+
+    /// 仅更换当前正在查看的激活桌面空间（Space）的壁纸，保留同一屏幕其他桌面空间的既有壁纸不变
+    public func switchNextWallpaperForCurrentSpaceOnly(reason: String = "仅更换当前桌面壁纸") {
+        contextMonitor.refreshSpacesTopologyOnly()
+        let screens = environment.screens
+        guard !screens.isEmpty else { return }
+
+        ensureIndependentSpaceModeSeededFromCurrentIfNeeded()
+        isDesktopReleasedToSystem = false
+
+        let winner = RuleEngine.evaluateWinningRule(rules: rules, snapshot: environment)
+        activeRuleId = winner?.id
+        activeTriggerReason = reason
+
+        let rule = (rotationSourceMode == .smartRules) ? winner : nil
+        let scalingMode = (rotationSourceMode == .smartRules ? rule?.scalingMode : nil) ?? fallbackScalingMode
+        let shuffle = (rotationSourceMode == .smartRules) ? (rule?.shuffleOrder ?? true) : directRotationShuffle
+        let preferDark = (environment.appearance == .dark)
+
+        // 收集所有非当前激活空间已占用的壁纸 ID，确保当前桌面换出的新壁纸不与其他桌面撞车
+        var occupiedByOtherSpaces = Set<UUID>()
+        for sc in screens {
+            let curAct = activeSpace(for: sc)
+            for sp in spaces(for: sc) where sp.spaceNumber != curAct.spaceNumber {
+                let key = Self.makeSpaceSlotKey(screenId: sc.id, spaceNumber: sp.spaceNumber)
+                if let existing = activeSpaceWallpapers[key] {
+                    occupiedByOtherSpaces.insert(existing)
+                }
+            }
+        }
+
+        var switchedSpaceTitle: String? = nil
+        for sc in screens {
+            let scSpaces = spaces(for: sc)
+            let curAct = activeSpace(for: sc)
+            let slotKey = Self.makeSpaceSlotKey(screenId: sc.id, spaceNumber: curAct.spaceNumber)
+            let currentWpId = activeSpaceWallpapers[slotKey] ?? activeScreenWallpapers[sc.id]
+
+            var candidates = currentCandidatesForScreen(sc)
+            let nonDup = candidates.filter { !occupiedByOtherSpaces.contains($0.id) && $0.id != currentWpId }
+            if !nonDup.isEmpty {
+                candidates = nonDup
+            }
+
+            guard let chosen = RuleEngine.pickNextWallpaper(
+                from: candidates,
+                currentWallpaperId: currentWpId,
+                shuffle: shuffle,
+                sequentialCursor: &sequentialCursor
+            ) else { continue }
+
+            if applyWallpaperToDesktopSurface(
+                item: chosen,
+                screen: sc,
+                space: curAct,
+                allScreenSpaces: scSpaces,
+                scalingMode: scalingMode,
+                preferDark: preferDark
+            ) {
+                activeSpaceWallpapers[slotKey] = chosen.id
+                activeSpaceScalingModes[slotKey] = scalingMode
+                activeScreenWallpapers[sc.id] = chosen.id
+                activeScreenScalingModes[sc.id] = scalingMode
+                occupiedByOtherSpaces.insert(chosen.id)
+                chosen.lastUsedAt = Date()
+                if switchedSpaceTitle == nil {
+                    switchedSpaceTitle = curAct.displayTitle
+                }
+            }
+        }
+        try? modelContext.save()
+        if let title = switchedSpaceTitle {
+            showToast("已更换「\(title)」壁纸")
+        }
+    }
+
+    /// 若当前尚处于统一模式，在执行单桌面精细操作前自动将各桌面空间以当前壁纸打底并无感切换至多桌面独立模式
+    private func ensureIndependentSpaceModeSeededFromCurrentIfNeeded() {
+        guard !isIndependentSpaceWallpaperMode else { return }
+        let preferDark = (environment.appearance == .dark)
+        for sc in environment.screens {
+            guard let curWpId = activeScreenWallpapers[sc.id],
+                  let curItem = wallpapers.first(where: { $0.id == curWpId && !$0.isGlobalBlocked }) else {
+                continue
+            }
+            let curScale = activeScreenScalingModes[sc.id] ?? activeRule?.scalingMode ?? fallbackScalingMode
+            let scSpaces = spaces(for: sc)
+            for sp in scSpaces {
+                let slotKey = Self.makeSpaceSlotKey(screenId: sc.id, spaceNumber: sp.spaceNumber)
+                if activeSpaceWallpapers[slotKey] == nil {
+                    activeSpaceWallpapers[slotKey] = curWpId
+                    activeSpaceScalingModes[slotKey] = curScale
+                    _ = applyWallpaperToDesktopSurface(
+                        item: curItem,
+                        screen: sc,
+                        space: sp,
+                        allScreenSpaces: scSpaces,
+                        scalingMode: curScale,
+                        preferDark: preferDark,
+                        transition: WallpaperTransitionStyle.none,
+                        syncToSystem: sp.isActive
+                    )
+                }
+            }
+        }
+        isSuppressingSpaceModeSideEffects = true
+        desktopSpaceMode = .independentPerSpace
+        isSuppressingSpaceModeSideEffects = false
     }
 
     // MARK: - 一键启用轮播、画廊指定列表轮播与快捷间隔调节
@@ -3533,24 +4171,110 @@ public final class AppCoordinator {
         showToast("轮播间隔已设为每 \(Self.formatRotationInterval(minutes))")
     }
 
-    /// 手动在画廊或详情页将指定壁纸应用到桌面
+    /// 手动设置桌面壁纸时的目标桌面空间作用范围
+    public enum ManualWallpaperSpaceScope: Equatable, Sendable {
+        case automatic                // 跟随当前模式：统一模式作用于全空间；多桌面独立模式仅作用于当前激活桌面
+        case currentActiveSpace       // 显式仅作用于当前激活桌面（必要时自动开启多桌面独立模式并保留其他桌面既有壁纸）
+        case specificSpace(UInt64)    // 显式作用于指定 spaceNumber 的桌面空间（必要时自动开启多桌面独立模式）
+        case allSpacesOnScreen        // 作用于目标显示器（或所有显示器）下的全部桌面空间
+    }
+
+    /// 手动在画廊或详情页将指定壁纸应用到桌面（支持按显示器及具体桌面空间精细投递）
     public func applyWallpaperManually(
         _ item: WallpaperItem,
         toScreen targetScreenInfo: ConnectedScreenInfo? = nil,
+        spaceScope: ManualWallpaperSpaceScope = .automatic,
         scalingMode overrideScaling: WallpaperScalingMode? = nil
     ) {
+        contextMonitor.refreshSpacesTopologyOnly()
         isDesktopReleasedToSystem = false
         let scaling = overrideScaling ?? activeRule?.scalingMode ?? fallbackScalingMode
         let preferDark = (environment.appearance == .dark)
 
-        if let screenInfo = targetScreenInfo,
-           let nsScreen = WallpaperApplier.shared.findNSScreen(matching: screenInfo) {
-            let ok = WallpaperApplier.shared.applyWallpaper(
-                fileURL: item.fileURL,
-                primaryHex: item.primaryHex,
+        // 当用户显式点选了「仅设为当前桌面」或「设为桌面 N」时，若尚未开启多桌面独立模式，自动打底开启
+        switch spaceScope {
+        case .currentActiveSpace, .specificSpace:
+            ensureIndependentSpaceModeSeededFromCurrentIfNeeded()
+        case .automatic, .allSpacesOnScreen:
+            break
+        }
+
+        if isIndependentSpaceWallpaperMode {
+            let candidateScreens: [ConnectedScreenInfo]
+            if let explicitScreen = targetScreenInfo {
+                candidateScreens = [explicitScreen]
+            } else if case .specificSpace(let spNum) = spaceScope,
+                      let matchedScreen = environment.screens.first(where: { sc in
+                          spaces(for: sc).contains(where: { $0.spaceNumber == spNum })
+                      }) {
+                candidateScreens = [matchedScreen]
+            } else {
+                candidateScreens = environment.screens
+            }
+
+            var appliedCount = 0
+            var lastSpaceLabel: String? = nil
+
+            for sc in candidateScreens {
+                let scSpaces = spaces(for: sc)
+                let targetSpaces: [DesktopSpaceInfo]
+                switch spaceScope {
+                case .automatic, .currentActiveSpace:
+                    targetSpaces = [activeSpace(for: sc)]
+                case .specificSpace(let spNum):
+                    targetSpaces = scSpaces.filter { $0.spaceNumber == spNum }
+                case .allSpacesOnScreen:
+                    targetSpaces = scSpaces
+                }
+
+                for sp in targetSpaces {
+                    let ok = applyWallpaperToDesktopSurface(
+                        item: item,
+                        screen: sc,
+                        space: sp,
+                        allScreenSpaces: scSpaces,
+                        scalingMode: scaling,
+                        preferDark: preferDark
+                    )
+                    if ok {
+                        let slotKey = Self.makeSpaceSlotKey(screenId: sc.id, spaceNumber: sp.spaceNumber)
+                        activeSpaceWallpapers[slotKey] = item.id
+                        activeSpaceScalingModes[slotKey] = scaling
+                        if sp.isActive {
+                            activeScreenWallpapers[sc.id] = item.id
+                            activeScreenScalingModes[sc.id] = scaling
+                        }
+                        appliedCount += 1
+                        lastSpaceLabel = sp.displayTitle
+                    }
+                }
+            }
+
+            if appliedCount > 0 {
+                item.lastUsedAt = Date()
+                try? modelContext.save()
+                if spaceScope == .allSpacesOnScreen && appliedCount > 1 {
+                    showToast("已设为全部 \(appliedCount) 个桌面空间壁纸 (\(scaling.shortName))")
+                } else if let spLabel = lastSpaceLabel {
+                    if let screenInfo = targetScreenInfo, environment.screens.count >= 2 {
+                        showToast("已设为「\(screenInfo.localizedName) · \(spLabel)」壁纸")
+                    } else {
+                        showToast("已设为「\(spLabel)」壁纸 (\(scaling.shortName))")
+                    }
+                } else {
+                    showToast("已设为桌面壁纸 (\(scaling.shortName))")
+                }
+            }
+            return
+        }
+
+        if let screenInfo = targetScreenInfo {
+            let ok = applyWallpaperToDesktopSurface(
+                item: item,
+                screen: screenInfo,
+                space: nil,
                 scalingMode: scaling,
-                preferDarkBackdrop: preferDark,
-                to: nsScreen
+                preferDark: preferDark
             )
             if ok {
                 activeScreenWallpapers[screenInfo.id] = item.id
@@ -3560,17 +4284,29 @@ public final class AppCoordinator {
                 showToast("已应用至「\(screenInfo.localizedName)」")
             }
         } else {
-            let ok = WallpaperApplier.shared.applyWallpaperToAllScreens(
+            var anyOk = false
+            for sc in environment.screens {
+                if applyWallpaperToDesktopSurface(
+                    item: item,
+                    screen: sc,
+                    space: nil,
+                    scalingMode: scaling,
+                    preferDark: preferDark
+                ) {
+                    activeScreenWallpapers[sc.id] = item.id
+                    activeScreenScalingModes[sc.id] = scaling
+                    anyOk = true
+                }
+            }
+            if !anyOk && WallpaperApplier.shared.applyWallpaperToAllScreens(
                 fileURL: item.fileURL,
                 primaryHex: item.primaryHex,
                 scalingMode: scaling,
                 preferDarkBackdrop: preferDark
-            )
-            if ok {
-                for sc in environment.screens {
-                    activeScreenWallpapers[sc.id] = item.id
-                    activeScreenScalingModes[sc.id] = scaling
-                }
+            ) {
+                anyOk = true
+            }
+            if anyOk {
                 item.lastUsedAt = Date()
                 try? modelContext.save()
                 showToast("已设为桌面壁纸 (\(scaling.shortName))")
@@ -3578,7 +4314,7 @@ public final class AppCoordinator {
         }
     }
 
-    /// 根据某条规则（或默认兜底池 nil）向各连接的显示器分发并渲染壁纸
+    /// 根据某条规则（或默认兜底池 nil）向各连接的显示器（及多桌面空间）分发并渲染壁纸
     private func dispatchWallpapers(for rule: ScheduleRuleItem?) {
         let screens = environment.screens
         guard !screens.isEmpty else { return }
@@ -3587,6 +4323,133 @@ public final class AppCoordinator {
         let scalingMode = rule?.scalingMode ?? fallbackScalingMode
         let shuffle = rule?.shuffleOrder ?? true
         let preferDark = (environment.appearance == .dark)
+        let checkFiles = !isInMemoryOnly
+
+        if isIndependentSpaceWallpaperMode {
+            var usedInThisRound = Set<UUID>()
+
+            if dispatchMode == .syncSame {
+                // 所有显示器按桌面空间序号（桌面 1、桌面 2、桌面 3）同步，但同一屏幕的不同桌面空间之间各自拥有不同壁纸
+                let primaryScreen = screens.first
+                let baseCandidates = RuleEngine.candidateWallpapers(
+                    for: rule,
+                    screen: primaryScreen,
+                    allWallpapers: wallpapers,
+                    albums: albums,
+                    fallbackFollowAppearance: fallbackFollowAppearance,
+                    currentAppearance: environment.appearance,
+                    allowR18: allowLocalR18InRotation,
+                    checkFileExistence: checkFiles
+                )
+                guard !baseCandidates.isEmpty else { return }
+                let maxSpaces = screens.map { spaces(for: $0).count }.max() ?? 1
+                var chosenByOrdinal: [Int: WallpaperItem] = [:]
+
+                for ord in 1...max(1, maxSpaces) {
+                    var pool = baseCandidates.filter { !usedInThisRound.contains($0.id) }
+                    if pool.isEmpty { pool = baseCandidates }
+                    let currentOrdinalWpId: UUID? = primaryScreen.flatMap { pSc in
+                        spaces(for: pSc).first(where: { $0.ordinalIndex == ord }).flatMap { sp in
+                            activeSpaceWallpapers[Self.makeSpaceSlotKey(screenId: pSc.id, spaceNumber: sp.spaceNumber)]
+                        }
+                    }
+                    if let picked = RuleEngine.pickNextWallpaper(
+                        from: pool,
+                        currentWallpaperId: currentOrdinalWpId,
+                        shuffle: shuffle,
+                        sequentialCursor: &sequentialCursor
+                    ) {
+                        chosenByOrdinal[ord] = picked
+                        usedInThisRound.insert(picked.id)
+                    }
+                }
+
+                for sc in screens {
+                    let scSpaces = spaces(for: sc)
+                    for sp in scSpaces {
+                        guard let chosen = chosenByOrdinal[sp.ordinalIndex] ?? chosenByOrdinal[1] else { continue }
+                        if applyWallpaperToDesktopSurface(
+                            item: chosen,
+                            screen: sc,
+                            space: sp,
+                            allScreenSpaces: scSpaces,
+                            scalingMode: scalingMode,
+                            preferDark: preferDark
+                        ) {
+                            let slotKey = Self.makeSpaceSlotKey(screenId: sc.id, spaceNumber: sp.spaceNumber)
+                            activeSpaceWallpapers[slotKey] = chosen.id
+                            activeSpaceScalingModes[slotKey] = scalingMode
+                            if sp.isActive {
+                                activeScreenWallpapers[sc.id] = chosen.id
+                                activeScreenScalingModes[sc.id] = scalingMode
+                            }
+                            chosen.lastUsedAt = Date()
+                        }
+                    }
+                }
+                try? modelContext.save()
+                return
+            }
+
+            // independentMatch / specificScreen：每块显示器的每个桌面空间各自独立抽取互不重复的匹配壁纸
+            for sc in screens {
+                if dispatchMode == .specificScreen,
+                   let targetName = rule?.targetScreenName,
+                   !targetName.isEmpty,
+                   !sc.localizedName.localizedCaseInsensitiveContains(targetName) {
+                    continue
+                }
+
+                let baseCandidates = RuleEngine.candidateWallpapers(
+                    for: rule,
+                    screen: sc,
+                    allWallpapers: wallpapers,
+                    albums: albums,
+                    fallbackFollowAppearance: fallbackFollowAppearance,
+                    currentAppearance: environment.appearance,
+                    allowR18: allowLocalR18InRotation,
+                    checkFileExistence: checkFiles
+                )
+                guard !baseCandidates.isEmpty else { continue }
+
+                let scSpaces = spaces(for: sc)
+                for sp in scSpaces {
+                    let slotKey = Self.makeSpaceSlotKey(screenId: sc.id, spaceNumber: sp.spaceNumber)
+                    let currentId = activeSpaceWallpapers[slotKey]
+                    var candidates = baseCandidates.filter { !usedInThisRound.contains($0.id) }
+                    if candidates.isEmpty {
+                        candidates = baseCandidates
+                    }
+
+                    guard let chosen = RuleEngine.pickNextWallpaper(
+                        from: candidates,
+                        currentWallpaperId: currentId,
+                        shuffle: shuffle,
+                        sequentialCursor: &sequentialCursor
+                    ) else { continue }
+
+                    if applyWallpaperToDesktopSurface(
+                        item: chosen,
+                        screen: sc,
+                        space: sp,
+                        allScreenSpaces: scSpaces,
+                        scalingMode: scalingMode,
+                        preferDark: preferDark
+                    ) {
+                        activeSpaceWallpapers[slotKey] = chosen.id
+                        activeSpaceScalingModes[slotKey] = scalingMode
+                        if sp.isActive {
+                            activeScreenWallpapers[sc.id] = chosen.id
+                            activeScreenScalingModes[sc.id] = scalingMode
+                        }
+                        usedInThisRound.insert(chosen.id)
+                        chosen.lastUsedAt = Date()
+                    }
+                }
+            }
+            try? modelContext.save()
+            return
+        }
 
         switch dispatchMode {
         case .syncSame:
@@ -3598,7 +4461,8 @@ public final class AppCoordinator {
                 albums: albums,
                 fallbackFollowAppearance: fallbackFollowAppearance,
                 currentAppearance: environment.appearance,
-                allowR18: allowLocalR18InRotation
+                allowR18: allowLocalR18InRotation,
+                checkFileExistence: checkFiles
             )
             let currentId = primaryScreen.flatMap { activeScreenWallpapers[$0.id] }
             guard let chosen = RuleEngine.pickNextWallpaper(
@@ -3608,16 +4472,21 @@ public final class AppCoordinator {
                 sequentialCursor: &sequentialCursor
             ) else { return }
 
-            if WallpaperApplier.shared.applyWallpaperToAllScreens(
-                fileURL: chosen.fileURL,
-                primaryHex: chosen.primaryHex,
-                scalingMode: scalingMode,
-                preferDarkBackdrop: preferDark
-            ) {
-                for sc in screens {
+            var appliedAny = false
+            for sc in screens {
+                if applyWallpaperToDesktopSurface(
+                    item: chosen,
+                    screen: sc,
+                    space: nil,
+                    scalingMode: scalingMode,
+                    preferDark: preferDark
+                ) {
                     activeScreenWallpapers[sc.id] = chosen.id
                     activeScreenScalingModes[sc.id] = scalingMode
+                    appliedAny = true
                 }
+            }
+            if appliedAny {
                 chosen.lastUsedAt = Date()
                 try? modelContext.save()
             }
@@ -3631,7 +4500,6 @@ public final class AppCoordinator {
                    !sc.localizedName.localizedCaseInsensitiveContains(targetName) {
                     continue
                 }
-                guard let nsScreen = WallpaperApplier.shared.findNSScreen(matching: sc) else { continue }
 
                 var candidates = RuleEngine.candidateWallpapers(
                     for: rule,
@@ -3640,7 +4508,8 @@ public final class AppCoordinator {
                     albums: albums,
                     fallbackFollowAppearance: fallbackFollowAppearance,
                     currentAppearance: environment.appearance,
-                    allowR18: allowLocalR18InRotation
+                    allowR18: allowLocalR18InRotation,
+                    checkFileExistence: checkFiles
                 )
                 // 多屏同时独立抽图时，若候选充足，尽量让左右两块屏幕抽到不同壁纸更具层次感
                 let nonDuplicate = candidates.filter { !usedInThisRound.contains($0.id) }
@@ -3656,12 +4525,12 @@ public final class AppCoordinator {
                     sequentialCursor: &sequentialCursor
                 ) else { continue }
 
-                if WallpaperApplier.shared.applyWallpaper(
-                    fileURL: chosen.fileURL,
-                    primaryHex: chosen.primaryHex,
+                if applyWallpaperToDesktopSurface(
+                    item: chosen,
+                    screen: sc,
+                    space: nil,
                     scalingMode: scalingMode,
-                    preferDarkBackdrop: preferDark,
-                    to: nsScreen
+                    preferDark: preferDark
                 ) {
                     activeScreenWallpapers[sc.id] = chosen.id
                     activeScreenScalingModes[sc.id] = scalingMode
@@ -3673,7 +4542,7 @@ public final class AppCoordinator {
         }
     }
 
-    /// 直连轮播模式下向所有连接的显示器独立匹配并分发壁纸
+    /// 直连轮播模式下向所有连接的显示器（及多桌面独立模式下的各个桌面空间）独立匹配并分发不重复壁纸
     private func dispatchCurrentRotationPool() {
         let screens = environment.screens
         guard !screens.isEmpty else { return }
@@ -3681,11 +4550,67 @@ public final class AppCoordinator {
         let scalingMode = fallbackScalingMode
         let shuffle = directRotationShuffle
         let preferDark = (environment.appearance == .dark)
+        let checkFiles = !isInMemoryOnly
 
         var usedInThisRound = Set<UUID>()
-        for sc in screens {
-            guard let nsScreen = WallpaperApplier.shared.findNSScreen(matching: sc) else { continue }
 
+        if isIndependentSpaceWallpaperMode {
+            for sc in screens {
+                let baseCandidates = RuleEngine.candidateWallpapersForDirectRotation(
+                    mode: rotationSourceMode,
+                    customPlaylist: customRotationPlaylist,
+                    screen: sc,
+                    allWallpapers: wallpapers,
+                    albums: albums,
+                    scalingMode: scalingMode,
+                    followAppearance: fallbackFollowAppearance,
+                    currentAppearance: environment.appearance,
+                    allowR18: allowLocalR18InRotation,
+                    checkFileExistence: checkFiles
+                )
+                guard !baseCandidates.isEmpty else { continue }
+
+                let scSpaces = spaces(for: sc)
+                for sp in scSpaces {
+                    let slotKey = Self.makeSpaceSlotKey(screenId: sc.id, spaceNumber: sp.spaceNumber)
+                    let currentId = activeSpaceWallpapers[slotKey]
+
+                    var candidates = baseCandidates.filter { !usedInThisRound.contains($0.id) }
+                    if candidates.isEmpty {
+                        candidates = baseCandidates
+                    }
+
+                    guard let chosen = RuleEngine.pickNextWallpaper(
+                        from: candidates,
+                        currentWallpaperId: currentId,
+                        shuffle: shuffle,
+                        sequentialCursor: &sequentialCursor
+                    ) else { continue }
+
+                    if applyWallpaperToDesktopSurface(
+                        item: chosen,
+                        screen: sc,
+                        space: sp,
+                        allScreenSpaces: scSpaces,
+                        scalingMode: scalingMode,
+                        preferDark: preferDark
+                    ) {
+                        activeSpaceWallpapers[slotKey] = chosen.id
+                        activeSpaceScalingModes[slotKey] = scalingMode
+                        if sp.isActive {
+                            activeScreenWallpapers[sc.id] = chosen.id
+                            activeScreenScalingModes[sc.id] = scalingMode
+                        }
+                        usedInThisRound.insert(chosen.id)
+                        chosen.lastUsedAt = Date()
+                    }
+                }
+            }
+            try? modelContext.save()
+            return
+        }
+
+        for sc in screens {
             var candidates = RuleEngine.candidateWallpapersForDirectRotation(
                 mode: rotationSourceMode,
                 customPlaylist: customRotationPlaylist,
@@ -3695,7 +4620,8 @@ public final class AppCoordinator {
                 scalingMode: scalingMode,
                 followAppearance: fallbackFollowAppearance,
                 currentAppearance: environment.appearance,
-                allowR18: allowLocalR18InRotation
+                allowR18: allowLocalR18InRotation,
+                checkFileExistence: checkFiles
             )
             let nonDuplicate = candidates.filter { !usedInThisRound.contains($0.id) }
             if !nonDuplicate.isEmpty {
@@ -3710,12 +4636,12 @@ public final class AppCoordinator {
                 sequentialCursor: &sequentialCursor
             ) else { continue }
 
-            if WallpaperApplier.shared.applyWallpaper(
-                fileURL: chosen.fileURL,
-                primaryHex: chosen.primaryHex,
+            if applyWallpaperToDesktopSurface(
+                item: chosen,
+                screen: sc,
+                space: nil,
                 scalingMode: scalingMode,
-                preferDarkBackdrop: preferDark,
-                to: nsScreen
+                preferDark: preferDark
             ) {
                 activeScreenWallpapers[sc.id] = chosen.id
                 activeScreenScalingModes[sc.id] = scalingMode
@@ -7298,7 +8224,7 @@ public final class AppCoordinator {
         }
     }
 
-    /// 若当前不允许 R-18 壁纸进入桌面轮播，且任一屏幕正在展示 R-18 壁纸，立即将其替换为常规安全壁纸
+    /// 若当前不允许 R-18 壁纸进入桌面轮播，且任一屏幕或任一桌面空间（含后台空间）正在展示 R-18 壁纸，立即将其替换为常规安全壁纸
     @discardableResult
     public func evictDisallowedR18FromActiveDesktopIfNeeded(silentToast: Bool = true) -> Bool {
         guard !allowLocalR18InRotation else { return false }
@@ -7308,20 +8234,102 @@ public final class AppCoordinator {
             guard let wp = lookup[wpId], wp.isR18 else { return nil }
             return screenId
         }
-        for (name, wpId) in persistedWallpapersByScreenName {
-            if lookup[wpId]?.isR18 == true {
-                persistedWallpapersByScreenName.removeValue(forKey: name)
-            }
+        let affectedSpaceSlots = activeSpaceWallpapers.compactMap { slotKey, wpId -> String? in
+            guard let wp = lookup[wpId], wp.isR18 else { return nil }
+            return slotKey
+        }
+        for (name, wpId) in persistedWallpapersByScreenName where lookup[wpId]?.isR18 == true {
+            persistedWallpapersByScreenName.removeValue(forKey: name)
+        }
+        for (slot, wpId) in persistedSpaceWallpapersBySlot where lookup[wpId]?.isR18 == true {
+            persistedSpaceWallpapersBySlot.removeValue(forKey: slot)
         }
 
-        guard !affectedScreenIds.isEmpty else { return false }
+        guard !affectedScreenIds.isEmpty || !affectedSpaceSlots.isEmpty else { return false }
 
         for screenId in affectedScreenIds {
             activeScreenWallpapers.removeValue(forKey: screenId)
         }
+        for slotKey in affectedSpaceSlots {
+            activeSpaceWallpapers.removeValue(forKey: slotKey)
+        }
+
+        let screensById = Dictionary(environment.screens.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+
+        // 若处于多桌面独立壁纸模式且有受影响的桌面空间槽位，仅精准为受影响的桌面空间补抽不重复的常规安全壁纸（保留其他安全桌面不变）
+        if isIndependentSpaceWallpaperMode && !affectedSpaceSlots.isEmpty {
+            var usedSafeIds = Set(activeSpaceWallpapers.values)
+            let preferDark = (environment.appearance == .dark)
+            let defaultScale = (rotationSourceMode == .smartRules ? activeRule?.scalingMode : nil) ?? fallbackScalingMode
+
+            for slotKey in affectedSpaceSlots {
+                guard let parsed = Self.parseSpaceSlotKey(slotKey) else { continue }
+                let scInfo = screensById[parsed.screenId]
+                let safePool: [WallpaperItem]
+                if rotationSourceMode == .smartRules {
+                    safePool = RuleEngine.candidateWallpapers(
+                        for: activeRule,
+                        screen: scInfo,
+                        allWallpapers: wallpapers,
+                        albums: albums,
+                        fallbackFollowAppearance: fallbackFollowAppearance,
+                        currentAppearance: environment.appearance,
+                        allowR18: false,
+                        checkFileExistence: !isInMemoryOnly
+                    )
+                } else {
+                    safePool = RuleEngine.candidateWallpapersForDirectRotation(
+                        mode: rotationSourceMode,
+                        customPlaylist: customRotationPlaylist,
+                        screen: scInfo,
+                        allWallpapers: wallpapers,
+                        albums: albums,
+                        scalingMode: fallbackScalingMode,
+                        followAppearance: fallbackFollowAppearance,
+                        currentAppearance: environment.appearance,
+                        allowR18: false,
+                        checkFileExistence: !isInMemoryOnly
+                    )
+                }
+                var candidates = safePool.filter { !usedSafeIds.contains($0.id) }
+                if candidates.isEmpty { candidates = safePool }
+
+                guard let replacement = RuleEngine.pickNextWallpaper(
+                    from: candidates,
+                    currentWallpaperId: nil,
+                    shuffle: true,
+                    sequentialCursor: &sequentialCursor
+                ) else { continue }
+
+                activeSpaceWallpapers[slotKey] = replacement.id
+                usedSafeIds.insert(replacement.id)
+
+                if let sc = scInfo {
+                    let scSpaces = spaces(for: sc)
+                    let matchedSp = scSpaces.first(where: { $0.spaceNumber == parsed.spaceNumber })
+                    let scale = activeSpaceScalingModes[slotKey] ?? defaultScale
+                    if matchedSp?.isActive == true {
+                        activeScreenWallpapers[sc.id] = replacement.id
+                    }
+                    if !isDesktopReleasedToSystem, let sp = matchedSp {
+                        _ = applyWallpaperToDesktopSurface(
+                            item: replacement,
+                            screen: sc,
+                            space: sp,
+                            allScreenSpaces: scSpaces,
+                            scalingMode: scale,
+                            preferDark: preferDark
+                        )
+                    }
+                }
+            }
+            if !silentToast && !isDesktopReleasedToSystem {
+                showToast("已将受限桌面空间切换为常规安全壁纸")
+            }
+            return true
+        }
 
         // 在内存测试或未连接物理 NSScreen 映射时，直接从安全候选池为受影响屏幕重抽替补壁纸
-        let screensById = Dictionary(environment.screens.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         if isInMemoryOnly || environment.screens.isEmpty {
             for screenId in affectedScreenIds {
                 let scInfo = screensById[screenId]

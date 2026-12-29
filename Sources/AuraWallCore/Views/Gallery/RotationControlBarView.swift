@@ -247,6 +247,7 @@ public struct RotationControlPopoverView: View {
             Divider().opacity(0.55)
             sourceModeSelectorSection
             intervalGridSection
+            perSpaceQuickToggleSection
             Divider().opacity(0.55)
             bottomQuickActionsRow
         }
@@ -577,6 +578,63 @@ public struct RotationControlPopoverView: View {
                 }
             }
         }
+    }
+
+    // MARK: - 3.5 同一屏幕多桌面空间独立壁纸快捷开关
+
+    private var perSpaceQuickToggleSection: some View {
+        let primaryCount = max(1, coordinator.primaryScreenSpaces.count)
+        let hasMulti = coordinator.environment.hasMultipleSpacesOnAnyScreen
+        return HStack(spacing: 8) {
+            Image(systemName: "squares.leading.rectangle")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(coordinator.isIndependentSpaceWallpaperMode ? Color.accentColor : .secondary)
+
+            VStack(alignment: .leading, spacing: 1.5) {
+                Text("每个桌面空间独立壁纸")
+                    .font(.system(size: 11.5, weight: .semibold))
+                Text(
+                    coordinator.isIndependentSpaceWallpaperMode
+                    ? "主屏 \(primaryCount) 个桌面各自独立"
+                    : "同一屏幕各桌面使用不同壁纸"
+                )
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 4)
+
+            if coordinator.isIndependentSpaceWallpaperMode && hasMulti {
+                Button {
+                    coordinator.switchNextWallpaperForCurrentSpaceOnly(reason: "轮播面板仅更换当前桌面壁纸")
+                } label: {
+                    Text("仅换当前")
+                        .font(.system(size: 10.5, weight: .medium))
+                }
+                .controlSize(.mini)
+                .help("仅更换当前激活桌面的壁纸，保留其他桌面不变")
+            }
+
+            Toggle(
+                "多桌面独立壁纸",
+                isOn: Binding(
+                    get: { coordinator.isIndependentSpaceWallpaperMode },
+                    set: { enabled in
+                        coordinator.desktopSpaceMode = enabled ? .independentPerSpace : .unifiedAcrossSpaces
+                    }
+                )
+            )
+            .toggleStyle(.switch)
+            .controlSize(.small)
+            .labelsHidden()
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 7)
+        .background(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(coordinator.isIndependentSpaceWallpaperMode ? Color.accentColor.opacity(0.08) : Color.primary.opacity(0.035))
+        )
     }
 
     // MARK: - 4. 底部抽图顺序、锁定与立即换图控制栏

@@ -1031,6 +1031,27 @@ final class AuraWallCoreTests: XCTestCase {
         coord.openSettings(tab: .general)
         try snapshotView(MainWindowView(coordinator: coord), width: 1240, height: 980, filename: "05_settings.png")
 
+        // 5.0b 多桌面空间（Spaces）独立壁纸模式 UI 快照验证（1200 最小宽度设置页 + 轮播弹出面板 + 画廊检视器）
+        if let firstSc = coord.environment.screens.first {
+            coord.contextMonitor.simulatedSpacesOverride = [
+                firstSc.id: [
+                    DesktopSpaceInfo(spaceNumber: 1, spaceUUID: "", ordinalIndex: 1, isActive: true),
+                    DesktopSpaceInfo(spaceNumber: 3, spaceUUID: "922E48C5-2C3C-49F1-97EB-4BCAD5BEC432", ordinalIndex: 2, isActive: false),
+                    DesktopSpaceInfo(spaceNumber: 4, spaceUUID: "637821B7-29A7-4C0C-85F1-D2B8664AB085", ordinalIndex: 3, isActive: false)
+                ]
+            ]
+            coord.desktopSpaceMode = .independentPerSpace
+            coord.dismissToast()
+            coord.openSettings(tab: .general)
+            try snapshotView(MainWindowView(coordinator: coord), width: 1200, height: 980, filename: "05_settings_per_space.png")
+            try snapshotView(RotationControlPopoverView(coordinator: coord), width: 344, height: 470, filename: "05_rotation_popover_per_space.png")
+            coord.selectedSection = .allWallpapers
+            try snapshotView(MainWindowView(coordinator: coord), width: 1200, height: 700, filename: "01b_gallery_per_space_compact.png")
+            coord.desktopSpaceMode = .unifiedAcrossSpaces
+            coord.contextMonitor.simulatedSpacesOverride = nil
+            coord.dismissToast()
+        }
+
         coord.openSettings(tab: .aiEngine)
         try snapshotView(MainWindowView(coordinator: coord), width: 1200, height: 860, filename: "05a_settings_ai_engine.png")
 
@@ -5696,6 +5717,184 @@ final class AuraWallCoreTests: XCTestCase {
             scriptContent.contains("<key>LSMultipleInstancesProhibited</key>"),
             "build_app.sh 必须在 Info.plist 中写入 LSMultipleInstancesProhibited 单实例保护"
         )
+    }
+
+    // MARK: - 33. 同一显示器多桌面空间（macOS Spaces）独立壁纸全生命周期测试
+
+    @MainActor
+    func testPerSpaceIndependentWallpapersLifecycle() throws {
+        // 1. 验证 WindowServer / com.apple.spaces 原始拓扑解析：过滤 Collapsed Space 与全屏应用空间 (type=4)，精准编号桌面 1/2/3
+        let mainScreen = ConnectedScreenInfo(
+            id: "4_GX321UR",
+            localizedName: "GX321UR",
+            pixelWidth: 3840,
+            pixelHeight: 2160,
+            isBuiltIn: false
+        )
+        let rawMonitors: [[String: Any]] = [
+            [
+                "Display Identifier": "3B4A1D41-472E-4EB0-A420-C0A2BE59CBF2",
+                "Current Space": ["ManagedSpaceID": 3, "id64": 3, "type": 0, "uuid": "SPACE-UUID-2"],
+                "Spaces": [
+                    ["ManagedSpaceID": 1, "id64": 1, "type": 0, "uuid": ""],
+                    ["ManagedSpaceID": 3, "id64": 3, "type": 0, "uuid": "SPACE-UUID-2"],
+                    ["ManagedSpaceID": 99, "id64": 99, "type": 4, "uuid": "FULLSCREEN-APP"],
+                    ["ManagedSpaceID": 4, "id64": 4, "type": 0, "uuid": "SPACE-UUID-3"]
+                ]
+            ],
+            [
+                "Display Identifier": "OFFLINE-OLD-DISPLAY",
+                "Collapsed Space": ["ManagedSpaceID": 2114, "id64": 2114, "type": 0, "uuid": "COLLAPSED"]
+            ]
+        ]
+
+        let parsed = ContextMonitor.parseSpacesByScreen(
+            fromRawMonitors: rawMonitors,
+            screens: [mainScreen],
+            screenMetaById: [mainScreen.id: (displayUUID: "3B4A1D41-472E-4EB0-A420-C0A2BE59CBF2", isMain: true)]
+        )
+        let snap = EnvironmentSnapshot(screens: [mainScreen], spacesByScreenId: parsed)
+        let normalSpaces = snap.spaces(forScreenId: mainScreen.id)
+        XCTAssertEqual(normalSpaces.count, 3, "应精准识别 3 个常规桌面并排除全屏应用空间与离线屏幕")
+        XCTAssertEqual(normalSpaces.map(\.displayTitle), ["桌面 1", "桌面 2", "桌面 3"])
+        XCTAssertEqual(snap.activeSpace(forScreenId: mainScreen.id)?.spaceNumber, 3)
+        XCTAssertEqual(snap.activeSpace(forScreenId: mainScreen.id)?.displayTitle, "桌面 2")
+        XCTAssertTrue(snap.hasMultipleSpacesOnAnyScreen)
+        XCTAssertEqual(snap.totalDesktopSpaceCount, 3)
+
+        // 2. 验证系统墙纸 Index.plist「在所有空间中显示」只读识别
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("aurawall_spaces_test_\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let individualPlistURL = tmpDir.appendingPathComponent("Index_individual.plist")
+        let individualPlist: [String: Any] = [
+            "AllSpacesAndDisplays": ["Type": "idle", "Idle": [String: Any]()]
+        ]
+        let indData = try PropertyListSerialization.data(fromPropertyList: individualPlist, format: .binary, options: 0)
+        try indData.write(to: individualPlistURL)
+        XCTAssertFalse(WallpaperApplier.isSystemShowOnAllSpacesEnabled(plistURL: individualPlistURL))
+
+        let allLinkedPlistURL = tmpDir.appendingPathComponent("Index_all.plist")
+        let allLinkedPlist: [String: Any] = [
+            "AllSpacesAndDisplays": ["Type": "linked", "Desktop": [String: Any]()]
+        ]
+        let allData = try PropertyListSerialization.data(fromPropertyList: allLinkedPlist, format: .binary, options: 0)
+        try allData.write(to: allLinkedPlistURL)
+        XCTAssertTrue(WallpaperApplier.isSystemShowOnAllSpacesEnabled(plistURL: allLinkedPlistURL))
+
+        // 3. 验证单屏幕 3 个桌面空间的独立壁纸分配、切换桌面同步、手动指定桌面、仅换当前桌面与 R-18 后台撤下
+        let coord = AppCoordinator(inMemoryOnly: true)
+        coord.contextMonitor.simulatedScreensOverride = [mainScreen]
+
+        let space1 = DesktopSpaceInfo(spaceNumber: 101, spaceUUID: "", ordinalIndex: 1, isActive: true)
+        let space2 = DesktopSpaceInfo(spaceNumber: 102, spaceUUID: "UUID-SP2", ordinalIndex: 2, isActive: false)
+        let space3 = DesktopSpaceInfo(spaceNumber: 103, spaceUUID: "UUID-SP3", ordinalIndex: 3, isActive: false)
+        coord.contextMonitor.simulatedSpacesOverride = [mainScreen.id: [space1, space2, space3]]
+
+        var createdItems: [WallpaperItem] = []
+        for i in 1...6 {
+            let fileURL = tmpDir.appendingPathComponent("wp_\(i).jpg")
+            try Data([0xFF, 0xD8, 0xFF, UInt8(i), 0xFF, 0xD9]).write(to: fileURL)
+            let wp = WallpaperItem(
+                title: "空间测试壁纸_\(i)",
+                filePath: fileURL.path,
+                fileHash: "hash_space_test_\(i)",
+                fileSizeBytes: 1024,
+                storageType: .managed,
+                pixelWidth: 3840,
+                pixelHeight: 2160,
+                primaryHex: "#223344",
+                standardColor: .blue,
+                brightness: .dark,
+                warmth: .cool,
+                styleCategory: .anime,
+                isAnalyzed: true
+            )
+            coord.modelContext.insert(wp)
+            createdItems.append(wp)
+        }
+        try coord.modelContext.save()
+        coord.reloadAllDataFromStore()
+
+        // 3a. 初始统一模式下：点击指定应用到「桌面 2」，应自动无感开启多桌面独立模式且仅改变桌面 2，保留桌面 1 与桌面 3 原图
+        coord.applyWallpaperManually(createdItems[0])
+        XCTAssertEqual(coord.desktopSpaceMode, .unifiedAcrossSpaces)
+        XCTAssertEqual(coord.activeScreenWallpapers[mainScreen.id], createdItems[0].id)
+
+        coord.applyWallpaperManually(createdItems[1], toScreen: mainScreen, spaceScope: .specificSpace(space2.spaceNumber))
+        XCTAssertEqual(coord.desktopSpaceMode, .independentPerSpace, "对指定单个桌面设壁纸应自动启用多桌面独立模式")
+        XCTAssertEqual(coord.activeWallpaperId(for: mainScreen, space: space1), createdItems[0].id, "桌面 1 应保留原壁纸")
+        XCTAssertEqual(coord.activeWallpaperId(for: mainScreen, space: space2), createdItems[1].id, "桌面 2 应更新为新指定壁纸")
+        XCTAssertEqual(coord.activeWallpaperId(for: mainScreen, space: space3), createdItems[0].id, "桌面 3 应保留原壁纸")
+
+        // 3b. 执行全桌面轮播切换：同一屏幕的 3 个桌面应自动抽取 3 张互不重复的壁纸
+        coord.switchNextWallpaper(reason: "测试多桌面去重轮播")
+        let wpSp1 = coord.activeWallpaperId(for: mainScreen, space: space1)
+        let wpSp2 = coord.activeWallpaperId(for: mainScreen, space: space2)
+        let wpSp3 = coord.activeWallpaperId(for: mainScreen, space: space3)
+        XCTAssertNotNil(wpSp1)
+        XCTAssertNotNil(wpSp2)
+        XCTAssertNotNil(wpSp3)
+        let distinctAssigned = Set([wpSp1!, wpSp2!, wpSp3!])
+        XCTAssertEqual(distinctAssigned.count, 3, "候选充足时同一屏幕的 3 个桌面空间必须分配到 3 张互不相同的壁纸")
+        XCTAssertEqual(coord.activeDesktopWallpaperIds, distinctAssigned, "桌面使用中集合应包含全部 3 个桌面的壁纸")
+        XCTAssertEqual(coord.primaryActiveWallpaper?.id, wpSp1, "主预览应显示当前激活的桌面 1 壁纸")
+
+        // 3c. 模拟用户在调度中心三指滑动切换到「桌面 2」
+        let space1Inactive = DesktopSpaceInfo(spaceNumber: 101, spaceUUID: "", ordinalIndex: 1, isActive: false)
+        let space2Active = DesktopSpaceInfo(spaceNumber: 102, spaceUUID: "UUID-SP2", ordinalIndex: 2, isActive: true)
+        coord.contextMonitor.simulatedSpacesOverride = [mainScreen.id: [space1Inactive, space2Active, space3]]
+        _ = coord.synchronizeActiveWallpapersForCurrentSpaceIfNeeded()
+
+        XCTAssertEqual(coord.primaryActiveWallpaper?.id, wpSp2, "滑到桌面 2 后主激活壁纸应立即跟随变为桌面 2 的壁纸")
+        XCTAssertEqual(coord.activeWallpaperId(for: mainScreen, space: space1Inactive), wpSp1, "桌面 1 壁纸不应被覆盖")
+        XCTAssertEqual(coord.activeWallpaperId(for: mainScreen, space: space3), wpSp3, "桌面 3 壁纸不应被覆盖")
+
+        // 3d. 在「桌面 2」点击常规「设为壁纸」(.automatic) 以及「仅更换当前桌面」，仅桌面 2 变化，桌面 1 与 3 不受影响
+        let manualTarget = createdItems.first(where: { !distinctAssigned.contains($0.id) })!
+        coord.applyWallpaperManually(manualTarget)
+        XCTAssertEqual(coord.activeWallpaperId(for: mainScreen, space: space2Active), manualTarget.id)
+        XCTAssertEqual(coord.activeWallpaperId(for: mainScreen, space: space1Inactive), wpSp1)
+        XCTAssertEqual(coord.activeWallpaperId(for: mainScreen, space: space3), wpSp3)
+
+        coord.switchNextWallpaperForCurrentSpaceOnly(reason: "测试仅换桌面 2")
+        let switchedSp2 = coord.activeWallpaperId(for: mainScreen, space: space2Active)
+        XCTAssertNotNil(switchedSp2)
+        XCTAssertNotEqual(switchedSp2, manualTarget.id, "当前桌面应已更换为下一张")
+        XCTAssertNotEqual(switchedSp2, wpSp1, "仅换当前桌面时不应与桌面 1 撞图")
+        XCTAssertNotEqual(switchedSp2, wpSp3, "仅换当前桌面时不应与桌面 3 撞图")
+        XCTAssertEqual(coord.activeWallpaperId(for: mainScreen, space: space1Inactive), wpSp1)
+        XCTAssertEqual(coord.activeWallpaperId(for: mainScreen, space: space3), wpSp3)
+
+        // 3e. 模拟用户在调度中心新建「桌面 4」，应自动为新桌面分配不重复壁纸；关闭「桌面 4」后自动清理槽位
+        let space4New = DesktopSpaceInfo(spaceNumber: 104, spaceUUID: "UUID-SP4", ordinalIndex: 4, isActive: true)
+        let space2Back = DesktopSpaceInfo(spaceNumber: 102, spaceUUID: "UUID-SP2", ordinalIndex: 2, isActive: false)
+        coord.contextMonitor.simulatedSpacesOverride = [mainScreen.id: [space1Inactive, space2Back, space3, space4New]]
+        _ = coord.synchronizeActiveWallpapersForCurrentSpaceIfNeeded()
+
+        let wpSp4 = coord.activeWallpaperId(for: mainScreen, space: space4New)
+        XCTAssertNotNil(wpSp4, "新创建的桌面 4 应自动获得独立壁纸")
+        XCTAssertFalse([wpSp1!, switchedSp2!, wpSp3!].contains(wpSp4!), "桌面 4 的壁纸应与前 3 个桌面互不重复")
+
+        coord.contextMonitor.simulatedSpacesOverride = [mainScreen.id: [space1Inactive, space2Active, space3]]
+        _ = coord.synchronizeActiveWallpapersForCurrentSpaceIfNeeded()
+        let closedSlotKey = AppCoordinator.makeSpaceSlotKey(screenId: mainScreen.id, spaceNumber: 104)
+        XCTAssertNil(coord.activeSpaceWallpapers[closedSlotKey], "已关闭的桌面 4 槽位应被自动清理回收")
+
+        // 3f. 验证后台桌面（桌面 3）若持有 R-18 壁纸且禁入轮播，标记为 R-18 或关闭 R-18 轮播门禁时均能精准撤换后台桌面而不打乱桌面 1/2
+        if let sp3Item = coord.wallpapers.first(where: { $0.id == wpSp3 }) {
+            coord.setAllowLocalR18InRotation(true, silentToast: true)
+            coord.setManualContentRating(.r18, for: sp3Item)
+            XCTAssertEqual(coord.activeWallpaperId(for: mainScreen, space: space3), wpSp3, "允许轮播 R-18 期间后台桌面 3 可正常保有该图")
+
+            coord.setAllowLocalR18InRotation(false, silentToast: true)
+            let newSp3 = coord.activeWallpaperId(for: mainScreen, space: space3)
+            XCTAssertNotNil(newSp3)
+            XCTAssertNotEqual(newSp3, wpSp3, "关闭 R-18 轮播权限后，后台桌面 3 的受限壁纸必须被自动撤下替换")
+            XCTAssertEqual(coord.activeWallpaperId(for: mainScreen, space: space1Inactive), wpSp1, "安全桌面 1 应保持原壁纸不变")
+            XCTAssertEqual(coord.activeWallpaperId(for: mainScreen, space: space2Active), switchedSp2, "安全桌面 2 应保持原壁纸不变")
+        }
     }
 }
 
