@@ -290,6 +290,7 @@ public struct GlassCardModifier: ViewModifier {
                         isHighlighted ? Color.accentColor.opacity(0.72) : Color.primary.opacity(0.085),
                         lineWidth: isHighlighted ? 1.5 : 1
                     )
+                    .allowsHitTesting(false)
             )
     }
 }
