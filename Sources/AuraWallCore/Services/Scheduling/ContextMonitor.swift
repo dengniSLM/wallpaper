@@ -409,18 +409,46 @@ public final class ContextMonitor {
             let screenNumber = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? UInt32(idx)
             let isBuiltIn = CGDisplayIsBuiltin(screenNumber) != 0
             let scale = screen.backingScaleFactor
-            let pw = Int(round(screen.frame.width * scale))
-            let ph = Int(round(screen.frame.height * scale))
+            let pw = max(1, Int(round(screen.frame.width * scale)))
+            let ph = max(1, Int(round(screen.frame.height * scale)))
+            let nativePx = detectNativeHardwarePixels(for: screenNumber)
             let id = "\(screenNumber)_\(screen.localizedName)"
             list.append(ConnectedScreenInfo(
                 id: id,
                 localizedName: screen.localizedName,
-                pixelWidth: max(1, pw),
-                pixelHeight: max(1, ph),
+                pixelWidth: pw,
+                pixelHeight: ph,
+                nativePixelWidth: nativePx?.width,
+                nativePixelHeight: nativePx?.height,
                 isBuiltIn: isBuiltIn
             ))
         }
         return list
+    }
+
+    /// 探测显示器物理面板的真实原生像素分辨率（通过 CoreGraphics `kDisplayModeNativeFlag` 标记，防止 macOS HiDPI 2x 缩放虚拟帧缓冲将 4K 屏虚高误判为 5K+ 或将 2K 屏虚高误判为 4K）
+    nonisolated public static func detectNativeHardwarePixels(
+        for displayID: CGDirectDisplayID
+    ) -> (width: Int, height: Int)? {
+        guard let modes = CGDisplayCopyAllDisplayModes(displayID, nil) as? [CGDisplayMode],
+              !modes.isEmpty else {
+            return nil
+        }
+        let nativeFlag = UInt32(kDisplayModeNativeFlag)
+        var best: (width: Int, height: Int, area: Int64)? = nil
+        for mode in modes where (mode.ioFlags & nativeFlag) != 0 {
+            let w = max(mode.width, mode.pixelWidth)
+            let h = max(mode.height, mode.pixelHeight)
+            guard w > 0, h > 0 else { continue }
+            let area = Int64(w) * Int64(h)
+            if best == nil || area > best!.area {
+                best = (w, h, area)
+            }
+        }
+        if let best = best {
+            return (best.width, best.height)
+        }
+        return nil
     }
 
     // MARK: - macOS 多桌面空间（Spaces）双通道实时拓扑探测

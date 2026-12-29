@@ -124,6 +124,7 @@ public enum RuleEngine {
         allWallpapers: [WallpaperItem],
         albums: [AlbumItem],
         fallbackFollowAppearance: Bool = true,
+        fallbackEnforceResolution: Bool = true,
         currentAppearance: SystemAppearanceMode = .dark,
         allowR18: Bool = false,
         checkFileExistence: Bool = true
@@ -159,6 +160,7 @@ public enum RuleEngine {
         // 2. 按规则目标源提取基础候选池
         var basePool: [WallpaperItem]
         var hasExplicitAspectIntent = false
+        var hasExplicitResolutionIntent = false
         if let rule = rule {
             switch rule.targetType {
             case .singleWallpaper:
@@ -182,6 +184,9 @@ public enum RuleEngine {
                 let filter = rule.smartFilter
                 if !filter.aspectCategories.isEmpty {
                     hasExplicitAspectIntent = true
+                }
+                if filter.minimumResolution != nil {
+                    hasExplicitResolutionIntent = true
                 }
                 let matched = available.filter { $0.matches(criteria: filter) }
                 basePool = matched
@@ -217,16 +222,35 @@ public enum RuleEngine {
             )
         }
 
-        // 4. 分辨率防糊过滤（长边至少达到屏幕长边的 65%，若无满足则优雅降级保留最高清子集）
-        if rule?.enforceResolutionCheck == true {
-            let minRequiredEdge = Int(Double(max(screen.pixelWidth, screen.pixelHeight)) * 0.65)
-            let hiRes = basePool.filter { max($0.pixelWidth, $0.pixelHeight) >= minRequiredEdge }
-            if !hiRes.isEmpty {
-                basePool = hiRes
-            }
+        // 4. 设备屏幕分辨率自适应阶梯过滤（5K+ 屏最低 4K、4K 屏最低 2K、2K/1080P 屏最低 1080P；若无满足则按档位逐级优雅降级）
+        let enforceResolution = rule?.enforceResolutionCheck ?? fallbackEnforceResolution
+        if !hasExplicitResolutionIntent && enforceResolution {
+            basePool = filterWallpapersAdaptiveToScreenResolution(basePool, screen: screen)
         }
 
         return basePool
+    }
+
+    /// 根据目标显示器的真实分辨率档位执行自适应阶梯过滤（如 4K 屏最低要求 2K 图、2K 屏最低要求 1080P 图；若特定池内暂无达标图，则逐级退一档保住次高清子集，绝不一步滑落混入 SD 低清小图）
+    public static func filterWallpapersAdaptiveToScreenResolution(
+        _ pool: [WallpaperItem],
+        screen: ConnectedScreenInfo
+    ) -> [WallpaperItem] {
+        guard !pool.isEmpty else { return [] }
+        let requiredMinTier = screen.minimumAdaptiveWallpaperTier
+        guard requiredMinTier > .sd else { return pool }
+
+        let descendingFallbackTiers = ResolutionTier.allCases
+            .filter { $0 <= requiredMinTier && $0 > .sd }
+            .sorted(by: >)
+
+        for tier in descendingFallbackTiers {
+            let qualified = pool.filter { $0.resolutionTier >= tier }
+            if !qualified.isEmpty {
+                return qualified
+            }
+        }
+        return pool
     }
 
     /// 根据目标显示器的真实画幅比例自适应优选候选壁纸（优先精准同画幅，无匹配时同方向近似画幅优雅降级，保底不空）
@@ -273,7 +297,7 @@ public enum RuleEngine {
         smartFilter: SmartFilterCriteria,
         excludedWallpaperIds: Set<UUID> = [],
         enforceAspectMatch: Bool = true,
-        enforceResolutionCheck: Bool = false,
+        enforceResolutionCheck: Bool = true,
         scalingMode: WallpaperScalingMode = .fill,
         screen: ConnectedScreenInfo?,
         allWallpapers: [WallpaperItem],
@@ -313,12 +337,11 @@ public enum RuleEngine {
             )
         }
 
-        if enforceResolutionCheck {
-            let minRequiredEdge = Int(Double(max(screen.pixelWidth, screen.pixelHeight)) * 0.65)
-            let hiRes = effectivePool.filter { max($0.pixelWidth, $0.pixelHeight) >= minRequiredEdge }
-            if !hiRes.isEmpty {
-                effectivePool = hiRes
-            }
+        if smartFilter.minimumResolution == nil && enforceResolutionCheck {
+            effectivePool = filterWallpapersAdaptiveToScreenResolution(
+                effectivePool,
+                screen: screen
+            )
         }
 
         return (basePool.count, effectivePool.count)
@@ -333,6 +356,7 @@ public enum RuleEngine {
         albums: [AlbumItem],
         scalingMode: WallpaperScalingMode = .fill,
         followAppearance: Bool = false,
+        enforceResolutionCheck: Bool = true,
         currentAppearance: SystemAppearanceMode = .dark,
         allowR18: Bool = false,
         checkFileExistence: Bool = true
@@ -361,6 +385,7 @@ public enum RuleEngine {
         // 2. 按直连轮播模式提取目标壁纸池
         var basePool: [WallpaperItem]
         var hasExplicitAspectIntent = false
+        var hasExplicitResolutionIntent = false
 
         switch mode {
         case .smartRules:
@@ -420,6 +445,9 @@ public enum RuleEngine {
                 if !playlist.filter.aspectCategories.isEmpty {
                     hasExplicitAspectIntent = true
                 }
+                if playlist.filter.minimumResolution != nil {
+                    hasExplicitResolutionIntent = true
+                }
                 basePool = basePool.filter { $0.matches(criteria: playlist.filter) }
             }
         }
@@ -452,6 +480,11 @@ public enum RuleEngine {
             if !aspectFiltered.isEmpty {
                 basePool = aspectFiltered
             }
+        }
+
+        // 4. 若用户未显式锁定最低清晰度筛选胶囊，按当前连接显示器的真实分辨率执行自适应阶梯过滤（4K 屏最低 2K、2K 屏最低 1080P、5K+ 屏最低 4K）
+        if !hasExplicitResolutionIntent && enforceResolutionCheck {
+            basePool = filterWallpapersAdaptiveToScreenResolution(basePool, screen: screen)
         }
 
         return basePool

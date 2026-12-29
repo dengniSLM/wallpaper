@@ -948,8 +948,9 @@ final class AuraWallCoreTests: XCTestCase {
             coord.dismissToast()
         }
 
-        // 3. 智能条件规则引擎页 + 规则编辑弹窗（验证「根据屏幕自适应」与手动指定「横屏/宽屏/竖屏/方屏」两种状态）
+        // 3. 智能条件规则引擎页 + 规则编辑弹窗（验证 1200 最小宽度与 1240 标准宽度，以及「根据屏幕自适应」与手动指定「横屏/宽屏 + ≥4K」两种状态）
         coord.selectedSection = .rulesEngine
+        try snapshotView(MainWindowView(coordinator: coord), width: 1200, height: 800, filename: "03_rules_engine_compact.png")
         try snapshotView(MainWindowView(coordinator: coord), width: 1240, height: 800, filename: "03_rules_engine.png")
 
         func snapshotRuleEditorScrolledToBottom(_ sheet: RuleEditorSheet, filename: String) throws {
@@ -1001,6 +1002,7 @@ final class AuraWallCoreTests: XCTestCase {
             )
             var explicitFilter = daytimeRule.smartFilter
             explicitFilter.aspectCategories = [.standardLandscape, .ultrawide]
+            explicitFilter.minimumResolution = .uhd4K
             let prevFilter = daytimeRule.smartFilter
             daytimeRule.smartFilter = explicitFilter
             try snapshotRuleEditorScrolledToBottom(
@@ -6209,6 +6211,204 @@ final class AuraWallCoreTests: XCTestCase {
         coord.trashSingleWallpaperFromDuplicateView(restoredA, forceMoveToTrash: true)
         recordedTrashCleanups.append(contentsOf: coord.lastTrashedItemURLs)
         XCTAssertFalse(fm.fileExists(atPath: fileA.path), "查重单图右键选择直接删除原文件时应无视 keepExternalFiles 策略将外部原文件移至废纸篓")
+    }
+
+    // MARK: - 35. 轮播壁纸设备分辨率自适应阶梯过滤、macOS HiDPI 物理像素防虚高与全轮播路径测试
+
+    @MainActor
+    func testDeviceAdaptiveResolutionFilteringAndHiDPICapping() throws {
+        // 0. 校验新增 UI SF Symbol 图标非空有效
+        XCTAssertNotNil(NSImage(systemSymbolName: "sparkles.tv", accessibilityDescription: nil))
+
+        // 1. 验证各设备分辨率档位对应的最低壁纸清晰度阶梯（5K+ -> 4K, 4K -> 2K, 2K -> 1080P, 1080P -> 1080P, SD -> SD）
+        XCTAssertEqual(ResolutionTier.uhd5K.minimumAdaptiveWallpaperTier, .uhd4K)
+        XCTAssertEqual(ResolutionTier.uhd4K.minimumAdaptiveWallpaperTier, .qhd)
+        XCTAssertEqual(ResolutionTier.qhd.minimumAdaptiveWallpaperTier, .fhd)
+        XCTAssertEqual(ResolutionTier.fhd.minimumAdaptiveWallpaperTier, .fhd)
+        XCTAssertEqual(ResolutionTier.sd.minimumAdaptiveWallpaperTier, .sd)
+
+        // 2. 验证 macOS HiDPI 2x 超采样虚拟帧缓冲下的真实物理面板像素封顶保护
+        // 场景 A：物理 4K 显示器 (3840×2160) 开启「看起来像 2560×1440」HiDPI，产生 5120×2880 虚拟 backing 帧缓冲 -> 必须精准识别为 4K 屏 (最低 2K)，绝不误判为 5K+ 误杀 2K 壁纸
+        let scaled4KMonitor = ConnectedScreenInfo(
+            id: "1_4K_HiDPI",
+            localizedName: "27-inch 4K Scaled",
+            pixelWidth: 5120,
+            pixelHeight: 2880,
+            nativePixelWidth: 3840,
+            nativePixelHeight: 2160,
+            isBuiltIn: false
+        )
+        XCTAssertEqual(scaled4KMonitor.resolutionTier, .uhd4K)
+        XCTAssertEqual(scaled4KMonitor.minimumAdaptiveWallpaperTier, .qhd)
+        XCTAssertEqual(scaled4KMonitor.aspectCategory, .standardLandscape)
+
+        // 场景 B：物理 2K 15 寸 MacBook Air (2880×1864) 开启「更多空间」HiDPI，产生 3840×2486 虚拟帧缓冲 -> 必须精准识别为 2K 屏 (最低 1080P)，绝不误判为 4K 误杀 1080P 壁纸
+        let scaled2KMacBook = ConnectedScreenInfo(
+            id: "2_MBA15_MoreSpace",
+            localizedName: "Built-in Liquid Retina",
+            pixelWidth: 3840,
+            pixelHeight: 2486,
+            nativePixelWidth: 2880,
+            nativePixelHeight: 1864,
+            isBuiltIn: true
+        )
+        XCTAssertEqual(scaled2KMacBook.resolutionTier, .qhd)
+        XCTAssertEqual(scaled2KMacBook.minimumAdaptiveWallpaperTier, .fhd)
+
+        // 场景 C：竖屏旋转 90° 的物理 4K 副屏 (framePx: 2880×5120, native: 3840×2160) -> 保持竖屏画幅且定级为 4K 屏
+        let rotatedPortrait4K = ConnectedScreenInfo(
+            id: "3_Portrait_4K",
+            localizedName: "Dell 4K Vertical",
+            pixelWidth: 2880,
+            pixelHeight: 5120,
+            nativePixelWidth: 3840,
+            nativePixelHeight: 2160,
+            isBuiltIn: false
+        )
+        XCTAssertEqual(rotatedPortrait4K.aspectCategory, .portrait)
+        XCTAssertEqual(rotatedPortrait4K.resolutionTier, .uhd4K)
+        XCTAssertEqual(rotatedPortrait4K.minimumAdaptiveWallpaperTier, .qhd)
+
+        // 场景 D：真 5K Apple Studio Display (物理原生即 5120×2880) -> 定级 5K+，最低 4K
+        let studioDisplay5K = ConnectedScreenInfo(
+            id: "4_StudioDisplay",
+            localizedName: "Studio Display",
+            pixelWidth: 5120,
+            pixelHeight: 2880,
+            nativePixelWidth: 5120,
+            nativePixelHeight: 2880,
+            isBuiltIn: false
+        )
+        XCTAssertEqual(studioDisplay5K.resolutionTier, .uhd5K)
+        XCTAssertEqual(studioDisplay5K.minimumAdaptiveWallpaperTier, .uhd4K)
+
+        let screen1080P = ConnectedScreenInfo(
+            id: "5_FHD",
+            localizedName: "1080P Portable",
+            pixelWidth: 1920,
+            pixelHeight: 1080,
+            isBuiltIn: false
+        )
+        let screenSD = ConnectedScreenInfo(
+            id: "6_SD",
+            localizedName: "Compact Aux",
+            pixelWidth: 1280,
+            pixelHeight: 800,
+            isBuiltIn: false
+        )
+
+        // 3. 构造涵盖 SD / 1080P / 2K / 4K / 5K+ 五档清晰度的标准横屏壁纸集
+        let wpSD = WallpaperItem(title: "SD老图", filePath: "/tmp/res_sd.jpg", fileHash: "h_res_sd", pixelWidth: 1366, pixelHeight: 768, brightness: .light)
+        let wp1080P = WallpaperItem(title: "1080P壁纸", filePath: "/tmp/res_fhd.jpg", fileHash: "h_res_fhd", pixelWidth: 1920, pixelHeight: 1080, brightness: .light, isFavorite: true)
+        let wp2K = WallpaperItem(title: "2K壁纸", filePath: "/tmp/res_2k.jpg", fileHash: "h_res_2k", pixelWidth: 2560, pixelHeight: 1440, brightness: .light, isFavorite: true)
+        let wp4K = WallpaperItem(title: "4K壁纸", filePath: "/tmp/res_4k.jpg", fileHash: "h_res_4k", pixelWidth: 3840, pixelHeight: 2160, brightness: .light, isFavorite: true)
+        let wp5K = WallpaperItem(title: "5K壁纸", filePath: "/tmp/res_5k.jpg", fileHash: "h_res_5k", pixelWidth: 5120, pixelHeight: 2880, brightness: .light)
+        let allWallpapers = [wpSD, wp1080P, wp2K, wp4K, wp5K]
+
+        // 新建规则默认 enforceResolutionCheck 必须为 true
+        let defaultAdaptiveRule = ScheduleRuleItem(
+            name: "日间明亮清新",
+            priority: 0,
+            targetType: .smartFilter,
+            smartFilter: SmartFilterCriteria(brightnessLevels: [.light])
+        )
+        XCTAssertTrue(defaultAdaptiveRule.enforceResolutionCheck, "新建或模板规则应默认开启设备分辨率自适应过滤")
+
+        // 4K 设备 -> 严格保留 ≥ 2K (2K / 4K / 5K+)，剔除 1080P 与 SD
+        XCTAssertEqual(
+            Set(RuleEngine.candidateWallpapers(for: defaultAdaptiveRule, screen: scaled4KMonitor, allWallpapers: allWallpapers, albums: [], checkFileExistence: false).map(\.id)),
+            Set([wp2K.id, wp4K.id, wp5K.id])
+        )
+        // 2K 设备 -> 严格保留 ≥ 1080P (1080P / 2K / 4K / 5K+)，剔除 SD
+        XCTAssertEqual(
+            Set(RuleEngine.candidateWallpapers(for: defaultAdaptiveRule, screen: scaled2KMacBook, allWallpapers: allWallpapers, albums: [], checkFileExistence: false).map(\.id)),
+            Set([wp1080P.id, wp2K.id, wp4K.id, wp5K.id])
+        )
+        // 5K+ 设备 -> 严格保留 ≥ 4K (4K / 5K+)，剔除 2K / 1080P / SD
+        XCTAssertEqual(
+            Set(RuleEngine.candidateWallpapers(for: defaultAdaptiveRule, screen: studioDisplay5K, allWallpapers: allWallpapers, albums: [], checkFileExistence: false).map(\.id)),
+            Set([wp4K.id, wp5K.id])
+        )
+        // 1080P 设备 -> 保留 ≥ 1080P，剔除 SD
+        XCTAssertEqual(
+            Set(RuleEngine.candidateWallpapers(for: defaultAdaptiveRule, screen: screen1080P, allWallpapers: allWallpapers, albums: [], checkFileExistence: false).map(\.id)),
+            Set([wp1080P.id, wp2K.id, wp4K.id, wp5K.id])
+        )
+        // SD 小副屏 -> 全保留
+        XCTAssertEqual(
+            RuleEngine.candidateWallpapers(for: defaultAdaptiveRule, screen: screenSD, allWallpapers: allWallpapers, albums: [], checkFileExistence: false).count,
+            5
+        )
+
+        // 4. 验证阶梯式逐级优雅降级：当 5K+ 屏幕在无 4K 图的池 [SD, 1080P, 2K] 中抽图时，只退一档选 [2K]，绝不混入 1080P 和 SD！
+        XCTAssertEqual(
+            RuleEngine.candidateWallpapers(for: defaultAdaptiveRule, screen: studioDisplay5K, allWallpapers: [wpSD, wp1080P, wp2K], albums: [], checkFileExistence: false).map(\.id),
+            [wp2K.id]
+        )
+        // 当 4K 屏幕在无 2K 图的池 [SD, 1080P] 中抽图时，只退一档选 [1080P]，依然剔除 SD！
+        XCTAssertEqual(
+            RuleEngine.candidateWallpapers(for: defaultAdaptiveRule, screen: scaled4KMonitor, allWallpapers: [wpSD, wp1080P], albums: [], checkFileExistence: false).map(\.id),
+            [wp1080P.id]
+        )
+
+        // 5. 验证用户在规则中显式锁定固定清晰度胶囊（如在 4K 屏上显式指定 ≥ 1080P，或在 2K 屏上显式指定 ≥ 4K）时，严格尊重用户显式意图
+        let explicit1080Rule = ScheduleRuleItem(
+            name: "显式1080P+",
+            priority: 10,
+            targetType: .smartFilter,
+            smartFilter: SmartFilterCriteria(minimumResolution: .fhd),
+            enforceResolutionCheck: true
+        )
+        XCTAssertEqual(
+            Set(RuleEngine.candidateWallpapers(for: explicit1080Rule, screen: scaled4KMonitor, allWallpapers: allWallpapers, albums: [], checkFileExistence: false).map(\.id)),
+            Set([wp1080P.id, wp2K.id, wp4K.id, wp5K.id])
+        )
+
+        // 6. 验证默认兜底池 (rule == nil) 与直连一键轮播模式 (.allWallpapers / .favoritesOnly / .customPlaylist) 同样按设备分辨率过滤
+        XCTAssertEqual(
+            Set(RuleEngine.candidateWallpapers(for: nil, screen: scaled4KMonitor, allWallpapers: allWallpapers, albums: [], fallbackFollowAppearance: false, fallbackEnforceResolution: true, checkFileExistence: false).map(\.id)),
+            Set([wp2K.id, wp4K.id, wp5K.id])
+        )
+        XCTAssertEqual(
+            Set(RuleEngine.candidateWallpapersForDirectRotation(mode: .favoritesOnly, customPlaylist: nil, screen: scaled4KMonitor, allWallpapers: allWallpapers, albums: [], checkFileExistence: false).map(\.id)),
+            Set([wp2K.id, wp4K.id]),
+            "4K 屏幕直连收藏轮播应自动过滤掉 1080P 收藏图，仅保留 ≥2K 收藏图"
+        )
+        // 规则编辑弹窗实时预览数量必须与实际候选池严格一致
+        let preview4K = RuleEngine.previewSmartFilterCandidates(
+            smartFilter: defaultAdaptiveRule.smartFilter,
+            enforceAspectMatch: true,
+            enforceResolutionCheck: true,
+            screen: scaled4KMonitor,
+            allWallpapers: allWallpapers,
+            checkFileExistence: false
+        )
+        XCTAssertEqual(preview4K.baseMatchedCount, 5)
+        XCTAssertEqual(preview4K.effectiveScreenMatchedCount, 3)
+
+        // 7. 验证「所有屏幕同步同一张」在 2K 主屏 + 4K 副屏联屏时自动对齐高分副屏选 ≥2K 壁纸
+        let refScreen = AppCoordinator.syncSameReferenceScreen(from: [scaled2KMacBook, scaled4KMonitor])
+        XCTAssertEqual(refScreen?.id, scaled4KMonitor.id)
+
+        // 8. 验证存量旧规则一次性平滑升级迁移（首次升级开启，后续尊重用户手动关闭）
+        let coord = AppCoordinator(inMemoryOnly: true)
+        let legacyRule = ScheduleRuleItem(name: "旧版未勾选规则", priority: 0, enforceResolutionCheck: false)
+        coord.modelContext.insert(legacyRule)
+        coord.saveStore()
+
+        let suiteName = "com.aurawall.tests.res_migration_\(UUID().uuidString)"
+        let isolatedDefaults = UserDefaults(suiteName: suiteName)!
+        defer { isolatedDefaults.removePersistentDomain(forName: suiteName) }
+
+        let migratedCount = coord.migrateExistingRulesAdaptiveResolutionIfNeeded(defaults: isolatedDefaults)
+        XCTAssertEqual(migratedCount, 1)
+        XCTAssertTrue(legacyRule.enforceResolutionCheck, "首次升级迁移应自动为旧规则开启自适应分辨率过滤")
+
+        legacyRule.enforceResolutionCheck = false
+        coord.saveStore()
+        let secondRunCount = coord.migrateExistingRulesAdaptiveResolutionIfNeeded(defaults: isolatedDefaults)
+        XCTAssertEqual(secondRunCount, 0, "迁移仅执行一次，用户后续主动关闭时绝不被二次覆盖")
+        XCTAssertFalse(legacyRule.enforceResolutionCheck)
     }
 }
 

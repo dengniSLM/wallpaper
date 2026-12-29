@@ -420,6 +420,8 @@ public struct ConnectedScreenInfo: Equatable, Identifiable, Sendable {
     public let localizedName: String  // 显示器名称，如 "Built-in Retina Display" / "LG UltraWide"
     public let pixelWidth: Int
     public let pixelHeight: Int
+    public let nativePixelWidth: Int  // 硬件物理面板原生像素宽（用于规避 macOS HiDPI 2x 超采样帧缓冲虚高）
+    public let nativePixelHeight: Int // 硬件物理面板原生像素高
     public let isBuiltIn: Bool
 
     public var aspectRatio: Double {
@@ -431,11 +433,46 @@ public struct ConnectedScreenInfo: Equatable, Identifiable, Sendable {
         AspectCategory.classify(width: pixelWidth, height: pixelHeight)
     }
 
-    public init(id: String, localizedName: String, pixelWidth: Int, pixelHeight: Int, isBuiltIn: Bool) {
+    /// 排除 macOS HiDPI 2x 超采样虚拟帧缓冲膨胀后的真实有效设备像素宽高：
+    /// 例如 4K 物理屏开启「看起来像 2560×1440」产生 5120×2880 虚拟帧缓冲，或 2K 内置视网膜屏开启「更多空间」产生 3840+ 帧缓冲时，自动以物理面板真实像素封顶定级。
+    public var effectiveDevicePixels: (width: Int, height: Int) {
+        let frameMax = max(pixelWidth, pixelHeight)
+        let nativeMax = max(nativePixelWidth, nativePixelHeight)
+        if nativeMax > 0 && frameMax > nativeMax {
+            let isPortraitFrame = pixelHeight > pixelWidth
+            let longEdge = max(nativePixelWidth, nativePixelHeight)
+            let shortEdge = min(nativePixelWidth, nativePixelHeight)
+            return isPortraitFrame ? (shortEdge, longEdge) : (longEdge, shortEdge)
+        }
+        return (pixelWidth, pixelHeight)
+    }
+
+    /// 当前显示器的真实清晰度档位（SD / 1080P / 2K / 4K / 5K+）
+    public var resolutionTier: ResolutionTier {
+        let px = effectiveDevicePixels
+        return ResolutionTier.classify(width: px.width, height: px.height)
+    }
+
+    /// 当前显示器在轮播壁纸时自适应要求的最低图片清晰度档位（4K 屏 -> 2K，2K 屏 -> 1080P，5K+ 屏 -> 4K）
+    public var minimumAdaptiveWallpaperTier: ResolutionTier {
+        resolutionTier.minimumAdaptiveWallpaperTier
+    }
+
+    public init(
+        id: String,
+        localizedName: String,
+        pixelWidth: Int,
+        pixelHeight: Int,
+        nativePixelWidth: Int? = nil,
+        nativePixelHeight: Int? = nil,
+        isBuiltIn: Bool
+    ) {
         self.id = id
         self.localizedName = localizedName
         self.pixelWidth = pixelWidth
         self.pixelHeight = pixelHeight
+        self.nativePixelWidth = nativePixelWidth ?? pixelWidth
+        self.nativePixelHeight = nativePixelHeight ?? pixelHeight
         self.isBuiltIn = isBuiltIn
     }
 }

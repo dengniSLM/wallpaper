@@ -177,7 +177,7 @@ public enum AspectCategory: String, Codable, CaseIterable, Identifiable, Sendabl
 }
 
 /// 分辨率清晰度分级
-public enum ResolutionTier: String, Codable, CaseIterable, Identifiable, Sendable {
+public enum ResolutionTier: String, Codable, CaseIterable, Identifiable, Comparable, Sendable {
     case sd = "SD"
     case fhd = "1080P"
     case qhd = "2K"
@@ -185,6 +185,59 @@ public enum ResolutionTier: String, Codable, CaseIterable, Identifiable, Sendabl
     case uhd5K = "5K+"
 
     public var id: String { rawValue }
+
+    /// 清晰度阶梯序数（用于跨档位比较与逐级优雅降级）
+    public var rank: Int {
+        switch self {
+        case .sd: return 0
+        case .fhd: return 1
+        case .qhd: return 2
+        case .uhd4K: return 3
+        case .uhd5K: return 4
+        }
+    }
+
+    public static func < (lhs: ResolutionTier, rhs: ResolutionTier) -> Bool {
+        lhs.rank < rhs.rank
+    }
+
+    /// 供规则编辑器显式指定最低清晰度的可选档位列表
+    public static let selectableMinimumTiers: [ResolutionTier] = [.fhd, .qhd, .uhd4K, .uhd5K]
+
+    /// 面向智能条件规则「清晰度」胶囊栏的精炼名称
+    public var ruleMinimumLabel: String {
+        switch self {
+        case .sd: return "不限"
+        case .fhd, .qhd, .uhd4K, .uhd5K: return "≥ \(rawValue)"
+        }
+    }
+
+    /// 面向智能条件规则「清晰度」胶囊栏的悬停说明
+    public var ruleMinimumTooltip: String {
+        switch self {
+        case .sd: return "不限制最低分辨率"
+        case .fhd: return "仅轮播 1080P 及以上清晰度壁纸（长边 ≥ 1800 或短边 ≥ 1000）"
+        case .qhd: return "仅轮播 2K 及以上清晰度壁纸（长边 ≥ 2400 或短边 ≥ 1400）"
+        case .uhd4K: return "仅轮播 4K 及以上超高清壁纸（长边 ≥ 3600 或短边 ≥ 2000）"
+        case .uhd5K: return "仅轮播 5K+ 极致超高清壁纸（长边 ≥ 5000 或短边 ≥ 2800）"
+        }
+    }
+
+    /// 根据当前设备显示器的分辨率档位，返回自动轮播所需的最低壁纸清晰度档位（向下兼容一档，保底 1080P，SD 屏保底 SD）：
+    /// - 5K+ 设备屏幕 -> 最低要求 4K 壁纸
+    /// - 4K  设备屏幕 -> 最低要求 2K 壁纸
+    /// - 2K  设备屏幕 -> 最低要求 1080P 壁纸
+    /// - 1080P 设备屏幕 -> 最低要求 1080P 壁纸
+    /// - SD  设备屏幕 -> 最低要求 SD 壁纸
+    public var minimumAdaptiveWallpaperTier: ResolutionTier {
+        switch self {
+        case .uhd5K: return .uhd4K
+        case .uhd4K: return .qhd
+        case .qhd: return .fhd
+        case .fhd: return .fhd
+        case .sd: return .sd
+        }
+    }
 
     public static func classify(width: Int, height: Int) -> ResolutionTier {
         let maxEdge = max(width, height)

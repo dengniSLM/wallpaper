@@ -44,11 +44,16 @@ public struct RuleEditorSheet: View {
     @State private var targetScreenName: String = ""
     @State private var scalingMode: WallpaperScalingMode = .fill
     @State private var enforceAspectMatch: Bool = true
-    @State private var enforceResolutionCheck: Bool = false
+    @State private var enforceResolutionCheck: Bool = true
 
     /// 当前动态智能筛选池是否处于「根据屏幕自适应」尺寸模式
     private var isScreenAdaptiveAspect: Bool {
         smartFilter.aspectCategories.isEmpty && enforceAspectMatch
+    }
+
+    /// 当前动态智能筛选池是否处于「根据屏幕自适应」清晰度模式
+    private var isScreenAdaptiveResolution: Bool {
+        smartFilter.minimumResolution == nil && enforceResolutionCheck
     }
 
     public init(coordinator: AppCoordinator, existingRule: ScheduleRuleItem?) {
@@ -404,6 +409,42 @@ public struct RuleEditorSheet: View {
                         }
                     }
 
+                    // 壁纸清晰度门槛（根据屏幕自适应：4K屏≥2K / 2K屏≥1080P，或手动锁定固定最低清晰度）
+                    HStack(alignment: .top, spacing: 6) {
+                        Text("清晰度:").font(.system(size: 11)).foregroundStyle(.secondary).frame(width: 48, alignment: .leading).padding(.top, 5)
+                        FlowTagLayout(spacing: 6) {
+                            FilterPillButton(
+                                title: "根据屏幕自适应",
+                                icon: "sparkles.tv",
+                                isSelected: isScreenAdaptiveResolution
+                            ) {
+                                if isScreenAdaptiveResolution {
+                                    enforceResolutionCheck = false
+                                } else {
+                                    smartFilter.minimumResolution = nil
+                                    enforceResolutionCheck = true
+                                }
+                            }
+                            .help("根据当前连接的每块显示器分辨率自动过滤低清壁纸（5K+ 屏最低 4K、4K 屏最低 2K、2K/1080P 屏最低 1080P）")
+
+                            ForEach(ResolutionTier.selectableMinimumTiers) { tier in
+                                let on = (smartFilter.minimumResolution == tier)
+                                FilterPillButton(
+                                    title: tier.ruleMinimumLabel,
+                                    isSelected: on
+                                ) {
+                                    if on {
+                                        smartFilter.minimumResolution = nil
+                                        enforceResolutionCheck = true
+                                    } else {
+                                        smartFilter.minimumResolution = tier
+                                    }
+                                }
+                                .help(tier.ruleMinimumTooltip)
+                            }
+                        }
+                    }
+
                     // 样式题材
                     HStack(alignment: .top, spacing: 6) {
                         Text("样式:").font(.system(size: 11)).foregroundStyle(.secondary).frame(width: 48, alignment: .leading).padding(.top, 4)
@@ -593,7 +634,7 @@ public struct RuleEditorSheet: View {
                     .font(.system(size: 12))
             }
 
-            HStack(spacing: 20) {
+            VStack(alignment: .leading, spacing: 7) {
                 if targetType == .smartFilter && !smartFilter.aspectCategories.isEmpty {
                     let selectedNames = AspectCategory.allCases
                         .filter { smartFilter.aspectCategories.contains($0) }
@@ -606,8 +647,15 @@ public struct RuleEditorSheet: View {
                     Toggle("自动过滤与当前屏幕横竖比例严重不符的图片", isOn: $enforceAspectMatch)
                         .font(.system(size: 11))
                 }
-                Toggle("自动过滤低于屏幕分辨率的低清小图", isOn: $enforceResolutionCheck)
-                    .font(.system(size: 11))
+
+                if targetType == .smartFilter, let minRes = smartFilter.minimumResolution {
+                    Label("已按上方指定清晰度（\(minRes.ruleMinimumLabel)）筛选壁纸", systemImage: "sparkles.tv")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Color.accentColor.opacity(0.9))
+                } else {
+                    Toggle("根据当前设备分辨率自动过滤低清图片（如 4K 屏最低 2K、2K 屏最低 1080P）", isOn: $enforceResolutionCheck)
+                        .font(.system(size: 11))
+                }
             }
             .foregroundStyle(.secondary)
         }
@@ -631,24 +679,40 @@ public struct RuleEditorSheet: View {
             checkFileExistence: false
         )
 
-        if isScreenAdaptiveAspect, let screen = primaryScreen {
-            let distinctScreenAspects = Set(coordinator.environment.screens.map(\.aspectCategory))
-            if distinctScreenAspects.count > 1 && multiScreenMode == .independentMatch {
+        if (isScreenAdaptiveAspect || isScreenAdaptiveResolution), let screen = primaryScreen {
+            var adaptiveParts: [String] = []
+            if isScreenAdaptiveAspect {
+                adaptiveParts.append(screen.aspectCategory.ruleStyleLabel)
+            }
+            if isScreenAdaptiveResolution {
+                let minTier = screen.minimumAdaptiveWallpaperTier
+                if minTier > .sd {
+                    adaptiveParts.append("\(screen.resolutionTier.rawValue) 屏最低 \(minTier.rawValue)")
+                }
+            }
+
+            if !adaptiveParts.isEmpty {
+                let adaptiveSummary = adaptiveParts.joined(separator: " · ")
+                let distinctScreenProfiles = Set(coordinator.environment.screens.map {
+                    "\(isScreenAdaptiveAspect ? $0.aspectCategory.rawValue : "*")_\(isScreenAdaptiveResolution ? $0.minimumAdaptiveWallpaperTier.rawValue : "*")"
+                })
+                if distinctScreenProfiles.count > 1 && multiScreenMode == .independentMatch {
+                    return (
+                        "实时预览：多屏自适应已开启，动态池共 \(stats.baseMatchedCount) 张可用壁纸（主屏「\(adaptiveSummary)」匹配 \(stats.effectiveScreenMatchedCount) 张）",
+                        stats.effectiveScreenMatchedCount
+                    )
+                }
+                if stats.baseMatchedCount != stats.effectiveScreenMatchedCount {
+                    return (
+                        "实时预览：按当前屏幕自适应（\(adaptiveSummary)）共匹配 \(stats.effectiveScreenMatchedCount) 张壁纸（未按屏幕过滤前共 \(stats.baseMatchedCount) 张）",
+                        stats.effectiveScreenMatchedCount
+                    )
+                }
                 return (
-                    "实时预览：多屏尺寸自适应已开启，动态池共 \(stats.baseMatchedCount) 张可用壁纸（主屏「\(screen.aspectCategory.ruleStyleLabel)」匹配 \(stats.effectiveScreenMatchedCount) 张）",
+                    "实时预览：按当前屏幕自适应（\(adaptiveSummary)）共匹配 \(stats.effectiveScreenMatchedCount) 张壁纸",
                     stats.effectiveScreenMatchedCount
                 )
             }
-            if stats.baseMatchedCount != stats.effectiveScreenMatchedCount {
-                return (
-                    "实时预览：按当前屏幕自适应（\(screen.aspectCategory.ruleStyleLabel)）共匹配 \(stats.effectiveScreenMatchedCount) 张壁纸（全尺寸共 \(stats.baseMatchedCount) 张）",
-                    stats.effectiveScreenMatchedCount
-                )
-            }
-            return (
-                "实时预览：按当前屏幕自适应（\(screen.aspectCategory.ruleStyleLabel)）共匹配 \(stats.effectiveScreenMatchedCount) 张壁纸",
-                stats.effectiveScreenMatchedCount
-            )
         }
 
         return (
