@@ -526,17 +526,44 @@ public struct OriginalSearchSheet: View {
                     .padding(.vertical, 2.5)
                     .background(Capsule().fill(Color.accentColor.opacity(0.10)))
                 } else if let cachedDate = cachedSearchedAt {
-                    HStack(spacing: 4) {
-                        Image(systemName: "clock.arrow.circlepath")
-                            .font(.system(size: 10, weight: .semibold))
-                        Text("已缓存 · \(Self.formatCacheAge(cachedDate))")
-                            .font(.system(size: 10.5, weight: .medium))
+                    HStack(spacing: 5) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "clock.arrow.circlepath")
+                                .font(.system(size: 10, weight: .semibold))
+                            Text("已缓存 · \(Self.formatCacheAge(cachedDate)) (1天有效)")
+                                .font(.system(size: 10.5, weight: .medium))
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Capsule().fill(Color.primary.opacity(0.06)))
+                        .foregroundStyle(.secondary)
+                        .help("搜原图结果本地持久化保留 1 天（24 小时），点击右上角「重新检索」可立即刷新")
+
+                        Button {
+                            let cacheKey = activeWallpaper.fileHash
+                            Task {
+                                await OriginalImageSearcher.shared.invalidateCache(forKey: cacheKey)
+                            }
+                            withAnimation(AuraWallAnimation.pillMicro) {
+                                cachedSearchedAt = nil
+                                matches = []
+                                channelReports = []
+                                searchError = "已删除该壁纸的搜原图持久化缓存，点击右上角「重新检索」可随时再次查找"
+                            }
+                            coordinator.showToast("已删除该壁纸的搜原图持久化记录")
+                        } label: {
+                            Image(systemName: "trash")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 6.5)
+                                .padding(.vertical, 3.5)
+                                .background(Capsule().fill(Color.primary.opacity(0.055)))
+                        }
+                        .buttonStyle(.plain)
+                        .fixedSize()
+                        .help("删除此图的搜原图本地持久化缓存")
                     }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(Capsule().fill(Color.primary.opacity(0.06)))
-                    .foregroundStyle(.secondary)
-                    .help("结果已由本地缓存秒速加载，点击右上角「重新检索」可强制刷新")
                 }
             }
 

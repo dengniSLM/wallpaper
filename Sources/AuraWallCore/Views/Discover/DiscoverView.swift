@@ -108,9 +108,9 @@ public struct DiscoverView: View {
 
     private var topHeaderBar: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 7) {
+            HStack(spacing: 5.5) {
                 // 左侧模式分段切换器（常驻开放「每日特辑 / 猜你喜欢 / 以图寻觅」，锁定单行水平测量严防折行）
-                HStack(spacing: 3) {
+                HStack(spacing: 2.5) {
                     ForEach(DiscoverFeedMode.allCases) { mode in
                         let isSelected = (coordinator.discoverFeedMode == mode)
                         Button {
@@ -118,15 +118,15 @@ public struct DiscoverView: View {
                                 coordinator.selectDiscoverFeedMode(mode)
                             }
                         } label: {
-                            HStack(spacing: 4.5) {
+                            HStack(spacing: 4) {
                                 Image(systemName: mode.iconName)
                                     .font(.system(size: 11, weight: .semibold))
                                 Text(mode.displayName)
-                                    .font(.system(size: 12.5, weight: isSelected ? .semibold : .medium))
+                                    .font(.system(size: 12, weight: isSelected ? .semibold : .medium))
                                     .lineLimit(1)
                             }
-                            .padding(.horizontal, 9.5)
-                            .padding(.vertical, 5.5)
+                            .padding(.horizontal, 8.5)
+                            .padding(.vertical, 5)
                             .background(
                                 RoundedRectangle(cornerRadius: 8, style: .continuous)
                                     .fill(isSelected ? Color.accentColor : Color.clear)
@@ -144,10 +144,12 @@ public struct DiscoverView: View {
                 )
                 .fixedSize()
 
-                if coordinator.discoverFeedMode == .dailyDigest,
-                   coordinator.dailyDigestSnapshot != nil,
-                   !isShowingDiscoverSkeleton,
-                   !coordinator.shouldShowDiscoverPaginationControls {
+                if !isShowingDiscoverSkeleton && !coordinator.currentModeHistoryBatches.isEmpty {
+                    discoverHistoryMenu
+                } else if coordinator.discoverFeedMode == .dailyDigest,
+                          coordinator.dailyDigestSnapshot != nil,
+                          !isShowingDiscoverSkeleton,
+                          !coordinator.shouldShowDiscoverPaginationControls {
                     Text("今日 \(visibleCandidates.count) 张")
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(.secondary)
@@ -155,7 +157,7 @@ public struct DiscoverView: View {
                         .fixedSize()
                 }
 
-                Spacer(minLength: 6)
+                Spacer(minLength: 4)
 
                 // 右侧筛选与审美画像工具栏
                 FilterPillButton(
@@ -167,7 +169,7 @@ public struct DiscoverView: View {
                         coordinator.discoverMatchScreenAspect.toggle()
                     }
                 }
-                .help("未开启时同时收录高画功竖版插画并醒目标注「竖版佳作」；开启后仅展示横屏/带鱼屏桌面壁纸")
+                .help("未开启时同时收录高画功竖版插画并醒目标注「竖版佳作」；开启后本地即时重排仅展示横屏桌面壁纸（不足 20 张自动向前补齐）")
 
                 FilterPillButton(
                     title: "过滤 AI",
@@ -185,15 +187,16 @@ public struct DiscoverView: View {
                 Button {
                     showingSchedulePopover.toggle()
                 } label: {
-                    HStack(spacing: 4) {
+                    HStack(spacing: 3.5) {
                         Image(systemName: coordinator.discoverAutoRefreshEnabled ? "clock.badge.checkmark" : "clock")
-                            .font(.system(size: 11, weight: .semibold))
+                            .font(.system(size: 10.5, weight: .semibold))
                             .foregroundStyle(coordinator.discoverAutoRefreshEnabled ? Color.accentColor : .secondary)
-                        Text(coordinator.discoverAutoRefreshEnabled ? "每日 \(coordinator.formattedDiscoverAutoRefreshTime)" : "定时已关")
+                        Text(coordinator.discoverAutoRefreshEnabled ? coordinator.formattedDiscoverAutoRefreshTime : "定时关")
                             .font(.system(size: 11.5, weight: .medium, design: .rounded))
+                            .monospacedDigit()
                             .lineLimit(1)
                     }
-                    .padding(.horizontal, 9.5)
+                    .padding(.horizontal, 8)
                     .padding(.vertical, 5)
                     .background(Capsule().fill(Color.primary.opacity(0.055)))
                     .overlay(Capsule().strokeBorder(Color.primary.opacity(0.1), lineWidth: 1))
@@ -203,20 +206,20 @@ public struct DiscoverView: View {
                 .popover(isPresented: $showingSchedulePopover, arrowEdge: .bottom) {
                     DiscoverSchedulePopoverView(coordinator: coordinator)
                 }
-                .help("配置每天几点在后台自动跑一批新推荐并预缓存缩略图")
+                .help("每日定时更新时间：\(coordinator.formattedDiscoverAutoRefreshTime)（后台自动生成每日特辑并同步更新猜你喜欢）")
 
                 Button {
                     coordinator.rebuildDiscoverTasteProfile()
                     showingTasteDNAPopover.toggle()
                 } label: {
-                    HStack(spacing: 4) {
+                    HStack(spacing: 3.5) {
                         Image(systemName: "waveform.path.ecg")
-                            .font(.system(size: 11, weight: .semibold))
+                            .font(.system(size: 10.5, weight: .semibold))
                         Text("审美基因")
-                            .font(.system(size: 12, weight: .medium))
+                            .font(.system(size: 11.5, weight: .medium))
                             .lineLimit(1)
                     }
-                    .padding(.horizontal, 9)
+                    .padding(.horizontal, 8)
                     .padding(.vertical, 5)
                     .background(Capsule().fill(Color.primary.opacity(0.055)))
                     .overlay(Capsule().strokeBorder(Color.primary.opacity(0.1), lineWidth: 1))
@@ -232,34 +235,37 @@ public struct DiscoverView: View {
                     compactHeaderPager
                 }
 
-                Button {
-                    coordinator.refreshCurrentDiscoverFeed(forceNextBatch: true)
-                } label: {
-                    HStack(spacing: 5) {
-                        if isShowingDiscoverSkeleton {
-                            ProgressView()
-                                .controlSize(.small)
-                                .scaleEffect(0.72)
-                                .frame(width: 12, height: 12)
-                        } else {
-                            Image(systemName: "arrow.clockwise")
-                                .font(.system(size: 11, weight: .semibold))
+                // 每日特辑生成后当天彻底锁定并隐藏「换一批」，换一批仅在「猜你喜欢」与「以图寻觅」开放
+                if coordinator.discoverFeedMode != .dailyDigest {
+                    Button {
+                        coordinator.refreshCurrentDiscoverFeed(forceNextBatch: true)
+                    } label: {
+                        HStack(spacing: 4) {
+                            if isShowingDiscoverSkeleton {
+                                ProgressView()
+                                    .controlSize(.small)
+                                    .scaleEffect(0.72)
+                                    .frame(width: 12, height: 12)
+                            } else {
+                                Image(systemName: "arrow.clockwise")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                            }
+                            Text(isShowingDiscoverSkeleton ? "检索中" : "换一批")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .lineLimit(1)
                         }
-                        Text(isShowingDiscoverSkeleton ? "检索中" : "换一批")
-                            .font(.system(size: 12, weight: .semibold))
-                            .lineLimit(1)
+                        .padding(.horizontal, 8.5)
+                        .padding(.vertical, 5)
+                        .background(Capsule().fill(Color.accentColor.opacity(0.15)))
+                        .foregroundStyle(Color.accentColor)
                     }
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 5)
-                    .background(Capsule().fill(Color.accentColor.opacity(0.15)))
-                    .foregroundStyle(Color.accentColor)
+                    .buttonStyle(.plain)
+                    .fixedSize()
+                    .disabled(
+                        isShowingDiscoverSkeleton ||
+                        (coordinator.discoverFeedMode == .similarSeed && coordinator.similarSeedDescriptor == nil)
+                    )
                 }
-                .buttonStyle(.plain)
-                .fixedSize()
-                .disabled(
-                    isShowingDiscoverSkeleton ||
-                    (coordinator.discoverFeedMode == .similarSeed && coordinator.similarSeedDescriptor == nil)
-                )
             }
 
             // 第二行：单图种子交互控制台 或 动态兴趣簇流式换行胶囊栏
@@ -278,7 +284,7 @@ public struct DiscoverView: View {
                 pixivAuthUnlockHintBar
             }
         }
-        .padding(.horizontal, 16)
+        .padding(.horizontal, 13)
         .padding(.vertical, 11)
         .background(AuraWallSurfaceColors.toolbarBackground)
     }
@@ -680,10 +686,123 @@ public struct DiscoverView: View {
             } else {
                 coordinator.discoverFocusedClusterId = clusterId
             }
-            if coordinator.discoverFeedMode == .forYou && !coordinator.isInMemoryOnly {
-                coordinator.refreshCurrentDiscoverFeed(forceNextBatch: false)
-            }
         }
+    }
+
+    /// 顶栏紧凑历史推荐切换与清理下拉菜单（显式附加 .fixedSize() 严防拉伸）
+    private var discoverHistoryMenu: some View {
+        let mode = coordinator.discoverFeedMode
+        let batches = coordinator.currentModeHistoryBatches
+        let activeBatch = coordinator.currentActivePersistedBatch
+        let isHistorical = coordinator.isViewingHistoricalBatch
+
+        let pillTitle: String = {
+            switch mode {
+            case .dailyDigest:
+                if isHistorical, let b = activeBatch {
+                    return "往期 \(String(b.dateKey.suffix(5)))"
+                }
+                return batches.count > 1 ? "历史 (\(batches.count))" : "今日 \(visibleCandidates.count)张"
+            case .forYou:
+                if isHistorical {
+                    return "往期 (\(batches.count))"
+                }
+                return "历史 (\(batches.count))"
+            case .similarSeed:
+                return "记录 (\(batches.count))"
+            }
+        }()
+
+        let sectionHeader: String = {
+            switch mode {
+            case .dailyDigest:
+                return "每日特辑历史记录（保留 30 天）"
+            case .forYou:
+                return "猜你喜欢批次历史（保留 7 天）"
+            case .similarSeed:
+                return "以图寻觅近期记录（保留 1 天）"
+            }
+        }()
+
+        return Menu {
+            Section(sectionHeader) {
+                ForEach(batches.prefix(20)) { batch in
+                    let isCurrent = (batch.id == activeBatch?.id)
+                    Button {
+                        withAnimation(AuraWallAnimation.pillMicro) {
+                            coordinator.selectPersistedDiscoverBatch(batch.id, in: mode)
+                        }
+                    } label: {
+                        Label(
+                            "\(isCurrent ? "✓ " : "")\(batch.titleLabel) · \(batch.verifiedCandidates.count)张 (\(batch.remainingValidityLabel()))",
+                            systemImage: isCurrent ? "checkmark.circle.fill" : "clock"
+                        )
+                    }
+                }
+            }
+
+            Divider()
+
+            if let current = activeBatch {
+                Button(role: .destructive) {
+                    withAnimation(AuraWallAnimation.pillMicro) {
+                        coordinator.deletePersistedDiscoverBatch(id: current.id, mode: mode)
+                    }
+                } label: {
+                    Label("删除当前选中记录", systemImage: "trash")
+                }
+            }
+
+            if batches.count > 1 {
+                Button(role: .destructive) {
+                    withAnimation(AuraWallAnimation.pillMicro) {
+                        coordinator.clearDiscoverModeHistory(mode, keepLatest: true)
+                    }
+                } label: {
+                    Label("清空往期历史（保留最新一条）", systemImage: "clock.badge.xmark")
+                }
+            }
+
+            if mode != .dailyDigest && !batches.isEmpty {
+                Button(role: .destructive) {
+                    withAnimation(AuraWallAnimation.pillMicro) {
+                        coordinator.clearDiscoverModeHistory(mode, keepLatest: false)
+                    }
+                } label: {
+                    Label("清空全部「\(mode.displayName)」记录", systemImage: "trash.slash")
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: isHistorical ? "clock.arrow.circlepath" : "archivebox")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(isHistorical ? Color.orange : Color.accentColor)
+                Text(pillTitle)
+                    .font(.system(size: 11.5, weight: isHistorical ? .semibold : .medium, design: .rounded))
+                    .lineLimit(1)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 8.5, weight: .bold))
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 7.5)
+            .padding(.vertical, 5)
+            .background(
+                Capsule().fill(
+                    isHistorical ? Color.orange.opacity(0.14) : Color.primary.opacity(0.055)
+                )
+            )
+            .overlay(
+                Capsule().strokeBorder(
+                    isHistorical ? Color.orange.opacity(0.32) : Color.primary.opacity(0.1),
+                    lineWidth: 1
+                )
+            )
+            .foregroundStyle(isHistorical ? Color.orange : Color.primary)
+        }
+        .menuIndicator(.hidden)
+        .buttonStyle(.plain)
+        .fixedSize()
+        .help("切换回看已持久化的历史推荐或删除历史记录（\(sectionHeader)）")
     }
 
     private var popularityStrategyMenu: some View {
@@ -893,6 +1012,11 @@ public struct DiscoverView: View {
                             .frame(height: 0.5)
                             .id("discover_grid_top")
 
+                        if coordinator.isViewingHistoricalBatch,
+                           let histBatch = coordinator.currentActivePersistedBatch {
+                            historicalBatchViewingBanner(batch: histBatch)
+                        }
+
                         if !localSimilar.isEmpty {
                             localSimilarMatchesSection(matches: localSimilar)
                         }
@@ -994,6 +1118,59 @@ public struct DiscoverView: View {
         .fixedSize()
     }
 
+    private func historicalBatchViewingBanner(batch: PersistedDiscoverBatch) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "clock.arrow.circlepath")
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(.orange)
+
+            Text("正在回看历史记录：\(batch.titleLabel)")
+                .font(.system(size: 12, weight: .semibold))
+                .lineLimit(1)
+
+            Text("共 \(batch.verifiedCandidates.count) 张 · \(batch.remainingValidityLabel())")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+
+            Spacer(minLength: 8)
+
+            Button(role: .destructive) {
+                withAnimation(AuraWallAnimation.pillMicro) {
+                    coordinator.deletePersistedDiscoverBatch(id: batch.id)
+                }
+            } label: {
+                Label("删除此记录", systemImage: "trash")
+                    .font(.system(size: 11, weight: .medium))
+            }
+            .controlSize(.small)
+            .buttonStyle(.bordered)
+
+            if let latest = coordinator.currentModeHistoryBatches.first {
+                Button {
+                    withAnimation(AuraWallAnimation.pillMicro) {
+                        coordinator.selectPersistedDiscoverBatch(latest.id)
+                    }
+                } label: {
+                    Label("返回最新一期", systemImage: "arrow.uturn.forward")
+                        .font(.system(size: 11, weight: .semibold))
+                }
+                .controlSize(.small)
+                .buttonStyle(.borderedProminent)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+        .background(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .fill(Color.orange.opacity(0.08))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .strokeBorder(Color.orange.opacity(0.26), lineWidth: 0.9)
+        )
+    }
+
     private var discoverPaginationFooterBar: some View {
         let curIdx = coordinator.currentDiscoverPageIndex
         let verifiedCount = coordinator.verifiedDiscoverPageCount
@@ -1004,11 +1181,22 @@ public struct DiscoverView: View {
         return HStack(spacing: 12) {
             HStack(spacing: 8) {
                 Label(
-                    "第 \(curIdx + 1) / \(estTotal) 页 · 本页 \(visibleCandidates.count) 张",
+                    "第 \(curIdx + 1) / \(estTotal) 页 · 本页 \(visibleCandidates.count) 张（每页固定 20 张）",
                     systemImage: "square.grid.2x2"
                 )
                 .font(.system(size: 12, weight: .semibold, design: .rounded))
                 .foregroundStyle(.primary)
+
+                if coordinator.isAutoToppingUpDiscoverPage {
+                    HStack(spacing: 4) {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .scaleEffect(0.68)
+                        Text("自动向前补齐中…")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(Color.accentColor)
+                    }
+                }
 
                 if portraitCount > 0 {
                     HStack(spacing: 3.5) {
@@ -1128,6 +1316,17 @@ public struct DiscoverView: View {
                     }
                     .buttonStyle(.plain)
                     .disabled(!coordinator.canGoNextDiscoverPage)
+                } else if coordinator.discoverFeedMode == .dailyDigest {
+                    HStack(spacing: 4) {
+                        Image(systemName: "checkmark.seal.fill")
+                            .font(.system(size: 10.5, weight: .semibold))
+                        Text("当期已锁定 · 存 30 天")
+                            .font(.system(size: 11.5, weight: .medium))
+                    }
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 6)
+                    .background(Capsule().fill(Color.primary.opacity(0.055)))
+                    .foregroundStyle(.secondary)
                 } else {
                     Button {
                         coordinator.refreshCurrentDiscoverFeed(forceNextBatch: true)
@@ -1135,7 +1334,7 @@ public struct DiscoverView: View {
                         HStack(spacing: 4) {
                             Image(systemName: "arrow.clockwise")
                                 .font(.system(size: 10.5, weight: .semibold))
-                            Text("拉取新一批")
+                            Text("换一批")
                                 .font(.system(size: 12, weight: .semibold))
                         }
                         .padding(.horizontal, 12)
@@ -1239,6 +1438,89 @@ public struct DiscoverView: View {
                             style: StrokeStyle(lineWidth: isSeedDropTargeted ? 2.0 : 1.2, dash: [7, 5])
                         )
                 )
+
+                // 1B. 最近 24 小时已持久化的以图寻觅记录（1 天有效，秒开回看，支持单条删除）
+                let recentSimilarBatches = (coordinator.discoverHistoryByMode[.similarSeed] ?? []).filter { !$0.isExpired() }
+                if !recentSimilarBatches.isEmpty {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Label("最近 24 小时寻觅记录（保留 1 天 · 点击秒开）", systemImage: "clock.arrow.circlepath")
+                                .font(.system(size: 13, weight: .semibold))
+                            Spacer()
+                            Button(role: .destructive) {
+                                withAnimation(AuraWallAnimation.pillMicro) {
+                                    coordinator.clearDiscoverModeHistory(.similarSeed, keepLatest: false)
+                                }
+                            } label: {
+                                Label("清空记录", systemImage: "trash")
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        LazyVGrid(
+                            columns: [GridItem(.adaptive(minimum: 195, maximum: 256), spacing: 12)],
+                            spacing: 12
+                        ) {
+                            ForEach(recentSimilarBatches.prefix(8)) { batch in
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Color.clear
+                                        .frame(height: 96)
+                                        .overlay {
+                                            if let seed = batch.seedDescriptor {
+                                                seedMiniaturePreview(for: seed)
+                                            } else {
+                                                Color.accentColor.opacity(0.16)
+                                            }
+                                        }
+                                        .clipped()
+                                        .overlay(alignment: .topLeading) {
+                                            Text("\(batch.verifiedCandidates.count) 张 · \(batch.remainingValidityLabel())")
+                                                .font(.system(size: 9.5, weight: .semibold))
+                                                .padding(.horizontal, 6.5)
+                                                .padding(.vertical, 2.5)
+                                                .background(Capsule().fill(.black.opacity(0.62)))
+                                                .foregroundStyle(.white)
+                                                .padding(6)
+                                        }
+                                        .overlay(alignment: .topTrailing) {
+                                            Button {
+                                                withAnimation(AuraWallAnimation.pillMicro) {
+                                                    coordinator.deletePersistedDiscoverBatch(id: batch.id, mode: .similarSeed)
+                                                }
+                                            } label: {
+                                                Image(systemName: "trash")
+                                                    .font(.system(size: 9.5, weight: .bold))
+                                                    .foregroundStyle(.white)
+                                                    .padding(5)
+                                                    .background(Circle().fill(.black.opacity(0.56)))
+                                            }
+                                            .buttonStyle(.plain)
+                                            .padding(6)
+                                            .help("删除此条寻觅持久化记录")
+                                        }
+                                        .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                                        .contentShape(Rectangle())
+                                        .onTapGesture {
+                                            withAnimation(AuraWallAnimation.pillMicro) {
+                                                coordinator.selectPersistedDiscoverBatch(batch.id, in: .similarSeed)
+                                            }
+                                        }
+
+                                    Text(batch.titleLabel)
+                                        .font(.system(size: 11.5, weight: .medium))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                        .padding(.horizontal, 2)
+                                }
+                                .padding(7)
+                                .glassCard(cornerRadius: 11)
+                            }
+                        }
+                    }
+                    .frame(maxWidth: 920)
+                }
 
                 // 2. 从本地图库（优先红心收藏）一键点选灵感种子
                 let quickSeeds = quickPickLibrarySeeds
@@ -2299,17 +2581,17 @@ private struct DiscoverCandidateCardView: View {
                             }
                         } label: {
                             Label(
-                                isSoftDisliked ? "取消「不喜欢」标记" : "标记为不喜欢（自动调优画风方向）",
+                                isSoftDisliked ? "取消「不喜欢」标记" : "标记为不喜欢（离开自动剔除不持久化）",
                                 systemImage: isSoftDisliked ? "arrow.uturn.backward" : "hand.thumbsdown"
                             )
                         }
 
-                        Button {
+                        Button(role: .destructive) {
                             withAnimation(AuraWallAnimation.pillMicro) {
-                                coordinator.dismissRecommendationCandidate(candidate)
+                                coordinator.deletePersistedDiscoverCandidate(candidate)
                             }
                         } label: {
-                            Label("仅隐藏此单图（不影响审美偏好）", systemImage: "eye.slash")
+                            Label("从推荐记录中删除（不扣画风分）", systemImage: "trash")
                         }
 
                         let actionableTags = candidate.meaningfulDislikeMenuTags(maxCount: 3)
@@ -2758,6 +3040,16 @@ private struct DiscoverCandidateCardView: View {
                 coordinator.saveRecommendationCandidate(candidate, markFavorite: true)
             } label: {
                 Label("入库并加入「我的收藏」", systemImage: "heart")
+            }
+
+            Divider()
+
+            Button(role: .destructive) {
+                withAnimation(AuraWallAnimation.pillMicro) {
+                    coordinator.deletePersistedDiscoverCandidate(candidate)
+                }
+            } label: {
+                Label("从推荐记录中删除", systemImage: "trash")
             }
         }
     }
@@ -3372,7 +3664,7 @@ private struct DiscoverSchedulePopoverView: View {
                 .controlSize(.mini)
             }
 
-            Text("每天到点在后台自动为你跑好一批无重复新推荐并预缓存缩略图（若合盖睡眠则唤醒后自动补跑），点开即刻秒出。")
+            Text("每天固定时刻在后台自动生成 1 期每日特辑（保留 30 天，当天锁定）并串行同步更新 1 批猜你喜欢（保留 7 天）；若合盖睡眠则唤醒后自动幂等补跑。")
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -3418,26 +3710,21 @@ private struct DiscoverSchedulePopoverView: View {
                 }
             }
 
-            HStack {
-                Text("每期推荐数量")
-                    .font(.system(size: 12))
-                Spacer()
-                Picker("", selection: $coordinator.discoverDailyTargetCount) {
-                    Text("12 张").tag(12)
-                    Text("18 张").tag(18)
-                    Text("20 张").tag(20)
-                    Text("24 张").tag(24)
-                    Text("30 张").tag(30)
-                }
-                .labelsHidden()
-                .frame(width: 92)
-                .controlSize(.small)
+            VStack(alignment: .leading, spacing: 4) {
+                Text("每页固定 20 张（不足 20 张自动向前补齐）")
+                    .font(.system(size: 11.5, weight: .medium))
+                Text("持久化有效期：每日特辑 30 天 · 猜你喜欢 7 天 · 以图寻觅与搜原图 1 天")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
             }
+            .padding(8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.primary.opacity(0.045)))
 
             Toggle("同步预缓存缩略图（点开零等待）", isOn: $coordinator.discoverPrewarmThumbnails)
                 .font(.system(size: 12))
         }
         .padding(16)
-        .frame(width: 316)
+        .frame(width: 326)
     }
 }

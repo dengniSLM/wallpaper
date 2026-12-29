@@ -108,6 +108,9 @@ public final class AppCoordinator {
             if selectedSection == .recentWeb && galleryFilter.sourcePlatforms == [.local] {
                 galleryFilter.sourcePlatforms.removeAll()
             }
+            if oldValue == .discover && selectedSection != .discover {
+                purgeSoftDislikedDiscoverCandidatesOnLeave()
+            }
             if selectedSection == .discover && oldValue != .discover {
                 onEnterDiscoverSection()
             }
@@ -530,59 +533,91 @@ public final class AppCoordinator {
     public private(set) var toastMessage: String? = nil
     public private(set) var toastAction: ToastAction? = nil
 
-    /// 单推荐模式的多页已审缓存与未审大容量储备池会话（支持翻回已审页 0ms 秒切、翻新页按需零风控懒审）
+    /// 单推荐模式的固定 20 张自动向前补齐分页与未审大容量储备池会话（翻回已审页 0ms 秒切、不足 20 张自动向前递补与懒审）
     public struct DiscoverFeedPaginationSession: Sendable {
-        public var verifiedPages: [[RecommendationCandidate]] = []
+        public static let fixedPageSize: Int = PersistedDiscoverBatch.fixedPageSize
+
+        public var batchId: String?
+        public var verifiedFlatCandidates: [RecommendationCandidate]
         public var currentPageIndex: Int = 0
         public var pendingUnverifiedPool: [RecommendationCandidate] = []
         public var auditContext: RecommendationService.PageVisualAuditContext? = nil
         public var accumulatedAnchors: [DuplicateDetectionService.VisualDedupAnchor] = []
 
+        /// 按每页固定 20 张切片的已审页数组（任何删除或剔除后后续元素自动向前补齐）
+        public var verifiedPages: [[RecommendationCandidate]] {
+            get {
+                PersistedDiscoverBatch.sliceIntoFixedPages(verifiedFlatCandidates, pageSize: Self.fixedPageSize)
+            }
+            set {
+                verifiedFlatCandidates = PersistedDiscoverBatch.deduplicateOrderedCandidates(newValue.flatMap { $0 })
+            }
+        }
+
         public init(
+            batchId: String? = nil,
+            verifiedFlatCandidates: [RecommendationCandidate],
+            currentPageIndex: Int = 0,
+            pendingUnverifiedPool: [RecommendationCandidate] = [],
+            auditContext: RecommendationService.PageVisualAuditContext? = nil,
+            accumulatedAnchors: [DuplicateDetectionService.VisualDedupAnchor] = []
+        ) {
+            self.batchId = batchId
+            self.verifiedFlatCandidates = PersistedDiscoverBatch.deduplicateOrderedCandidates(verifiedFlatCandidates)
+            self.currentPageIndex = max(0, currentPageIndex)
+            let verifiedKeys = Set(self.verifiedFlatCandidates.map(\.uniqueKey))
+            self.pendingUnverifiedPool = PersistedDiscoverBatch.deduplicateOrderedCandidates(
+                pendingUnverifiedPool.filter { !verifiedKeys.contains($0.uniqueKey) }
+            )
+            self.auditContext = auditContext
+            self.accumulatedAnchors = accumulatedAnchors
+        }
+
+        public init(
+            batchId: String? = nil,
             verifiedPages: [[RecommendationCandidate]] = [],
             currentPageIndex: Int = 0,
             pendingUnverifiedPool: [RecommendationCandidate] = [],
             auditContext: RecommendationService.PageVisualAuditContext? = nil,
             accumulatedAnchors: [DuplicateDetectionService.VisualDedupAnchor] = []
         ) {
-            self.verifiedPages = verifiedPages
-            self.currentPageIndex = currentPageIndex
-            self.pendingUnverifiedPool = pendingUnverifiedPool
-            self.auditContext = auditContext
-            self.accumulatedAnchors = accumulatedAnchors
+            self.init(
+                batchId: batchId,
+                verifiedFlatCandidates: verifiedPages.flatMap { $0 },
+                currentPageIndex: currentPageIndex,
+                pendingUnverifiedPool: pendingUnverifiedPool,
+                auditContext: auditContext,
+                accumulatedAnchors: accumulatedAnchors
+            )
         }
     }
 
-    // MARK: - 灵感推荐（每日特辑、二次元同画风探索、多页翻页、桌面试映与直存图册）状态
+    // MARK: - 灵感推荐（每日特辑 30天锁定、猜你喜欢 7天、以图寻觅 1天持久化与固定 20 张分页）状态
+    public let discoverPersistence: DiscoverPersistenceService
     public var discoverFeedMode: DiscoverFeedMode = .dailyDigest
     public var discoverFilterAI: Bool = true {
         didSet {
             savePreference(discoverFilterAI, forKey: "AuraWall.DiscoverFilterAI")
-            if !isLoadingPreferences && selectedSection == .discover && !isInMemoryOnly {
-                refreshCurrentDiscoverFeed(forceNextBatch: false)
+            if !isLoadingPreferences {
+                handleLocalDiscoverFilterChanged()
             }
         }
     }
-    /// 是否仅限横屏/适配显示器画幅（默认 false：允许高质量竖版佳作入场并醒目标注；开启 true 时仅展示横屏桌面壁纸）
+    /// 是否仅限横屏/适配显示器画幅（默认 false：允许高质量竖版佳作入场并醒目标注；开启 true 时本地即时重排分页仅展示横屏桌面壁纸）
     public var discoverMatchScreenAspect: Bool = false {
         didSet {
             savePreference(discoverMatchScreenAspect, forKey: "AuraWall.DiscoverLandscapeOnlyV2")
-            if !isLoadingPreferences && selectedSection == .discover && !isInMemoryOnly {
-                refreshCurrentDiscoverFeed(forceNextBatch: false)
+            if !isLoadingPreferences {
+                handleLocalDiscoverFilterChanged()
             }
         }
     }
-    /// 是否允许召回并展示性感擦边 / R-18 分级佳作（位于应用设置中心，默认 true 平时开启；关闭时即时隐藏受限卡片并切换为全年龄安全模式，严禁猎奇 R-18G 与畸形比例）
+    /// 是否允许召回并展示性感擦边 / R-18 分级佳作（位于应用设置中心，默认 true 平时开启；关闭时本地 0ms 即时隐藏受限卡片并自动向前补齐分页，绝不破坏已持久化特辑）
     public var discoverAllowNSFW: Bool = true {
         didSet {
             savePreference(discoverAllowNSFW, forKey: "AuraWall.DiscoverAllowNSFWV1")
-            guard !isLoadingPreferences, !isInMemoryOnly else { return }
-            let hasExistingFeed = (dailyDigestSnapshot != nil) || !forYouCandidates.isEmpty || !similarSeedCandidates.isEmpty
-            guard selectedSection == .discover || hasExistingFeed else { return }
-            if discoverAllowNSFW {
-                refreshCurrentDiscoverFeed(forceNextBatch: false)
-            } else if activeDiscoverCandidates.count < 8 {
-                refreshCurrentDiscoverFeed(forceNextBatch: false)
+            if !isLoadingPreferences {
+                handleLocalDiscoverFilterChanged()
             }
         }
     }
@@ -618,9 +653,7 @@ public final class AppCoordinator {
     public var discoverPopularityStrategy: DiscoverPopularityStrategy = .hallOfFame {
         didSet {
             savePreference(discoverPopularityStrategy.rawValue, forKey: "AuraWall.DiscoverPopularityStrategy")
-            if !isLoadingPreferences && selectedSection == .discover && !isInMemoryOnly {
-                refreshCurrentDiscoverFeed(forceNextBatch: false)
-            }
+            // 仅作用于下一次新生成批次（如「猜你喜欢」换一批或次日新特辑），绝不重刷破坏已持久化的当前批次
         }
     }
     public var isDismissedPixivRecommendTip: Bool = false {
@@ -649,15 +682,14 @@ public final class AppCoordinator {
             }
         }
     }
-    /// 每日特辑每页生成张数（默认 20 张，支持 12 / 18 / 20 / 24 / 30 张）
-    public var discoverDailyTargetCount: Int = 20 {
+    /// 推荐列表每页固定容量（统一锁定为 20 张，不足 20 张自动向前补齐）
+    public var discoverDailyTargetCount: Int = PersistedDiscoverBatch.fixedPageSize {
         didSet {
-            let clamped = max(8, min(36, discoverDailyTargetCount))
-            if discoverDailyTargetCount != clamped {
-                discoverDailyTargetCount = clamped
+            if discoverDailyTargetCount != PersistedDiscoverBatch.fixedPageSize {
+                discoverDailyTargetCount = PersistedDiscoverBatch.fixedPageSize
                 return
             }
-            savePreference(clamped, forKey: "AuraWall.DiscoverDailyTargetCount")
+            savePreference(PersistedDiscoverBatch.fixedPageSize, forKey: "AuraWall.DiscoverDailyTargetCount")
         }
     }
     /// 后台生成推荐时是否同步静默预缓存网格缩略图（默认开启，实现打开瞬间零骨架屏秒出图）
@@ -665,7 +697,19 @@ public final class AppCoordinator {
         didSet { savePreference(discoverPrewarmThumbnails, forKey: "AuraWall.DiscoverPrewarmThumbnails") }
     }
     public internal(set) var discoverNextScheduledDate: Date? = nil
-    public var discoverFocusedClusterId: String? = nil
+    public var discoverFocusedClusterId: String? = nil {
+        didSet {
+            if oldValue != discoverFocusedClusterId && !isLoadingPreferences {
+                handleLocalDiscoverFilterChanged()
+            }
+        }
+    }
+    /// 三大推荐模式在有效期内的历史持久化批次列表（按时间倒序：最新在前）
+    public internal(set) var discoverHistoryByMode: [DiscoverFeedMode: [PersistedDiscoverBatch]] = [:]
+    /// 各推荐模式当前正在查看的历史批次 ID
+    public internal(set) var activeBatchIdByMode: [DiscoverFeedMode: String] = [:]
+    public internal(set) var isDiscoverHistoryLoaded: Bool = false
+    public internal(set) var isAutoToppingUpDiscoverPage: Bool = false
     public internal(set) var dailyDigestSnapshot: DailyDigestSnapshot? = nil
     public internal(set) var forYouCandidates: [RecommendationCandidate] = []
     public internal(set) var similarSeedDescriptor: SeedWallpaperDescriptor? = nil
@@ -674,6 +718,7 @@ public final class AppCoordinator {
     public var similarExploreFocusMode: SimilarExploreFocusMode = .comprehensive
     public var similarActiveAnchorTags: Set<String>? = nil
     public var isShowingLocalSimilarStrip: Bool = true
+    @ObservationIgnored internal var hasExplicitlyEnteredSimilarDropzone: Bool = false
     public internal(set) var isAnalyzingExternalSeed: Bool = false
     public internal(set) var discoverTasteProfile: UserTasteProfile? = nil
     public internal(set) var recommendationFeedback: RecommendationFeedbackStore = RecommendationFeedbackStore()
@@ -702,7 +747,9 @@ public final class AppCoordinator {
     public var discoverPreviewSelection: DiscoverPreviewSelection? = nil
     public internal(set) var discoverKeyboardScrollToken: UInt64 = 0
     @ObservationIgnored internal var discoverFetchTask: Task<Void, Never>? = nil
+    @ObservationIgnored internal var discoverTopUpTask: Task<Void, Never>? = nil
     @ObservationIgnored internal var discoverAutoRefreshTimer: Timer? = nil
+    @ObservationIgnored internal var discoverMaintenanceTimer: Timer? = nil
     @ObservationIgnored internal var discoverWakeObserver: NSObjectProtocol? = nil
     @ObservationIgnored internal var dailyRefreshPageCursor: Int = 0
     @ObservationIgnored internal var forYouPageCursor: Int = 1
@@ -779,6 +826,7 @@ public final class AppCoordinator {
     public init(
         inMemoryOnly: Bool = false,
         customMetadataCenter: MetadataCenterService? = nil,
+        customDiscoverPersistence: DiscoverPersistenceService? = nil,
         customOverwriteBackupDirectory: URL? = nil
     ) {
         self.isInMemoryOnly = inMemoryOnly
@@ -800,6 +848,13 @@ public final class AppCoordinator {
             self.metadataCenter = MetadataCenterService.makeInMemoryForTesting()
         } else {
             self.metadataCenter = MetadataCenterService.shared
+        }
+        if let customDiscoverPersistence {
+            self.discoverPersistence = customDiscoverPersistence
+        } else if inMemoryOnly {
+            self.discoverPersistence = DiscoverPersistenceService.makeInMemoryForTesting()
+        } else {
+            self.discoverPersistence = DiscoverPersistenceService.shared
         }
         let schema = Schema([
             WallpaperItem.self,
@@ -965,9 +1020,7 @@ public final class AppCoordinator {
         if let savedMinute = defaults.object(forKey: "AuraWall.DiscoverAutoRefreshMinuteOfDay") as? Int {
             discoverAutoRefreshMinuteOfDay = max(0, min(1439, savedMinute))
         }
-        if let savedDailyCount = defaults.object(forKey: "AuraWall.DiscoverDailyTargetCount") as? Int {
-            discoverDailyTargetCount = max(8, min(36, savedDailyCount))
-        }
+        discoverDailyTargetCount = PersistedDiscoverBatch.fixedPageSize
         if defaults.object(forKey: "AuraWall.DiscoverPrewarmThumbnails") != nil {
             discoverPrewarmThumbnails = defaults.bool(forKey: "AuraWall.DiscoverPrewarmThumbnails")
         }
@@ -6867,8 +6920,9 @@ public final class AppCoordinator {
         }
     }
 
-    /// 当主管理窗口关闭退回菜单栏后台时自动重置会话级 R-18 显示状态并执行桌面避险检查
+    /// 当主管理窗口关闭退回菜单栏后台时自动重置会话级 R-18 显示状态、清理未持久化的不喜欢模糊卡片并执行桌面避险检查
     public func autoLockLocalR18OnMainWindowClosed() {
+        purgeSoftDislikedDiscoverCandidatesOnLeave()
         if showLocalR18InGallery {
             setShowLocalR18InGallery(false, silentToast: true)
         } else if !allowLocalR18InRotation {

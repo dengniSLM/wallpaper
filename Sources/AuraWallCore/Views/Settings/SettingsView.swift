@@ -432,11 +432,11 @@ public struct SettingsView: View {
                 .controlSize(.small)
             }
 
-            Text("配置灵感推荐的每日后台静默预热计划（若设定时刻 Mac 处于合盖睡眠，唤醒后将自动补跑），让你任何时候点开都零等待秒出新图。")
+            Text("每天固定时刻后台自动生成 1 期「每日特辑」（保留 30 天，当天锁定）并串行同步更新 1 批「猜你喜欢」（保留 7 天）；「以图寻觅」与「全网搜原图」结果持久化保留 1 天。若设定时刻 Mac 处于合盖睡眠，唤醒后自动幂等补跑。")
                 .font(.system(size: 11.5))
                 .foregroundStyle(.secondary)
 
-            Toggle("启用每日定时后台自动生成「每日特辑」推荐列表", isOn: $coordinator.discoverAutoRefreshEnabled)
+            Toggle("启用每日定时后台自动生成「每日特辑」并同步更新「猜你喜欢」", isOn: $coordinator.discoverAutoRefreshEnabled)
                 .font(.system(size: 13))
 
             Toggle("后台生成推荐时同步预缓存预览缩略图（打开页面 0 毫秒直接出图）", isOn: $coordinator.discoverPrewarmThumbnails)
@@ -484,41 +484,30 @@ public struct SettingsView: View {
 
                 Spacer(minLength: 8)
 
-                HStack(spacing: 6) {
-                    Text("每期张数：")
-                        .font(.system(size: 12.5))
-                    Picker("", selection: $coordinator.discoverDailyTargetCount) {
-                        Text("12 张").tag(12)
-                        Text("18 张").tag(18)
-                        Text("24 张").tag(24)
-                        Text("30 张").tag(30)
-                    }
-                    .labelsHidden()
-                    .frame(width: 86)
-                    .controlSize(.small)
-                }
+                Text("每页固定 20 张 · 不足自动补齐")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(.secondary)
             }
+
+            let dailyCount = (coordinator.discoverHistoryByMode[.dailyDigest] ?? []).count
+            let fyCount = (coordinator.discoverHistoryByMode[.forYou] ?? []).count
+            let simCount = (coordinator.discoverHistoryByMode[.similarSeed] ?? []).count
 
             HStack(spacing: 10) {
                 Image(systemName: "clock.badge.checkmark")
                     .font(.system(size: 11))
                     .foregroundStyle(coordinator.discoverAutoRefreshEnabled ? .green : .secondary)
 
-                if let snap = coordinator.dailyDigestSnapshot {
-                    let timeStr = snap.generatedAt.formatted(date: .abbreviated, time: .shortened)
-                    Text("最近就绪：\(timeStr)（\(snap.candidates.count) 张）")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                } else {
-                    Text("本地尚无缓存特辑")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                }
+                Text("已持久化：特辑 \(dailyCount) 期(30天) · 猜你喜欢 \(fyCount) 批(7天) · 寻觅 \(simCount) 条(1天)")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
 
                 if coordinator.discoverAutoRefreshEnabled, let nextDate = coordinator.discoverNextScheduledDate {
                     Text("· 下次计划：\(nextDate.formatted(date: .abbreviated, time: .shortened))")
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
 
                 Spacer(minLength: 8)
@@ -530,15 +519,19 @@ public struct SettingsView: View {
                         if coordinator.isDiscoverLoading {
                             ProgressView().controlSize(.mini).scaleEffect(0.75)
                         } else {
-                            Image(systemName: "arrow.clockwise")
+                            Image(systemName: coordinator.hasLockedTodayDailyDigest ? "checkmark.seal.fill" : "arrow.clockwise")
                                 .font(.system(size: 10.5, weight: .semibold))
                         }
-                        Text(coordinator.isDiscoverLoading ? "正在生成..." : "立即后台准备一期")
-                            .font(.system(size: 11, weight: .medium))
+                        Text(
+                            coordinator.isDiscoverLoading
+                                ? "正在生成..."
+                                : (coordinator.hasLockedTodayDailyDigest ? "今日特辑已锁定" : "立即准备今日特辑")
+                        )
+                        .font(.system(size: 11, weight: .medium))
                     }
                 }
                 .controlSize(.small)
-                .disabled(coordinator.isDiscoverLoading)
+                .disabled(coordinator.isDiscoverLoading || coordinator.hasLockedTodayDailyDigest)
             }
         }
         .padding(16)

@@ -1,6 +1,7 @@
 import Foundation
 import AppKit
 import ImageIO
+import CryptoKit
 @preconcurrency import Vision
 
 // MARK: - 本地图库已拥有壁纸 O(1) 去重指纹快照
@@ -288,7 +289,7 @@ public struct LocalLibraryOwnershipIndex: Sendable {
 
 // MARK: - 全源种子壁纸快照（兼容本地图库、推荐卡片接力、搜原图结果衍生与外部拖拽/剪贴板图片）
 
-public struct SeedWallpaperDescriptor: Sendable, Equatable, Identifiable {
+public struct SeedWallpaperDescriptor: Codable, Sendable, Equatable, Identifiable {
     public let id: UUID
     public let seedKey: String
     public let originKind: SeedOriginKind
@@ -612,6 +613,24 @@ public struct SeedWallpaperDescriptor: Sendable, Equatable, Identifiable {
         let hasId = !(authorId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
         let hasName = !(authorName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
         return hasId || hasName
+    }
+
+    /// 生成「以图寻觅」24 小时持久化记录的确定性查找键（同种子 + 同探索视角 + 同特征标签开关组合在 1 天有效期内直接复用）
+    public func persistenceLookupKey(
+        focusMode: SimilarExploreFocusMode,
+        activeAnchorTags: Set<String>?
+    ) -> String {
+        let tagPart: String
+        if let active = activeAnchorTags {
+            tagPart = active.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                .sorted()
+                .joined(separator: ",")
+        } else {
+            tagPart = "*"
+        }
+        let raw = "\(seedKey.lowercased())|\(focusMode.rawValue)|\(tagPart)"
+        let digest = SHA256.hash(data: Data(raw.utf8))
+        return digest.prefix(16).map { String(format: "%02x", $0) }.joined()
     }
 
     /// 提取供「以图寻觅」交互式控制台展示并允许用户点选开关的核心特征标签芯片（剔除分辨率/大类泛词与跨语种重复词）
@@ -1282,7 +1301,7 @@ public actor RecommendationService {
             strictScreenAspect: strictScreenAspect,
             allowNSFW: allowNSFW,
             popularityStrategy: popularityStrategy,
-            excludeRecentDailyExposures: page > 1,
+            excludeRecentDailyExposures: true,
             maxPerArtist: 6,
             maxPerTag: 6,
             maxResults: max(targetCount * 5, 120)
@@ -1819,7 +1838,7 @@ public actor RecommendationService {
         let poolMaxPerArtist = (focusMode == .sameArtist) ? 0 : 6
         let pageMaxPerArtist = (focusMode == .sameArtist) ? 0 : 3
 
-        let overfetched = Self.filterScoreAndDiversify(
+        var overfetched = Self.filterScoreAndDiversify(
             candidates: gathered,
             profile: profile,
             ownership: ownership,
@@ -1828,13 +1847,37 @@ public actor RecommendationService {
             strictScreenAspect: strictScreenAspect,
             allowNSFW: allowNSFW,
             popularityStrategy: popularityStrategy,
-            excludeRecentDailyExposures: pageOffset > 0,
+            excludeRecentDailyExposures: true,
             maxPerArtist: poolMaxPerArtist,
             maxPerTag: 6,
             maxResults: max(targetCount * 5, 120),
             seedContext: seedScoringContext,
             exemptQuotaTagKeys: exemptQuotaTagKeys
         )
+        // 若冷门种子在排除近期已展示记录后候选不足一页，仅在首轮检索时优雅补入未入库且未点不喜欢的匹配项避免空屏
+        if pageOffset == 0 && overfetched.count < max(12, targetCount) {
+            let relaxed = Self.filterScoreAndDiversify(
+                candidates: gathered,
+                profile: profile,
+                ownership: ownership,
+                feedback: feedback,
+                filterAI: filterAI,
+                strictScreenAspect: strictScreenAspect,
+                allowNSFW: allowNSFW,
+                popularityStrategy: popularityStrategy,
+                excludeRecentDailyExposures: false,
+                maxPerArtist: poolMaxPerArtist,
+                maxPerTag: 6,
+                maxResults: max(targetCount * 5, 120),
+                seedContext: seedScoringContext,
+                exemptQuotaTagKeys: exemptQuotaTagKeys
+            )
+            var existingKeys = Set(overfetched.map(\.uniqueKey))
+            for item in relaxed where existingKeys.insert(item.uniqueKey).inserted {
+                overfetched.append(item)
+                if overfetched.count >= max(targetCount * 3, 60) { break }
+            }
+        }
         let trustedArtists = Self.buildTrustedArtistKeys(
             profile: profile,
             personalBaseline: personalBaseline,

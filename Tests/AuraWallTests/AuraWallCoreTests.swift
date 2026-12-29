@@ -1716,9 +1716,32 @@ final class AuraWallCoreTests: XCTestCase {
                 }
                 coord.saveStore()
             }
+            let yesterdayBatch = PersistedDiscoverBatch(
+                id: "daily:2026-12-28",
+                mode: .dailyDigest,
+                dateKey: "2026-12-28",
+                titleLabel: "2026-12-28 特辑 (08:30)",
+                triggerSource: .scheduledDaily,
+                createdAt: Date().addingTimeInterval(-86400),
+                isRead: true,
+                verifiedCandidates: Array(mockDiscoverList.reversed())
+            )
+            let olderForYouBatch = PersistedDiscoverBatch(
+                id: "foryou:yesterday_sync",
+                mode: .forYou,
+                dateKey: "2026-12-28",
+                titleLabel: "每日同步 · 12-28 08:30",
+                triggerSource: .scheduledDaily,
+                createdAt: Date().addingTimeInterval(-86400),
+                isRead: true,
+                verifiedCandidates: Array(mockDiscoverList.reversed())
+            )
             coord.injectDiscoverStateForTesting(
                 dailyCandidates: mockDiscoverList,
+                additionalDailyHistory: [yesterdayBatch],
                 isRead: false,
+                forYouCandidates: mockDiscoverList,
+                additionalForYouHistory: [olderForYouBatch],
                 trialSession: mockTrial
             )
             // 先在画廊态拍一张验证左侧边栏「灵感推荐 · 今日 6」未读胶囊，再切入灵感推荐拍最小窗口 1200x700 完整布局
@@ -1727,6 +1750,17 @@ final class AuraWallCoreTests: XCTestCase {
 
             coord.selectedSection = .discover
             try snapshotView(MainWindowView(coordinator: coord), width: 1200, height: 760, filename: "19b_discover_daily_and_trial_1200.png")
+
+            // 18a2. 切换至「猜你喜欢」并回看昨日历史批次（验证顶栏「回看历史 (2批) + 换一批」及历史回看提示横幅在 1200pt 最小宽度下零截断）
+            coord.activeTrialSession = nil
+            coord.selectDiscoverFeedMode(.forYou)
+            coord.selectPersistedDiscoverBatch("foryou:yesterday_sync", in: .forYou)
+            try snapshotView(MainWindowView(coordinator: coord), width: 1200, height: 760, filename: "19b2_discover_foryou_historical_1200.png")
+            coord.selectDiscoverFeedMode(.dailyDigest)
+            if let todayId = coord.currentModeHistoryBatches.first?.id {
+                coord.selectPersistedDiscoverBatch(todayId, in: .dailyDigest)
+            }
+            coord.activeTrialSession = mockTrial
 
             // 18b. 点击第 2 张推荐卡片「👎 不喜欢」后的原位局部高斯模糊暗化蒙版（验证默认零底部重复 Toast 遮挡）
             if mockDiscoverList.count >= 2 {
@@ -1739,14 +1773,28 @@ final class AuraWallCoreTests: XCTestCase {
             try snapshotView(MainWindowView(coordinator: coord), width: 1200, height: 760, filename: "19d_discover_compact_dismissible_toast_1200.png")
             coord.dismissToast()
 
-            // 18d. 「以图寻觅」模式快照 1：未选定种子时的零污染灵感投放台（含拖拽/粘贴入口与本地收藏快选网格，最小宽度 1200x760）
+            // 18d. 「以图寻觅」模式快照 1：未选定种子时的零污染灵感投放台（含最近 24 小时寻觅记录、拖拽/粘贴入口与本地收藏快选网格，最小宽度 1200x760）
             coord.activeTrialSession = nil
             if mockDiscoverList.count >= 2, coord.isCandidateSoftDisliked(mockDiscoverList[1]) {
                 coord.toggleSoftDislikeCandidate(mockDiscoverList[1])
             }
+            let recentSimilarRecord = PersistedDiscoverBatch(
+                id: "similar:demo_recent_24h",
+                mode: .similarSeed,
+                dateKey: DailyDigestSnapshot.makeDateKey(),
+                seedLookupKey: "demo_recent_24h",
+                titleLabel: "《星降る夜の約束》· 综合同画风",
+                triggerSource: .seedSearch,
+                createdAt: Date().addingTimeInterval(-3600 * 3),
+                isRead: true,
+                seedDescriptor: SeedWallpaperDescriptor(from: sampleWallpapers[0]),
+                similarFocusMode: .comprehensive,
+                verifiedCandidates: mockDiscoverList
+            )
+            coord.discoverHistoryByMode[.similarSeed] = [recentSimilarRecord]
             coord.clearSimilarSeedToDropzone()
             coord.selectDiscoverFeedMode(.similarSeed)
-            try snapshotView(MainWindowView(coordinator: coord), width: 1200, height: 760, filename: "19e_discover_similar_dropzone_1200.png")
+            try snapshotView(MainWindowView(coordinator: coord), width: 1200, height: 820, filename: "19e_discover_similar_dropzone_1200.png")
 
             // 18e. 「以图寻觅」模式快照 2：激活种子交互式控制台（含接力历史回退、逆向溯源徽标、视角胶囊、特征标签芯片与顶部本地相似壁纸配对栏）
             var demoSeed = SeedWallpaperDescriptor(from: sampleWallpapers[0])
@@ -1836,16 +1884,61 @@ final class AuraWallCoreTests: XCTestCase {
                     reason: third.reason
                 )
             }
-            let mockPage2 = Array(mockDiscoverList.dropFirst(3))
+            var fullPage20 = mixedPage1
+            for extraIdx in 0..<17 {
+                let tmpl = mockDiscoverList[extraIdx % mockDiscoverList.count]
+                fullPage20.append(
+                    RecommendationCandidate(
+                        uniqueKey: "pixiv:\(960000 + extraIdx)",
+                        platform: tmpl.platform,
+                        siteBadge: tmpl.siteBadge,
+                        artworkId: "\(960000 + extraIdx)",
+                        title: "\(tmpl.title) · #\(extraIdx + 4)",
+                        authorName: tmpl.authorName,
+                        authorId: tmpl.authorId,
+                        tags: tmpl.tags,
+                        previewImageUrl: tmpl.previewImageUrl,
+                        originalImageUrl: tmpl.originalImageUrl,
+                        sourcePageUrl: "https://www.pixiv.net/artworks/\(960000 + extraIdx)",
+                        pixelWidth: tmpl.pixelWidth,
+                        pixelHeight: tmpl.pixelHeight,
+                        primaryHexHint: tmpl.primaryHexHint,
+                        styleHint: tmpl.styleHint,
+                        popularityCount: tmpl.popularityCount,
+                        rawFavoritesCount: tmpl.rawFavoritesCount,
+                        isAIGenerated: false,
+                        reason: tmpl.reason
+                    )
+                )
+            }
+            let mockPage2 = Array(mockDiscoverList.dropFirst(2)).enumerated().map { idx, tmpl in
+                RecommendationCandidate(
+                    uniqueKey: "wallhaven:p2_\(idx)",
+                    platform: .wallhaven,
+                    siteBadge: "Wallhaven",
+                    artworkId: "p2_\(idx)",
+                    title: "\(tmpl.title) (P2)",
+                    authorName: tmpl.authorName,
+                    tags: tmpl.tags,
+                    previewImageUrl: tmpl.previewImageUrl,
+                    originalImageUrl: tmpl.originalImageUrl,
+                    sourcePageUrl: tmpl.sourcePageUrl,
+                    pixelWidth: tmpl.pixelWidth,
+                    pixelHeight: tmpl.pixelHeight,
+                    primaryHexHint: tmpl.primaryHexHint,
+                    styleHint: tmpl.styleHint,
+                    reason: tmpl.reason
+                )
+            }
             coord.isShowingLocalSimilarStrip = false
             coord.injectDiscoverStateForTesting(
-                dailyCandidates: mixedPage1,
-                dailyPages: [mixedPage1, mockPage2],
+                dailyCandidates: fullPage20,
+                dailyPages: [fullPage20, mockPage2],
                 dailyPendingPool: mockDiscoverList,
                 isRead: true,
                 similarSeed: demoSeed,
-                similarCandidates: mixedPage1,
-                similarPages: [mixedPage1, mockPage2],
+                similarCandidates: fullPage20,
+                similarPages: [fullPage20, mockPage2],
                 similarPendingPool: mockDiscoverList
             )
             coord.discoverFeedMode = .similarSeed
@@ -2496,6 +2589,23 @@ final class AuraWallCoreTests: XCTestCase {
         let newAfterMigrate = await OriginalImageSearcher.shared.cachedSearchEntry(cacheKey: keyB, auth: noKeyAuth)
         XCTAssertNil(oldAfterMigrate)
         XCTAssertEqual(newAfterMigrate?.matches.first?.id, lossless4KPixiv.id)
+
+        // 5. 验证搜原图持久化有效期严格为 1 天（24 小时）：23 小时内有效，超过 24 小时自动失效并可由后台维护任务清理
+        let nowCheck = Date()
+        let entry23h = OriginalSearchCacheEntry(
+            cacheKey: "ttl_23h",
+            matches: [lossless4KPixiv],
+            searchedAt: nowCheck.addingTimeInterval(-23 * 3600),
+            authFingerprint: noKeyAuth.searchCacheAuthFingerprint
+        )
+        let entry25h = OriginalSearchCacheEntry(
+            cacheKey: "ttl_25h",
+            matches: [lossless4KPixiv],
+            searchedAt: nowCheck.addingTimeInterval(-25 * 3600),
+            authFingerprint: noKeyAuth.searchCacheAuthFingerprint
+        )
+        XCTAssertTrue(entry23h.isValid(forAuthFingerprint: noKeyAuth.searchCacheAuthFingerprint, now: nowCheck))
+        XCTAssertFalse(entry25h.isValid(forAuthFingerprint: noKeyAuth.searchCacheAuthFingerprint, now: nowCheck), "搜原图缓存超过 1 天（24 小时）必须自动过期")
     }
 
     // MARK: - 12. 点击标签触发全库相关搜索、多标签叠加与跨语种同义词检索测试
