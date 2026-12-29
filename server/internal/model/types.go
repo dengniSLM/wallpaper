@@ -41,6 +41,9 @@ type WallpaperMetadataRecord struct {
 	IsGlobalBlocked            bool       `json:"isGlobalBlocked"`
 	ContentRating              *string    `json:"contentRating,omitempty"`
 	IsRatingManuallyOverridden *bool      `json:"isRatingManuallyOverridden,omitempty"`
+	FocalPointX                *float64   `json:"focalPointX,omitempty"`
+	FocalPointY                *float64   `json:"focalPointY,omitempty"`
+	IsFocalManuallyOverridden  *bool      `json:"isFocalPointManuallyOverridden,omitempty"`
 	SourcePlatform             string     `json:"sourcePlatform"`
 	SourcePageURL    *string    `json:"sourcePageUrl,omitempty"`
 	OriginalImageURL *string    `json:"originalImageUrl,omitempty"`
@@ -85,7 +88,25 @@ func (r *WallpaperMetadataRecord) NormalizeAndValidate() bool {
 	if r.PaletteHexList == nil {
 		r.PaletteHexList = []string{}
 	}
+	if r.FocalPointX != nil {
+		v := clampUnit(*r.FocalPointX)
+		r.FocalPointX = &v
+	}
+	if r.FocalPointY != nil {
+		v := clampUnit(*r.FocalPointY)
+		r.FocalPointY = &v
+	}
 	return true
+}
+
+func clampUnit(v float64) float64 {
+	if v < 0 {
+		return 0
+	}
+	if v > 1 {
+		return 1
+	}
+	return v
 }
 
 // MergeRecords 对同一 contentHash 的存量记录与新推送记录执行时间戳优先 (LWW) + 已完成分析字段防冲刷保护合并。
@@ -141,6 +162,15 @@ func MergeRecords(existing, incoming WallpaperMetadataRecord) (WallpaperMetadata
 		} else if (merged.ContentRating == nil || *merged.ContentRating == "") && existing.ContentRating != nil && *existing.ContentRating != "" {
 			merged.ContentRating = existing.ContentRating
 		}
+		// 视觉焦点防冲刷保护：手动锁定优先于自动检测；新推尚未定焦时无损继承存量焦点
+		if !isTruePtr(merged.IsFocalManuallyOverridden) && isTruePtr(existing.IsFocalManuallyOverridden) && existing.FocalPointX != nil && existing.FocalPointY != nil {
+			merged.IsFocalManuallyOverridden = existing.IsFocalManuallyOverridden
+			merged.FocalPointX = existing.FocalPointX
+			merged.FocalPointY = existing.FocalPointY
+		} else if (merged.FocalPointX == nil || merged.FocalPointY == nil) && existing.FocalPointX != nil && existing.FocalPointY != nil {
+			merged.FocalPointX = existing.FocalPointX
+			merged.FocalPointY = existing.FocalPointY
+		}
 		return merged, true
 	}
 
@@ -195,6 +225,18 @@ func MergeRecords(existing, incoming WallpaperMetadataRecord) (WallpaperMetadata
 			supplemented = true
 		} else if (existing.ContentRating == nil || *existing.ContentRating == "") && incoming.ContentRating != nil && *incoming.ContentRating != "" {
 			enriched.ContentRating = incoming.ContentRating
+			supplemented = true
+		}
+	}
+	if !isTruePtr(existing.IsFocalManuallyOverridden) && incoming.FocalPointX != nil && incoming.FocalPointY != nil {
+		if isTruePtr(incoming.IsFocalManuallyOverridden) {
+			enriched.IsFocalManuallyOverridden = incoming.IsFocalManuallyOverridden
+			enriched.FocalPointX = incoming.FocalPointX
+			enriched.FocalPointY = incoming.FocalPointY
+			supplemented = true
+		} else if existing.FocalPointX == nil || existing.FocalPointY == nil {
+			enriched.FocalPointX = incoming.FocalPointX
+			enriched.FocalPointY = incoming.FocalPointY
 			supplemented = true
 		}
 	}

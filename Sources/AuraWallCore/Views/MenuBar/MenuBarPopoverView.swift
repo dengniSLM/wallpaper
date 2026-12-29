@@ -97,9 +97,11 @@ public struct MenuBarPopoverView: View {
                             fileHash: current.fileHash,
                             primaryHex: current.primaryHex,
                             tier: .grid,
-                            contentMode: .fill
+                            contentMode: .fill,
+                            focalPoint: current.resolvedFocalPoint
                         )
                     }
+                    .clipped()
                     .overlay {
                         LinearGradient(
                             colors: [.clear, .black.opacity(0.76)],

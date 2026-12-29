@@ -253,6 +253,61 @@ func TestContentRatingManualOverrideProtection(t *testing.T) {
 	}
 }
 
+func TestManualFocalPointProtectedAgainstAutoOverwrite(t *testing.T) {
+	ts := newTestServer()
+	defer ts.Close()
+
+	hash := "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+	manualX, manualY := 0.44, 0.18
+	manualFlag := true
+	autoX, autoY := 0.50, 0.36
+
+	// 1. 设备 A 推送用户手动微调锁定的视觉焦点
+	_ = doPush(t, ts.URL, model.PushRequest{
+		DeviceID: "mac-a",
+		Items: []model.WallpaperMetadataRecord{
+			{
+				ContentHash:               hash,
+				PixelWidth:                1280,
+				PixelHeight:               2560,
+				IsAnalyzed:                true,
+				FocalPointX:               &manualX,
+				FocalPointY:               &manualY,
+				IsFocalManuallyOverridden: &manualFlag,
+				ClientUpdatedAt:           1000,
+			},
+		},
+	})
+
+	// 2. 设备 B 推送时间戳更新但非手动锁定的自动焦点 -> 手动焦点必须受到防冲刷保护
+	_ = doPush(t, ts.URL, model.PushRequest{
+		DeviceID: "mac-b",
+		Items: []model.WallpaperMetadataRecord{
+			{
+				ContentHash:     hash,
+				PixelWidth:      1280,
+				PixelHeight:     2560,
+				IsAnalyzed:      true,
+				FocalPointX:     &autoX,
+				FocalPointY:     &autoY,
+				ClientUpdatedAt: 2000,
+			},
+		},
+	})
+
+	pulled := doPull(t, ts.URL, 0, 10)
+	if len(pulled.Items) != 1 {
+		t.Fatalf("expected 1 record, got %d", len(pulled.Items))
+	}
+	got := pulled.Items[0]
+	if got.IsFocalManuallyOverridden == nil || !*got.IsFocalManuallyOverridden {
+		t.Fatalf("expected isFocalPointManuallyOverridden=true preserved, got %v", got.IsFocalManuallyOverridden)
+	}
+	if got.FocalPointX == nil || *got.FocalPointX != manualX || got.FocalPointY == nil || *got.FocalPointY != manualY {
+		t.Fatalf("expected manual focal (0.44, 0.18) preserved, got (%v, %v)", got.FocalPointX, got.FocalPointY)
+	}
+}
+
 func TestConcurrentPushPullSafety(t *testing.T) {
 	ts := newTestServer()
 	defer ts.Close()

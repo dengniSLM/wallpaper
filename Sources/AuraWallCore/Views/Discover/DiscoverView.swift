@@ -1712,7 +1712,8 @@ public struct DiscoverView: View {
                                         fileHash: wp.fileHash,
                                         primaryHex: wp.primaryHex,
                                         tier: .grid,
-                                        contentMode: .fill
+                                        contentMode: .fill,
+                                        focalPoint: wp.resolvedFocalPoint
                                     )
                                     .allowsHitTesting(false)
                                 }

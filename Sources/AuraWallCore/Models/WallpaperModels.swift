@@ -45,6 +45,11 @@ public final class WallpaperItem {
     public var isAnalyzed: Bool
     public var contentRatingRaw: String?
     public var isRatingManuallyOverridden: Bool?
+    /// 图像左上原点归一化视觉焦点坐标 (0.0 ... 1.0；nil 表示尚未执行智能定焦)
+    public var focalPointX: Double?
+    public var focalPointY: Double?
+    /// 是否由用户在检视栏手动微调锁定焦点（锁定后后台自动定焦与重新分析不覆盖用户设定）
+    public var isFocalPointManuallyOverridden: Bool?
 
     // 网页采集与原站原始元数据
     public var sourcePlatformRaw: String
@@ -84,6 +89,9 @@ public final class WallpaperItem {
         isAnalyzed: Bool = false,
         contentRating: WallpaperContentRating? = nil,
         isRatingManuallyOverridden: Bool = false,
+        focalPointX: Double? = nil,
+        focalPointY: Double? = nil,
+        isFocalPointManuallyOverridden: Bool = false,
         sourcePlatform: WallpaperSourcePlatform = .local,
         sourcePageUrl: String? = nil,
         originalImageUrl: String? = nil,
@@ -129,6 +137,9 @@ public final class WallpaperItem {
         self.isAnalyzed = isAnalyzed
         self.contentRatingRaw = contentRating?.rawValue
         self.isRatingManuallyOverridden = isRatingManuallyOverridden ? true : nil
+        self.focalPointX = focalPointX.map { max(0.0, min(1.0, $0)) }
+        self.focalPointY = focalPointY.map { max(0.0, min(1.0, $0)) }
+        self.isFocalPointManuallyOverridden = isFocalPointManuallyOverridden ? true : nil
         self.sourcePlatformRaw = sourcePlatform.rawValue
         self.sourcePageUrl = sourcePageUrl
         self.originalImageUrl = originalImageUrl
@@ -339,6 +350,53 @@ public final class WallpaperItem {
             return true
         }
         return false
+    }
+
+    /// 是否已完成过视觉焦点评估
+    public var hasEvaluatedFocalPoint: Bool {
+        focalPointX != nil && focalPointY != nil
+    }
+
+    /// 面向预览裁剪的归一化焦点（左上原点 0...1，未评估时安全居中 0.5, 0.5）
+    public var resolvedFocalPoint: CGPoint {
+        let fx = max(0.0, min(1.0, focalPointX ?? 0.5))
+        let fy = max(0.0, min(1.0, focalPointY ?? 0.5))
+        return CGPoint(x: fx, y: fy)
+    }
+
+    /// 是否已由用户手动微调锁定预览焦点
+    public var isFocalPointLockedByUser: Bool {
+        get { isFocalPointManuallyOverridden ?? false }
+        set {
+            isFocalPointManuallyOverridden = newValue ? true : nil
+            Self.globalMutationSequence &+= 1
+        }
+    }
+
+    /// 在未被用户手动锁定焦点的前提下写入 AI 检测到的焦点（返回是否发生了实质变更）
+    @discardableResult
+    public func applyDetectedFocalPointIfUnlocked(x: Double, y: Double) -> Bool {
+        guard !isFocalPointLockedByUser else { return false }
+        let clampedX = max(0.0, min(1.0, x))
+        let clampedY = max(0.0, min(1.0, y))
+        let prevX = focalPointX
+        let prevY = focalPointY
+        if let px = prevX, let py = prevY,
+           abs(px - clampedX) < 0.0005 && abs(py - clampedY) < 0.0005 {
+            return false
+        }
+        focalPointX = clampedX
+        focalPointY = clampedY
+        Self.globalMutationSequence &+= 1
+        return true
+    }
+
+    /// 由用户在检视栏手动设定并锁定预览焦点
+    public func setManualFocalPoint(x: Double, y: Double) {
+        focalPointX = max(0.0, min(1.0, x))
+        focalPointY = max(0.0, min(1.0, y))
+        isFocalPointManuallyOverridden = true
+        Self.globalMutationSequence &+= 1
     }
 
     public func rebuildSearchableText(tags customTags: [WallpaperTagEntry]? = nil) {

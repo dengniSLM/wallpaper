@@ -122,6 +122,9 @@ public final class AppCoordinator {
     public var gridCardMinWidth: Double = 240
     public var selectedWallpaperId: UUID? {
         didSet {
+            if oldValue != selectedWallpaperId && isEditingInspectorFocalPoint {
+                isEditingInspectorFocalPoint = false
+            }
             if autoFetchMetadataOnSelect,
                let id = selectedWallpaperId,
                let wp = wallpapers.first(where: { $0.id == id }),
@@ -132,6 +135,8 @@ public final class AppCoordinator {
         }
     }
     public var isShowingInspector: Bool = true
+    /// 右侧详情检视栏是否正处于「预览焦点可视化微调」模式
+    public var isEditingInspectorFocalPoint: Bool = false
     /// 左侧边栏「智能题材」分组展开状态（支持一键折叠降噪）
     public var isSidebarStylesExpanded: Bool = true {
         didSet { savePreference(isSidebarStylesExpanded, forKey: "AuraWall.SidebarStylesExpanded") }
@@ -675,6 +680,10 @@ public final class AppCoordinator {
     public private(set) var ratingCalibrationRemainingCount: Int = 0
     @ObservationIgnored private var inFlightRatingCalibrationIds = Set<UUID>()
     @ObservationIgnored private var ratingCalibrationTask: Task<Void, Never>? = nil
+    /// 后台轻量视觉焦点静默校准剩余待处理张数
+    public private(set) var focalCalibrationRemainingCount: Int = 0
+    @ObservationIgnored private var inFlightFocalCalibrationIds = Set<UUID>()
+    @ObservationIgnored private var focalCalibrationTask: Task<Void, Never>? = nil
     /// 画廊或当前页面正在执行手动刷新时的短暂视觉反馈标志
     public private(set) var isRefreshingLibraryView: Bool = false
     /// 设置中心手动点击刷新时递增的修订号（驱动缓存大小等局部统计同步更新）
@@ -933,6 +942,7 @@ public final class AppCoordinator {
             self.resumePendingImageAnalyses()
             self.startBackgroundThumbnailPrewarm()
             self.startBackgroundPlatformMetadataSync()
+            self.scheduleSilentFocalPointCalibrationIfNeeded()
             self.refreshClipboardDetection()
         } else {
             self.refreshMetadataCenterObservableStats()
@@ -1809,6 +1819,8 @@ public final class AppCoordinator {
                 styleCategory: spec.presetStyle,
                 tags: tags,
                 isAnalyzed: true,
+                focalPointX: analysis?.focalPointX,
+                focalPointY: analysis?.focalPointY,
                 sourcePlatform: .local
             )
             modelContext.insert(item)
@@ -2105,6 +2117,7 @@ public final class AppCoordinator {
         ) {
             target.applyDetectedContentRatingIfUnlocked(.r18)
         }
+        target.applyDetectedFocalPointIfUnlocked(x: res.focalPointX, y: res.focalPointY)
         target.isAnalyzed = true
     }
 
@@ -5255,6 +5268,8 @@ public final class AppCoordinator {
                         tags: combinedTags,
                         isAnalyzed: true,
                         contentRating: detectedRating,
+                        focalPointX: analysis?.focalPointX,
+                        focalPointY: analysis?.focalPointY,
                         sourcePlatform: platform,
                         sourcePageUrl: payload.pageUrl,
                         originalImageUrl: payload.imageUrl,
@@ -6117,6 +6132,7 @@ public final class AppCoordinator {
             currentTarget.brightnessLevel = res.brightness
             currentTarget.warmthLevel = res.warmth
             currentTarget.styleCategory = res.styleCategory
+            currentTarget.applyDetectedFocalPointIfUnlocked(x: res.focalPointX, y: res.focalPointY)
         }
 
         // 写入原站原始命名、画师、平台与标签（完整保留原有的手动标签与文件夹分类标签）
@@ -7802,6 +7818,13 @@ public final class AppCoordinator {
                 if master.styleCategory == .other && victim.styleCategory != .other {
                     master.styleCategory = victim.styleCategory
                 }
+                if !master.isFocalPointLockedByUser && victim.isFocalPointLockedByUser,
+                   let vfx = victim.focalPointX, let vfy = victim.focalPointY {
+                    master.setManualFocalPoint(x: vfx, y: vfy)
+                } else if !master.hasEvaluatedFocalPoint && victim.hasEvaluatedFocalPoint,
+                          let vfx = victim.focalPointX, let vfy = victim.focalPointY {
+                    master.applyDetectedFocalPointIfUnlocked(x: vfx, y: vfy)
+                }
             }
 
             // 3. 多源标签分层合并去重（保留手动、文件夹、角色、作品 IP、原站与视觉标签的优先级次序）
@@ -8484,6 +8507,180 @@ public final class AppCoordinator {
 
         if replaceExistingQueue || ratingCalibrationTask == nil {
             ratingCalibrationTask = worker
+        }
+    }
+
+    // MARK: - 视觉焦点智能补算与检视栏手动定焦控制
+
+    /// 用户在右侧详情检视栏拖拽或点击微调预览焦点（拖拽帧内 saveImmediately=false 实现 120Hz 零磁盘阻塞实时联动，松手落盘同步）
+    public func updateManualFocalPoint(
+        for item: WallpaperItem,
+        x: Double,
+        y: Double,
+        saveImmediately: Bool = true
+    ) {
+        item.setManualFocalPoint(x: x, y: y)
+        bumpLibraryContentRevision()
+        if saveImmediately {
+            saveStore()
+            memorizeWallpaperMetadata(item)
+        }
+    }
+
+    /// 解除用户手动焦点锁定并重新运行端侧三级 AI 焦点引擎恢复智能焦点
+    public func resetToAutoFocalPoint(for item: WallpaperItem) {
+        let itemId = item.id
+        let fileURL = item.fileURL
+        let style = item.styleCategory
+        let hints = item.tags.map(\.name)
+        let inMem = isInMemoryOnly
+
+        item.isFocalPointLockedByUser = false
+        bumpLibraryContentRevision()
+
+        Task { @MainActor [weak self] in
+            if !inMem {
+                _ = await AnimeQualityAndStyleService.shared.ensureFaceDetectorInstalledIfNeeded(isInMemoryOnly: false)
+            }
+            let detected = await ImageAnalyzer.shared.evaluateFocalPointOnly(
+                at: fileURL,
+                styleCategory: style,
+                hintTags: hints
+            )
+            guard let self = self,
+                  let target = self.wallpapers.first(where: { $0.id == itemId }) else {
+                return
+            }
+            guard !target.isFocalPointLockedByUser else { return }
+            let fx = detected?.x ?? 0.5
+            let fy = detected?.y ?? 0.5
+            target.focalPointX = fx
+            target.focalPointY = fy
+            WallpaperItem.globalMutationSequence &+= 1
+            self.bumpLibraryContentRevision()
+            self.saveStore()
+            self.memorizeWallpaperMetadata(target)
+            self.showToast("已恢复 AI 智能预览焦点")
+        }
+    }
+
+    /// 启动时自动将存量未定焦壁纸（优先竖屏与 21:9 超宽屏）送入后台极速轻量定焦队列（每 24 张分批静默落盘）
+    public func scheduleSilentFocalPointCalibrationIfNeeded() {
+        let unevaluated = wallpapers.filter {
+            !$0.isGlobalBlocked &&
+            !$0.isFocalPointLockedByUser &&
+            !$0.hasEvaluatedFocalPoint &&
+            !inFlightFocalCalibrationIds.contains($0.id)
+        }
+        guard !unevaluated.isEmpty else { return }
+
+        // 优先排列竖屏 (.portrait) 与 21:9 超宽屏 (.ultrawide)，确保画廊内受裁剪影响最大的壁纸在启动 2~3 秒内率先完成锁脸对齐
+        let prioritized = unevaluated.sorted { a, b in
+            let pA = Self.focalCalibrationPriority(for: a.aspectCategory)
+            let pB = Self.focalCalibrationPriority(for: b.aspectCategory)
+            if pA != pB { return pA > pB }
+            return a.createdAt > b.createdAt
+        }
+
+        struct FocalJob: Sendable {
+            let id: UUID
+            let fileURL: URL
+            let style: WallpaperStyleCategory
+            let hints: [String]
+        }
+
+        var jobs: [FocalJob] = []
+        jobs.reserveCapacity(prioritized.count)
+        for item in prioritized {
+            inFlightFocalCalibrationIds.insert(item.id)
+            jobs.append(FocalJob(
+                id: item.id,
+                fileURL: item.fileURL,
+                style: item.styleCategory,
+                hints: item.tags.map(\.name)
+            ))
+        }
+        focalCalibrationRemainingCount += jobs.count
+        let inMem = isInMemoryOnly
+
+        let worker = Task.detached(priority: .utility) { [weak self] in
+            if !inMem {
+                _ = await AnimeQualityAndStyleService.shared.ensureFaceDetectorInstalledIfNeeded(isInMemoryOnly: false)
+            }
+
+            let batchSize = 24
+            var cursor = 0
+            while cursor < jobs.count {
+                if Task.isCancelled {
+                    let remaining = Array(jobs[cursor..<jobs.count])
+                    await MainActor.run { [weak self] in
+                        guard let self = self else { return }
+                        for r in remaining {
+                            self.inFlightFocalCalibrationIds.remove(r.id)
+                        }
+                        self.focalCalibrationRemainingCount = max(0, self.focalCalibrationRemainingCount - remaining.count)
+                    }
+                    break
+                }
+
+                let end = min(cursor + batchSize, jobs.count)
+                let slice = Array(jobs[cursor..<end])
+                cursor = end
+
+                var batchResults: [(UUID, (x: Double, y: Double)?)] = []
+                batchResults.reserveCapacity(slice.count)
+
+                await withTaskGroup(of: (UUID, (x: Double, y: Double)?).self) { group in
+                    for job in slice {
+                        group.addTask {
+                            let pt = await ImageAnalyzer.shared.evaluateFocalPointOnly(
+                                at: job.fileURL,
+                                styleCategory: job.style,
+                                hintTags: job.hints
+                            )
+                            return (job.id, pt)
+                        }
+                    }
+                    for await pair in group {
+                        batchResults.append(pair)
+                    }
+                }
+
+                let finalBatch = batchResults
+                await MainActor.run { [weak self] in
+                    guard let self = self else { return }
+                    let lookup = Dictionary(self.wallpapers.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+                    var mutated: [WallpaperItem] = []
+
+                    for (itemId, maybePt) in finalBatch {
+                        self.inFlightFocalCalibrationIds.remove(itemId)
+                        self.focalCalibrationRemainingCount = max(0, self.focalCalibrationRemainingCount - 1)
+                        guard let pt = maybePt, let target = lookup[itemId] else { continue }
+                        if target.applyDetectedFocalPointIfUnlocked(x: pt.x, y: pt.y) {
+                            mutated.append(target)
+                        }
+                    }
+
+                    if !mutated.isEmpty {
+                        self.bumpLibraryContentRevision()
+                        try? self.modelContext.save()
+                        self.memorizeWallpapersMetadata(mutated)
+                    }
+                }
+            }
+        }
+
+        if focalCalibrationTask == nil {
+            focalCalibrationTask = worker
+        }
+    }
+
+    private static func focalCalibrationPriority(for aspect: AspectCategory) -> Int {
+        switch aspect {
+        case .portrait: return 3
+        case .ultrawide: return 2
+        case .square: return 1
+        case .standardLandscape: return 0
         }
     }
 

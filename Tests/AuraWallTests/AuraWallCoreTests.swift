@@ -869,6 +869,11 @@ final class AuraWallCoreTests: XCTestCase {
             tags.append(contentsOf: res.visionTags)
             let title = fileURL.deletingPathExtension().lastPathComponent
             let pixiv = StorageService.inferPixivMetadataFromFilename(title)
+            let focal = await ImageAnalyzer.shared.evaluateFocalPointOnly(
+                at: fileURL,
+                styleCategory: res.styleCategory,
+                hintTags: tags.map(\.name)
+            )
             let item = WallpaperItem(
                 title: title,
                 filePath: fileURL.path,
@@ -885,6 +890,8 @@ final class AuraWallCoreTests: XCTestCase {
                 styleCategory: res.styleCategory,
                 tags: tags,
                 isAnalyzed: true,
+                focalPointX: focal?.x ?? res.focalPointX,
+                focalPointY: focal?.y ?? res.focalPointY,
                 sourcePlatform: pixiv != nil ? .pixiv : .local,
                 sourcePageUrl: pixiv?.pageUrl,
                 artworkId: pixiv?.artworkId,
@@ -946,6 +953,28 @@ final class AuraWallCoreTests: XCTestCase {
             sampleItem.contentRatingRaw = nil
             coord.setShowLocalR18InGallery(false, silentToast: true)
             coord.dismissToast()
+        }
+
+        // 2d. 选中竖屏壁纸并开启右侧检视栏「预览焦点可视化微调」（含横向取景亮窗、发光准星与手动锁定「自动/完成」控制条）最小窗口测试
+        if let portraitItem = coord.wallpapers.first(where: { $0.aspectCategory == .portrait }) ?? coord.wallpapers.first {
+            let prevSelected = coord.selectedWallpaperId
+            let prevX = portraitItem.focalPointX
+            let prevY = portraitItem.focalPointY
+            let prevLocked = portraitItem.isFocalPointManuallyOverridden
+            coord.selectedWallpaperId = portraitItem.id
+            coord.updateManualFocalPoint(
+                for: portraitItem,
+                x: prevX ?? 0.5,
+                y: prevY ?? 0.24,
+                saveImmediately: false
+            )
+            coord.isEditingInspectorFocalPoint = true
+            try snapshotView(MainWindowView(coordinator: coord), width: 1200, height: 700, filename: "02d_gallery_portrait_focal_editor.png")
+            coord.isEditingInspectorFocalPoint = false
+            portraitItem.focalPointX = prevX
+            portraitItem.focalPointY = prevY
+            portraitItem.isFocalPointManuallyOverridden = prevLocked
+            coord.selectedWallpaperId = prevSelected
         }
 
         // 3. 智能条件规则引擎页 + 规则编辑弹窗（验证 1200 最小宽度与 1240 标准宽度，以及「根据屏幕自适应」与手动指定「横屏/宽屏 + ≥4K」两种状态）
@@ -6463,6 +6492,202 @@ final class AuraWallCoreTests: XCTestCase {
         XCTAssertEqual(trashed2.pathExtension, "png", "防冲突重命名后仍须保留原文件扩展名")
         XCTAssertEqual(try Data(contentsOf: trashed1), Data("first-edition-bytes".utf8), "废纸篓内既有同名文件绝不可被覆盖破坏")
         XCTAssertEqual(try Data(contentsOf: trashed2), Data("second-edition-bytes".utf8))
+    }
+
+    // MARK: - 28. 三级智能视觉焦点定位、防露白裁剪布局与检视栏手动定焦锁定测试
+
+    @MainActor
+    func testSmartFocalPointHierarchyAndLayoutClamping() throws {
+        // 1. L1 二次元单主角锁眉眼 (minY + 0.45 * height)
+        let topAnimeFace = NormalizedTopLeftBox(minX: 0.34, minY: 0.10, maxX: 0.66, maxY: 0.30, confidence: 0.92)
+        let focalSingle = ImageAnalyzer.resolveSmartFocalPoint(
+            aspect: .portrait,
+            animeFaces: [topAnimeFace],
+            nativeSignals: .init(),
+            hasUprightCharacterPrior: true
+        )
+        XCTAssertEqual(focalSingle.x, 0.50, accuracy: 0.01)
+        XCTAssertEqual(focalSingle.y, 0.10 + 0.20 * 0.45, accuracy: 0.01, "单角色应精准对齐脸框 45% 眉眼高度")
+
+        // 2. L1 双并列主角：水平同排时取加权眉眼质心；上下大跨度（> 0.30）时果断锁定第一主角防双切
+        let leftTwin = NormalizedTopLeftBox(minX: 0.15, minY: 0.14, maxX: 0.43, maxY: 0.32, confidence: 0.90)
+        let rightTwin = NormalizedTopLeftBox(minX: 0.57, minY: 0.18, maxX: 0.85, maxY: 0.36, confidence: 0.88)
+        let focalTwins = ImageAnalyzer.resolveSmartFocalPoint(
+            aspect: .portrait,
+            animeFaces: [leftTwin, rightTwin],
+            nativeSignals: .init(),
+            hasUprightCharacterPrior: true
+        )
+        XCTAssertEqual(focalTwins.x, 0.50, accuracy: 0.03, "并列双主角应取两人水平质心")
+        XCTAssertEqual(focalTwins.y, 0.24, accuracy: 0.03)
+
+        let farBottomSecond = NormalizedTopLeftBox(minX: 0.36, minY: 0.72, maxX: 0.62, maxY: 0.88, confidence: 0.86)
+        let focalVerticalSplit = ImageAnalyzer.resolveSmartFocalPoint(
+            aspect: .portrait,
+            animeFaces: [topAnimeFace, farBottomSecond],
+            nativeSignals: .init(),
+            hasUprightCharacterPrior: true
+        )
+        XCTAssertLessThan(focalVerticalSplit.y, 0.25, "上下跨度过大无法同框容纳时必须锁定第一主脸，防止取中点把两人脸同时切掉")
+
+        // 3. Vision 左下原点归一化框转换到左上原点零上下翻转
+        // Vision 中靠近画面顶部 (y: 0.76 ... 0.94) -> 左上原点应为 (0.06 ... 0.24)
+        let visionTopFace = NormalizedTopLeftBox.fromVisionBottomLeftRect(
+            CGRect(x: 0.40, y: 0.76, width: 0.20, height: 0.18),
+            confidence: 0.95
+        )
+        let focalNativeFace = ImageAnalyzer.resolveSmartFocalPoint(
+            aspect: .portrait,
+            animeFaces: [],
+            nativeSignals: .init(maxFaceArea: 0.036, faceBoxes: [visionTopFace]),
+            hasUprightCharacterPrior: true
+        )
+        XCTAssertEqual(focalNativeFace.y, 0.06 + 0.18 * 0.45, accuracy: 0.015)
+
+        // 4. L2 头肩骨骼与上半身框回退（背影/侧颜未露正脸）
+        let humanUpper = NormalizedTopLeftBox(minX: 0.25, minY: 0.08, maxX: 0.75, maxY: 0.68, confidence: 0.85)
+        let focalHumanUpper = ImageAnalyzer.resolveSmartFocalPoint(
+            aspect: .portrait,
+            animeFaces: [],
+            nativeSignals: .init(maxHumanArea: 0.30, humanBoxes: [humanUpper]),
+            hasUprightCharacterPrior: true
+        )
+        XCTAssertEqual(focalHumanUpper.y, 0.08 + 0.60 * 0.26, accuracy: 0.015, "未检出脸部但检出人体框时应锚定上半身头肩区")
+
+        // 5. L3 真实位图 Vision 注意力显著性热力峰值定位（验证顶部发光主体 vs 暗夜底部发光星芒主体零翻转）
+        func makeSyntheticSpotlightImage(width: Int, height: Int, normalizedSpotX: CGFloat, normalizedSpotYFromTop: CGFloat) -> CGImage {
+            let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+            let ctx = CGContext(
+                data: nil,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: width * 4,
+                space: cs,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            )!
+            // 纯黑夜空底色
+            ctx.setFillColor(red: 0.02, green: 0.02, blue: 0.03, alpha: 1.0)
+            ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+
+            // CGContext 原点在左下角，因此距离顶部 normalizedSpotYFromTop 对应的 CG y 为 (1 - normY) * height
+            let cx = CGFloat(width) * normalizedSpotX
+            let cy = CGFloat(height) * (1.0 - normalizedSpotYFromTop)
+            for ring in stride(from: 46.0, through: 8.0, by: -6.0) {
+                let ratio = CGFloat((50.0 - ring) / 44.0)
+                ctx.setFillColor(red: 1.0, green: 0.82 * ratio, blue: 0.25 * ratio, alpha: 1.0)
+                ctx.fillEllipse(in: CGRect(x: cx - ring, y: cy - ring, width: ring * 2, height: ring * 2))
+            }
+            // 高对比十字星芒细节增强 Vision 注意力显著性响应
+            ctx.setStrokeColor(red: 1.0, green: 0.98, blue: 0.90, alpha: 1.0)
+            ctx.setLineWidth(4.0)
+            ctx.move(to: CGPoint(x: cx - 58, y: cy))
+            ctx.addLine(to: CGPoint(x: cx + 58, y: cy))
+            ctx.move(to: CGPoint(x: cx, y: cy - 58))
+            ctx.addLine(to: CGPoint(x: cx, y: cy + 58))
+            ctx.strokePath()
+            return ctx.makeImage()!
+        }
+
+        let topSpotlightCG = makeSyntheticSpotlightImage(width: 360, height: 720, normalizedSpotX: 0.52, normalizedSpotYFromTop: 0.16)
+        let topSignals = ImageAnalyzer.extractSpatialFocalSignalsOnly(from: topSpotlightCG)
+        let topResolved = ImageAnalyzer.resolveSmartFocalPoint(
+            aspect: .portrait,
+            animeFaces: [],
+            nativeSignals: topSignals,
+            hasUprightCharacterPrior: false
+        )
+        XCTAssertLessThan(topResolved.y, 0.36, "顶部显著主体竖图的焦点应落在上半区")
+
+        // 复刻暗夜上半区纯黑 + 下半区 (y=0.78) 发光星芒少女：即使开启 anime 正立人物先验，纯黑区 0*gain=0 绝不误吸到顶部
+        let bottomStarCG = makeSyntheticSpotlightImage(width: 360, height: 720, normalizedSpotX: 0.62, normalizedSpotYFromTop: 0.78)
+        let bottomSignals = ImageAnalyzer.extractSpatialFocalSignalsOnly(from: bottomStarCG)
+        let bottomResolved = ImageAnalyzer.resolveSmartFocalPoint(
+            aspect: .portrait,
+            animeFaces: [],
+            nativeSignals: bottomSignals,
+            hasUprightCharacterPrior: true
+        )
+        XCTAssertGreaterThan(bottomResolved.y, 0.60, "上半区纯黑、下半区发光主体的竖图焦点必须跟随发光主体落在下半区")
+
+        // 倒躺/卧姿构图先验抑制
+        XCTAssertFalse(
+            ImageAnalyzer.evaluateUprightCharacterPrior(
+                style: .anime,
+                wdPrediction: nil,
+                nativeSignals: .init(),
+                tags: ["1girl", "upside_down"]
+            ),
+            "含 upside_down 倒躺标签时应关闭顶部正立先验"
+        )
+
+        // 6. FocalPointFillLayout 防露白边界钳制与检视栏取景框 1:1 对偶验证
+        let box = CGSize(width: 240, height: 150) // 16:10 列表横屏卡片
+        let portraitImg = CGSize(width: 1280, height: 2560) // 1:2 竖屏图 -> 缩放后 240 x 480
+
+        // 正常角色头部焦点 y=0.22：焦点 0.22 * 480 = 105.6 对准 box 中心 75 -> minY = -30.6
+        let midTopRect = FocalPointFillLayout.computeClampedPlacement(
+            boxSize: box,
+            imageSize: portraitImg,
+            focalPoint: CGPoint(x: 0.5, y: 0.22)
+        )
+        XCTAssertEqual(midTopRect.width, 240, accuracy: 0.01)
+        XCTAssertEqual(midTopRect.height, 480, accuracy: 0.01)
+        XCTAssertEqual(midTopRect.minY, -30.6, accuracy: 0.1)
+        XCTAssertLessThanOrEqual(midTopRect.minY, 0.0)
+        XCTAssertGreaterThanOrEqual(midTopRect.maxY, 150.0)
+
+        // 极端贴顶边缘半脸 y=0.04：理想 minY = 75 - 19.2 = +55.8 > 0，必须严格钳制为 0 贴顶对齐防露黑边
+        let extremeTopRect = FocalPointFillLayout.computeClampedPlacement(
+            boxSize: box,
+            imageSize: portraitImg,
+            focalPoint: CGPoint(x: 0.5, y: 0.04)
+        )
+        XCTAssertEqual(extremeTopRect.minY, 0.0, accuracy: 0.001, "焦点极靠顶时必须贴紧顶边且绝不向下露底色")
+
+        // 极端贴底焦点 y=0.96：必须钳制为 boxH - renderH = -330 防底部露黑边
+        let extremeBottomRect = FocalPointFillLayout.computeClampedPlacement(
+            boxSize: box,
+            imageSize: portraitImg,
+            focalPoint: CGPoint(x: 0.5, y: 0.96)
+        )
+        XCTAssertEqual(extremeBottomRect.minY, -330.0, accuracy: 0.001)
+        XCTAssertEqual(extremeBottomRect.maxY, 150.0, accuracy: 0.001)
+
+        // 对偶性校验：检视栏全图 fitRect 上的亮窗归一化区间必须与卡片实际可见比例完全一致
+        let fitRect = CGRect(x: 60, y: 10, width: 120, height: 240)
+        let cropWin = FocalPointFillLayout.computeVisibleCropWindowInFitRect(
+            fitRect: fitRect,
+            targetCardAspect: 240.0 / 150.0,
+            focalPoint: CGPoint(x: 0.5, y: 0.22)
+        )
+        let normVisibleStartInCard = (-midTopRect.minY) / midTopRect.height
+        let normWinStartInInspector = (cropWin.minY - fitRect.minY) / fitRect.height
+        XCTAssertEqual(normVisibleStartInCard, normWinStartInInspector, accuracy: 0.001, "检视栏取景亮窗必须 1:1 映射列表卡片真实可见范围")
+
+        // 7. 手动微调焦点持久化锁定与防后台自动重算覆盖验证
+        let coord = AppCoordinator(inMemoryOnly: true)
+        let wp = WallpaperItem(
+            title: "portrait_manual_lock_test",
+            filePath: "/tmp/portrait_manual_lock_test.png",
+            fileHash: "focal_lock_hash_\(UUID().uuidString)",
+            pixelWidth: 1280,
+            pixelHeight: 2560,
+            focalPointX: 0.50,
+            focalPointY: 0.24
+        )
+        coord.modelContext.insert(wp)
+        coord.saveStore()
+
+        coord.updateManualFocalPoint(for: wp, x: 0.42, y: 0.18, saveImmediately: true)
+        XCTAssertTrue(wp.isFocalPointLockedByUser)
+        XCTAssertEqual(wp.resolvedFocalPoint.x, 0.42, accuracy: 0.001)
+        XCTAssertEqual(wp.resolvedFocalPoint.y, 0.18, accuracy: 0.001)
+
+        // 模拟后台重新跑 AI 分析试图写入新焦点 -> 必须被手动锁拦截
+        let overridden = wp.applyDetectedFocalPointIfUnlocked(x: 0.50, y: 0.55)
+        XCTAssertFalse(overridden, "用户手动锁定的预览焦点绝不可被后台自动重算覆盖")
+        XCTAssertEqual(wp.resolvedFocalPoint.y, 0.18, accuracy: 0.001)
     }
 }
 

@@ -255,9 +255,11 @@ public struct OriginalSearchSheet: View {
                             fileHash: activeWallpaper.fileHash,
                             primaryHex: activeWallpaper.primaryHex,
                             tier: .grid,
-                            contentMode: .fill
+                            contentMode: .fill,
+                            focalPoint: activeWallpaper.resolvedFocalPoint
                         )
                     }
+                    .clipped()
                     .background {
                         if isLocalFocused {
                             QuickLookSelectedCardAnchor(anchorKey: "orig_local:\(activeWallpaper.id.uuidString)")

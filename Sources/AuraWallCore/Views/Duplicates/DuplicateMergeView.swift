@@ -886,7 +886,8 @@ struct DuplicateGroupCardView: View {
                         fileHash: wallpaper.fileHash,
                         primaryHex: wallpaper.primaryHex,
                         tier: .preview,
-                        contentMode: .fill
+                        contentMode: .fill,
+                        focalPoint: wallpaper.resolvedFocalPoint
                     )
                     .allowsHitTesting(false)
                 }

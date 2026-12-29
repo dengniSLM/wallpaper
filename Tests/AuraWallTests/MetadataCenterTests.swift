@@ -577,4 +577,51 @@ final class MetadataCenterTests: XCTestCase {
         XCTAssertFalse(targetItem.isR18)
         XCTAssertTrue(targetItem.isContentRatingLockedByUser)
     }
+
+    @MainActor
+    func testFocalPointAndManualOverridePreservedAcrossMergeAndApply() {
+        let hash = String(repeating: "a7c9", count: 16)
+
+        // 设备 A 用户在检视栏手动微调锁定了竖图预览焦点 (0.46, 0.19)
+        let manualFocalRec = WallpaperMetadataRecord(
+            contentHash: hash,
+            isAnalyzed: true,
+            focalPointX: 0.46,
+            focalPointY: 0.19,
+            isFocalPointManuallyOverridden: true,
+            clientUpdatedAt: 1_000,
+            originDeviceId: "mac-a"
+        )
+
+        // 设备 B 稍后自动跑出默认/自动焦点 (0.50, 0.34) 并推送更高时间戳
+        let autoFocalRec = WallpaperMetadataRecord(
+            contentHash: hash,
+            isAnalyzed: true,
+            focalPointX: 0.50,
+            focalPointY: 0.34,
+            isFocalPointManuallyOverridden: nil,
+            clientUpdatedAt: 2_500,
+            originDeviceId: "mac-b"
+        )
+
+        let merged = WallpaperMetadataRecord.merge(existing: manualFocalRec, incoming: autoFocalRec)
+        XCTAssertEqual(merged.isFocalPointManuallyOverridden, true, "手动微调锁定的预览焦点在多端同步中必须优先保留")
+        XCTAssertEqual(merged.focalPointX ?? 0, 0.46, accuracy: 0.001)
+        XCTAssertEqual(merged.focalPointY ?? 0, 0.19, accuracy: 0.001)
+
+        let targetItem = WallpaperItem(
+            title: "test_apply_focal",
+            filePath: "/tmp/test_apply_focal.png",
+            fileHash: hash,
+            contentHash: hash,
+            pixelWidth: 1280,
+            pixelHeight: 2560,
+            focalPointX: 0.50,
+            focalPointY: 0.50
+        )
+        merged.apply(to: targetItem, additiveMergeWithLocal: false)
+        XCTAssertTrue(targetItem.isFocalPointLockedByUser)
+        XCTAssertEqual(targetItem.resolvedFocalPoint.x, 0.46, accuracy: 0.001)
+        XCTAssertEqual(targetItem.resolvedFocalPoint.y, 0.19, accuracy: 0.001)
+    }
 }

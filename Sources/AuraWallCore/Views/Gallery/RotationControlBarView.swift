@@ -268,9 +268,11 @@ public struct RotationControlPopoverView: View {
                             fileHash: current.fileHash,
                             primaryHex: current.primaryHex,
                             tier: .grid,
-                            contentMode: .fill
+                            contentMode: .fill,
+                            focalPoint: current.resolvedFocalPoint
                         )
                     }
+                    .clipped()
                     .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                     .overlay(
                         RoundedRectangle(cornerRadius: 6, style: .continuous)
