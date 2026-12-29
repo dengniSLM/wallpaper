@@ -385,10 +385,7 @@ public final class WallpaperItem {
             return false
         }
         if let minRes = criteria.minimumResolution {
-            let order: [ResolutionTier] = [.sd, .fhd, .qhd, .uhd4K, .uhd5K]
-            let itemIdx = order.firstIndex(of: resolutionTier) ?? 0
-            let reqIdx = order.firstIndex(of: minRes) ?? 0
-            if itemIdx < reqIdx { return false }
+            if resolutionTier < minRes { return false }
         }
         let lowerTagSet: Set<String> = (!criteria.requiredTags.isEmpty || !criteria.searchKeyword.isEmpty)
             ? Set(tags.map { $0.name.lowercased() })
@@ -545,7 +542,7 @@ public final class ScheduleRuleItem {
         targetScreenName: String? = nil,
         scalingMode: WallpaperScalingMode = .fill,
         enforceAspectMatch: Bool = true,
-        enforceResolutionCheck: Bool = false,
+        enforceResolutionCheck: Bool = true,
         createdAt: Date = Date()
     ) {
         self.id = id

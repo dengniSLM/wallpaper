@@ -230,6 +230,9 @@ public struct SettingsView: View {
             Toggle("默认兜底池自动优先抽取与当前 macOS 浅色 / 深色外观相匹配的壁纸", isOn: $coordinator.fallbackFollowAppearance)
                 .font(.system(size: 13))
 
+            Toggle("轮播时根据当前设备分辨率自动过滤低清壁纸（如 4K 屏最低 2K、2K 屏最低 1080P、5K+ 屏最低 4K）", isOn: $coordinator.enforceAdaptiveResolutionInRotation)
+                .font(.system(size: 13))
+
             desktopSpaceStrategyControlBox
 
             if !coordinator.isIndependentSpaceWallpaperMode {

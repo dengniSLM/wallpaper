@@ -217,11 +217,12 @@ public struct RulesManagerView: View {
                     title: "系统外观模式",
                     value: env.appearance.displayName
                 )
+                let primaryScreenTierLabel = env.screens.first.map { " · \($0.resolutionTier.rawValue)" } ?? ""
                 envMetricTile(
                     icon: "display.2",
                     color: .cyan,
                     title: "显示器拓扑 (\(env.screens.count)屏)",
-                    value: env.activeTopologies.map(\.displayName).sorted().first ?? "内置屏幕"
+                    value: (env.activeTopologies.map(\.displayName).sorted().first ?? "内置屏幕") + primaryScreenTierLabel
                 )
                 envMetricTile(
                     icon: "app.badge.checkmark.fill",
@@ -294,6 +295,7 @@ public struct RulesManagerView: View {
             allWallpapers: coordinator.wallpapers,
             albums: coordinator.albums,
             fallbackFollowAppearance: coordinator.fallbackFollowAppearance,
+            fallbackEnforceResolution: coordinator.enforceAdaptiveResolutionInRotation,
             currentAppearance: coordinator.environment.appearance,
             allowR18: coordinator.allowLocalR18InRotation,
             checkFileExistence: false
@@ -479,9 +481,13 @@ public struct RulesManagerView: View {
 
             Divider().opacity(0.5)
 
-            HStack(spacing: 22) {
+            HStack(spacing: 18) {
                 Toggle("自动优先匹配当前系统深浅色壁纸", isOn: $coordinator.fallbackFollowAppearance)
                     .font(.system(size: 12))
+
+                Toggle("按设备分辨率过滤低清图", isOn: $coordinator.enforceAdaptiveResolutionInRotation)
+                    .font(.system(size: 12))
+                    .help("自动根据每块显示器真实分辨率过滤低清壁纸（5K+ 屏最低 4K、4K 屏最低 2K、2K/1080P 屏最低 1080P）")
 
                 HStack(spacing: 6) {
                     Text("轮换间隔:")
@@ -526,8 +532,14 @@ public struct RulesManagerView: View {
         switch rule.targetType {
         case .smartFilter:
             let baseSummary = rule.smartFilter.summaryDescription
-            if rule.smartFilter.aspectCategories.isEmpty && rule.enforceAspectMatch {
-                return "智能池：\(baseSummary) · 屏幕自适应"
+            let adaptiveAspect = rule.smartFilter.aspectCategories.isEmpty && rule.enforceAspectMatch
+            let adaptiveRes = rule.smartFilter.minimumResolution == nil && rule.enforceResolutionCheck
+            if adaptiveAspect && adaptiveRes {
+                return "智能池：\(baseSummary) · 屏幕比例/清晰度自适应"
+            } else if adaptiveAspect {
+                return "智能池：\(baseSummary) · 屏幕比例自适应"
+            } else if adaptiveRes {
+                return "智能池：\(baseSummary) · 屏幕清晰度自适应"
             }
             return "智能池：\(baseSummary)"
         case .album:

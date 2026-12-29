@@ -365,6 +365,10 @@ public final class AppCoordinator {
     public var fallbackFollowAppearance: Bool = true {
         didSet { savePreference(fallbackFollowAppearance, forKey: "AuraWall.FallbackFollowAppearance") }
     }
+    /// 默认兜底池与直连轮播模式下是否根据当前设备显示器分辨率自动过滤低清壁纸（4K 屏最低 2K、2K/1080P 屏最低 1080P、5K+ 屏最低 4K）
+    public var enforceAdaptiveResolutionInRotation: Bool = true {
+        didSet { savePreference(enforceAdaptiveResolutionInRotation, forKey: "AuraWall.EnforceAdaptiveResolutionInRotation") }
+    }
     public var fallbackRotationMinutes: Int = 45 {
         didSet {
             savePreference(fallbackRotationMinutes, forKey: "AuraWall.FallbackRotationMinutes")
@@ -952,6 +956,9 @@ public final class AppCoordinator {
         if defaults.object(forKey: "AuraWall.FallbackFollowAppearance") != nil {
             fallbackFollowAppearance = defaults.bool(forKey: "AuraWall.FallbackFollowAppearance")
         }
+        if defaults.object(forKey: "AuraWall.EnforceAdaptiveResolutionInRotation") != nil {
+            enforceAdaptiveResolutionInRotation = defaults.bool(forKey: "AuraWall.EnforceAdaptiveResolutionInRotation")
+        }
         if let mins = defaults.object(forKey: "AuraWall.FallbackRotationMinutes") as? Int {
             fallbackRotationMinutes = mins
         }
@@ -1291,6 +1298,28 @@ public final class AppCoordinator {
                 saveStore()
             }
         }
+
+        _ = migrateExistingRulesAdaptiveResolutionIfNeeded()
+    }
+
+    /// 一次性平滑升级迁移：将早期版本默认创建时 `enforceResolutionCheck == false` 的存量规则升级为默认开启设备分辨率自适应过滤（仅执行一次，后续尊重用户手动关闭选择）
+    @discardableResult
+    public func migrateExistingRulesAdaptiveResolutionIfNeeded(
+        defaults: UserDefaults = .standard
+    ) -> Int {
+        let migrationKey = "AuraWall.HasMigratedAdaptiveResolutionFilterV1"
+        guard !defaults.bool(forKey: migrationKey) else { return 0 }
+        defaults.set(true, forKey: migrationKey)
+
+        var updatedCount = 0
+        for rule in rules where !rule.enforceResolutionCheck {
+            rule.enforceResolutionCheck = true
+            updatedCount += 1
+        }
+        if updatedCount > 0 {
+            saveStore()
+        }
+        return updatedCount
     }
 
     // MARK: - 画廊动态过滤计算
@@ -3445,6 +3474,7 @@ public final class AppCoordinator {
                 allWallpapers: wallpapers,
                 albums: albums,
                 fallbackFollowAppearance: fallbackFollowAppearance,
+                fallbackEnforceResolution: enforceAdaptiveResolutionInRotation,
                 currentAppearance: environment.appearance,
                 allowR18: allowLocalR18InRotation,
                 checkFileExistence: checkFiles
@@ -3459,11 +3489,21 @@ public final class AppCoordinator {
                 albums: albums,
                 scalingMode: scale,
                 followAppearance: fallbackFollowAppearance,
+                enforceResolutionCheck: enforceAdaptiveResolutionInRotation,
                 currentAppearance: environment.appearance,
                 allowR18: allowLocalR18InRotation,
                 checkFileExistence: checkFiles
             )
         }
+    }
+
+    /// 在「所有屏幕同步同一张」策略下，挑选与主屏幕同画幅中分辨率档位最高的显示器作为选图基准（避免 2K 主屏 + 4K 副屏同步同一张时抽到 1080P 壁纸导致 4K 副屏模糊）
+    internal static func syncSameReferenceScreen(from screens: [ConnectedScreenInfo]) -> ConnectedScreenInfo? {
+        guard let primary = screens.first else { return nil }
+        let sameAspectHighestRes = screens
+            .filter { $0.aspectCategory == primary.aspectCategory }
+            .max { $0.resolutionTier < $1.resolutionTier }
+        return sameAspectHighestRes ?? primary
     }
 
     /// 响应用户在 UI 中切换「所有桌面统一壁纸」与「每个桌面独立壁纸」模式
@@ -4190,6 +4230,7 @@ public final class AppCoordinator {
                 allWallpapers: wallpapers,
                 albums: albums,
                 fallbackFollowAppearance: fallbackFollowAppearance,
+                fallbackEnforceResolution: enforceAdaptiveResolutionInRotation,
                 currentAppearance: environment.appearance,
                 allowR18: allowLocalR18InRotation,
                 checkFileExistence: false
@@ -4203,6 +4244,7 @@ public final class AppCoordinator {
                 albums: albums,
                 scalingMode: fallbackScalingMode,
                 followAppearance: fallbackFollowAppearance,
+                enforceResolutionCheck: enforceAdaptiveResolutionInRotation,
                 currentAppearance: environment.appearance,
                 allowR18: allowLocalR18InRotation,
                 checkFileExistence: false
@@ -4595,12 +4637,14 @@ public final class AppCoordinator {
             if dispatchMode == .syncSame {
                 // 所有显示器按桌面空间序号（桌面 1、桌面 2、桌面 3）同步，但同一屏幕的不同桌面空间之间各自拥有不同壁纸
                 let primaryScreen = screens.first
+                let referenceScreen = Self.syncSameReferenceScreen(from: screens)
                 let baseCandidates = RuleEngine.candidateWallpapers(
                     for: rule,
-                    screen: primaryScreen,
+                    screen: referenceScreen,
                     allWallpapers: wallpapers,
                     albums: albums,
                     fallbackFollowAppearance: fallbackFollowAppearance,
+                    fallbackEnforceResolution: enforceAdaptiveResolutionInRotation,
                     currentAppearance: environment.appearance,
                     allowR18: allowLocalR18InRotation,
                     checkFileExistence: checkFiles
@@ -4670,6 +4714,7 @@ public final class AppCoordinator {
                     allWallpapers: wallpapers,
                     albums: albums,
                     fallbackFollowAppearance: fallbackFollowAppearance,
+                    fallbackEnforceResolution: enforceAdaptiveResolutionInRotation,
                     currentAppearance: environment.appearance,
                     allowR18: allowLocalR18InRotation,
                     checkFileExistence: checkFiles
@@ -4718,12 +4763,14 @@ public final class AppCoordinator {
         switch dispatchMode {
         case .syncSame:
             let primaryScreen = screens.first
+            let referenceScreen = Self.syncSameReferenceScreen(from: screens)
             let candidates = RuleEngine.candidateWallpapers(
                 for: rule,
-                screen: primaryScreen,
+                screen: referenceScreen,
                 allWallpapers: wallpapers,
                 albums: albums,
                 fallbackFollowAppearance: fallbackFollowAppearance,
+                fallbackEnforceResolution: enforceAdaptiveResolutionInRotation,
                 currentAppearance: environment.appearance,
                 allowR18: allowLocalR18InRotation,
                 checkFileExistence: checkFiles
@@ -4771,6 +4818,7 @@ public final class AppCoordinator {
                     allWallpapers: wallpapers,
                     albums: albums,
                     fallbackFollowAppearance: fallbackFollowAppearance,
+                    fallbackEnforceResolution: enforceAdaptiveResolutionInRotation,
                     currentAppearance: environment.appearance,
                     allowR18: allowLocalR18InRotation,
                     checkFileExistence: checkFiles
@@ -4828,6 +4876,7 @@ public final class AppCoordinator {
                     albums: albums,
                     scalingMode: scalingMode,
                     followAppearance: fallbackFollowAppearance,
+                    enforceResolutionCheck: enforceAdaptiveResolutionInRotation,
                     currentAppearance: environment.appearance,
                     allowR18: allowLocalR18InRotation,
                     checkFileExistence: checkFiles
@@ -4883,6 +4932,7 @@ public final class AppCoordinator {
                 albums: albums,
                 scalingMode: scalingMode,
                 followAppearance: fallbackFollowAppearance,
+                enforceResolutionCheck: enforceAdaptiveResolutionInRotation,
                 currentAppearance: environment.appearance,
                 allowR18: allowLocalR18InRotation,
                 checkFileExistence: checkFiles
@@ -8548,6 +8598,7 @@ public final class AppCoordinator {
                         allWallpapers: wallpapers,
                         albums: albums,
                         fallbackFollowAppearance: fallbackFollowAppearance,
+                        fallbackEnforceResolution: enforceAdaptiveResolutionInRotation,
                         currentAppearance: environment.appearance,
                         allowR18: false,
                         checkFileExistence: !isInMemoryOnly
@@ -8561,6 +8612,7 @@ public final class AppCoordinator {
                         albums: albums,
                         scalingMode: fallbackScalingMode,
                         followAppearance: fallbackFollowAppearance,
+                        enforceResolutionCheck: enforceAdaptiveResolutionInRotation,
                         currentAppearance: environment.appearance,
                         allowR18: false,
                         checkFileExistence: !isInMemoryOnly
@@ -8616,6 +8668,7 @@ public final class AppCoordinator {
                         allWallpapers: wallpapers,
                         albums: albums,
                         fallbackFollowAppearance: fallbackFollowAppearance,
+                        fallbackEnforceResolution: enforceAdaptiveResolutionInRotation,
                         currentAppearance: environment.appearance,
                         allowR18: false,
                         checkFileExistence: false
@@ -8629,6 +8682,7 @@ public final class AppCoordinator {
                         albums: albums,
                         scalingMode: fallbackScalingMode,
                         followAppearance: fallbackFollowAppearance,
+                        enforceResolutionCheck: enforceAdaptiveResolutionInRotation,
                         currentAppearance: environment.appearance,
                         allowR18: false,
                         checkFileExistence: false
