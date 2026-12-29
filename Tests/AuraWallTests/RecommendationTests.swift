@@ -1,4 +1,6 @@
 import XCTest
+import AppKit
+import SwiftUI
 import SwiftData
 @testable import AuraWallCore
 
@@ -3019,5 +3021,224 @@ final class RecommendationTests: XCTestCase {
         coord.activateSimilarSeed(seedDesc)
         XCTAssertFalse(coord.isDiscoverLoading, "24 小时内已持久化的种子应 0ms 直接恢复而不发起网络加载")
         XCTAssertEqual(coord.activeDiscoverCandidates.map(\.uniqueKey), ["pixiv:880007"])
+    }
+
+    // MARK: - 25. 灵感推荐全卡片区域（图片区 / 下半标题理由区 / 投放台快选卡片）双击热区与前景按钮零冲突回归测试
+
+    @MainActor
+    func testDiscoverFullCardDoubleClickRegionsAndButtonIsolation() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("aurawall_discover_dblclick_\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let img = NSImage(size: NSSize(width: 1920, height: 1080))
+        img.lockFocus()
+        NSColor.systemIndigo.setFill()
+        NSBezierPath.fill(NSRect(x: 0, y: 0, width: 1920, height: 1080))
+        img.unlockFocus()
+        let imgURL = tempDir.appendingPathComponent("card_sample.png")
+        let tiff = try XCTUnwrap(img.tiffRepresentation)
+        let rep = try XCTUnwrap(NSBitmapImageRep(data: tiff))
+        let pngData = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+        try pngData.write(to: imgURL)
+
+        let coord = AppCoordinator(inMemoryOnly: true)
+        coord.discoverRecallOverrideForTesting = { (_: DiscoverFeedMode) in
+            RecommendationService.FinalizedRecommendationBatch(candidates: [], visualAnchorsByKey: [:])
+        }
+
+        let localWP = WallpaperItem(
+            title: "本地收藏种子壁纸",
+            filePath: imgURL.path,
+            fileHash: "dblclick_seed_hash_1",
+            fileSizeBytes: Int64(pngData.count),
+            pixelWidth: 1920,
+            pixelHeight: 1080,
+            isFavorite: true,
+            isAnalyzed: true
+        )
+        coord.modelContext.insert(localWP)
+        try coord.modelContext.save()
+        coord.reloadAllDataFromStore()
+
+        let cand1 = RecommendationCandidate(
+            uniqueKey: "pixiv:910001",
+            platform: .pixiv,
+            siteBadge: "Pixiv",
+            artworkId: "910001",
+            title: "月下苍穹的约定",
+            authorName: "TestArtist",
+            tags: ["星空", "少女"],
+            previewImageUrl: imgURL.absoluteString,
+            originalImageUrl: imgURL.absoluteString,
+            sourcePageUrl: "https://www.pixiv.net/artworks/910001",
+            pixelWidth: 3840,
+            pixelHeight: 2160,
+            reason: RecommendationReason(kind: .collaborativeStyle, badgeText: "同画风推荐", detailText: "端侧审美匹配")
+        )
+        coord.injectDiscoverStateForTesting(dailyCandidates: [cand1], isRead: true)
+        coord.selectedSection = .discover
+
+        let hosting = NSHostingView(rootView: MainWindowView(coordinator: coord))
+        hosting.frame = NSRect(x: 0, y: 0, width: 1200, height: 760)
+        let win = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1200, height: 760),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        win.contentView = hosting
+        win.makeKeyAndOrderFront(nil)
+        defer { win.orderOut(nil) }
+        hosting.layoutSubtreeIfNeeded()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+
+        func findAnchorRect(in root: NSView) -> NSRect? {
+            if let probe = root as? QuickLookSelectedCardAnchor.AnchorProbeNSView {
+                return probe.convert(probe.bounds, to: nil)
+            }
+            for sub in root.subviews {
+                if let hit = findAnchorRect(in: sub) {
+                    return hit
+                }
+            }
+            return nil
+        }
+
+        var eventCounter = 100
+        func sendClicks(at pt: NSPoint, count: Int) {
+            for c in 1...count {
+                eventCounter += 1
+                let ts = ProcessInfo.processInfo.systemUptime
+                if let down = NSEvent.mouseEvent(
+                    with: .leftMouseDown,
+                    location: pt,
+                    modifierFlags: [],
+                    timestamp: ts,
+                    windowNumber: win.windowNumber,
+                    context: nil,
+                    eventNumber: eventCounter,
+                    clickCount: c,
+                    pressure: 1.0
+                ) {
+                    win.sendEvent(down)
+                }
+                if let up = NSEvent.mouseEvent(
+                    with: .leftMouseUp,
+                    location: pt,
+                    modifierFlags: [],
+                    timestamp: ts + 0.01,
+                    windowNumber: win.windowNumber,
+                    context: nil,
+                    eventNumber: eventCounter,
+                    clickCount: c,
+                    pressure: 0.0
+                ) {
+                    win.sendEvent(up)
+                }
+                if c < count {
+                    RunLoop.current.run(until: Date().addingTimeInterval(0.06))
+                }
+            }
+        }
+
+        // 通过锚点探针获取第一张推荐卡片的真实窗口几何坐标，避免硬编码顶栏偏移
+        coord.selectDiscoverCandidateForPreview(cand1)
+        hosting.layoutSubtreeIfNeeded()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.08))
+        let cardRect = try XCTUnwrap(findAnchorRect(in: hosting), "应能定位推荐候选卡片锚点几何矩形")
+
+        // 1. 验证双击卡片上半截缩略图区域可打开高清详情弹窗
+        if let sheet = win.attachedSheet { win.endSheet(sheet) }
+        coord.inspectingDiscoverCandidate = nil
+        coord.discoverPreviewSelection = nil
+        RunLoop.current.run(until: Date().addingTimeInterval(0.06))
+
+        let imageCenterPt = NSPoint(x: cardRect.midX, y: cardRect.maxY - 86)
+        sendClicks(at: imageCenterPt, count: 2)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.15))
+        XCTAssertEqual(coord.discoverPreviewSelection, .candidate(cand1.uniqueKey))
+        XCTAssertEqual(coord.inspectingDiscoverCandidate?.uniqueKey, cand1.uniqueKey, "双击推荐卡片图片区域应打开详情弹窗")
+
+        // 2. 验证双击卡片下半截（推荐理由胶囊 / 作品标题与画师信息区）同样打开高清详情弹窗
+        if let sheet = win.attachedSheet { win.endSheet(sheet) }
+        coord.inspectingDiscoverCandidate = nil
+        coord.discoverPreviewSelection = nil
+        RunLoop.current.run(until: Date().addingTimeInterval(0.12))
+
+        let footerTitleAndReasonPt = NSPoint(x: cardRect.midX, y: cardRect.minY + 62)
+        sendClicks(at: footerTitleAndReasonPt, count: 2)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.15))
+        XCTAssertEqual(coord.discoverPreviewSelection, .candidate(cand1.uniqueKey))
+        XCTAssertEqual(
+            coord.inspectingDiscoverCandidate?.uniqueKey,
+            cand1.uniqueKey,
+            "双击推荐卡片下半截标题与推荐理由区域也必须稳定打开高清详情弹窗"
+        )
+
+        // 3. 验证前景动作按钮（如底部左侧「桌面试映」/ 右侧「入库」或「不喜欢」区域）连点两次不会误触发卡片双击弹窗
+        if let sheet = win.attachedSheet { win.endSheet(sheet) }
+        coord.inspectingDiscoverCandidate = nil
+        RunLoop.current.run(until: Date().addingTimeInterval(0.12))
+
+        // 定位卡片底部内侧的「👎 不喜欢」开关按钮（位于右下方「入库」及下拉按钮左侧）
+        func collectCardButtons(in root: NSView, within box: NSRect) -> [NSRect] {
+            var rects: [NSRect] = []
+            let cls = String(describing: type(of: root))
+            if cls.contains("FocusRingView") {
+                let r = root.convert(root.bounds, to: nil)
+                if box.insetBy(dx: -2, dy: -2).contains(r) && r.midY < box.minY + 48 {
+                    rects.append(r)
+                }
+            }
+            for sub in root.subviews {
+                rects.append(contentsOf: collectCardButtons(in: sub, within: box))
+            }
+            return rects
+        }
+        let bottomBtnRects = collectCardButtons(in: hosting, within: cardRect)
+            .sorted { $0.minX < $1.minX }
+        // 底部按钮从左到右依次为：桌面试映、以此图找相似、不喜欢、入库、相册下拉菜单（共 5 个，第 3 个索引 2 为不喜欢开关）
+        XCTAssertGreaterThanOrEqual(bottomBtnRects.count, 4)
+        let dislikeBtnRect = bottomBtnRects[2]
+        sendClicks(at: NSPoint(x: dislikeBtnRect.midX, y: dislikeBtnRect.midY), count: 1)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertTrue(coord.isCandidateSoftDisliked(cand1), "卡片内部按钮单击应零延迟立即生效，不被背景双击手势阻塞")
+        XCTAssertNil(coord.inspectingDiscoverCandidate, "点击前景按钮绝不能误触发卡片详情弹窗")
+
+        // 验证处于「已标记不喜欢」高斯模糊蒙版时，单击图片区仍可正常恢复原图
+        sendClicks(at: imageCenterPt, count: 1)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.08))
+        XCTAssertFalse(coord.isCandidateSoftDisliked(cand1), "单击不喜欢模糊蒙版应立即撤销并恢复原图")
+
+        // 4. 验证「以图寻觅」投放台底部的本地图库快选卡片：底部标题栏单击聚焦空格预览、双击激活以图寻觅
+        coord.clearSimilarSeedToDropzone()
+        coord.selectDiscoverFeedMode(.similarSeed)
+        coord.discoverPreviewSelection = .dropzoneQuickSeed(localWP.id)
+        hosting.layoutSubtreeIfNeeded()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.12))
+
+        let quickSeedRect = try XCTUnwrap(findAnchorRect(in: hosting), "应能定位投放台快选种子卡片锚点几何矩形")
+        coord.discoverPreviewSelection = nil
+        RunLoop.current.run(until: Date().addingTimeInterval(0.06))
+
+        let quickSeedTitlePt = NSPoint(x: quickSeedRect.midX, y: quickSeedRect.minY + 14)
+        sendClicks(at: quickSeedTitlePt, count: 1)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.55))
+        XCTAssertEqual(
+            coord.discoverPreviewSelection,
+            .dropzoneQuickSeed(localWP.id),
+            "单击快选卡片底部标题区应选中聚焦该卡片以支持空格预览，而非直接跳走"
+        )
+        XCTAssertNil(coord.similarSeedDescriptor)
+
+        sendClicks(at: quickSeedTitlePt, count: 2)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.15))
+        XCTAssertEqual(
+            coord.similarSeedDescriptor?.originKind,
+            .libraryWallpaper(localWP.id),
+            "双击快选卡片任意非按钮位置（含底部标题区）应立即激活以此图为种子的相似寻觅"
+        )
     }
 }

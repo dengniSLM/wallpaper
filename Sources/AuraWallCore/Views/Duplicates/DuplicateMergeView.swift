@@ -888,6 +888,7 @@ struct DuplicateGroupCardView: View {
                         tier: .preview,
                         contentMode: .fill
                     )
+                    .allowsHitTesting(false)
                 }
                 .clipped()
                 .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
@@ -899,25 +900,14 @@ struct DuplicateGroupCardView: View {
                             .padding(5)
                             .background(Circle().fill(Color.black.opacity(0.55)))
                             .padding(7)
+                            .allowsHitTesting(false)
                     }
                 }
                 .overlay(
                     RoundedRectangle(cornerRadius: 9, style: .continuous)
                         .strokeBorder(Color.primary.opacity(0.09), lineWidth: 1)
+                        .allowsHitTesting(false)
                 )
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
-                    onSelectMaster(wallpaper.id)
-                }
-                .onTapGesture(count: 2) {
-                    QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
-                    coordinator.focusedDuplicateWallpaperId = wallpaper.id
-                    QuickLookPreviewCoordinator.shared.presentQuickLook(
-                        for: wallpaper,
-                        anchorKey: tileAnchorKey
-                    )
-                }
 
             // 作品标题与原始文件名
             VStack(alignment: .leading, spacing: 2) {
@@ -987,8 +977,25 @@ struct DuplicateGroupCardView: View {
         .padding(11)
         .id("dup_tile_\(wallpaper.id.uuidString)")
         .background {
-            if isPreviewFocused {
-                QuickLookSelectedCardAnchor(anchorKey: tileAnchorKey)
+            ZStack {
+                if isPreviewFocused {
+                    QuickLookSelectedCardAnchor(anchorKey: tileAnchorKey)
+                }
+                Color.clear
+                    .contentShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                    .onTapGesture {
+                        QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
+                        onSelectMaster(wallpaper.id)
+                    }
+                    .onTapGesture(count: 2) {
+                        QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
+                        coordinator.focusedDuplicateWallpaperId = wallpaper.id
+                        QuickLookPreviewCoordinator.shared.presentQuickLook(
+                            for: wallpaper,
+                            anchorKey: tileAnchorKey
+                        )
+                    }
+                    .help("单击选为保留主图 · 双击或按空格快速查看原图细节")
             }
         }
         .background(
@@ -1003,12 +1010,8 @@ struct DuplicateGroupCardView: View {
                         : (isKeptAny ? roleColor.opacity(0.68) : Color.primary.opacity(0.09)),
                     lineWidth: isPreviewFocused ? 2.0 : (isMaster ? 1.8 : (isAdditionallyKept ? 1.55 : 1))
                 )
+                .allowsHitTesting(false)
         )
-        .contentShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
-        .onTapGesture {
-            QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
-            onSelectMaster(wallpaper.id)
-        }
         .contextMenu {
             DuplicateMemberActionMenuContent(
                 coordinator: coordinator,

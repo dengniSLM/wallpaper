@@ -1209,8 +1209,27 @@ public struct OriginalSearchSheet: View {
         }
         .padding(13)
         .background {
-            if focusedSearchMatchId == match.id {
-                QuickLookSelectedCardAnchor(anchorKey: "orig_match:\(match.id.uuidString)")
+            ZStack {
+                if focusedSearchMatchId == match.id {
+                    QuickLookSelectedCardAnchor(anchorKey: "orig_match:\(match.id.uuidString)")
+                }
+                Color.clear
+                    .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .onTapGesture {
+                        QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
+                        withAnimation(AuraWallAnimation.pillMicro) {
+                            focusedSearchMatchId = match.id
+                        }
+                    }
+                    .onTapGesture(count: 2) {
+                        QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
+                        focusedSearchMatchId = match.id
+                        QuickLookPreviewCoordinator.shared.presentQuickLook(
+                            for: match,
+                            anchorKey: "orig_match:\(match.id.uuidString)"
+                        )
+                    }
+                    .help("单击选中按空格预览原图 · 双击直接快速查看原图细节")
             }
         }
         .glassCard(cornerRadius: 12, isHighlighted: focusedSearchMatchId == match.id || isTopRecommended || isUpgrade)
@@ -1219,13 +1238,6 @@ public struct OriginalSearchSheet: View {
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .strokeBorder(Color.accentColor.opacity(0.88), lineWidth: 1.8)
                     .allowsHitTesting(false)
-            }
-        }
-        .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .onTapGesture {
-            QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
-            withAnimation(AuraWallAnimation.pillMicro) {
-                focusedSearchMatchId = match.id
             }
         }
     }
