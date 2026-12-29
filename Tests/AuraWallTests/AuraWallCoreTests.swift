@@ -1091,6 +1091,21 @@ final class AuraWallCoreTests: XCTestCase {
         try snapshotView(MainWindowView(coordinator: coord), width: 1200, height: 980, filename: "05c2_settings_storage_external_sync.png")
         coord.externalMetadataCenterEnabled = false
 
+        let tempHiddenExt = WallpaperItem(
+            title: "hidden_ext_sample",
+            filePath: "/tmp/aurawall_snapshot_hidden_ext.png",
+            fileHash: "ext:snapshot_hidden_sample",
+            storageType: .external
+        )
+        coord.modelContext.insert(tempHiddenExt)
+        try? coord.modelContext.save()
+        coord.reloadAllDataFromStore()
+        coord.removeExternalWallpaperReference(tempHiddenExt)
+        coord.dismissToast()
+        try snapshotView(MainWindowView(coordinator: coord), width: 1200, height: 900, filename: "05c3_settings_storage_hidden_external.png")
+        coord.resetMergedIgnoredExternalRecords()
+        coord.dismissToast()
+
         coord.openSettings(tab: .services)
         try snapshotView(MainWindowView(coordinator: coord), width: 1240, height: 880, filename: "05d_settings_services.png")
 
@@ -6041,6 +6056,159 @@ final class AuraWallCoreTests: XCTestCase {
         let stage1AtZero = SkeletonBreathingMath.stageSpotlightIntensity(at: 0.0, stageIndex: 1, totalStages: 3)
         XCTAssertEqual(stage0AtZero, 1.0, accuracy: 1e-6)
         XCTAssertLessThan(stage1AtZero, 0.2, "跑马灯聚光在 t=0 聚焦第 0 阶段时，相邻阶段应保持柔和低亮形成接力对比")
+    }
+
+    // MARK: - 25. 外部监听目录图片删除移至废纸篓、放回元数据恢复、仅移除引用防重扫与权限失败保护测试
+
+    @MainActor
+    func testExternalFolderWallpaperTrashAndReferenceRemoval() async throws {
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory.appendingPathComponent("aurawall_ext_trash_test_\(UUID().uuidString)", isDirectory: true)
+        let subDir = tempRoot.appendingPathComponent("AnimeSub", isDirectory: true)
+        let lockedDir = tempRoot.appendingPathComponent("ReadOnlySub", isDirectory: true)
+        try fm.createDirectory(at: subDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: lockedDir, withIntermediateDirectories: true)
+
+        var recordedTrashCleanups: [URL] = []
+        defer {
+            try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: lockedDir.path)
+            try? fm.removeItem(at: tempRoot)
+            for trashed in recordedTrashCleanups {
+                try? fm.removeItem(at: trashed)
+            }
+        }
+
+        func writeUniquePNG(to url: URL, r: UInt8, g: UInt8, b: UInt8) throws {
+            let width = 32
+            let height = 20
+            var pixels = [UInt8](repeating: 255, count: width * height * 4)
+            for idx in 0..<(width * height) {
+                pixels[idx * 4 + 0] = r &+ UInt8(idx % 17)
+                pixels[idx * 4 + 1] = g &+ UInt8((idx / 3) % 19)
+                pixels[idx * 4 + 2] = b &+ UInt8((idx / 7) % 23)
+                pixels[idx * 4 + 3] = 255
+            }
+            let data = Data(pixels)
+            let provider = CGDataProvider(data: data as CFData)!
+            let cgImg = CGImage(
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bitsPerPixel: 32,
+                bytesPerRow: width * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                provider: provider,
+                decode: nil,
+                shouldInterpolate: false,
+                intent: .defaultIntent
+            )!
+            let rep = NSBitmapImageRep(cgImage: cgImg)
+            let png = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+            try png.write(to: url)
+        }
+
+        let fileA = subDir.appendingPathComponent("ext_trash_target.png")
+        let fileB = tempRoot.appendingPathComponent("ext_remove_ref_only.png")
+        let fileC = tempRoot.appendingPathComponent("ext_batch_1.png")
+        let fileD = tempRoot.appendingPathComponent("ext_batch_2.png")
+        let fileLocked = lockedDir.appendingPathComponent("ext_locked.png")
+
+        try writeUniquePNG(to: fileA, r: 40, g: 120, b: 210)
+        try writeUniquePNG(to: fileB, r: 190, g: 60, b: 130)
+        try writeUniquePNG(to: fileC, r: 50, g: 180, b: 90)
+        try writeUniquePNG(to: fileD, r: 210, g: 150, b: 40)
+        try writeUniquePNG(to: fileLocked, r: 90, g: 90, b: 160)
+
+        let customMeta = MetadataCenterService.makeInMemoryForTesting()
+        let coord = AppCoordinator(inMemoryOnly: true, customMetadataCenter: customMeta)
+
+        coord.addWatchedFolder(url: tempRoot)
+        let folder = try XCTUnwrap(coord.watchedFolders.first)
+
+        // 等待异步扫描外部监听目录完成（5 张外部图片）
+        for _ in 0..<60 {
+            if coord.wallpapers.count == 5 { break }
+            try await Task.sleep(nanoseconds: 40_000_000)
+        }
+        XCTAssertEqual(coord.wallpapers.count, 5, "外部目录应成功索引 5 张测试图片")
+        XCTAssertEqual(folder.indexedCount, 5)
+
+        let itemA = try XCTUnwrap(coord.wallpapers.first(where: { $0.fileURL.lastPathComponent == "ext_trash_target.png" }))
+        XCTAssertEqual(itemA.storageType, .external)
+        coord.toggleFavorite(itemA)
+        coord.addManualTag("珍藏奇幻世界", to: itemA)
+        coord.selectedSection = .folderSubgroup(folder.id, "AnimeSub")
+
+        // 1. 删除外部目录图片并移至废纸篓：原文件从原目录消失、移入废纸篓、子目录变空自动回退父目录、不写入忽略列表
+        let trashedOk = coord.deleteWallpaper(itemA, moveFileToTrash: true)
+        recordedTrashCleanups.append(contentsOf: coord.lastTrashedItemURLs)
+        XCTAssertTrue(trashedOk, "外部目录可写文件应成功移至废纸篓")
+        XCTAssertFalse(fm.fileExists(atPath: fileA.path), "外部目录原路径上的图片文件应已被移走")
+        let trashedURLA = try XCTUnwrap(coord.lastTrashedItemURLs.first, "应记录真实移入废纸篓后的目标 URL")
+        XCTAssertTrue(fm.fileExists(atPath: trashedURLA.path), "文件应真实存在于 macOS 废纸篓中，支持随时放回还原")
+        XCTAssertEqual(coord.wallpapers.count, 4)
+        XCTAssertEqual(folder.indexedCount, 4, "删除外部图片后所属监听目录 indexedCount 应立即减 1")
+        XCTAssertEqual(coord.selectedSection, .folder(folder.id), "子目录最后一张图片被删空后应自动平滑回退至父监听目录视图")
+        XCTAssertTrue(coord.mergedIgnoredExternalRecords.isEmpty, "移入废纸篓不应污染外部忽略列表，以便用户从废纸篓放回原处后可重新入库")
+
+        // 2. 模拟用户从 macOS 废纸篓「放回原处」并触发重扫：不仅正常重新入库，且收藏与手动标签应从 MetadataCenter 秒级无损恢复
+        try fm.moveItem(at: trashedURLA, to: fileA)
+        coord.syncSingleWatchedFolder(folder, silent: true)
+        for _ in 0..<60 {
+            if coord.wallpapers.count == 5 { break }
+            try await Task.sleep(nanoseconds: 40_000_000)
+        }
+        XCTAssertEqual(coord.wallpapers.count, 5, "从废纸篓放回原处的外部图片重扫后应自动重新入库")
+        let restoredA = try XCTUnwrap(coord.wallpapers.first(where: { $0.fileURL.lastPathComponent == "ext_trash_target.png" }))
+        XCTAssertTrue(restoredA.isFavorite, "放回原处重扫后应从元数据中心自动恢复收藏状态")
+        XCTAssertTrue(restoredA.tags.contains(where: { $0.name == "珍藏奇幻世界" }), "放回原处重扫后应从元数据中心自动恢复手动标签")
+
+        // 3. 仅从图库移除外部目录图片引用（保留磁盘原文件）：原文件完好保留，且再次重扫不会死灰复燃
+        let itemB = try XCTUnwrap(coord.wallpapers.first(where: { $0.fileURL.lastPathComponent == "ext_remove_ref_only.png" }))
+        coord.removeExternalWallpaperReference(itemB)
+        XCTAssertTrue(fm.fileExists(atPath: fileB.path), "仅移除引用时外部目录磁盘原文件必须完好保留")
+        XCTAssertEqual(coord.wallpapers.count, 4)
+        XCTAssertEqual(folder.indexedCount, 4)
+        XCTAssertFalse(coord.mergedIgnoredExternalRecords.isEmpty)
+
+        coord.syncSingleWatchedFolder(folder, silent: true)
+        try await Task.sleep(nanoseconds: 180_000_000)
+        XCTAssertEqual(coord.wallpapers.count, 4, "仅移除引用的外部图片在重扫目录时不得自动复活")
+
+        // 恢复隐藏引用并重扫后应可重新找回
+        coord.resetMergedIgnoredExternalRecords(resyncNow: true)
+        for _ in 0..<60 {
+            if coord.wallpapers.count == 5 { break }
+            try await Task.sleep(nanoseconds: 40_000_000)
+        }
+        XCTAssertEqual(coord.wallpapers.count, 5, "清空外部隐藏引用并重扫后应恢复索引该图片")
+
+        // 4. 权限受限目录无法移入废纸篓时的安全保护：不得误删图库记录，并提示错误
+        let lockedItem = try XCTUnwrap(coord.wallpapers.first(where: { $0.fileURL.lastPathComponent == "ext_locked.png" }))
+        try fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: lockedDir.path)
+        let failedTrash = coord.deleteWallpaper(lockedItem, moveFileToTrash: true)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: lockedDir.path)
+        if !failedTrash {
+            // 非 root 普通用户环境下父目录 0555 会阻止 trashItem，此时图库记录必须完好保留
+            XCTAssertTrue(coord.wallpapers.contains(where: { $0.id == lockedItem.id }), "外部原文件移入废纸篓失败时不得误删图库记录")
+            XCTAssertTrue(coord.toastMessage?.contains("无法将外部目录原文件移至废纸篓") == true)
+        }
+
+        // 5. 多选批量删除外部目录图片并移至废纸篓 + 查重视图强制移至废纸篓
+        let itemC = try XCTUnwrap(coord.wallpapers.first(where: { $0.fileURL.lastPathComponent == "ext_batch_1.png" }))
+        let itemD = try XCTUnwrap(coord.wallpapers.first(where: { $0.fileURL.lastPathComponent == "ext_batch_2.png" }))
+        let batchDeleted = coord.deleteWallpapers([itemC, itemD], moveFilesToTrash: true)
+        recordedTrashCleanups.append(contentsOf: coord.lastTrashedItemURLs)
+        XCTAssertEqual(batchDeleted, 2)
+        XCTAssertFalse(fm.fileExists(atPath: fileC.path))
+        XCTAssertFalse(fm.fileExists(atPath: fileD.path))
+
+        // 即使全局查重淘汰策略为 keepExternalFiles，查重单图菜单强制 forceMoveToTrash: true 也必须能删除外部原文件
+        coord.duplicateDisposalPolicy = .keepExternalFiles
+        coord.trashSingleWallpaperFromDuplicateView(restoredA, forceMoveToTrash: true)
+        recordedTrashCleanups.append(contentsOf: coord.lastTrashedItemURLs)
+        XCTAssertFalse(fm.fileExists(atPath: fileA.path), "查重单图右键选择直接删除原文件时应无视 keepExternalFiles 策略将外部原文件移至废纸篓")
     }
 }
 

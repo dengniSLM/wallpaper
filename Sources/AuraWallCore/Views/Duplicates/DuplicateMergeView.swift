@@ -1210,18 +1210,31 @@ private struct DuplicateMemberActionMenuContent: View {
 
         Divider()
 
-        // 5. 直接物理删除（不向主图合并标签与收藏）
-        Button(role: .destructive) {
-            withAnimation(AuraWallAnimation.galleryFilter) {
-                coordinator.trashSingleWallpaperFromDuplicateView(wallpaper)
+        // 5. 直接物理删除或仅移除引用（不向主图合并标签与收藏）
+        if wallpaper.storageType == .external {
+            Button {
+                withAnimation(AuraWallAnimation.galleryFilter) {
+                    coordinator.trashSingleWallpaperFromDuplicateView(wallpaper, forceMoveToTrash: false)
+                }
+            } label: {
+                Label("仅移除此图引用（保留原文件，不合并属性）", systemImage: "minus.circle")
             }
-        } label: {
-            Label(
-                coordinator.duplicateDisposalPolicy == .moveToTrash || wallpaper.storageType == .managed
-                    ? "直接删除此图并移至废纸篓（不合并属性）"
-                    : "直接移除此图引用（不合并属性）",
-                systemImage: "trash"
-            )
+
+            Button(role: .destructive) {
+                withAnimation(AuraWallAnimation.galleryFilter) {
+                    coordinator.trashSingleWallpaperFromDuplicateView(wallpaper, forceMoveToTrash: true)
+                }
+            } label: {
+                Label("直接删除原文件并移至废纸篓（不合并属性）", systemImage: "trash")
+            }
+        } else {
+            Button(role: .destructive) {
+                withAnimation(AuraWallAnimation.galleryFilter) {
+                    coordinator.trashSingleWallpaperFromDuplicateView(wallpaper, forceMoveToTrash: true)
+                }
+            } label: {
+                Label("直接删除此图并移至废纸篓（不合并属性）", systemImage: "trash")
+            }
         }
     }
 }
