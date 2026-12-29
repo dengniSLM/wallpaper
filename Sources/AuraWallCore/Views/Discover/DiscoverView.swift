@@ -29,6 +29,25 @@ public struct DiscoverView: View {
         !coordinator.parsedCredential(for: .pixiv).isEmpty
     }
 
+    /// 当前是否应清空/隐藏推荐列表内容并展示呼吸微光骨架占位态（主动重新检索、解析新种子、或从储备池抠脸精审下一页）
+    private var isShowingDiscoverSkeleton: Bool {
+        if coordinator.isAuditingNextDiscoverPage {
+            return true
+        }
+        if coordinator.discoverFeedMode == .similarSeed,
+           coordinator.similarSeedDescriptor != nil,
+           coordinator.isAnalyzingExternalSeed {
+            return true
+        }
+        if coordinator.isDiscoverLoading {
+            if coordinator.isSilentDiscoverPrewarming && !visibleCandidates.isEmpty {
+                return false
+            }
+            return true
+        }
+        return false
+    }
+
     public var body: some View {
         VStack(spacing: 0) {
             topHeaderBar
@@ -127,6 +146,7 @@ public struct DiscoverView: View {
 
                 if coordinator.discoverFeedMode == .dailyDigest,
                    coordinator.dailyDigestSnapshot != nil,
+                   !isShowingDiscoverSkeleton,
                    !coordinator.shouldShowDiscoverPaginationControls {
                     Text("今日 \(visibleCandidates.count) 张")
                         .font(.system(size: 11.5, weight: .medium))
@@ -208,7 +228,7 @@ public struct DiscoverView: View {
                 }
                 .help("查看本地图库提炼出的题材、画师、角色偏好权重并管理屏蔽词")
 
-                if coordinator.shouldShowDiscoverPaginationControls && !visibleCandidates.isEmpty {
+                if !isShowingDiscoverSkeleton && coordinator.shouldShowDiscoverPaginationControls && !visibleCandidates.isEmpty {
                     compactHeaderPager
                 }
 
@@ -216,7 +236,7 @@ public struct DiscoverView: View {
                     coordinator.refreshCurrentDiscoverFeed(forceNextBatch: true)
                 } label: {
                     HStack(spacing: 5) {
-                        if coordinator.isDiscoverLoading {
+                        if isShowingDiscoverSkeleton {
                             ProgressView()
                                 .controlSize(.small)
                                 .scaleEffect(0.72)
@@ -225,7 +245,7 @@ public struct DiscoverView: View {
                             Image(systemName: "arrow.clockwise")
                                 .font(.system(size: 11, weight: .semibold))
                         }
-                        Text("换一批")
+                        Text(isShowingDiscoverSkeleton ? "检索中" : "换一批")
                             .font(.system(size: 12, weight: .semibold))
                             .lineLimit(1)
                     }
@@ -237,7 +257,7 @@ public struct DiscoverView: View {
                 .buttonStyle(.plain)
                 .fixedSize()
                 .disabled(
-                    coordinator.isDiscoverLoading ||
+                    isShowingDiscoverSkeleton ||
                     (coordinator.discoverFeedMode == .similarSeed && coordinator.similarSeedDescriptor == nil)
                 )
             }
@@ -843,35 +863,13 @@ public struct DiscoverView: View {
     private var mainCanvasContent: some View {
         if coordinator.discoverFeedMode == .similarSeed && coordinator.similarSeedDescriptor == nil {
             similarSeedDropzoneView
+        } else if isShowingDiscoverSkeleton {
+            discoverSearchingSkeletonCanvas
         } else if coordinator.discoverFeedMode != .similarSeed,
                   let profile = coordinator.discoverTasteProfile,
                   profile.isColdStart,
-                  visibleCandidates.isEmpty,
-                  !coordinator.isDiscoverLoading {
+                  visibleCandidates.isEmpty {
             coldStartOnboardingView
-        } else if coordinator.isDiscoverLoading && visibleCandidates.isEmpty {
-            let localSimilar = (coordinator.discoverFeedMode == .similarSeed)
-                ? coordinator.localSimilarMatchesForCurrentSeed
-                : []
-            VStack(spacing: 0) {
-                if !localSimilar.isEmpty {
-                    localSimilarMatchesSection(matches: localSimilar)
-                        .padding(.horizontal, 18)
-                        .padding(.top, 14)
-                }
-                VStack(spacing: 12) {
-                    ProgressView()
-                        .controlSize(.regular)
-                    Text(
-                        coordinator.discoverFeedMode == .similarSeed
-                            ? "正在围绕所选种子图的视觉风格、核心元素与画师寻觅相似壁纸..."
-                            : "正在结合你的本地标签、色彩基因与喜爱画师寻觅同画风壁纸..."
-                    )
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(.secondary)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
         } else if visibleCandidates.isEmpty {
             let localSimilar = (coordinator.discoverFeedMode == .similarSeed)
                 ? coordinator.localSimilarMatchesForCurrentSeed
@@ -1741,6 +1739,133 @@ public struct DiscoverView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
+    // MARK: - 3D. 重新检索清空过渡态（检索状态提示横幅 + 等比例毛玻璃呼吸微光骨架网格）
+
+    private var discoverSearchingSkeletonCanvas: some View {
+        let localSimilar: [(item: WallpaperItem, reasonBadge: String)] = {
+            guard coordinator.discoverFeedMode == .similarSeed,
+                  !coordinator.isAnalyzingExternalSeed else {
+                return []
+            }
+            return coordinator.localSimilarMatchesForCurrentSeed
+        }()
+
+        return ScrollView(.vertical) {
+            VStack(alignment: .leading, spacing: 14) {
+                if !localSimilar.isEmpty {
+                    localSimilarMatchesSection(matches: localSimilar)
+                }
+
+                discoverSearchingStatusBanner
+
+                LazyVGrid(
+                    columns: [GridItem(.adaptive(minimum: 274, maximum: 380), spacing: 14)],
+                    spacing: 14
+                ) {
+                    ForEach(0..<8, id: \.self) { idx in
+                        DiscoverSkeletonCardView(cardIndex: idx)
+                    }
+                }
+            }
+            .padding(18)
+        }
+        .allowsHitTesting(!localSimilar.isEmpty)
+    }
+
+    private var discoverSearchingStatusCopy: (title: String, subtitle: String, stages: [String]) {
+        if coordinator.isAuditingNextDiscoverPage {
+            let targetPage = coordinator.verifiedDiscoverPageCount + 1
+            return (
+                title: "正在从储备池精审第 \(targetPage) 页候选壁纸…",
+                subtitle: "已隐藏上一页内容 · 正在执行端侧抠脸画功质检、人体比例筛查与跨页视觉去重",
+                stages: ["零请求免风控", "画功质检", "视觉去重"]
+            )
+        }
+        if coordinator.discoverFeedMode == .similarSeed && coordinator.isAnalyzingExternalSeed {
+            return (
+                title: "正在端侧提取新种子的色彩、标签与视觉特征…",
+                subtitle: "已清空上一轮旧推荐 · 正在完成 12 色系聚类与视觉打标以切换相似推荐流",
+                stages: ["12 色提色", "视觉打标", "特征向量"]
+            )
+        }
+        switch coordinator.discoverFeedMode {
+        case .similarSeed:
+            let seedTitle = coordinator.similarSeedDescriptor?.title ?? "当前种子"
+            return (
+                title: "正在围绕《\(seedTitle)》的画风、核心元素与画师重新寻觅…",
+                subtitle: "已清空上一轮旧结果 · 并发穿透原站协同图谱与端侧纯画风向量精排",
+                stages: ["协同图谱", "画风精排", "高清预热"]
+            )
+        case .forYou:
+            return (
+                title: "正在结合你的审美基因重新寻觅同画风壁纸…",
+                subtitle: "已清空上一轮旧结果 · 并发召回多源高收藏佳作并执行端侧画功质检与多样性重排",
+                stages: ["多源召回", "画功质检", "多样性重排"]
+            )
+        case .dailyDigest:
+            return (
+                title: "正在为你重新甄选全新灵感特辑…",
+                subtitle: "已清空上一轮旧结果 · 跨图站召回高赞插画、过滤同源重复并预缓存网格缩略图",
+                stages: ["高赞召回", "画功质检", "缩略图预热"]
+            )
+        }
+    }
+
+    private var discoverSearchingStatusBanner: some View {
+        let copy = discoverSearchingStatusCopy
+
+        return HStack(spacing: 12) {
+            ZStack {
+                Circle()
+                    .fill(Color.accentColor.opacity(0.14))
+                    .frame(width: 36, height: 36)
+                ProgressView()
+                    .controlSize(.small)
+            }
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(copy.title)
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+
+                Text(copy.subtitle)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 8)
+
+            HStack(spacing: 6) {
+                ForEach(Array(copy.stages.enumerated()), id: \.offset) { idx, stage in
+                    HStack(spacing: 4.5) {
+                        Circle()
+                            .fill(Color.accentColor.opacity(idx == 0 ? 0.9 : 0.45))
+                            .frame(width: 5.5, height: 5.5)
+                        Text(stage)
+                            .font(.system(size: 10.5, weight: .semibold))
+                    }
+                    .padding(.horizontal, 8.5)
+                    .padding(.vertical, 3.5)
+                    .background(Capsule().fill(Color.accentColor.opacity(0.10)))
+                    .foregroundStyle(Color.accentColor)
+                    .fixedSize()
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(AuraWallSurfaceColors.elevatedCardBackground)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color.accentColor.opacity(0.24), lineWidth: 1)
+        )
+    }
+
     // MARK: - 存入指定相册复用菜单与新建相册弹窗（Menu 显式附加 .fixedSize() 严防拉伸）
 
     @ViewBuilder
@@ -1840,6 +1965,93 @@ public struct DiscoverView: View {
         .dismissSheetOnOutsideClick {
             pendingAlbumSaveCandidate = nil
         }
+    }
+}
+
+// MARK: - 灵感推荐重新检索呼吸微光骨架占位卡（与真实卡片 1:1 等比例撑住网格版面）
+
+private struct DiscoverSkeletonCardView: View {
+    let cardIndex: Int
+
+    private var baseDelay: Double {
+        Double(cardIndex % 6) * 0.08
+    }
+
+    private var titleWidthRatio: CGFloat {
+        let presets: [CGFloat] = [0.78, 0.66, 0.84, 0.72, 0.69, 0.81]
+        return presets[cardIndex % presets.count]
+    }
+
+    private var metaWidthRatio: CGFloat {
+        let presets: [CGFloat] = [0.54, 0.62, 0.48, 0.58, 0.51, 0.60]
+        return presets[cardIndex % presets.count]
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            // 1. 172pt 等高封面骨架框（左上角保留站点与清晰度徽章空白胶囊轮廓）
+            ZStack {
+                BreathingSkeletonBlock(
+                    cornerRadius: 0,
+                    tone: .cover,
+                    phaseDelay: baseDelay
+                )
+
+                Image(systemName: "sparkles")
+                    .font(.system(size: 20, weight: .light))
+                    .foregroundStyle(Color.primary.opacity(0.11))
+            }
+            .frame(height: 172)
+            .overlay(alignment: .topLeading) {
+                HStack(spacing: 5) {
+                    BreathingSkeletonBlock(isCapsule: true, tone: .neutral, phaseDelay: baseDelay + 0.04)
+                        .frame(width: 44, height: 18)
+                    BreathingSkeletonBlock(isCapsule: true, tone: .subtle, phaseDelay: baseDelay + 0.08)
+                        .frame(width: 30, height: 18)
+                }
+                .padding(8)
+            }
+
+            // 2. 卡片底部信息与操作栏等比例空白骨架（完全零旧文字残留）
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    BreathingSkeletonBlock(isCapsule: true, tone: .accent, phaseDelay: baseDelay + 0.05)
+                        .frame(width: 124, height: 19)
+                    Spacer(minLength: 4)
+                    BreathingSkeletonBlock(isCapsule: true, tone: .subtle, phaseDelay: baseDelay + 0.10)
+                        .frame(width: 62, height: 18)
+                }
+
+                GeometryReader { geo in
+                    VStack(alignment: .leading, spacing: 5) {
+                        BreathingSkeletonBlock(cornerRadius: 4.5, tone: .neutral, phaseDelay: baseDelay + 0.06)
+                            .frame(width: max(80, geo.size.width * titleWidthRatio), height: 13)
+                        BreathingSkeletonBlock(cornerRadius: 4, tone: .subtle, phaseDelay: baseDelay + 0.12)
+                            .frame(width: max(64, geo.size.width * metaWidthRatio), height: 10.5)
+                    }
+                }
+                .frame(height: 29)
+
+                HStack(spacing: 6) {
+                    BreathingSkeletonBlock(cornerRadius: 7, tone: .subtle, phaseDelay: baseDelay + 0.08)
+                        .frame(width: 74, height: 24)
+                    BreathingSkeletonBlock(cornerRadius: 7, tone: .subtle, phaseDelay: baseDelay + 0.10)
+                        .frame(width: 25, height: 24)
+
+                    Spacer(minLength: 4)
+
+                    BreathingSkeletonBlock(cornerRadius: 7, tone: .subtle, phaseDelay: baseDelay + 0.12)
+                        .frame(width: 28, height: 24)
+                    BreathingSkeletonBlock(cornerRadius: 7, tone: .accent, phaseDelay: baseDelay + 0.14)
+                        .frame(width: 82, height: 24)
+                }
+                .padding(.top, 2)
+            }
+            .padding(11)
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+        .glassCard(cornerRadius: 13)
+        .allowsHitTesting(false)
     }
 }
 

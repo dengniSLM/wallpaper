@@ -331,6 +331,101 @@ public struct PulseDotView: View {
     }
 }
 
+// MARK: - 呼吸微光骨架占位块（纯 CoreAnimation 图层透明度插值，零 CPU 轮询开销）
+
+public struct BreathingSkeletonBlock: View {
+    public enum Tone {
+        case neutral
+        case subtle
+        case accent
+        case cover
+    }
+
+    public var cornerRadius: CGFloat = 6
+    public var isCapsule: Bool = false
+    public var tone: Tone = .neutral
+    public var phaseDelay: Double = 0
+
+    @State private var isBreathing: Bool = false
+
+    public init(
+        cornerRadius: CGFloat = 6,
+        isCapsule: Bool = false,
+        tone: Tone = .neutral,
+        phaseDelay: Double = 0
+    ) {
+        self.cornerRadius = cornerRadius
+        self.isCapsule = isCapsule
+        self.tone = tone
+        self.phaseDelay = phaseDelay
+    }
+
+    private var gradientFill: LinearGradient {
+        switch tone {
+        case .neutral:
+            return LinearGradient(
+                colors: [
+                    Color.primary.opacity(0.095),
+                    Color.primary.opacity(0.055),
+                    Color.primary.opacity(0.085)
+                ],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+        case .subtle:
+            return LinearGradient(
+                colors: [
+                    Color.primary.opacity(0.065),
+                    Color.primary.opacity(0.038)
+                ],
+                startPoint: .leading,
+                endPoint: .trailing
+            )
+        case .accent:
+            return LinearGradient(
+                colors: [
+                    Color.accentColor.opacity(0.16),
+                    Color.accentColor.opacity(0.08)
+                ],
+                startPoint: .leading,
+                endPoint: .trailing
+            )
+        case .cover:
+            return LinearGradient(
+                colors: [
+                    Color.primary.opacity(0.085),
+                    Color.accentColor.opacity(0.055),
+                    Color.primary.opacity(0.045)
+                ],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+        }
+    }
+
+    public var body: some View {
+        Group {
+            if isCapsule {
+                Capsule()
+                    .fill(gradientFill)
+            } else {
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(gradientFill)
+            }
+        }
+        .opacity(isBreathing ? 0.50 : 1.0)
+        .onAppear {
+            withAnimation(
+                .easeInOut(duration: 1.15)
+                .repeatForever(autoreverses: true)
+                .delay(phaseDelay)
+            ) {
+                isBreathing = true
+            }
+        }
+    }
+}
+
 // MARK: - 全局悬浮轻提示 Toast 胶囊（支持可选内联撤回/操作按钮、单击关闭与紧凑低遮挡布局）
 
 public struct ToastBannerView: View {
