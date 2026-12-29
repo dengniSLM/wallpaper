@@ -977,27 +977,24 @@ struct DuplicateGroupCardView: View {
         .padding(11)
         .id("dup_tile_\(wallpaper.id.uuidString)")
         .background {
-            ZStack {
-                if isPreviewFocused {
-                    QuickLookSelectedCardAnchor(anchorKey: tileAnchorKey)
-                }
-                Color.clear
-                    .contentShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
-                    .onTapGesture {
-                        QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
-                        onSelectMaster(wallpaper.id)
-                    }
-                    .onTapGesture(count: 2) {
-                        QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
-                        coordinator.focusedDuplicateWallpaperId = wallpaper.id
-                        QuickLookPreviewCoordinator.shared.presentQuickLook(
-                            for: wallpaper,
-                            anchorKey: tileAnchorKey
-                        )
-                    }
-                    .help("单击选为保留主图 · 双击或按空格快速查看原图细节")
+            if isPreviewFocused {
+                QuickLookSelectedCardAnchor(anchorKey: tileAnchorKey)
             }
         }
+        .nativeCardClick(
+            onSingleClick: {
+                QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
+                onSelectMaster(wallpaper.id)
+            },
+            onDoubleClick: {
+                QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
+                coordinator.focusedDuplicateWallpaperId = wallpaper.id
+                QuickLookPreviewCoordinator.shared.presentQuickLook(
+                    for: wallpaper,
+                    anchorKey: tileAnchorKey
+                )
+            }
+        )
         .background(
             RoundedRectangle(cornerRadius: 11, style: .continuous)
                 .fill(isKeptAny ? roleColor.opacity(0.055) : Color.primary.opacity(0.03))
@@ -1012,6 +1009,7 @@ struct DuplicateGroupCardView: View {
                 )
                 .allowsHitTesting(false)
         )
+        .help("单击选为保留主图 · 双击或按空格快速查看原图细节")
         .contextMenu {
             DuplicateMemberActionMenuContent(
                 coordinator: coordinator,

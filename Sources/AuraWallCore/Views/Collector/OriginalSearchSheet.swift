@@ -1209,29 +1209,26 @@ public struct OriginalSearchSheet: View {
         }
         .padding(13)
         .background {
-            ZStack {
-                if focusedSearchMatchId == match.id {
-                    QuickLookSelectedCardAnchor(anchorKey: "orig_match:\(match.id.uuidString)")
-                }
-                Color.clear
-                    .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .onTapGesture {
-                        QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
-                        withAnimation(AuraWallAnimation.pillMicro) {
-                            focusedSearchMatchId = match.id
-                        }
-                    }
-                    .onTapGesture(count: 2) {
-                        QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
-                        focusedSearchMatchId = match.id
-                        QuickLookPreviewCoordinator.shared.presentQuickLook(
-                            for: match,
-                            anchorKey: "orig_match:\(match.id.uuidString)"
-                        )
-                    }
-                    .help("单击选中按空格预览原图 · 双击直接快速查看原图细节")
+            if focusedSearchMatchId == match.id {
+                QuickLookSelectedCardAnchor(anchorKey: "orig_match:\(match.id.uuidString)")
             }
         }
+        .nativeCardClick(
+            onSingleClick: {
+                QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
+                withAnimation(AuraWallAnimation.pillMicro) {
+                    focusedSearchMatchId = match.id
+                }
+            },
+            onDoubleClick: {
+                QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
+                focusedSearchMatchId = match.id
+                QuickLookPreviewCoordinator.shared.presentQuickLook(
+                    for: match,
+                    anchorKey: "orig_match:\(match.id.uuidString)"
+                )
+            }
+        )
         .glassCard(cornerRadius: 12, isHighlighted: focusedSearchMatchId == match.id || isTopRecommended || isUpgrade)
         .overlay {
             if focusedSearchMatchId == match.id {
@@ -1240,6 +1237,7 @@ public struct OriginalSearchSheet: View {
                     .allowsHitTesting(false)
             }
         }
+        .help("单击选中按空格预览原图 · 双击直接快速查看原图细节")
     }
 
     private func metricComparisonChipView(_ chip: QualityMetricChip) -> some View {
