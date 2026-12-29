@@ -18,11 +18,49 @@ public final class WallpaperApplier {
     /// 切换 macOS 多桌面空间（Spaces）后向系统补发新空间壁纸通知的静默防抖秒数
     public static let spaceSyncDebounceSeconds: TimeInterval = 2.5
 
+    /// 综合环境变量、XCTest 运行时类与进程/参数特征，可靠识别所有测试运行器（含 SwiftPM `swift test`）
+    nonisolated public static func detectTestEnvironment(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        processName: String = ProcessInfo.processInfo.processName,
+        arguments: [String] = CommandLine.arguments,
+        hasXCTestCaseClass: Bool = (NSClassFromString("XCTestCase") != nil)
+    ) -> Bool {
+        if hasXCTestCaseClass {
+            return true
+        }
+        let testEnvKeys = [
+            "XCTestConfigurationFilePath",
+            "XCTestBundlePath",
+            "XCTestSessionIdentifier",
+            "SWIFT_TESTING_ENABLED"
+        ]
+        if testEnvKeys.contains(where: { environment[$0] != nil }) {
+            return true
+        }
+        let lowerProc = processName.lowercased()
+        if lowerProc == "xctest" || lowerProc.contains("swiftpm-testing-helper") || lowerProc.hasSuffix("packagetests") {
+            return true
+        }
+        if arguments.contains(where: { $0.contains(".xctest") }) {
+            return true
+        }
+        return false
+    }
+
+    /// 判断目标路径是否为本地已落盘的常规图像文件（自动解析符号链接，并跳过 CloudStorage `SF_DATALESS` 仅在线未下载占位符）
+    nonisolated public static func isLocalRegularImageFileAvailable(at rawURL: URL) -> Bool {
+        let resolvedURL = rawURL.resolvingSymlinksInPath()
+        var st = stat()
+        guard lstat(resolvedURL.path, &st) == 0 else { return false }
+        guard (st.st_mode & S_IFMT) == S_IFREG else { return false }
+        if (st.st_flags & 0x40000000) != 0 {
+            return false
+        }
+        return st.st_size > 0
+    }
+
     /// 是否处于单元测试环境（测试运行期间跳过真实全屏桌面层窗口与宿主系统桌面篡改，避免污染宿主桌面）
-    private let isRunningTests: Bool = {
-        let env = ProcessInfo.processInfo.environment
-        return env["XCTestConfigurationFilePath"] != nil || env["XCTestBundlePath"] != nil
-    }()
+    public let isRunningTests: Bool = WallpaperApplier.detectTestEnvironment()
 
     /// 专属高优桌面图像解码队列（与全局 Swift Cooperative Thread Pool 物理隔离，确保后台任意推荐/AI 负载下点击「换一张」依然毫秒级即刻响应）
     private static let desktopDecodeQueue = DispatchQueue(
@@ -134,7 +172,7 @@ public final class WallpaperApplier {
         transition overrideTransition: WallpaperTransitionStyle? = nil,
         syncToSystem: Bool = true
     ) -> Bool {
-        guard FileManager.default.fileExists(atPath: fileURL.path) else {
+        guard Self.isLocalRegularImageFileAvailable(at: fileURL) else {
             return false
         }
 
@@ -183,41 +221,38 @@ public final class WallpaperApplier {
             )
 
             DispatchQueue.main.async { [weak self] in
+                // 若目标显示器在异步解码期间已离线或编号重排，直接丢弃本次过时渲染（严禁回退至 NSScreen.screens.first 导致副屏壁纸错位覆盖主屏幕引发二次跳变）
                 guard let self = self,
                       self.renderGenerationByScreen[screenNum] == generation,
                       !self.isReleasingOverlays,
-                      let liveScreen = Self.findLiveScreen(forNumber: screenNum) ?? NSScreen.screens.first else {
+                      let liveScreen = Self.findLiveScreen(forNumber: screenNum),
+                      let newLoaded = loaded else {
                     return
                 }
 
-                var renderedCGImage: CGImage? = nil
-
-                if let newLoaded = loaded {
-                    renderedCGImage = newLoaded.cgImage
-                    let (newScaling, newClip) = Self.nsScalingAndClipping(for: scalingMode)
-                    let newSpec = BackdropRenderSpec(
-                        cgImage: newLoaded.cgImage,
-                        dpiPointScale: newLoaded.dpiPointScale,
-                        scaling: newScaling,
-                        allowClipping: newClip,
-                        fillColor: backdropColor
-                    )
-                    let oldSpec: BackdropRenderSpec? = duration > 0.05
-                        ? self.resolveOldBackdropSpec(
-                            screenNumber: screenNum,
-                            previousApplied: previousApplied,
-                            on: liveScreen
-                        )
-                        : nil
-
-                    self.presentDesktopLayer(
-                        oldSpec: oldSpec,
-                        newSpec: newSpec,
-                        duration: duration,
+                let (newScaling, newClip) = Self.nsScalingAndClipping(for: scalingMode)
+                let newSpec = BackdropRenderSpec(
+                    cgImage: newLoaded.cgImage,
+                    dpiPointScale: newLoaded.dpiPointScale,
+                    scaling: newScaling,
+                    allowClipping: newClip,
+                    fillColor: backdropColor
+                )
+                let oldSpec: BackdropRenderSpec? = duration > 0.05
+                    ? self.resolveOldBackdropSpec(
                         screenNumber: screenNum,
+                        previousApplied: previousApplied,
                         on: liveScreen
                     )
-                }
+                    : nil
+
+                self.presentDesktopLayer(
+                    oldSpec: oldSpec,
+                    newSpec: newSpec,
+                    duration: duration,
+                    screenNumber: screenNum,
+                    on: liveScreen
+                )
 
                 if syncToSystem {
                     self.enqueuePendingSystemSyncJob(
@@ -225,7 +260,7 @@ public final class WallpaperApplier {
                         screen: liveScreen,
                         sourceStandardURL: targetStandard,
                         scalingMode: scalingMode,
-                        renderedCGImage: renderedCGImage,
+                        renderedCGImage: newLoaded.cgImage,
                         options: options,
                         debounceSeconds: Self.systemSyncDebounceSeconds
                     )
@@ -246,7 +281,7 @@ public final class WallpaperApplier {
 
         var queuedAny = false
         for entry in targets {
-            guard FileManager.default.fileExists(atPath: entry.fileURL.path) else { continue }
+            guard Self.isLocalRegularImageFileAvailable(at: entry.fileURL) else { continue }
             let screenNum = Self.extractScreenNumber(from: entry.screen)
             let targetStandard = entry.fileURL.resolvingSymlinksInPath().standardizedFileURL
 

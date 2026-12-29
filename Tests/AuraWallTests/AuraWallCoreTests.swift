@@ -5566,5 +5566,103 @@ final class AuraWallCoreTests: XCTestCase {
         XCTAssertEqual(explicitPreview.baseMatchedCount, 2)
         XCTAssertEqual(explicitPreview.effectiveScreenMatchedCount, 2)
     }
+
+    // MARK: - 34. SwiftPM 测试进程零桌面篡改隔离、常规本地文件校验与单实例配置回归测试
+
+    @MainActor
+    func testSwiftPMTestIsolationAndSingleInstanceConfiguration() throws {
+        // 1. 在 SwiftPM `swift test` 命令行环境下（即使无 XCTestConfigurationFilePath 环境变量），isRunningTests 必须严格为 true
+        XCTAssertTrue(
+            WallpaperApplier.shared.isRunningTests,
+            "SwiftPM swift test 运行期间必须识别为测试环境，严禁挂载真机桌面窗口或调用 WallpaperAgent XPC"
+        )
+
+        // 纯函数覆盖各测试运行器特征与正式生产应用特征
+        XCTAssertTrue(
+            WallpaperApplier.detectTestEnvironment(
+                environment: [:],
+                processName: "xctest",
+                arguments: ["/usr/bin/xctest"],
+                hasXCTestCaseClass: false
+            )
+        )
+        XCTAssertTrue(
+            WallpaperApplier.detectTestEnvironment(
+                environment: [:],
+                processName: "swiftpm-testing-helper",
+                arguments: ["swiftpm-testing-helper", "--test-bundle-path", "/tmp/AuraWallPackageTests.xctest"],
+                hasXCTestCaseClass: false
+            )
+        )
+        XCTAssertTrue(
+            WallpaperApplier.detectTestEnvironment(
+                environment: ["XCTestSessionIdentifier": UUID().uuidString],
+                processName: "AuraWall",
+                arguments: [],
+                hasXCTestCaseClass: false
+            )
+        )
+        XCTAssertFalse(
+            WallpaperApplier.detectTestEnvironment(
+                environment: ["PATH": "/usr/bin:/bin"],
+                processName: "AuraWall",
+                arguments: ["/Applications/AuraWall.app/Contents/MacOS/AuraWall"],
+                hasXCTestCaseClass: false
+            ),
+            "正式 AuraWall 应用进程不得被误判为测试环境"
+        )
+
+        // 2. 验证本地常规文件可用性检测：兼容有效常规文件与有效软链接，拒绝目录、0 字节损坏文件与不存在路径
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("aurawall_file_avail_\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let validFile = tmpDir.appendingPathComponent("valid.jpg")
+        try Data([0xFF, 0xD8, 0xFF, 0xD9]).write(to: validFile)
+        let emptyFile = tmpDir.appendingPathComponent("empty.jpg")
+        try Data().write(to: emptyFile)
+        let symlinkFile = tmpDir.appendingPathComponent("link_valid.jpg")
+        try FileManager.default.createSymbolicLink(at: symlinkFile, withDestinationURL: validFile)
+        let danglingLink = tmpDir.appendingPathComponent("link_dangling.jpg")
+        try FileManager.default.createSymbolicLink(
+            at: danglingLink,
+            withDestinationURL: tmpDir.appendingPathComponent("missing.jpg")
+        )
+
+        XCTAssertTrue(WallpaperApplier.isLocalRegularImageFileAvailable(at: validFile))
+        XCTAssertTrue(WallpaperApplier.isLocalRegularImageFileAvailable(at: symlinkFile))
+        XCTAssertFalse(WallpaperApplier.isLocalRegularImageFileAvailable(at: emptyFile))
+        XCTAssertFalse(WallpaperApplier.isLocalRegularImageFileAvailable(at: tmpDir))
+        XCTAssertFalse(WallpaperApplier.isLocalRegularImageFileAvailable(at: danglingLink))
+
+        // 验证测试期间触发壁纸应用绝不创建可见桌面托底层窗口
+        if let screen = NSScreen.screens.first {
+            XCTAssertTrue(
+                WallpaperApplier.shared.applyWallpaper(
+                    fileURL: validFile,
+                    primaryHex: "#1E222D",
+                    scalingMode: .fill,
+                    preferDarkBackdrop: true,
+                    to: screen
+                )
+            )
+            XCTAssertFalse(
+                WallpaperApplier.shared.hasActiveDesktopOverlays,
+                "单元测试环境下调用 applyWallpaper 绝不能在宿主真机屏幕上创建桌面层窗口"
+            )
+        }
+
+        // 3. 验证打包脚本生成的 Info.plist 已声明 LSMultipleInstancesProhibited 防止后台双开多实例定时器
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let buildScriptURL = repoRoot.appendingPathComponent("scripts/build_app.sh")
+        let scriptContent = try String(contentsOf: buildScriptURL, encoding: .utf8)
+        XCTAssertTrue(
+            scriptContent.contains("<key>LSMultipleInstancesProhibited</key>"),
+            "build_app.sh 必须在 Info.plist 中写入 LSMultipleInstancesProhibited 单实例保护"
+        )
+    }
 }
 
