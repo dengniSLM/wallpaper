@@ -5,15 +5,25 @@ import AppKit
 
 public struct WallpaperInspectorView: View {
     @Bindable var coordinator: AppCoordinator
+    private let forceHoverFocalButtonForPreview: Bool
     @State private var previewScaling: WallpaperScalingMode = .fill
     @State private var newTagInput: String = ""
+    @State private var isHoveringFocalButton: Bool = false
 
     private var isEditingFocalPoint: Bool {
         coordinator.isEditingInspectorFocalPoint
     }
 
-    public init(coordinator: AppCoordinator) {
+    private var effectiveFocalButtonHovered: Bool {
+        isHoveringFocalButton || forceHoverFocalButtonForPreview
+    }
+
+    public init(
+        coordinator: AppCoordinator,
+        forceHoverFocalButtonForPreview: Bool = false
+    ) {
         self.coordinator = coordinator
+        self.forceHoverFocalButtonForPreview = forceHoverFocalButtonForPreview
     }
 
     public var body: some View {
@@ -51,6 +61,17 @@ public struct WallpaperInspectorView: View {
         }
         .onChange(of: coordinator.manualTagAddedToken) { _, _ in
             newTagInput = ""
+        }
+        .onChange(of: coordinator.selectedWallpaperId) { _, _ in
+            if isHoveringFocalButton {
+                isHoveringFocalButton = false
+            }
+        }
+        .onDisappear {
+            isHoveringFocalButton = false
+            if coordinator.isEditingInspectorFocalPoint {
+                coordinator.commitInspectorFocalPointEditing()
+            }
         }
     }
 
@@ -148,7 +169,7 @@ public struct WallpaperInspectorView: View {
                         .position(x: crosshairX, y: crosshairY)
                         .allowsHitTesting(false)
 
-                        // 全画布点击与拖拽手势层（帧内零磁盘 I/O 实时联动左侧列表卡片，松手持久化同步）
+                        // 全画布点击与拖拽手势层（帧内零磁盘 I/O 实时联动左侧列表卡片，点击「完成」提交持久化，「取消」或按 Esc 无损回滚）
                         Color.clear
                             .contentShape(Rectangle())
                             .gesture(
@@ -170,7 +191,7 @@ public struct WallpaperInspectorView: View {
                                             for: item,
                                             x: min(1.0, max(0.0, nx)),
                                             y: min(1.0, max(0.0, ny)),
-                                            saveImmediately: true
+                                            saveImmediately: false
                                         )
                                     }
                             )
@@ -189,34 +210,65 @@ public struct WallpaperInspectorView: View {
                 }
                 .overlay(alignment: .topTrailing) {
                     if !isEditingFocalPoint {
+                        let hovered = effectiveFocalButtonHovered
+                        let locked = item.isFocalPointLockedByUser
                         Button {
+                            isHoveringFocalButton = false
+                            QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
                             withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
-                                coordinator.isEditingInspectorFocalPoint = true
+                                coordinator.beginInspectorFocalPointEditing(for: item)
                             }
                         } label: {
-                            HStack(spacing: 3.5) {
+                            HStack(spacing: hovered ? 4 : 0) {
                                 Image(systemName: "scope")
-                                    .font(.system(size: 10, weight: .bold))
-                                Text(item.isFocalPointLockedByUser ? "已定焦" : "定焦")
-                                    .font(.system(size: 10, weight: .semibold))
-                                    .lineLimit(1)
+                                    .font(.system(size: 11, weight: hovered ? .bold : .semibold))
+                                    .shadow(color: .black.opacity(hovered ? 0.15 : 0.30), radius: 1, y: 0.5)
+                                if hovered {
+                                    Text(locked ? "已定焦" : "定焦")
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                        .lineLimit(1)
+                                        .fixedSize()
+                                        .transition(.opacity.combined(with: .scale(scale: 0.92, anchor: .trailing)))
+                                }
                             }
-                            .padding(.horizontal, 7.5)
-                            .padding(.vertical, 4)
-                            .background(
+                            .padding(.horizontal, hovered ? 8.5 : 0)
+                            .frame(minWidth: 24, minHeight: 24)
+                            .frame(height: 24)
+                            .background {
                                 Capsule()
-                                    .fill(item.isFocalPointLockedByUser ? Color.accentColor.opacity(0.88) : Color.black.opacity(0.56))
-                            )
+                                    .fill(.ultraThinMaterial)
+                                    .overlay(
+                                        Capsule().fill(
+                                            locked
+                                                ? Color.accentColor.opacity(hovered ? 0.88 : 0.38)
+                                                : Color.black.opacity(hovered ? 0.58 : 0.18)
+                                        )
+                                    )
+                            }
                             .overlay(
                                 Capsule()
-                                    .strokeBorder(Color.white.opacity(0.22), lineWidth: 0.7)
+                                    .strokeBorder(
+                                        Color.white.opacity(hovered ? 0.28 : 0.20),
+                                        lineWidth: hovered ? 0.75 : 0.6
+                                    )
                             )
                             .foregroundStyle(.white)
+                            .opacity(hovered ? 1.0 : (locked ? 0.62 : 0.46))
+                            .shadow(
+                                color: .black.opacity(hovered ? 0.22 : 0.08),
+                                radius: hovered ? 4 : 1.5,
+                                y: hovered ? 1.5 : 0.5
+                            )
                         }
                         .buttonStyle(.plain)
+                        .onHover { inside in
+                            withAnimation(.spring(response: 0.22, dampingFraction: 0.84)) {
+                                isHoveringFocalButton = inside
+                            }
+                        }
                         .padding(8)
                         .help(
-                            item.isFocalPointLockedByUser
+                            locked
                             ? "已手动锁定预览焦点，点击可重新微调或恢复 AI 智能焦点"
                             : "手动微调列表横屏卡片的视觉预览焦点"
                         )
@@ -239,17 +291,19 @@ public struct WallpaperInspectorView: View {
                 QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
                 QuickLookPreviewCoordinator.shared.presentQuickLook(for: item)
             }
-            .help(isEditingFocalPoint ? "点击或拖动亮框与准星调整列表预览中心" : "按空格键或双击预览框可唤起系统快速查看高清原图")
+            .help(isEditingFocalPoint ? "点击或拖动亮框与准星调整列表预览中心（按 Esc 取消）" : "按空格键或双击预览框可唤起系统快速查看高清原图")
 
             if isEditingFocalPoint {
-                HStack(spacing: 6) {
-                    Image(systemName: "hand.draw")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(Color.accentColor)
-                    Text("拖动准星调整预览焦点")
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                HStack(spacing: 5) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "hand.draw")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(Color.accentColor)
+                        Text("拖动准星微调")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
 
                     Spacer(minLength: 4)
 
@@ -278,7 +332,30 @@ public struct WallpaperInspectorView: View {
 
                     Button {
                         withAnimation(.spring(response: 0.26, dampingFraction: 0.85)) {
-                            coordinator.isEditingInspectorFocalPoint = false
+                            coordinator.cancelInspectorFocalPointEditing()
+                        }
+                    } label: {
+                        Text("取消")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .lineLimit(1)
+                            .padding(.horizontal, 8.5)
+                            .padding(.vertical, 3.5)
+                            .background(
+                                Capsule()
+                                    .fill(Color.primary.opacity(0.07))
+                                    .overlay(
+                                        Capsule().strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.6)
+                                    )
+                            )
+                            .foregroundStyle(.primary.opacity(0.88))
+                    }
+                    .buttonStyle(.plain)
+                    .fixedSize()
+                    .help("取消本次焦点调整并退出编辑 (Esc)")
+
+                    Button {
+                        withAnimation(.spring(response: 0.26, dampingFraction: 0.85)) {
+                            coordinator.commitInspectorFocalPointEditing()
                         }
                     } label: {
                         Text("完成")
@@ -293,6 +370,7 @@ public struct WallpaperInspectorView: View {
                     }
                     .buttonStyle(.plain)
                     .fixedSize()
+                    .help("保存当前预览焦点并退出编辑")
                 }
                 .padding(.horizontal, 2)
                 .transition(.opacity.combined(with: .move(edge: .top)))

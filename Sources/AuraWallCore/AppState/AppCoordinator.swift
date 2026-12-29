@@ -42,6 +42,26 @@ public struct MetadataAdoptionUndoSnapshot: Equatable, Sendable {
     public let previousMetadataFetched: Bool
 }
 
+/// 右侧检视栏「预览焦点可视化微调」开启前的初始焦点回滚快照
+public struct InspectorFocalPointEditSnapshot: Equatable, Sendable {
+    public let wallpaperId: UUID
+    public let focalPointX: Double?
+    public let focalPointY: Double?
+    public let isManuallyOverridden: Bool?
+
+    public init(
+        wallpaperId: UUID,
+        focalPointX: Double?,
+        focalPointY: Double?,
+        isManuallyOverridden: Bool?
+    ) {
+        self.wallpaperId = wallpaperId
+        self.focalPointX = focalPointX
+        self.focalPointY = focalPointY
+        self.isManuallyOverridden = isManuallyOverridden
+    }
+}
+
 @MainActor
 @Observable
 public final class AppCoordinator {
@@ -104,6 +124,9 @@ public final class AppCoordinator {
 
     public var selectedSection: SidebarSection = .allWallpapers {
         didSet {
+            if !isInGallerySection && isEditingInspectorFocalPoint {
+                commitInspectorFocalPointEditing()
+            }
             // 当用户主动点击左侧边栏「采集入库图」时，若顶部残留与之互斥的「仅本地未关联出处」过滤，自动清除以避免空白结果
             if selectedSection == .recentWeb && galleryFilter.sourcePlatforms == [.local] {
                 galleryFilter.sourcePlatforms.removeAll()
@@ -123,7 +146,7 @@ public final class AppCoordinator {
     public var selectedWallpaperId: UUID? {
         didSet {
             if oldValue != selectedWallpaperId && isEditingInspectorFocalPoint {
-                isEditingInspectorFocalPoint = false
+                commitInspectorFocalPointEditing()
             }
             if autoFetchMetadataOnSelect,
                let id = selectedWallpaperId,
@@ -134,9 +157,33 @@ public final class AppCoordinator {
             }
         }
     }
-    public var isShowingInspector: Bool = true
+    public var isShowingInspector: Bool = true {
+        didSet {
+            if oldValue && !isShowingInspector && isEditingInspectorFocalPoint {
+                commitInspectorFocalPointEditing()
+            }
+        }
+    }
+    /// 右侧详情检视栏进入「预览焦点可视化微调」前记录的初始状态快照（供点击「取消」或按 Esc 键时精确回滚）
+    public private(set) var inspectorFocalPointEditSnapshot: InspectorFocalPointEditSnapshot? = nil
     /// 右侧详情检视栏是否正处于「预览焦点可视化微调」模式
-    public var isEditingInspectorFocalPoint: Bool = false
+    public var isEditingInspectorFocalPoint: Bool = false {
+        didSet {
+            if !oldValue && isEditingInspectorFocalPoint {
+                if inspectorFocalPointEditSnapshot == nil,
+                   let active = selectedWallpaper ?? inspectorFallbackWallpaper {
+                    inspectorFocalPointEditSnapshot = InspectorFocalPointEditSnapshot(
+                        wallpaperId: active.id,
+                        focalPointX: active.focalPointX,
+                        focalPointY: active.focalPointY,
+                        isManuallyOverridden: active.isFocalPointManuallyOverridden
+                    )
+                }
+            } else if oldValue && !isEditingInspectorFocalPoint {
+                inspectorFocalPointEditSnapshot = nil
+            }
+        }
+    }
     /// 左侧边栏「智能题材」分组展开状态（支持一键折叠降噪）
     public var isSidebarStylesExpanded: Bool = true {
         didSet { savePreference(isSidebarStylesExpanded, forKey: "AuraWall.SidebarStylesExpanded") }
@@ -684,6 +731,7 @@ public final class AppCoordinator {
     public private(set) var focalCalibrationRemainingCount: Int = 0
     @ObservationIgnored private var inFlightFocalCalibrationIds = Set<UUID>()
     @ObservationIgnored private var focalCalibrationTask: Task<Void, Never>? = nil
+    @ObservationIgnored private var focalPointResetGeneration: UInt64 = 0
     /// 画廊或当前页面正在执行手动刷新时的短暂视觉反馈标志
     public private(set) var isRefreshingLibraryView: Bool = false
     /// 设置中心手动点击刷新时递增的修订号（驱动缓存大小等局部统计同步更新）
@@ -8512,13 +8560,80 @@ public final class AppCoordinator {
 
     // MARK: - 视觉焦点智能补算与检视栏手动定焦控制
 
-    /// 用户在右侧详情检视栏拖拽或点击微调预览焦点（拖拽帧内 saveImmediately=false 实现 120Hz 零磁盘阻塞实时联动，松手落盘同步）
+    /// 开启右侧详情检视栏「预览焦点可视化微调」模式并记录初始焦点快照（支持后续点击「取消」或按 Esc 键无损回滚）
+    public func beginInspectorFocalPointEditing(for item: WallpaperItem? = nil) {
+        if let item, selectedWallpaperId != item.id {
+            selectedWallpaperId = item.id
+        }
+        guard let target = item ?? selectedWallpaper ?? inspectorFallbackWallpaper else { return }
+        inspectorFocalPointEditSnapshot = InspectorFocalPointEditSnapshot(
+            wallpaperId: target.id,
+            focalPointX: target.focalPointX,
+            focalPointY: target.focalPointY,
+            isManuallyOverridden: target.isFocalPointManuallyOverridden
+        )
+        if !isShowingInspector {
+            isShowingInspector = true
+        }
+        isEditingInspectorFocalPoint = true
+    }
+
+    /// 确认提交右侧详情检视栏的预览焦点微调结果并退出编辑模式
+    public func commitInspectorFocalPointEditing() {
+        guard isEditingInspectorFocalPoint else { return }
+        let snap = inspectorFocalPointEditSnapshot
+        isEditingInspectorFocalPoint = false
+        let target: WallpaperItem? = {
+            if let snapId = snap?.wallpaperId {
+                return wallpapers.first(where: { $0.id == snapId })
+            }
+            return selectedWallpaper ?? inspectorFallbackWallpaper
+        }()
+        guard let target else { return }
+        let hasChanged: Bool = {
+            guard let snap, snap.wallpaperId == target.id else { return true }
+            return target.focalPointX != snap.focalPointX ||
+                target.focalPointY != snap.focalPointY ||
+                target.isFocalPointManuallyOverridden != snap.isManuallyOverridden
+        }()
+        if hasChanged {
+            saveStore()
+            memorizeWallpaperMetadata(target)
+        }
+    }
+
+    /// 取消右侧详情检视栏的预览焦点微调，回滚还原至进入编辑模式前的初始焦点与锁定状态
+    public func cancelInspectorFocalPointEditing() {
+        guard isEditingInspectorFocalPoint else { return }
+        focalPointResetGeneration &+= 1
+        let snap = inspectorFocalPointEditSnapshot
+        isEditingInspectorFocalPoint = false
+        guard let snap else { return }
+        let target = wallpapers.first(where: { $0.id == snap.wallpaperId })
+            ?? [selectedWallpaper, inspectorFallbackWallpaper].compactMap({ $0 }).first(where: { $0.id == snap.wallpaperId })
+        guard let target else { return }
+        let needsRollback = target.focalPointX != snap.focalPointX ||
+            target.focalPointY != snap.focalPointY ||
+            target.isFocalPointManuallyOverridden != snap.isManuallyOverridden
+        if needsRollback {
+            target.focalPointX = snap.focalPointX
+            target.focalPointY = snap.focalPointY
+            target.isFocalPointManuallyOverridden = snap.isManuallyOverridden
+            WallpaperItem.globalMutationSequence &+= 1
+            bumpLibraryContentRevision()
+            saveStore()
+            memorizeWallpaperMetadata(target)
+        }
+    }
+
+    /// 用户在右侧详情检视栏拖拽或点击微调预览焦点（拖拽帧内 saveImmediately=false 实现 120Hz 零磁盘阻塞实时联动）
     public func updateManualFocalPoint(
         for item: WallpaperItem,
         x: Double,
         y: Double,
         saveImmediately: Bool = true
     ) {
+        focalPointResetGeneration &+= 1
         item.setManualFocalPoint(x: x, y: y)
         bumpLibraryContentRevision()
         if saveImmediately {
@@ -8534,6 +8649,8 @@ public final class AppCoordinator {
         let style = item.styleCategory
         let hints = item.tags.map(\.name)
         let inMem = isInMemoryOnly
+        focalPointResetGeneration &+= 1
+        let expectedGeneration = focalPointResetGeneration
 
         item.isFocalPointLockedByUser = false
         bumpLibraryContentRevision()
@@ -8548,6 +8665,7 @@ public final class AppCoordinator {
                 hintTags: hints
             )
             guard let self = self,
+                  self.focalPointResetGeneration == expectedGeneration,
                   let target = self.wallpapers.first(where: { $0.id == itemId }) else {
                 return
             }
@@ -8558,8 +8676,10 @@ public final class AppCoordinator {
             target.focalPointY = fy
             WallpaperItem.globalMutationSequence &+= 1
             self.bumpLibraryContentRevision()
-            self.saveStore()
-            self.memorizeWallpaperMetadata(target)
+            if !(self.isEditingInspectorFocalPoint && self.inspectorFocalPointEditSnapshot?.wallpaperId == itemId) {
+                self.saveStore()
+                self.memorizeWallpaperMetadata(target)
+            }
             self.showToast("已恢复 AI 智能预览焦点")
         }
     }
