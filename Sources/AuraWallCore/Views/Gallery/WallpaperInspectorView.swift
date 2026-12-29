@@ -6,9 +6,15 @@ import AppKit
 public struct WallpaperInspectorView: View {
     @Bindable var coordinator: AppCoordinator
     private let forceHoverFocalButtonForPreview: Bool
+    private let forceHoverFinderButtonForPreview: Bool
+    private let forceHoverContentRatingForPreview: Bool
     @State private var previewScaling: WallpaperScalingMode = .fill
     @State private var newTagInput: String = ""
     @State private var isHoveringFocalButton: Bool = false
+    @State private var isHoveringFinderButton: Bool = false
+    @State private var isHoveringContentRatingRow: Bool = false
+    @State private var isHoveringAuthorLink: Bool = false
+    @State private var isHoveringArtworkLink: Bool = false
 
     private var isEditingFocalPoint: Bool {
         coordinator.isEditingInspectorFocalPoint
@@ -18,12 +24,24 @@ public struct WallpaperInspectorView: View {
         isHoveringFocalButton || forceHoverFocalButtonForPreview
     }
 
+    private var effectiveFinderButtonHovered: Bool {
+        isHoveringFinderButton || forceHoverFinderButtonForPreview
+    }
+
+    private var effectiveContentRatingHovered: Bool {
+        isHoveringContentRatingRow || forceHoverContentRatingForPreview
+    }
+
     public init(
         coordinator: AppCoordinator,
-        forceHoverFocalButtonForPreview: Bool = false
+        forceHoverFocalButtonForPreview: Bool = false,
+        forceHoverFinderButtonForPreview: Bool = false,
+        forceHoverContentRatingForPreview: Bool = false
     ) {
         self.coordinator = coordinator
         self.forceHoverFocalButtonForPreview = forceHoverFocalButtonForPreview
+        self.forceHoverFinderButtonForPreview = forceHoverFinderButtonForPreview
+        self.forceHoverContentRatingForPreview = forceHoverContentRatingForPreview
     }
 
     public var body: some View {
@@ -66,9 +84,25 @@ public struct WallpaperInspectorView: View {
             if isHoveringFocalButton {
                 isHoveringFocalButton = false
             }
+            if isHoveringFinderButton {
+                isHoveringFinderButton = false
+            }
+            if isHoveringContentRatingRow {
+                isHoveringContentRatingRow = false
+            }
+            if isHoveringAuthorLink {
+                isHoveringAuthorLink = false
+            }
+            if isHoveringArtworkLink {
+                isHoveringArtworkLink = false
+            }
         }
         .onDisappear {
             isHoveringFocalButton = false
+            isHoveringFinderButton = false
+            isHoveringContentRatingRow = false
+            isHoveringAuthorLink = false
+            isHoveringArtworkLink = false
             if coordinator.isEditingInspectorFocalPoint {
                 coordinator.commitInspectorFocalPointEditing()
             }
@@ -206,6 +240,62 @@ public struct WallpaperInspectorView: View {
                         )
                         .padding(previewScaling == .fitWithDominantColor ? 10 : (previewScaling == .center ? 22 : 0))
                         .frame(width: geo.size.width, height: geo.size.height)
+                    }
+                }
+                .overlay(alignment: .topLeading) {
+                    if !isEditingFocalPoint {
+                        let hovered = effectiveFinderButtonHovered
+                        Button {
+                            isHoveringFinderButton = false
+                            NSWorkspace.shared.activateFileViewerSelecting([item.fileURL])
+                        } label: {
+                            HStack(spacing: hovered ? 4 : 0) {
+                                Image(systemName: "folder")
+                                    .font(.system(size: 11, weight: hovered ? .bold : .semibold))
+                                    .shadow(color: .black.opacity(hovered ? 0.15 : 0.30), radius: 1, y: 0.5)
+                                if hovered {
+                                    Text("在 Finder 显示")
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                        .lineLimit(1)
+                                        .fixedSize()
+                                        .transition(.opacity.combined(with: .scale(scale: 0.92, anchor: .leading)))
+                                }
+                            }
+                            .padding(.horizontal, hovered ? 8.5 : 0)
+                            .frame(minWidth: 24, minHeight: 24)
+                            .frame(height: 24)
+                            .background {
+                                Capsule()
+                                    .fill(.ultraThinMaterial)
+                                    .overlay(
+                                        Capsule().fill(
+                                            Color.black.opacity(hovered ? 0.58 : 0.18)
+                                        )
+                                    )
+                            }
+                            .overlay(
+                                Capsule()
+                                    .strokeBorder(
+                                        Color.white.opacity(hovered ? 0.28 : 0.20),
+                                        lineWidth: hovered ? 0.75 : 0.6
+                                    )
+                            )
+                            .foregroundStyle(.white)
+                            .opacity(hovered ? 1.0 : 0.46)
+                            .shadow(
+                                color: .black.opacity(hovered ? 0.22 : 0.08),
+                                radius: hovered ? 4 : 1.5,
+                                y: hovered ? 1.5 : 0.5
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .onHover { inside in
+                            withAnimation(.spring(response: 0.22, dampingFraction: 0.84)) {
+                                isHoveringFinderButton = inside
+                            }
+                        }
+                        .padding(8)
+                        .help("在 Finder 中定位并高亮显示本地原图文件")
                     }
                 }
                 .overlay(alignment: .topTrailing) {
@@ -707,73 +797,179 @@ public struct WallpaperInspectorView: View {
                     .fixedSize()
                 Spacer(minLength: 4)
                 Text(item.isR18 ? (item.isContentRatingLockedByUser ? "R-18 · 手动" : "R-18") : (item.isContentRatingLockedByUser ? "常规 · 手动" : "常规可见"))
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundStyle(item.isR18 ? Color(hex: "#E11D48") : .secondary)
+                    .font(.system(size: 11, weight: item.isR18 ? .semibold : .medium))
+                    .foregroundStyle(item.isR18 ? Color(hex: "#E11D48") : (effectiveContentRatingHovered ? .secondary : .primary))
                     .lineLimit(1)
-                Button {
-                    coordinator.toggleManualR18Rating(for: item)
-                } label: {
-                    Text(item.isR18 ? "解除 R-18" : "标为 R-18")
-                        .font(.system(size: 10, weight: .semibold))
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2.5)
-                        .background(
-                            Capsule().fill(
-                                item.isR18
-                                ? Color.green.opacity(0.15)
-                                : Color.primary.opacity(0.07)
+                if effectiveContentRatingHovered {
+                    Button {
+                        coordinator.toggleManualR18Rating(for: item)
+                    } label: {
+                        Text(item.isR18 ? "解除 R-18" : "标为 R-18")
+                            .font(.system(size: 10, weight: .semibold))
+                            .lineLimit(1)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(
+                                Capsule().fill(
+                                    item.isR18
+                                    ? Color.green.opacity(0.15)
+                                    : Color.primary.opacity(0.08)
+                                )
                             )
-                        )
-                        .foregroundStyle(item.isR18 ? .green : .primary)
+                            .foregroundStyle(item.isR18 ? .green : .primary)
+                    }
+                    .buttonStyle(.plain)
+                    .fixedSize()
+                    .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .trailing)))
+                    .help(item.isR18 ? "解除 R-18 标记，恢复常规展示与自动轮播" : "手动标记为 R-18（默认无痕隐藏且不进入桌面自动轮播）")
                 }
-                .buttonStyle(.plain)
-                .fixedSize()
-                .help(item.isR18 ? "解除 R-18 标记，恢复常规展示与自动轮播" : "手动标记为 R-18（默认无痕隐藏且不进入桌面自动轮播）")
+            }
+            .frame(minHeight: 18)
+            .contentShape(Rectangle())
+            .onHover { inside in
+                withAnimation(.easeOut(duration: 0.14)) {
+                    isHoveringContentRatingRow = inside
+                }
             }
 
-            if item.sourcePlatform != .local || item.authorName != nil {
+            let resolvedPageURL = resolvedArtworkPageURL(for: item)
+            if item.sourcePlatform != .local || item.authorName != nil || resolvedPageURL != nil {
                 Divider().opacity(0.5)
                 specRow(key: "采集来源", value: item.sourcePlatform.displayName)
                 if let origTitle = item.originalTitle, !origTitle.isEmpty {
                     specRow(key: "原始命名", value: origTitle)
                 }
                 let canJumpAuthor = coordinator.canOpenAuthorWorks(for: item)
-                if (item.authorName?.isEmpty == false) || canJumpAuthor {
-                    HStack(spacing: 6) {
+                let cleanAuthorName = item.authorName?.trimmingCharacters(in: .whitespacesAndNewlines)
+                if (cleanAuthorName?.isEmpty == false) || canJumpAuthor {
+                    let displayAuthor = (cleanAuthorName?.isEmpty == false) ? cleanAuthorName! : (item.authorId ?? "原站作者主页")
+                    HStack(spacing: 8) {
                         Text("画师/作者")
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                             .fixedSize()
                         Spacer(minLength: 4)
-                        if let author = item.authorName, !author.isEmpty {
-                            Text(author)
-                                .font(.system(size: 11, weight: .medium))
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                        }
                         if canJumpAuthor {
                             Button {
                                 coordinator.openAuthorWorksInBrowser(for: item)
                             } label: {
                                 HStack(spacing: 2.5) {
-                                    Text("原站主页")
-                                        .font(.system(size: 10, weight: .semibold))
+                                    Text(displayAuthor)
+                                        .font(.system(size: 11, weight: .medium))
+                                        .underline(isHoveringAuthorLink)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
                                     Image(systemName: "arrow.up.right")
-                                        .font(.system(size: 8.5, weight: .bold))
+                                        .font(.system(size: 9, weight: .bold))
                                 }
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 2.5)
-                                .background(Capsule().fill(Color.accentColor.opacity(0.14)))
                                 .foregroundStyle(Color.accentColor)
                             }
                             .buttonStyle(.plain)
-                            .fixedSize()
+                            .onHover { isHoveringAuthorLink = $0 }
                             .help(coordinator.authorWorksMenuTitle(for: item))
+                            .contextMenu {
+                                Button {
+                                    coordinator.openAuthorWorksInBrowser(for: item)
+                                } label: {
+                                    Label(coordinator.authorWorksMenuTitle(for: item), systemImage: "arrow.up.right.square")
+                                }
+                                if let author = cleanAuthorName, !author.isEmpty {
+                                    Button {
+                                        NSPasteboard.general.clearContents()
+                                        NSPasteboard.general.setString(author, forType: .string)
+                                        coordinator.showToast("已复制画师名「\(author)」")
+                                    } label: {
+                                        Label("复制画师名称", systemImage: "doc.on.doc")
+                                    }
+                                }
+                            }
+                        } else {
+                            Text(displayAuthor)
+                                .font(.system(size: 11, weight: .medium))
+                                .lineLimit(1)
+                                .truncationMode(.middle)
                         }
                     }
                 }
                 if let artId = item.artworkId, !artId.isEmpty {
-                    specRow(key: "作品 ID", value: artId)
+                    HStack(spacing: 8) {
+                        Text("作品 ID")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                            .fixedSize()
+                        Spacer(minLength: 4)
+                        if let pageURL = resolvedPageURL {
+                            Button {
+                                NSWorkspace.shared.open(pageURL)
+                            } label: {
+                                HStack(spacing: 2.5) {
+                                    Text(artId)
+                                        .font(.system(size: 11, weight: .medium))
+                                        .underline(isHoveringArtworkLink)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                    Image(systemName: "arrow.up.right")
+                                        .font(.system(size: 9, weight: .bold))
+                                }
+                                .foregroundStyle(Color.accentColor)
+                            }
+                            .buttonStyle(.plain)
+                            .onHover { isHoveringArtworkLink = $0 }
+                            .help("在浏览器中打开原站作品详情页 (\(pageURL.absoluteString))")
+                            .contextMenu {
+                                Button {
+                                    NSWorkspace.shared.open(pageURL)
+                                } label: {
+                                    Label("在浏览器打开原网页", systemImage: "arrow.up.right.square")
+                                }
+                                Button {
+                                    NSPasteboard.general.clearContents()
+                                    NSPasteboard.general.setString(artId, forType: .string)
+                                    coordinator.showToast("已复制作品 ID「\(artId)」")
+                                } label: {
+                                    Label("复制作品 ID", systemImage: "doc.on.doc")
+                                }
+                                Button {
+                                    NSPasteboard.general.clearContents()
+                                    NSPasteboard.general.setString(pageURL.absoluteString, forType: .string)
+                                    coordinator.showToast("已复制原网页链接")
+                                } label: {
+                                    Label("复制原网页链接", systemImage: "link")
+                                }
+                            }
+                        } else {
+                            Text(artId)
+                                .font(.system(size: 11, weight: .medium))
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                    }
+                } else if let pageURL = resolvedPageURL {
+                    let hostLabel = pageURL.host ?? "打开原网页"
+                    HStack(spacing: 8) {
+                        Text("原站页面")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                            .fixedSize()
+                        Spacer(minLength: 4)
+                        Button {
+                            NSWorkspace.shared.open(pageURL)
+                        } label: {
+                            HStack(spacing: 2.5) {
+                                Text(hostLabel)
+                                    .font(.system(size: 11, weight: .medium))
+                                    .underline(isHoveringArtworkLink)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                Image(systemName: "arrow.up.right")
+                                    .font(.system(size: 9, weight: .bold))
+                            }
+                            .foregroundStyle(Color.accentColor)
+                        }
+                        .buttonStyle(.plain)
+                        .onHover { isHoveringArtworkLink = $0 }
+                        .help("在浏览器中打开原网页 (\(pageURL.absoluteString))")
+                    }
                 }
             }
 
@@ -850,31 +1046,34 @@ public struct WallpaperInspectorView: View {
                 .controlSize(.small)
                 .help("扫描图库中与当前壁纸完全相同或视觉相似的其他版本并无损合并")
             }
-
-            HStack(spacing: 6) {
-                Button {
-                    NSWorkspace.shared.activateFileViewerSelecting([item.fileURL])
-                } label: {
-                    Label("在 Finder 显示", systemImage: "folder")
-                        .font(.system(size: 11))
-                        .frame(maxWidth: .infinity)
-                }
-                .controlSize(.small)
-
-                if let urlStr = item.sourcePageUrl, let url = URL(string: urlStr) {
-                    Button {
-                        NSWorkspace.shared.open(url)
-                    } label: {
-                        Label("打开原网页", systemImage: "arrow.up.right.square")
-                            .font(.system(size: 11))
-                            .frame(maxWidth: .infinity)
-                    }
-                    .controlSize(.small)
-                }
-            }
         }
         .padding(12)
         .glassCard(cornerRadius: 12)
+    }
+
+    /// 解析壁纸对应的原站作品详情页链接（优先使用已持久化的 sourcePageUrl，缺失时按平台与作品 ID 兜底合成）
+    private func resolvedArtworkPageURL(for item: WallpaperItem) -> URL? {
+        if let raw = item.sourcePageUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !raw.isEmpty,
+           let url = URL(string: raw) {
+            return url
+        }
+        guard let artId = item.artworkId?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !artId.isEmpty else {
+            return nil
+        }
+        switch item.sourcePlatform {
+        case .pixiv:
+            return URL(string: "https://www.pixiv.net/artworks/\(artId)")
+        case .wallhaven:
+            return URL(string: "https://wallhaven.cc/w/\(artId)")
+        case .konachan:
+            return URL(string: "https://konachan.com/post/show/\(artId)")
+        case .unsplash:
+            return URL(string: "https://unsplash.com/photos/\(artId)")
+        case .web, .local:
+            return nil
+        }
     }
 
     // MARK: - 5. 题材样式切换与多源标签编辑

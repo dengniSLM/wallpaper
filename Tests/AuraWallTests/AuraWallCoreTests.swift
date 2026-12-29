@@ -972,17 +972,45 @@ final class AuraWallCoreTests: XCTestCase {
             try snapshotView(MainWindowView(coordinator: coord), width: 1200, height: 700, filename: "02d_gallery_portrait_focal_editor.png")
             coord.cancelInspectorFocalPointEditing()
 
-            // 2e. 检视栏右上角定焦入口「平时纯图标虚化 vs 鼠标悬停展开文案」特写对比快照
+            // 2e. 检视栏「左上角 Finder + 右上角定焦 + 内容分级行 + 画师/作品 ID 内联超链接」平时常态 vs 鼠标悬停展开特写对比快照
+            let prevPlatform = portraitItem.sourcePlatformRaw
+            let prevOrigTitle = portraitItem.originalTitle
+            let prevAuthor = portraitItem.authorName
+            let prevAuthorId = portraitItem.authorId
+            let prevArtId = portraitItem.artworkId
+            let prevPageUrl = portraitItem.sourcePageUrl
             portraitItem.isFocalPointManuallyOverridden = nil
+            portraitItem.sourcePlatform = .pixiv
+            portraitItem.originalTitle = "调月莉音 · 蔚蓝档案"
+            portraitItem.authorName = "hokori sakuni"
+            portraitItem.authorId = "123456"
+            portraitItem.artworkId = "8857525"
+            portraitItem.sourcePageUrl = "https://www.pixiv.net/artworks/8857525"
             try snapshotView(
                 HStack(spacing: 0) {
-                    WallpaperInspectorView(coordinator: coord, forceHoverFocalButtonForPreview: false)
-                    WallpaperInspectorView(coordinator: coord, forceHoverFocalButtonForPreview: true)
+                    WallpaperInspectorView(
+                        coordinator: coord,
+                        forceHoverFocalButtonForPreview: false,
+                        forceHoverFinderButtonForPreview: false,
+                        forceHoverContentRatingForPreview: false
+                    )
+                    WallpaperInspectorView(
+                        coordinator: coord,
+                        forceHoverFocalButtonForPreview: true,
+                        forceHoverFinderButtonForPreview: true,
+                        forceHoverContentRatingForPreview: true
+                    )
                 },
                 width: 592,
-                height: 420,
+                height: 860,
                 filename: "02e_inspector_focal_button_hover_states.png"
             )
+            portraitItem.sourcePlatformRaw = prevPlatform
+            portraitItem.originalTitle = prevOrigTitle
+            portraitItem.authorName = prevAuthor
+            portraitItem.authorId = prevAuthorId
+            portraitItem.artworkId = prevArtId
+            portraitItem.sourcePageUrl = prevPageUrl
 
             portraitItem.focalPointX = prevX
             portraitItem.focalPointY = prevY
