@@ -330,6 +330,21 @@ public struct DiscoverView: View {
                             QuickLookSelectedCardAnchor(anchorKey: "discover_seed:\(seed.seedKey)")
                         }
                     }
+                    .nativeCardClick(
+                        onSingleClick: {
+                            QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
+                            withAnimation(AuraWallAnimation.pillMicro) {
+                                coordinator.discoverPreviewSelection = .currentSeed
+                            }
+                        },
+                        onDoubleClick: {
+                            QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
+                            coordinator.discoverPreviewSelection = .currentSeed
+                            if let subject = coordinator.quickLookSubject(for: seed) {
+                                QuickLookPreviewCoordinator.shared.presentQuickLook(subject: subject)
+                            }
+                        }
+                    )
                     .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
                     .overlay(
                         RoundedRectangle(cornerRadius: 7, style: .continuous)
@@ -337,21 +352,8 @@ public struct DiscoverView: View {
                                 isSeedSelected ? Color.accentColor : Color.primary.opacity(0.14),
                                 lineWidth: isSeedSelected ? 1.8 : 0.8
                             )
+                            .allowsHitTesting(false)
                     )
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
-                        withAnimation(AuraWallAnimation.pillMicro) {
-                            coordinator.discoverPreviewSelection = .currentSeed
-                        }
-                    }
-                    .onTapGesture(count: 2) {
-                        QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
-                        coordinator.discoverPreviewSelection = .currentSeed
-                        if let subject = coordinator.quickLookSubject(for: seed) {
-                            QuickLookPreviewCoordinator.shared.presentQuickLook(subject: subject)
-                        }
-                    }
                     .help("单击选中后按空格键（或直接双击）预览当前种子原图")
 
                 VStack(alignment: .leading, spacing: 3) {
@@ -1513,17 +1515,15 @@ public struct DiscoverView: View {
                                         .allowsHitTesting(false)
                                 }
                                 .padding(7)
-                                .background {
-                                    Color.clear
-                                        .contentShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
-                                        .onTapGesture {
-                                            withAnimation(AuraWallAnimation.pillMicro) {
-                                                coordinator.selectPersistedDiscoverBatch(batch.id, in: .similarSeed)
-                                            }
+                                .nativeCardClick(
+                                    onSingleClick: {
+                                        withAnimation(AuraWallAnimation.pillMicro) {
+                                            coordinator.selectPersistedDiscoverBatch(batch.id, in: .similarSeed)
                                         }
-                                        .help("点击秒开回看该条寻觅记录")
-                                }
+                                    }
+                                )
                                 .glassCard(cornerRadius: 11)
+                                .help("点击秒开回看该条寻觅记录")
                             }
                         }
                     }
@@ -1609,28 +1609,26 @@ public struct DiscoverView: View {
                                 }
                                 .padding(7)
                                 .background {
-                                    ZStack {
-                                        if isQuickSeedFocused {
-                                            QuickLookSelectedCardAnchor(anchorKey: "discover_quickseed:\(item.id.uuidString)")
-                                        }
-                                        Color.clear
-                                            .contentShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
-                                            .onTapGesture {
-                                                QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
-                                                withAnimation(AuraWallAnimation.pillMicro) {
-                                                    coordinator.discoverPreviewSelection = .dropzoneQuickSeed(item.id)
-                                                }
-                                            }
-                                            .onTapGesture(count: 2) {
-                                                QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
-                                                withAnimation(AuraWallAnimation.pillMicro) {
-                                                    coordinator.exploreSimilarStyle(for: item)
-                                                }
-                                            }
-                                            .help("单击选中按空格预览原图 · 双击以此图寻觅相似壁纸")
+                                    if isQuickSeedFocused {
+                                        QuickLookSelectedCardAnchor(anchorKey: "discover_quickseed:\(item.id.uuidString)")
                                     }
                                 }
+                                .nativeCardClick(
+                                    onSingleClick: {
+                                        QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
+                                        withAnimation(AuraWallAnimation.pillMicro) {
+                                            coordinator.discoverPreviewSelection = .dropzoneQuickSeed(item.id)
+                                        }
+                                    },
+                                    onDoubleClick: {
+                                        QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
+                                        withAnimation(AuraWallAnimation.pillMicro) {
+                                            coordinator.exploreSimilarStyle(for: item)
+                                        }
+                                    }
+                                )
                                 .glassCard(cornerRadius: 11, isHighlighted: isQuickSeedFocused)
+                                .help("单击选中按空格预览原图 · 双击以此图寻觅相似壁纸")
                                 .contextMenu {
                                     Button {
                                         withAnimation(AuraWallAnimation.pillMicro) {
@@ -1812,26 +1810,23 @@ public struct DiscoverView: View {
                         }
                         .padding(7)
                         .background {
-                            ZStack {
-                                if isLocalSimilarSelected {
-                                    QuickLookSelectedCardAnchor(anchorKey: "discover_local:\(wp.id.uuidString)")
-                                }
-                                Color.clear
-                                    .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                    .onTapGesture {
-                                        QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
-                                        withAnimation(AuraWallAnimation.pillMicro) {
-                                            coordinator.discoverPreviewSelection = .localSimilar(wp.id)
-                                        }
-                                    }
-                                    .onTapGesture(count: 2) {
-                                        QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
-                                        coordinator.selectedWallpaperId = wp.id
-                                        coordinator.selectedSection = .allWallpapers
-                                    }
-                                    .help("单击选中按空格预览原图 · 双击前往画廊定位查看《\(wp.displayTitle)》")
+                            if isLocalSimilarSelected {
+                                QuickLookSelectedCardAnchor(anchorKey: "discover_local:\(wp.id.uuidString)")
                             }
                         }
+                        .nativeCardClick(
+                            onSingleClick: {
+                                QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
+                                withAnimation(AuraWallAnimation.pillMicro) {
+                                    coordinator.discoverPreviewSelection = .localSimilar(wp.id)
+                                }
+                            },
+                            onDoubleClick: {
+                                QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
+                                coordinator.selectedWallpaperId = wp.id
+                                coordinator.selectedSection = .allWallpapers
+                            }
+                        )
                         .background(
                             RoundedRectangle(cornerRadius: 10, style: .continuous)
                                 .fill(AuraWallSurfaceColors.elevatedCardBackground)
@@ -1844,6 +1839,7 @@ public struct DiscoverView: View {
                                 )
                                 .allowsHitTesting(false)
                         )
+                        .help("单击选中按空格预览原图 · 双击前往画廊定位查看《\(wp.displayTitle)》")
                         .contextMenu {
                             Button {
                                 QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
@@ -2994,32 +2990,26 @@ private struct DiscoverCandidateCardView: View {
         .padding(11)
         }
         .background {
-            ZStack {
-                if isQuickLookSelected && !isSoftDisliked {
-                    QuickLookSelectedCardAnchor(anchorKey: "discover:\(candidate.uniqueKey)")
-                }
-                Color.clear
-                    .contentShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
-                    .onTapGesture {
-                        guard !isSoftDisliked else { return }
-                        QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
-                        withAnimation(AuraWallAnimation.pillMicro) {
-                            coordinator.selectDiscoverCandidateForPreview(candidate)
-                        }
-                    }
-                    .onTapGesture(count: 2) {
-                        guard !isSoftDisliked else { return }
-                        QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
-                        coordinator.selectDiscoverCandidateForPreview(candidate)
-                        coordinator.inspectingDiscoverCandidate = candidate
-                    }
-                    .help(
-                        isSoftDisliked
-                            ? "单击图片可取消「不喜欢」并恢复原图"
-                            : "单击选中后按空格可预览无损原图 · 双击查看详情、完整标签与原站出处"
-                    )
+            if isQuickLookSelected && !isSoftDisliked {
+                QuickLookSelectedCardAnchor(anchorKey: "discover:\(candidate.uniqueKey)")
             }
         }
+        .nativeCardClick(
+            isEnabled: !isSoftDisliked,
+            onSingleClick: {
+                guard !isSoftDisliked else { return }
+                QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
+                withAnimation(AuraWallAnimation.pillMicro) {
+                    coordinator.selectDiscoverCandidateForPreview(candidate)
+                }
+            },
+            onDoubleClick: {
+                guard !isSoftDisliked else { return }
+                QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
+                coordinator.selectDiscoverCandidateForPreview(candidate)
+                coordinator.inspectingDiscoverCandidate = candidate
+            }
+        )
         .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
         .glassCard(cornerRadius: 13, isHighlighted: isCurrentlyTrialing || (isQuickLookSelected && !isSoftDisliked))
         .overlay {
@@ -3037,6 +3027,11 @@ private struct DiscoverCandidateCardView: View {
                     .allowsHitTesting(false)
             }
         }
+        .help(
+            isSoftDisliked
+                ? "单击图片可取消「不喜欢」并恢复原图"
+                : "单击选中后按空格可预览无损原图 · 双击查看详情、完整标签与原站出处"
+        )
         .onHover { isHovering = $0 }
         .contextMenu {
             Button {
@@ -3543,16 +3538,20 @@ struct DiscoverCandidateDetailSheet: View {
                 .background {
                     QuickLookSelectedCardAnchor(anchorKey: "discover_sheet:\(candidate.uniqueKey)")
                 }
+                .nativeCardClick(
+                    onSingleClick: {
+                        QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
+                    },
+                    onDoubleClick: {
+                        QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
+                        QuickLookPreviewCoordinator.shared.presentQuickLook(
+                            for: candidate,
+                            anchorKey: "discover_sheet:\(candidate.uniqueKey)"
+                        )
+                    }
+                )
                 .background(Color(hex: candidate.primaryHexHint).opacity(0.14))
                 .clipped()
-                .contentShape(Rectangle())
-                .onTapGesture(count: 2) {
-                    QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
-                    QuickLookPreviewCoordinator.shared.presentQuickLook(
-                        for: candidate,
-                        anchorKey: "discover_sheet:\(candidate.uniqueKey)"
-                    )
-                }
                 .help("按空格键或双击唤起系统快速查看无损原图（支持双指缩放与 ← / → 切换）")
 
             Divider()

@@ -379,6 +379,25 @@ public struct WebCollectorView: View {
                             QuickLookSelectedCardAnchor(anchorKey: "collector:\(wp.id.uuidString)")
                         }
                     }
+                    .nativeCardClick(
+                        isEnabled: linkedWP != nil && !(linkedWP?.isGlobalBlocked ?? true),
+                        onSingleClick: {
+                            guard let wp = linkedWP, !wp.isGlobalBlocked else { return }
+                            QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
+                            withAnimation(AuraWallAnimation.pillMicro) {
+                                coordinator.selectedCollectorWallpaperId = wp.id
+                            }
+                        },
+                        onDoubleClick: {
+                            guard let wp = linkedWP, !wp.isGlobalBlocked else { return }
+                            QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
+                            coordinator.selectedCollectorWallpaperId = wp.id
+                            QuickLookPreviewCoordinator.shared.presentQuickLook(
+                                for: wp,
+                                anchorKey: "collector:\(wp.id.uuidString)"
+                            )
+                        }
+                    )
                     .glassCard(cornerRadius: 11, isHighlighted: isSelectedForPreview)
                     .overlay {
                         if isSelectedForPreview {
@@ -386,23 +405,6 @@ public struct WebCollectorView: View {
                                 .strokeBorder(Color.accentColor.opacity(0.88), lineWidth: 1.8)
                                 .allowsHitTesting(false)
                         }
-                    }
-                    .contentShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
-                    .onTapGesture {
-                        guard let wp = linkedWP, !wp.isGlobalBlocked else { return }
-                        QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
-                        withAnimation(AuraWallAnimation.pillMicro) {
-                            coordinator.selectedCollectorWallpaperId = wp.id
-                        }
-                    }
-                    .onTapGesture(count: 2) {
-                        guard let wp = linkedWP, !wp.isGlobalBlocked else { return }
-                        QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
-                        coordinator.selectedCollectorWallpaperId = wp.id
-                        QuickLookPreviewCoordinator.shared.presentQuickLook(
-                            for: wp,
-                            anchorKey: "collector:\(wp.id.uuidString)"
-                        )
                     }
                 }
             }

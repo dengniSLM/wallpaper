@@ -3067,15 +3067,16 @@ final class RecommendationTests: XCTestCase {
             platform: .pixiv,
             siteBadge: "Pixiv",
             artworkId: "910001",
-            title: "月下苍穹的约定",
-            authorName: "TestArtist",
+            title: "月下苍穹的约定长标题覆盖整行文本热区测试",
+            authorName: "TestArtistLongName",
             tags: ["星空", "少女"],
             previewImageUrl: imgURL.absoluteString,
             originalImageUrl: imgURL.absoluteString,
             sourcePageUrl: "https://www.pixiv.net/artworks/910001",
             pixelWidth: 3840,
             pixelHeight: 2160,
-            reason: RecommendationReason(kind: .collaborativeStyle, badgeText: "同画风推荐", detailText: "端侧审美匹配")
+            popularityBadgeLabel: "★ 1w+ 收藏",
+            reason: RecommendationReason(kind: .collaborativeStyle, badgeText: "同画风推荐 · 源自《夏空》", detailText: "端侧审美匹配")
         )
         coord.injectDiscoverStateForTesting(dailyCandidates: [cand1], isRead: true)
         coord.selectedSection = .discover
@@ -3107,40 +3108,58 @@ final class RecommendationTests: XCTestCase {
         }
 
         var eventCounter = 100
-        func sendClicks(at pt: NSPoint, count: Int) {
+        func sendClicks(
+            at pt: NSPoint,
+            count: Int,
+            interClickDelay: TimeInterval = 0.08,
+            secondClickJitter: NSPoint = .zero,
+            forceClickCountOne: Bool = false
+        ) {
             for c in 1...count {
                 eventCounter += 1
                 let ts = ProcessInfo.processInfo.systemUptime
+                let targetPt = (c == 2) ? NSPoint(x: pt.x + secondClickJitter.x, y: pt.y + secondClickJitter.y) : pt
+                let reportedCount = forceClickCountOne ? 1 : c
                 if let down = NSEvent.mouseEvent(
                     with: .leftMouseDown,
-                    location: pt,
+                    location: targetPt,
                     modifierFlags: [],
                     timestamp: ts,
                     windowNumber: win.windowNumber,
                     context: nil,
                     eventNumber: eventCounter,
-                    clickCount: c,
+                    clickCount: reportedCount,
                     pressure: 1.0
                 ) {
+                    NativeCardClickCoordinator.shared.processMouseEvent(down)
                     win.sendEvent(down)
                 }
                 if let up = NSEvent.mouseEvent(
                     with: .leftMouseUp,
-                    location: pt,
+                    location: targetPt,
                     modifierFlags: [],
-                    timestamp: ts + 0.01,
+                    timestamp: ts + 0.012,
                     windowNumber: win.windowNumber,
                     context: nil,
                     eventNumber: eventCounter,
-                    clickCount: c,
+                    clickCount: reportedCount,
                     pressure: 0.0
                 ) {
+                    NativeCardClickCoordinator.shared.processMouseEvent(up)
                     win.sendEvent(up)
                 }
                 if c < count {
-                    RunLoop.current.run(until: Date().addingTimeInterval(0.06))
+                    RunLoop.current.run(until: Date().addingTimeInterval(interClickDelay))
                 }
             }
+        }
+
+        func resetSheetAndSelection(keepSelected: Bool = false) {
+            if let sheet = win.attachedSheet { win.endSheet(sheet) }
+            coord.inspectingDiscoverCandidate = nil
+            coord.discoverPreviewSelection = keepSelected ? .candidate(cand1.uniqueKey) : nil
+            // 等待超过系统 0.52s 双击时间窗，避免相邻测试用例首尾连击串台
+            RunLoop.current.run(until: Date().addingTimeInterval(0.56))
         }
 
         // 通过锚点探针获取第一张推荐卡片的真实窗口几何坐标，避免硬编码顶栏偏移
@@ -3148,41 +3167,56 @@ final class RecommendationTests: XCTestCase {
         hosting.layoutSubtreeIfNeeded()
         RunLoop.current.run(until: Date().addingTimeInterval(0.08))
         let cardRect = try XCTUnwrap(findAnchorRect(in: hosting), "应能定位推荐候选卡片锚点几何矩形")
-
-        // 1. 验证双击卡片上半截缩略图区域可打开高清详情弹窗
-        if let sheet = win.attachedSheet { win.endSheet(sheet) }
-        coord.inspectingDiscoverCandidate = nil
-        coord.discoverPreviewSelection = nil
-        RunLoop.current.run(until: Date().addingTimeInterval(0.06))
-
         let imageCenterPt = NSPoint(x: cardRect.midX, y: cardRect.maxY - 86)
-        sendClicks(at: imageCenterPt, count: 2)
-        RunLoop.current.run(until: Date().addingTimeInterval(0.15))
-        XCTAssertEqual(coord.discoverPreviewSelection, .candidate(cand1.uniqueKey))
-        XCTAssertEqual(coord.inspectingDiscoverCandidate?.uniqueKey, cand1.uniqueKey, "双击推荐卡片图片区域应打开详情弹窗")
 
-        // 2. 验证双击卡片下半截（推荐理由胶囊 / 作品标题与画师信息区）同样打开高清详情弹窗
-        if let sheet = win.attachedSheet { win.endSheet(sheet) }
-        coord.inspectingDiscoverCandidate = nil
-        coord.discoverPreviewSelection = nil
-        RunLoop.current.run(until: Date().addingTimeInterval(0.12))
+        // 0. 验证单击 0ms 零延迟立即聚焦选中（彻底消除 SwiftUI 355ms 双击消歧等待粘滞）
+        resetSheetAndSelection(keepSelected: false)
+        sendClicks(at: imageCenterPt, count: 1)
+        XCTAssertEqual(
+            coord.discoverPreviewSelection,
+            .candidate(cand1.uniqueKey),
+            "单击推荐卡片应在松开瞬间 0ms 立即亮起蓝色预览焦点框，支持紧接着按空格秒开预览"
+        )
+        XCTAssertNil(coord.inspectingDiscoverCandidate)
 
-        let footerTitleAndReasonPt = NSPoint(x: cardRect.midX, y: cardRect.minY + 62)
-        sendClicks(at: footerTitleAndReasonPt, count: 2)
-        RunLoop.current.run(until: Date().addingTimeInterval(0.15))
-        XCTAssertEqual(coord.discoverPreviewSelection, .candidate(cand1.uniqueKey))
+        // 1. 验证全卡片各个前景元素区域（图片、推荐理由胶囊、热度胶囊、长标题文字、画师尺寸文字）在未选中与已选中态下双击均 100% 弹出详情弹窗
+        let cardRegions: [(String, NSPoint, Bool)] = [
+            ("上半截缩略图中央（未预选中）", imageCenterPt, false),
+            ("上半截缩略图中央（已预选中）", imageCenterPt, true),
+            ("推荐理由胶囊文字（带 .help 提示）", NSPoint(x: cardRect.minX + 60, y: cardRect.minY + 92), false),
+            ("原站热度胶囊文字（带 .help 提示）", NSPoint(x: cardRect.maxX - 45, y: cardRect.minY + 92), false),
+            ("作品标题文字行", NSPoint(x: cardRect.minX + 60, y: cardRect.minY + 66), false),
+            ("画师与分辨率文字行", NSPoint(x: cardRect.minX + 60, y: cardRect.minY + 48), true)
+        ]
+        for (regionName, pt, preSelected) in cardRegions {
+            resetSheetAndSelection(keepSelected: preSelected)
+            sendClicks(at: pt, count: 2)
+            XCTAssertEqual(coord.discoverPreviewSelection, .candidate(cand1.uniqueKey))
+            XCTAssertEqual(
+                coord.inspectingDiscoverCandidate?.uniqueKey,
+                cand1.uniqueKey,
+                "双击推荐卡片[\(regionName)]必须稳定打开高清详情弹窗"
+            )
+        }
+
+        // 2. 验证开启「三指拖移 + 轻点来点按」触控板场景：430ms 较长间隔 + 6pt 指腹微移 + 系统仅报两次 clickCount=1 时依然稳定识别双击
+        resetSheetAndSelection(keepSelected: false)
+        sendClicks(
+            at: NSPoint(x: cardRect.minX + 60, y: cardRect.minY + 66),
+            count: 2,
+            interClickDelay: 0.43,
+            secondClickJitter: NSPoint(x: 5, y: -3),
+            forceClickCountOne: true
+        )
         XCTAssertEqual(
             coord.inspectingDiscoverCandidate?.uniqueKey,
             cand1.uniqueKey,
-            "双击推荐卡片下半截标题与推荐理由区域也必须稳定打开高清详情弹窗"
+            "触控板三指拖移消歧延迟（430ms 间隔 + 轻微指腹漂移）下双击同样必须稳定打开详情弹窗"
         )
 
-        // 3. 验证前景动作按钮（如底部左侧「桌面试映」/ 右侧「入库」或「不喜欢」区域）连点两次不会误触发卡片双击弹窗
-        if let sheet = win.attachedSheet { win.endSheet(sheet) }
-        coord.inspectingDiscoverCandidate = nil
-        RunLoop.current.run(until: Date().addingTimeInterval(0.12))
+        // 3. 验证前景动作按钮单击 0ms 生效、快速连点按钮绝不误触发卡片双击弹窗，且不喜欢模糊蒙版单击可恢复
+        resetSheetAndSelection(keepSelected: false)
 
-        // 定位卡片底部内侧的「👎 不喜欢」开关按钮（位于右下方「入库」及下拉按钮左侧）
         func collectCardButtons(in root: NSView, within box: NSRect) -> [NSRect] {
             var rects: [NSRect] = []
             let cls = String(describing: type(of: root))
@@ -3199,20 +3233,26 @@ final class RecommendationTests: XCTestCase {
         }
         let bottomBtnRects = collectCardButtons(in: hosting, within: cardRect)
             .sorted { $0.minX < $1.minX }
-        // 底部按钮从左到右依次为：桌面试映、以此图找相似、不喜欢、入库、相册下拉菜单（共 5 个，第 3 个索引 2 为不喜欢开关）
         XCTAssertGreaterThanOrEqual(bottomBtnRects.count, 4)
         let dislikeBtnRect = bottomBtnRects[2]
-        sendClicks(at: NSPoint(x: dislikeBtnRect.midX, y: dislikeBtnRect.midY), count: 1)
-        RunLoop.current.run(until: Date().addingTimeInterval(0.05))
-        XCTAssertTrue(coord.isCandidateSoftDisliked(cand1), "卡片内部按钮单击应零延迟立即生效，不被背景双击手势阻塞")
-        XCTAssertNil(coord.inspectingDiscoverCandidate, "点击前景按钮绝不能误触发卡片详情弹窗")
+        let dislikeBtnCenter = NSPoint(x: dislikeBtnRect.midX, y: dislikeBtnRect.midY)
 
-        // 验证处于「已标记不喜欢」高斯模糊蒙版时，单击图片区仍可正常恢复原图
+        // 快速双击「👎 不喜欢」按钮（点下标记不喜欢、再点一下取消不喜欢）：两次都应走按钮动作，绝不弹出详情弹窗
+        sendClicks(at: dislikeBtnCenter, count: 2)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.08))
+        XCTAssertNil(coord.inspectingDiscoverCandidate, "快速连点卡片内部动作按钮绝不能误触发卡片详情弹窗")
+        XCTAssertFalse(coord.isCandidateSoftDisliked(cand1), "连点两次不喜欢开关应开关抵消恢复原态")
+
+        // 单击「👎 不喜欢」进入模糊蒙版态，再单击图片区蒙版验证正常恢复
+        RunLoop.current.run(until: Date().addingTimeInterval(0.56))
+        sendClicks(at: dislikeBtnCenter, count: 1)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.06))
+        XCTAssertTrue(coord.isCandidateSoftDisliked(cand1))
         sendClicks(at: imageCenterPt, count: 1)
         RunLoop.current.run(until: Date().addingTimeInterval(0.08))
         XCTAssertFalse(coord.isCandidateSoftDisliked(cand1), "单击不喜欢模糊蒙版应立即撤销并恢复原图")
 
-        // 4. 验证「以图寻觅」投放台底部的本地图库快选卡片：底部标题栏单击聚焦空格预览、双击激活以图寻觅
+        // 4. 验证「以图寻觅」投放台底部的本地图库快选卡片：底部左侧标题文字区 0ms 单击聚焦空格预览、双击激活以图寻觅
         coord.clearSimilarSeedToDropzone()
         coord.selectDiscoverFeedMode(.similarSeed)
         coord.discoverPreviewSelection = .dropzoneQuickSeed(localWP.id)
@@ -3221,24 +3261,24 @@ final class RecommendationTests: XCTestCase {
 
         let quickSeedRect = try XCTUnwrap(findAnchorRect(in: hosting), "应能定位投放台快选种子卡片锚点几何矩形")
         coord.discoverPreviewSelection = nil
-        RunLoop.current.run(until: Date().addingTimeInterval(0.06))
+        RunLoop.current.run(until: Date().addingTimeInterval(0.56))
 
-        let quickSeedTitlePt = NSPoint(x: quickSeedRect.midX, y: quickSeedRect.minY + 14)
+        let quickSeedTitlePt = NSPoint(x: quickSeedRect.minX + 45, y: quickSeedRect.minY + 14)
         sendClicks(at: quickSeedTitlePt, count: 1)
-        RunLoop.current.run(until: Date().addingTimeInterval(0.55))
         XCTAssertEqual(
             coord.discoverPreviewSelection,
             .dropzoneQuickSeed(localWP.id),
-            "单击快选卡片底部标题区应选中聚焦该卡片以支持空格预览，而非直接跳走"
+            "单击快选卡片底部标题文字区应 0ms 选中聚焦该卡片以支持空格预览，而非直接跳走"
         )
         XCTAssertNil(coord.similarSeedDescriptor)
 
+        RunLoop.current.run(until: Date().addingTimeInterval(0.56))
         sendClicks(at: quickSeedTitlePt, count: 2)
-        RunLoop.current.run(until: Date().addingTimeInterval(0.15))
+        RunLoop.current.run(until: Date().addingTimeInterval(0.12))
         XCTAssertEqual(
             coord.similarSeedDescriptor?.originKind,
             .libraryWallpaper(localWP.id),
-            "双击快选卡片任意非按钮位置（含底部标题区）应立即激活以此图为种子的相似寻觅"
+            "双击快选卡片任意非按钮位置（含底部标题文字区）应立即激活以此图为种子的相似寻觅"
         )
     }
 }

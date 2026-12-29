@@ -1462,4 +1462,310 @@ public extension View {
     func dismissSheetOnOutsideClick(_ customDismiss: (() -> Void)? = nil) -> some View {
         modifier(SheetOutsideClickDismissModifier(customAction: customDismiss))
     }
+
+    /// 为复杂图文卡片挂载零侵入 AppKit 原生单双击手势桥接：
+    /// - 穿透前景纯展示图像、文本及带 `.help` 悬停提示的徽章胶囊，100% 覆盖整张卡片热区；
+    /// - 自动精准避让卡片内所有前景交互控件（`Button`、`Menu`、`NSControl`），确保按钮零延迟响应且连点不误触卡片双击；
+    /// - 单击在松开瞬间 0ms 响应（消除 SwiftUI 双手势并存时的 ~355ms 等待粘滞），双击同时采信系统 `NSEvent.clickCount` 与 `doubleClickInterval` 时间窗双保险，完美兼容触控板「三指拖移 + 轻点来点按」。
+    func nativeCardClick(
+        isEnabled: Bool = true,
+        onSingleClick: (() -> Void)? = nil,
+        onDoubleClick: (() -> Void)? = nil
+    ) -> some View {
+        background {
+            NativeCardClickProbeRepresentable(
+                isEnabled: isEnabled,
+                onSingleClick: onSingleClick,
+                onDoubleClick: onDoubleClick
+            )
+        }
+    }
+}
+
+// MARK: - 原生 AppKit 卡片鼠标单双击协调器（穿透前景文本/徽章 · 自动避让子按钮 · 兼容触控板三指拖移双击）
+
+@MainActor
+public final class NativeCardClickCoordinator {
+    public static let shared = NativeCardClickCoordinator()
+
+    fileprivate struct WeakProbeBox {
+        weak var probe: NativeCardClickProbeNSView?
+    }
+
+    private var registeredProbes: [ObjectIdentifier: WeakProbeBox] = [:]
+    private var localMouseMonitor: Any?
+
+    private weak var activeDownProbe: NativeCardClickProbeNSView?
+    private var activeDownLocation: NSPoint = .zero
+    private var activeDownClickCount: Int = 0
+
+    private weak var lastClickedProbe: NativeCardClickProbeNSView?
+    private var lastClickUpTimestamp: TimeInterval = -100
+    private var lastClickUpLocation: NSPoint = .zero
+    private var lastClickWasOnChildControl: Bool = false
+
+    private init() {}
+
+    fileprivate func register(_ probe: NativeCardClickProbeNSView) {
+        let key = ObjectIdentifier(probe)
+        registeredProbes[key] = WeakProbeBox(probe: probe)
+        pruneDeadProbesIfNeeded()
+        installMonitorIfNeeded()
+    }
+
+    fileprivate func unregister(_ probe: NativeCardClickProbeNSView) {
+        let key = ObjectIdentifier(probe)
+        registeredProbes.removeValue(forKey: key)
+        if activeDownProbe === probe {
+            activeDownProbe = nil
+        }
+        if lastClickedProbe === probe {
+            lastClickedProbe = nil
+        }
+        if registeredProbes.isEmpty {
+            removeMonitor()
+        }
+    }
+
+    private func pruneDeadProbesIfNeeded() {
+        registeredProbes = registeredProbes.filter { $0.value.probe?.window != nil }
+    }
+
+    private func installMonitorIfNeeded() {
+        guard localMouseMonitor == nil else { return }
+        localMouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseUp]) { [weak self] event in
+            self?.processMouseEvent(event)
+            return event
+        }
+    }
+
+    private func removeMonitor() {
+        if let monitor = localMouseMonitor {
+            NSEvent.removeMonitor(monitor)
+            localMouseMonitor = nil
+        }
+    }
+
+    /// 处理鼠标左键按下与抬起事件（供系统 `localMonitor` 自动回调及离线单元测试确定性调用）
+    public func processMouseEvent(_ event: NSEvent) {
+        // Control + 左键在 macOS 上等价于唤起右键上下文菜单，绝不当作卡片左键点击
+        if event.modifierFlags.contains(.control) {
+            activeDownProbe = nil
+            return
+        }
+
+        guard let window = event.window else { return }
+        // 若该窗口当前挂载了模态 Sheet，忽略底层被遮挡父窗口的卡片
+        guard window.attachedSheet == nil else {
+            activeDownProbe = nil
+            return
+        }
+
+        // 若窗口上正弹出可见的 NSPopover 子浮窗，主窗口上的首次点击用于收起浮窗，不误触发卡片双击
+        let hasVisiblePopover = (window.childWindows ?? []).contains { child in
+            child.isVisible && child.className.contains("Popover")
+        }
+        if hasVisiblePopover {
+            activeDownProbe = nil
+            return
+        }
+
+        let pt = event.locationInWindow
+
+        switch event.type {
+        case .leftMouseDown:
+            guard let (probe, visibleRect, fullRect) = resolveTargetProbe(at: pt, in: window) else {
+                activeDownProbe = nil
+                lastClickWasOnChildControl = false
+                return
+            }
+            if isPointInsideInteractiveChildControl(pt, in: window, cardVisibleRect: visibleRect, cardFullRect: fullRect) {
+                activeDownProbe = nil
+                lastClickWasOnChildControl = true
+                return
+            }
+            activeDownProbe = probe
+            activeDownLocation = pt
+            activeDownClickCount = event.clickCount
+
+        case .leftMouseUp:
+            guard let downProbe = activeDownProbe else { return }
+            activeDownProbe = nil
+
+            // 按下与松开之间的位移超过阈值视为拖拽或取消点击
+            guard hypot(pt.x - activeDownLocation.x, pt.y - activeDownLocation.y) <= 14.0 else {
+                return
+            }
+            guard let (upProbe, visibleRect, fullRect) = resolveTargetProbe(at: pt, in: window),
+                  upProbe === downProbe else {
+                return
+            }
+            if isPointInsideInteractiveChildControl(pt, in: window, cardVisibleRect: visibleRect, cardFullRect: fullRect) {
+                lastClickWasOnChildControl = true
+                return
+            }
+
+            let systemDoubleInterval = max(NSEvent.doubleClickInterval, 0.52)
+            let isHardwareDouble = (event.clickCount >= 2 || activeDownClickCount >= 2) && !lastClickWasOnChildControl
+            let isTimingDouble = (lastClickedProbe === upProbe)
+                && !lastClickWasOnChildControl
+                && (event.timestamp - lastClickUpTimestamp) >= 0
+                && (event.timestamp - lastClickUpTimestamp) <= systemDoubleInterval
+                && hypot(pt.x - lastClickUpLocation.x, pt.y - lastClickUpLocation.y) <= 18.0
+
+            if let doubleAction = upProbe.onDoubleClick, (isHardwareDouble || isTimingDouble) {
+                lastClickedProbe = nil
+                lastClickUpTimestamp = -100
+                lastClickWasOnChildControl = false
+                upProbe.onSingleClick?()
+                doubleAction()
+            } else {
+                lastClickedProbe = upProbe
+                lastClickUpTimestamp = event.timestamp
+                lastClickUpLocation = pt
+                lastClickWasOnChildControl = false
+                upProbe.onSingleClick?()
+            }
+
+        default:
+            break
+        }
+    }
+
+    private func resolveTargetProbe(
+        at pointInWindow: NSPoint,
+        in window: NSWindow
+    ) -> (probe: NativeCardClickProbeNSView, visibleRect: NSRect, fullRect: NSRect)? {
+        var bestMatch: (probe: NativeCardClickProbeNSView, visibleRect: NSRect, fullRect: NSRect, area: CGFloat)?
+
+        for (_, box) in registeredProbes {
+            guard let probe = box.probe,
+                  probe.isClickEnabled,
+                  probe.window === window,
+                  !probe.isHiddenOrHasHiddenAncestor else {
+                continue
+            }
+            let vis = probe.visibleRect
+            guard vis.width > 2, vis.height > 2 else { continue }
+            let visInWin = probe.convert(vis, to: nil)
+            guard visInWin.contains(pointInWindow) else { continue }
+
+            let fullInWin = probe.convert(probe.bounds, to: nil)
+            let area = fullInWin.width * fullInWin.height
+            if let currentBest = bestMatch {
+                if area < currentBest.area {
+                    bestMatch = (probe, visInWin, fullInWin, area)
+                }
+            } else {
+                bestMatch = (probe, visInWin, fullInWin, area)
+            }
+        }
+
+        guard let hit = bestMatch else { return nil }
+        return (hit.probe, hit.visibleRect, hit.fullRect)
+    }
+
+    /// 精准识别点击坐标是否落在卡片内部的前景交互控件（SwiftUI `Button` / `Menu` / `Toggle` 或 AppKit `NSControl`）上
+    private func isPointInsideInteractiveChildControl(
+        _ pt: NSPoint,
+        in window: NSWindow,
+        cardVisibleRect: NSRect,
+        cardFullRect: NSRect
+    ) -> Bool {
+        guard let rootView = window.contentView else { return false }
+
+        // 1. 检查直接 hitTest 命中的原生 AppKit 控件链
+        if let hitView = rootView.hitTest(pt) {
+            var cursor: NSView? = hitView
+            while let current = cursor, current !== rootView {
+                if let tf = current as? NSTextField {
+                    if tf.isEditable || tf.isSelectable { return true }
+                } else if current is NSControl || current is NSTextView {
+                    return true
+                }
+                cursor = current.superview
+            }
+        }
+
+        // 2. 检查 SwiftUI 在 NSHostingView 内为所有 Button / Menu / Picker 生成的精确焦点框代理视图
+        let expandedCardBox = cardFullRect.insetBy(dx: -4, dy: -4)
+        func searchInteractiveProxy(in view: NSView) -> Bool {
+            guard !view.isHidden else { return false }
+            let frameInWin = view.convert(view.bounds, to: nil)
+            if frameInWin.width > 0 && frameInWin.height > 0 && !frameInWin.intersects(cardVisibleRect) {
+                return false
+            }
+
+            let clsName = String(describing: type(of: view))
+            let isInteractiveProxy = clsName.contains("FocusRingView")
+                || clsName.contains("KeyViewProxy")
+                || (view is NSControl && !((view as? NSTextField)?.isEditable == false && !(view is NSButton)))
+
+            if isInteractiveProxy,
+               frameInWin.width > 2,
+               frameInWin.height > 2,
+               expandedCardBox.contains(frameInWin),
+               (frameInWin.width < cardFullRect.width - 6 || frameInWin.height < cardFullRect.height - 6),
+               frameInWin.insetBy(dx: -2, dy: -2).contains(pt) {
+                return true
+            }
+
+            for sub in view.subviews {
+                if searchInteractiveProxy(in: sub) {
+                    return true
+                }
+            }
+            return false
+        }
+
+        return searchInteractiveProxy(in: rootView)
+    }
+}
+
+public final class NativeCardClickProbeNSView: NSView {
+    var isClickEnabled: Bool = true
+    var onSingleClick: (() -> Void)?
+    var onDoubleClick: (() -> Void)?
+
+    public override var isOpaque: Bool { false }
+
+    public override func hitTest(_ point: NSPoint) -> NSView? {
+        nil
+    }
+
+    public override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window != nil {
+            NativeCardClickCoordinator.shared.register(self)
+        } else {
+            NativeCardClickCoordinator.shared.unregister(self)
+        }
+    }
+}
+
+private struct NativeCardClickProbeRepresentable: NSViewRepresentable {
+    let isEnabled: Bool
+    let onSingleClick: (() -> Void)?
+    let onDoubleClick: (() -> Void)?
+
+    func makeNSView(context: Context) -> NativeCardClickProbeNSView {
+        let view = NativeCardClickProbeNSView()
+        view.isClickEnabled = isEnabled
+        view.onSingleClick = onSingleClick
+        view.onDoubleClick = onDoubleClick
+        return view
+    }
+
+    func updateNSView(_ nsView: NativeCardClickProbeNSView, context: Context) {
+        nsView.isClickEnabled = isEnabled
+        nsView.onSingleClick = onSingleClick
+        nsView.onDoubleClick = onDoubleClick
+        if nsView.window != nil {
+            NativeCardClickCoordinator.shared.register(nsView)
+        }
+    }
+
+    static func dismantleNSView(_ nsView: NativeCardClickProbeNSView, coordinator: ()) {
+        NativeCardClickCoordinator.shared.unregister(nsView)
+    }
 }
