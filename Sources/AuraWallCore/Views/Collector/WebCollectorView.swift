@@ -90,7 +90,7 @@ public struct WebCollectorView: View {
                         .foregroundStyle(.white)
                         .padding(4)
                         .background(Circle().fill(Color.accentColor))
-                        .overlay(Circle().strokeBorder(Color(nsColor: .windowBackgroundColor), lineWidth: 1.5))
+                        .overlay(Circle().strokeBorder(AuraWallSurfaceColors.elevatedCardBackground, lineWidth: 1.5))
                         .offset(x: 3, y: 3)
                 }
                 .frame(width: 54, height: 54)

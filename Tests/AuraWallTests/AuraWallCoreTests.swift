@@ -2093,6 +2093,75 @@ final class AuraWallCoreTests: XCTestCase {
         coldCoord.rebuildDiscoverTasteProfile()
         coldCoord.selectedSection = .discover
         try snapshotView(MainWindowView(coordinator: coldCoord), width: 1200, height: 700, filename: "20_discover_cold_start_1200x700.png")
+
+        // 20. 「黑曜深空」深色外观全核心场景快照矩阵（验证侧边栏品牌铭牌、五级不透明表面色阶、12 色点黑点高对比描边、检视栏暗色留白、顶栏双胶囊与卡片微高光玻璃切边）
+        func snapshotDarkView<V: View>(_ view: V, width: CGFloat, height: CGFloat, filename: String) throws {
+            let win = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: width, height: height),
+                styleMask: [.titled, .closable, .resizable],
+                backing: .buffered,
+                defer: false
+            )
+            win.isReleasedWhenClosed = false
+            win.appearance = NSAppearance(named: .darkAqua)
+            let hosting = NSHostingView(rootView: view)
+            hosting.frame = NSRect(x: 0, y: 0, width: width, height: height)
+            win.contentView = hosting
+            hosting.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.35))
+            hosting.layoutSubtreeIfNeeded()
+
+            guard let rep = hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds) else { return }
+            hosting.cacheDisplay(in: hosting.bounds, to: rep)
+            if let png = rep.representation(using: .png, properties: [:]) {
+                try png.write(to: outDir.appendingPathComponent(filename))
+            }
+            win.close()
+        }
+
+        coord.appAppearanceMode = .dark
+        coord.galleryFilter = SmartFilterCriteria()
+        coord.selectedSection = .allWallpapers
+        coord.selectedWallpaperId = coord.wallpapers.first?.id
+        try snapshotDarkView(MainWindowView(coordinator: coord), width: 1200, height: 700, filename: "21a_dark_gallery_compact.png")
+        try snapshotDarkView(MainWindowView(coordinator: coord), width: 1360, height: 840, filename: "21b_dark_gallery_standard.png")
+
+        coord.openSettings(tab: .general)
+        try snapshotDarkView(MainWindowView(coordinator: coord), width: 1240, height: 960, filename: "21c_dark_settings_general.png")
+
+        coord.selectedSection = .rulesEngine
+        try snapshotDarkView(MainWindowView(coordinator: coord), width: 1240, height: 800, filename: "21d_dark_rules_engine.png")
+
+        coord.selectedSection = .webCollector
+        try snapshotDarkView(MainWindowView(coordinator: coord), width: 1240, height: 760, filename: "21e_dark_web_collector.png")
+
+        // 21f. 顶部工具栏「轮播控制舱 + 外观切换胶囊」浅色与深色并排同框特写快照
+        coord.appAppearanceMode = .system
+        try snapshotView(
+            HStack(spacing: 8) {
+                ToolbarRotationCapsuleView(coordinator: coord)
+                ToolbarAppearanceCapsuleView(coordinator: coord)
+            }
+            .padding(18)
+            .background(AuraWallSurfaceColors.toolbarBackground),
+            width: 390,
+            height: 70,
+            filename: "21f_toolbar_capsules_light.png"
+        )
+        coord.appAppearanceMode = .dark
+        try snapshotDarkView(
+            HStack(spacing: 8) {
+                ToolbarRotationCapsuleView(coordinator: coord)
+                ToolbarAppearanceCapsuleView(coordinator: coord)
+            }
+            .padding(18)
+            .background(AuraWallSurfaceColors.toolbarBackground)
+            .preferredColorScheme(.dark),
+            width: 390,
+            height: 70,
+            filename: "21g_toolbar_capsules_dark.png"
+        )
+        coord.appAppearanceMode = .system
     }
 
     // MARK: - 视觉分类重构、零子串碰撞、二次元主体分流与角色汉化专项测试
@@ -7063,6 +7132,59 @@ final class AuraWallCoreTests: XCTestCase {
         XCTAssertEqual(coord.focusedDuplicateWallpaperId, items[3].id) // 第 2 组右列
         XCTAssertTrue(ql.navigatePreviewSelection(direction: .up), "重复合并页按上箭头应回到上一组同一列图片")
         XCTAssertEqual(coord.focusedDuplicateWallpaperId, items[1].id)
+    }
+
+    @MainActor
+    func testAppAppearanceModeAndSystemDetectionDecoupling() {
+        let coord = AppCoordinator(inMemoryOnly: true)
+        XCTAssertEqual(coord.appAppearanceMode, .system)
+        XCTAssertNil(coord.appAppearanceMode.preferredColorScheme)
+        XCTAssertNil(coord.appAppearanceMode.resolvedNSAppearance)
+
+        coord.appAppearanceMode = .light
+        XCTAssertEqual(coord.appAppearanceMode.displayName, "浅色外观")
+        XCTAssertEqual(coord.appAppearanceMode.iconName, "sun.max.fill")
+        XCTAssertEqual(coord.appAppearanceMode.preferredColorScheme, .light)
+        XCTAssertEqual(coord.appAppearanceMode.resolvedNSAppearance?.name, .aqua)
+
+        coord.appAppearanceMode = .dark
+        XCTAssertEqual(coord.appAppearanceMode.displayName, "深色外观")
+        XCTAssertEqual(coord.appAppearanceMode.iconName, "moon.stars.fill")
+        XCTAssertEqual(coord.appAppearanceMode.preferredColorScheme, .dark)
+        XCTAssertEqual(coord.appAppearanceMode.resolvedNSAppearance?.name, .darkAqua)
+
+        // 验证即使宿主进程设置了 NSApp.appearance 覆盖，ContextMonitor.detectSystemAppearance 仍严格读取真实系统桌面外观而不被污染
+        _ = NSApplication.shared
+        let prevAppAppearance = NSApp?.appearance
+        defer { NSApp?.appearance = prevAppAppearance }
+
+        let baselineSystem = ContextMonitor.detectSystemAppearance()
+        NSApp?.appearance = NSAppearance(named: baselineSystem == .dark ? .aqua : .darkAqua)
+        XCTAssertEqual(
+            ContextMonitor.detectSystemAppearance(),
+            baselineSystem,
+            "切换应用界面外观不应污染桌面壁纸调度引擎对 macOS 系统深浅色的真实感知"
+        )
+
+        // 验证五级深色表面色阶严格遵循「侧边栏 < 检视栏 < 主画布 < 顶栏 < 浮层卡片」的递进明度层次
+        if let darkApp = NSAppearance(named: .darkAqua) {
+            var sidebarLuma: CGFloat = 0
+            var inspectorLuma: CGFloat = 0
+            var canvasLuma: CGFloat = 0
+            var toolbarLuma: CGFloat = 0
+            var cardLuma: CGFloat = 0
+            darkApp.performAsCurrentDrawingAppearance {
+                sidebarLuma = AuraWallSurfaceColors.nsSidebarBackground.usingColorSpace(.sRGB)?.brightnessComponent ?? 0
+                inspectorLuma = AuraWallSurfaceColors.nsInspectorBackground.usingColorSpace(.sRGB)?.brightnessComponent ?? 0
+                canvasLuma = AuraWallSurfaceColors.nsCanvasBackground.usingColorSpace(.sRGB)?.brightnessComponent ?? 0
+                toolbarLuma = AuraWallSurfaceColors.nsToolbarBackground.usingColorSpace(.sRGB)?.brightnessComponent ?? 0
+                cardLuma = AuraWallSurfaceColors.nsElevatedCardBackground.usingColorSpace(.sRGB)?.brightnessComponent ?? 0
+            }
+            XCTAssertLessThan(sidebarLuma, inspectorLuma)
+            XCTAssertLessThan(inspectorLuma, canvasLuma)
+            XCTAssertLessThan(canvasLuma, toolbarLuma)
+            XCTAssertLessThan(toolbarLuma, cardLuma)
+        }
     }
 }
 

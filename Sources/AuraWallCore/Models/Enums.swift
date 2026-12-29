@@ -551,7 +551,48 @@ public enum WallpaperTransitionStyle: String, Codable, CaseIterable, Identifiabl
     }
 }
 
-// MARK: - 环境感知状态枚举
+// MARK: - 应用界面外观与环境感知状态枚举
+
+/// AuraWall 应用界面自身的外观主题偏好（与系统桌面环境感知解耦）
+public enum AppAppearanceMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case system = "system"
+    case light = "light"
+    case dark = "dark"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .system: return "跟随系统"
+        case .light: return "浅色外观"
+        case .dark: return "深色外观"
+        }
+    }
+
+    public var iconName: String {
+        switch self {
+        case .system: return "circle.lefthalf.filled"
+        case .light: return "sun.max.fill"
+        case .dark: return "moon.stars.fill"
+        }
+    }
+
+    public var preferredColorScheme: ColorScheme? {
+        switch self {
+        case .system: return nil
+        case .light: return .light
+        case .dark: return .dark
+        }
+    }
+
+    public var resolvedNSAppearance: NSAppearance? {
+        switch self {
+        case .system: return nil
+        case .light: return NSAppearance(named: .aqua)
+        case .dark: return NSAppearance(named: .darkAqua)
+        }
+    }
+}
 
 /// 系统外观深浅色状态
 public enum SystemAppearanceMode: String, Codable, CaseIterable, Identifiable, Sendable {

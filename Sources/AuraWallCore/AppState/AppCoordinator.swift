@@ -184,6 +184,15 @@ public final class AppCoordinator {
             }
         }
     }
+    /// 应用主界面与弹窗的外观主题模式（跟随系统 / 浅色外观 / 深色外观）
+    public var appAppearanceMode: AppAppearanceMode = .system {
+        didSet {
+            savePreference(appAppearanceMode.rawValue, forKey: "AuraWall.AppAppearanceMode")
+            if !isLoadingPreferences && !isInMemoryOnly {
+                applyAppAppearanceToRuntime()
+            }
+        }
+    }
     /// 左侧边栏「智能题材」分组展开状态（支持一键折叠降噪）
     public var isSidebarStylesExpanded: Bool = true {
         didSet { savePreference(isSidebarStylesExpanded, forKey: "AuraWall.SidebarStylesExpanded") }
@@ -544,6 +553,24 @@ public final class AppCoordinator {
     internal func savePreference(_ value: Any?, forKey key: String) {
         guard !isInMemoryOnly, !isLoadingPreferences else { return }
         UserDefaults.standard.set(value, forKey: key)
+    }
+
+    /// 将当前用户选择的界面外观主题同步应用到 NSApp 与所有活动管理窗口（不干扰桌面底层壁纸过渡层窗口与系统环境探测）
+    public func applyAppAppearanceToRuntime() {
+        guard !isInMemoryOnly else { return }
+        let targetAppearance = appAppearanceMode.resolvedNSAppearance
+        NSApp?.appearance = targetAppearance
+        for win in NSApp?.windows ?? [] {
+            guard win.level == .normal || win.level == .modalPanel || win.level == .popUpMenu || win.sheetParent != nil else {
+                continue
+            }
+            if win.appearance?.name != targetAppearance?.name {
+                win.appearance = targetAppearance
+            }
+            if win.canBecomeMain && win.sheetParent == nil {
+                win.backgroundColor = AuraWallSurfaceColors.nsCanvasBackground
+            }
+        }
     }
 
     public var pixivCookie: String = "" {
@@ -977,6 +1004,7 @@ public final class AppCoordinator {
 
         if !inMemoryOnly {
             self.loadUserPreferences()
+            self.applyAppAppearanceToRuntime()
         }
         self.reloadAllDataFromStore()
         if self.shouldPersistOverwriteManifest {
@@ -1019,6 +1047,10 @@ public final class AppCoordinator {
         defer { isLoadingPreferences = false }
 
         let defaults = UserDefaults.standard
+        if let rawAppearance = defaults.string(forKey: "AuraWall.AppAppearanceMode"),
+           let parsedAppearance = AppAppearanceMode(rawValue: rawAppearance) {
+            appAppearanceMode = parsedAppearance
+        }
         if defaults.object(forKey: "AuraWall.FallbackFollowAppearance") != nil {
             fallbackFollowAppearance = defaults.bool(forKey: "AuraWall.FallbackFollowAppearance")
         }

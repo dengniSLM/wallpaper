@@ -172,15 +172,37 @@ public struct SettingsView: View {
         .padding(.horizontal, 22)
         .padding(.top, 18)
         .padding(.bottom, 14)
-        .background(Color(nsColor: .windowBackgroundColor).opacity(0.4))
+        .background(AuraWallSurfaceColors.toolbarBackground)
     }
 
     // MARK: - Tab 1: 通用启动、续航与默认调度策略
 
     private var generalAndPowerSection: some View {
         VStack(alignment: .leading, spacing: 13) {
-            Label("常规启动、剪贴板与续航策略", systemImage: "gearshape.2.fill")
+            Label("常规启动、界面外观与续航策略", systemImage: "gearshape.2.fill")
                 .font(.system(size: 14, weight: .semibold))
+
+            HStack(spacing: 10) {
+                Text("界面外观主题")
+                    .font(.system(size: 13))
+                Spacer()
+                HStack(spacing: 6) {
+                    ForEach(AppAppearanceMode.allCases) { mode in
+                        let selected = (coordinator.appAppearanceMode == mode)
+                        FilterPillButton(
+                            title: mode.displayName,
+                            icon: mode.iconName,
+                            isSelected: selected
+                        ) {
+                            withAnimation(AuraWallAnimation.pillMicro) {
+                                coordinator.appAppearanceMode = mode
+                            }
+                        }
+                    }
+                }
+            }
+
+            Divider().opacity(0.45)
 
             Toggle("登录 macOS 时自动启动并驻留顶部菜单栏", isOn: Binding(
                 get: { launchAtLogin },

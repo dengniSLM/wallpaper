@@ -189,43 +189,43 @@ public struct AsyncThumbnailView: View {
 // MARK: - 零跨窗口回读（Zero CABackdropLayer）高刷合成不透明分层表面色体系
 
 public enum AuraWallSurfaceColors {
-    /// 主画廊与内容主画布底色（100% 不透明，杜绝 WindowServer 跨窗口桌面帧缓冲回读）
+    /// 主画廊与内容主画布底色（100% 不透明，杜绝 WindowServer 跨窗口桌面帧缓冲回读；深色采用黑曜深空色阶提升壁纸通透度）
     public static let nsCanvasBackground = NSColor(name: nil) { appearance in
         let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         return isDark
-            ? NSColor(srgbRed: 0.114, green: 0.118, blue: 0.133, alpha: 1.0)
+            ? NSColor(srgbRed: 0.108, green: 0.114, blue: 0.133, alpha: 1.0)
             : NSColor(srgbRed: 0.961, green: 0.965, blue: 0.976, alpha: 1.0)
     }
 
-    /// 左侧分类导航边栏底色（100% 不透明）
+    /// 左侧分类导航边栏底色（100% 不透明；深色采用最沉稳冷曜黑底座，衬托顶部品牌徽标与亮色选中胶囊）
     public static let nsSidebarBackground = NSColor(name: nil) { appearance in
         let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         return isDark
-            ? NSColor(srgbRed: 0.094, green: 0.098, blue: 0.112, alpha: 1.0)
+            ? NSColor(srgbRed: 0.078, green: 0.084, blue: 0.100, alpha: 1.0)
             : NSColor(srgbRed: 0.929, green: 0.935, blue: 0.953, alpha: 1.0)
     }
 
-    /// 右侧详情检视栏底色（100% 不透明）
+    /// 右侧详情检视栏底色（100% 不透明；深色介于侧边栏与主画布之间，形成「暗边栏 → 亮展厅 → 暗检视器」聚光层次）
     public static let nsInspectorBackground = NSColor(name: nil) { appearance in
         let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         return isDark
-            ? NSColor(srgbRed: 0.102, green: 0.106, blue: 0.122, alpha: 1.0)
+            ? NSColor(srgbRed: 0.090, green: 0.096, blue: 0.114, alpha: 1.0)
             : NSColor(srgbRed: 0.941, green: 0.947, blue: 0.963, alpha: 1.0)
     }
 
-    /// 顶部筛选栏与弹窗头尾工具栏底色（100% 不透明）
+    /// 顶部筛选栏与弹窗头尾工具栏底色（100% 不透明；深色较主画布微抬升一级）
     public static let nsToolbarBackground = NSColor(name: nil) { appearance in
         let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         return isDark
-            ? NSColor(srgbRed: 0.129, green: 0.133, blue: 0.151, alpha: 1.0)
+            ? NSColor(srgbRed: 0.125, green: 0.132, blue: 0.154, alpha: 1.0)
             : NSColor(srgbRed: 0.976, green: 0.980, blue: 0.988, alpha: 1.0)
     }
 
-    /// 浮层信息卡片表面色（100% 不透明，替代触发 .behindWindow 高斯模糊回读的 .regularMaterial）
+    /// 浮层信息卡片表面色（100% 不透明，替代触发 .behindWindow 高斯模糊回读的 .regularMaterial；深色拉开 +5% 明度差清脆浮起）
     public static let nsElevatedCardBackground = NSColor(name: nil) { appearance in
         let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         return isDark
-            ? NSColor(srgbRed: 0.157, green: 0.163, blue: 0.186, alpha: 1.0)
+            ? NSColor(srgbRed: 0.158, green: 0.167, blue: 0.194, alpha: 1.0)
             : NSColor(srgbRed: 1.000, green: 1.000, blue: 1.000, alpha: 1.0)
     }
 
@@ -236,20 +236,31 @@ public enum AuraWallSurfaceColors {
     public static var elevatedCardBackground: Color { Color(nsColor: nsElevatedCardBackground) }
 }
 
-/// 宿主窗口 120Hz/144Hz 高刷拖拽合成调优器（同步原生窗口不透明底色并锁定平移零重绘策略）
+/// 宿主窗口 120Hz/144Hz 高刷拖拽合成与界面外观主题同步器（同步原生窗口不透明底色及深浅色 NSAppearance）
 public struct HighRefreshWindowConfigurator: NSViewRepresentable {
-    public init() {}
+    public var appearanceMode: AppAppearanceMode
+
+    public init(appearanceMode: AppAppearanceMode = .system) {
+        self.appearanceMode = appearanceMode
+    }
 
     public func makeNSView(context: Context) -> NSView {
         let view = WindowTuningProbeView()
+        view.appearanceMode = appearanceMode
         return view
     }
 
     public func updateNSView(_ nsView: NSView, context: Context) {
-        (nsView as? WindowTuningProbeView)?.applyWindowOptimizations()
+        if let probe = nsView as? WindowTuningProbeView {
+            probe.appearanceMode = appearanceMode
+            probe.applyWindowOptimizations()
+        }
     }
 
     private final class WindowTuningProbeView: NSView {
+        var appearanceMode: AppAppearanceMode = .system
+        private var didOverrideWindowAppearance: Bool = false
+
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             applyWindowOptimizations()
@@ -257,6 +268,15 @@ public struct HighRefreshWindowConfigurator: NSViewRepresentable {
 
         func applyWindowOptimizations() {
             guard let window = self.window else { return }
+            if let explicitAppearance = appearanceMode.resolvedNSAppearance {
+                if window.appearance?.name != explicitAppearance.name {
+                    window.appearance = explicitAppearance
+                }
+                didOverrideWindowAppearance = true
+            } else if didOverrideWindowAppearance {
+                window.appearance = nil
+                didOverrideWindowAppearance = false
+            }
             if window.backgroundColor != AuraWallSurfaceColors.nsCanvasBackground {
                 window.backgroundColor = AuraWallSurfaceColors.nsCanvasBackground
             }
@@ -292,6 +312,7 @@ public struct PressablePillButtonStyle: ButtonStyle {
 // MARK: - 12 标准色系圆点选择器组件
 
 public struct ColorDotButton: View {
+    @Environment(\.colorScheme) private var colorScheme
     public let category: StandardColorCategory
     public let isSelected: Bool
     public let action: () -> Void
@@ -304,6 +325,16 @@ public struct ColorDotButton: View {
         self.action = action
     }
 
+    private var swatchRimColor: Color {
+        if category == .white {
+            return Color.primary.opacity(colorScheme == .dark ? 0.30 : 0.25)
+        }
+        if category == .black && colorScheme == .dark {
+            return Color.white.opacity(0.42)
+        }
+        return Color.white.opacity(colorScheme == .dark ? 0.24 : 0.18)
+    }
+
     public var body: some View {
         Button(action: action) {
             ZStack {
@@ -312,10 +343,7 @@ public struct ColorDotButton: View {
                     .frame(width: 15, height: 15)
                     .overlay(
                         Circle()
-                            .strokeBorder(
-                                category == .white ? Color.primary.opacity(0.25) : Color.white.opacity(0.18),
-                                lineWidth: 1
-                            )
+                            .strokeBorder(swatchRimColor, lineWidth: 1)
                     )
 
                 if isSelected {
@@ -342,6 +370,7 @@ public struct ColorDotButton: View {
 // MARK: - 现代胶囊筛选按钮
 
 public struct FilterPillButton: View {
+    @Environment(\.colorScheme) private var colorScheme
     public let title: String
     public var icon: String? = nil
     public let isSelected: Bool
@@ -357,6 +386,7 @@ public struct FilterPillButton: View {
     }
 
     public var body: some View {
+        let isDark = (colorScheme == .dark)
         Button(action: action) {
             HStack(spacing: 4) {
                 if let icon = icon {
@@ -372,18 +402,18 @@ public struct FilterPillButton: View {
                 Capsule()
                     .fill(
                         isSelected
-                        ? Color.accentColor.opacity(0.18)
-                        : (isHovering ? Color.primary.opacity(0.07) : Color.primary.opacity(0.04))
+                        ? Color.accentColor.opacity(isDark ? 0.24 : 0.18)
+                        : (isHovering ? Color.primary.opacity(isDark ? 0.105 : 0.07) : Color.primary.opacity(isDark ? 0.062 : 0.04))
                     )
             )
             .overlay(
                 Capsule()
                     .strokeBorder(
-                        isSelected ? Color.accentColor.opacity(0.65) : Color.primary.opacity(0.08),
+                        isSelected ? Color.accentColor.opacity(isDark ? 0.75 : 0.65) : Color.primary.opacity(isDark ? 0.115 : 0.08),
                         lineWidth: 1
                     )
             )
-            .foregroundStyle(isSelected ? Color.accentColor : Color.primary.opacity(0.82))
+            .foregroundStyle(isSelected ? Color.accentColor : Color.primary.opacity(isDark ? 0.88 : 0.82))
             .animation(AuraWallAnimation.pillMicro, value: isSelected)
             .animation(AuraWallAnimation.hoverQuick, value: isHovering)
         }
@@ -393,13 +423,15 @@ public struct FilterPillButton: View {
     }
 }
 
-// MARK: - 现代高刷零回读分层卡片修饰器（消除 .behindWindow CABackdropLayer 与子树离屏阴影）
+// MARK: - 现代高刷零回读分层卡片修饰器（消除 .behindWindow CABackdropLayer，深色模式配备顶部微高光玻璃切边）
 
 public struct GlassCardModifier: ViewModifier {
+    @Environment(\.colorScheme) private var colorScheme
     public var cornerRadius: CGFloat = 14
     public var isHighlighted: Bool = false
 
     public func body(content: Content) -> some View {
+        let isDark = (colorScheme == .dark)
         content
             .background(
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
@@ -408,7 +440,15 @@ public struct GlassCardModifier: ViewModifier {
             .overlay(
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                     .strokeBorder(
-                        isHighlighted ? Color.accentColor.opacity(0.72) : Color.primary.opacity(0.085),
+                        LinearGradient(
+                            colors: isHighlighted
+                                ? [Color.accentColor.opacity(isDark ? 0.86 : 0.74), Color.accentColor.opacity(isDark ? 0.66 : 0.68)]
+                                : (isDark
+                                    ? [Color.white.opacity(0.145), Color.white.opacity(0.075)]
+                                    : [Color.primary.opacity(0.09), Color.primary.opacity(0.08)]),
+                            startPoint: .top,
+                            endPoint: .bottom
+                        ),
                         lineWidth: isHighlighted ? 1.5 : 1
                     )
                     .allowsHitTesting(false)
