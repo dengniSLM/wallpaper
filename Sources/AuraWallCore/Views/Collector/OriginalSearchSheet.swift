@@ -76,7 +76,7 @@ public struct OriginalSearchSheet: View {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 16) {
                             currentLocalImageSummaryCard(activeWallpaper: activeWallpaper, localQuality: localQuality)
-                            inAppAutomatedMatchesSection(localQuality: localQuality)
+                            inAppAutomatedMatchesSection(activeWallpaper: activeWallpaper, localQuality: localQuality)
                             externalVisualEnginesSection
                         }
                         .padding(18)
@@ -480,15 +480,18 @@ public struct OriginalSearchSheet: View {
 
     // MARK: - 3. App 内置自动化无损原图直搜结果区（含全场最佳画质对比推荐横幅）
 
-    private func inAppAutomatedMatchesSection(localQuality: LocalImageQualitySummary) -> some View {
+    private func inAppAutomatedMatchesSection(
+        activeWallpaper: WallpaperItem,
+        localQuality: LocalImageQualitySummary
+    ) -> some View {
         let missingSauceKey = coordinator.sauceNAOApiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let allAreLowConfidence = !matches.isEmpty && matches.allSatisfy(\.isLowConfidenceCandidate)
         let bestUpgradeMatch = matches.first {
             !$0.isLowConfidenceCandidate
-                && $0.hdImageUrl != nil
+                && $0.hasDownloadableOriginal
                 && $0.assessQuality(against: localQuality).recommendation == .upgradeRecommended
         }
-        let hasDownloadableMatches = matches.contains { !$0.isLowConfidenceCandidate && $0.hdImageUrl != nil }
+        let hasDownloadableMatches = matches.contains { !$0.isLowConfidenceCandidate && $0.hasDownloadableOriginal }
 
         return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
@@ -574,14 +577,15 @@ public struct OriginalSearchSheet: View {
                 if allAreLowConfidence {
                     lowConfidenceCropFallbackBanner
                 } else if let best = bestUpgradeMatch {
-                    bestUpgradeRecommendationBanner(best: best, localQuality: localQuality)
+                    bestUpgradeRecommendationBanner(activeWallpaper: activeWallpaper, best: best, localQuality: localQuality)
                 } else if hasDownloadableMatches {
-                    alreadyOptimalQualityBanner(localQuality: localQuality)
+                    alreadyOptimalQualityBanner(activeWallpaper: activeWallpaper, localQuality: localQuality)
                 }
 
                 ForEach(matches) { match in
                     matchResultCard(
                         match,
+                        activeWallpaper: activeWallpaper,
                         localQuality: localQuality,
                         isTopRecommended: (match.id == bestUpgradeMatch?.id)
                     )
@@ -688,14 +692,15 @@ public struct OriginalSearchSheet: View {
 
     /// 顶部「全场最佳画质源」对比选优横幅
     private func bestUpgradeRecommendationBanner(
+        activeWallpaper: WallpaperItem,
         best: OriginalSearchMatch,
         localQuality: LocalImageQualitySummary
     ) -> some View {
         let assessment = best.assessQuality(against: localQuality)
         let isDownloadingBest = coordinator.upgradingOriginalMatchIds.contains(best.id)
-        let isUpgradingAny = coordinator.upgradingWallpaperIds.contains(wallpaper.id)
+        let isUpgradingAny = coordinator.upgradingWallpaperIds.contains(activeWallpaper.id)
         let localFmt = localQuality.encoding != .unknown ? " · \(localQuality.encoding.badgeLabel)" : ""
-        let localSpecText = "\(wallpaper.pixelWidth)×\(wallpaper.pixelHeight)\(localFmt) · \(wallpaper.formattedFileSize)"
+        let localSpecText = "\(activeWallpaper.pixelWidth)×\(activeWallpaper.pixelHeight)\(localFmt) · \(activeWallpaper.formattedFileSize)"
         let remoteSpecText = best.formattedDimensions ?? "高清无损源"
 
         return HStack(spacing: 12) {
@@ -753,7 +758,7 @@ public struct OriginalSearchSheet: View {
                 }
             } else {
                 Button {
-                    coordinator.downloadHDOriginalFromMatch(best, replaceItem: wallpaper)
+                    coordinator.downloadHDOriginalFromMatch(best, replaceItem: activeWallpaper)
                 } label: {
                     Label("一键下载最佳原图", systemImage: "arrow.down.circle.fill")
                         .font(.system(size: 11.5, weight: .semibold))
@@ -776,13 +781,16 @@ public struct OriginalSearchSheet: View {
     }
 
     /// 当本地图片已达到或超越所有候选源时的清爽确认横幅
-    private func alreadyOptimalQualityBanner(localQuality: LocalImageQualitySummary) -> some View {
+    private func alreadyOptimalQualityBanner(
+        activeWallpaper: WallpaperItem,
+        localQuality: LocalImageQualitySummary
+    ) -> some View {
         let localFmt = localQuality.encoding != .unknown ? " · \(localQuality.encoding.badgeLabel)" : ""
         return HStack(spacing: 10) {
             Image(systemName: "checkmark.seal.fill")
                 .font(.system(size: 15, weight: .semibold))
                 .foregroundStyle(.green)
-            Text("画质对比结论：当前本地图片（\(wallpaper.pixelWidth)×\(wallpaper.pixelHeight)\(localFmt)）已达到或优于全部候选源画质，无需重复下载，仅按需同步标题与标签即可。")
+            Text("画质对比结论：当前本地图片（\(activeWallpaper.pixelWidth)×\(activeWallpaper.pixelHeight)\(localFmt)）规格已达到或优于全部候选源，通常无需重复下载；若肉眼对比发现细节或差分不同，仍可点击下方「下载覆盖原图」手动替换。")
                 .font(.system(size: 11.5, weight: .medium))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -794,6 +802,7 @@ public struct OriginalSearchSheet: View {
 
     private func matchResultCard(
         _ match: OriginalSearchMatch,
+        activeWallpaper: WallpaperItem,
         localQuality: LocalImageQualitySummary,
         isTopRecommended: Bool = false
     ) -> some View {
@@ -802,7 +811,7 @@ public struct OriginalSearchSheet: View {
         let isUpgrade = (assessment.recommendation == .upgradeRecommended)
         let shouldSkip = (assessment.recommendation == .skipDownload)
         let isDownloadingThisMatch = coordinator.upgradingOriginalMatchIds.contains(match.id)
-        let isUpgradingAnyForThisWP = coordinator.upgradingWallpaperIds.contains(wallpaper.id)
+        let isUpgradingAnyForThisWP = coordinator.upgradingWallpaperIds.contains(activeWallpaper.id)
 
         return HStack(alignment: .top, spacing: 14) {
             // 左侧：来源图可视化缩略预览（点击可弹出大图并排对比）
@@ -962,7 +971,7 @@ public struct OriginalSearchSheet: View {
                         ForEach(Array(match.tags.prefix(9)), id: \.self) { tag in
                             Button {
                                 dismiss()
-                                coordinator.searchByTag(tag, anchorItem: wallpaper)
+                                coordinator.searchByTag(tag, anchorItem: activeWallpaper)
                             } label: {
                                 Text("#\(tag)")
                                     .font(.system(size: 10))
@@ -978,8 +987,8 @@ public struct OriginalSearchSheet: View {
                 }
 
                 FlowTagLayout(spacing: 6) {
-                    // 仅当来源画质更优（或远端规格未知但有直链）时才提供下载覆盖按钮；若画质不如本地或已持平则直接省去下载按钮
-                    if match.hdImageUrl != nil && !shouldSkip {
+                    // 只要候选源携带有效原图直链即始终提供下载按钮：系统推荐升级时高亮显示，系统判定无需下载时降为次级按钮供肉眼细节/差分裁决
+                    if match.hasDownloadableOriginal {
                         if isDownloadingThisMatch {
                             HStack(spacing: 6) {
                                 ProgressView().controlSize(.small)
@@ -991,7 +1000,7 @@ public struct OriginalSearchSheet: View {
                             .fixedSize()
                         } else if isUpgrade {
                             Button {
-                                coordinator.downloadHDOriginalFromMatch(match, replaceItem: wallpaper)
+                                coordinator.downloadHDOriginalFromMatch(match, replaceItem: activeWallpaper)
                             } label: {
                                 Label(
                                     isTopRecommended ? "下载最佳原图覆盖" : "下载覆盖原图",
@@ -1003,9 +1012,10 @@ public struct OriginalSearchSheet: View {
                             .controlSize(.small)
                             .fixedSize()
                             .disabled(isUpgradingAnyForThisWP)
+                            .help("下载该高清候选源原图并原位覆盖本地图片（自动无损备份当前原图，支持一键撤回）")
                         } else {
                             Button {
-                                coordinator.downloadHDOriginalFromMatch(match, replaceItem: wallpaper)
+                                coordinator.downloadHDOriginalFromMatch(match, replaceItem: activeWallpaper)
                             } label: {
                                 Label("下载覆盖原图", systemImage: "arrow.down.circle")
                                     .font(.system(size: 11, weight: .medium))
@@ -1014,6 +1024,11 @@ public struct OriginalSearchSheet: View {
                             .controlSize(.small)
                             .fixedSize()
                             .disabled(isUpgradingAnyForThisWP)
+                            .help(
+                                shouldSkip
+                                    ? "即使系统判定规格无需升级，若肉眼对比发现细节或差分不同，仍可手动下载覆盖（自动无损备份当前原图，支持一键撤回）"
+                                    : "下载该候选源原图并原位覆盖当前本地图片（自动无损备份当前原图，支持一键撤回）"
+                            )
                         }
                     }
 
@@ -1030,7 +1045,7 @@ public struct OriginalSearchSheet: View {
                     Button {
                         dismiss()
                         withAnimation(AuraWallAnimation.pillMicro) {
-                            coordinator.exploreSimilarStyle(from: match, fallbackWallpaper: wallpaper)
+                            coordinator.exploreSimilarStyle(from: match, fallbackWallpaper: activeWallpaper)
                         }
                     } label: {
                         Label("相似推荐", systemImage: "point.3.connected.trianglepath.dotted")
@@ -1361,7 +1376,7 @@ public struct RemoteMatchPreviewView: View {
 
 // MARK: - 本地图 vs 搜出原图 并排大图预览对比弹窗（支持多倍率细节纹理检视）
 
-private struct OriginalMatchComparisonSheet: View {
+struct OriginalMatchComparisonSheet: View {
     private enum ZoomScaleOption: CGFloat, CaseIterable, Identifiable {
         case fit = 1.0
         case zoom15x = 1.75
@@ -1598,13 +1613,17 @@ private struct OriginalMatchComparisonSheet: View {
             Divider()
 
             HStack(spacing: 10) {
-                Image(systemName: isUpgrade ? "sparkles" : "checkmark.circle.fill")
-                    .foregroundStyle(isUpgrade ? .green : .secondary)
-                Text(assessment.reasonDetail)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(isUpgrade ? .green : .secondary)
+                HStack(spacing: 6) {
+                    Image(systemName: isUpgrade ? "sparkles" : "checkmark.circle.fill")
+                        .foregroundStyle(isUpgrade ? .green : .secondary)
+                    Text(assessment.reasonDetail)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(isUpgrade ? .green : .secondary)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
 
-                Spacer()
+                Spacer(minLength: 8)
 
                 if coordinator.canOpenAuthorWorks(for: match) {
                     Button {
@@ -1613,6 +1632,7 @@ private struct OriginalMatchComparisonSheet: View {
                         Label("作者主页", systemImage: "arrow.up.right.square")
                     }
                     .controlSize(.small)
+                    .fixedSize()
                     .help(coordinator.authorWorksMenuTitle(for: match))
                 }
 
@@ -1624,6 +1644,7 @@ private struct OriginalMatchComparisonSheet: View {
                     }
                     .controlSize(.small)
                     .tint(.orange)
+                    .fixedSize()
                     .disabled(isUpgrading)
                 }
 
@@ -1631,20 +1652,43 @@ private struct OriginalMatchComparisonSheet: View {
                     showAdoptConfirmation = true
                 }
                 .controlSize(.small)
+                .fixedSize()
 
-                if match.hdImageUrl != nil && !shouldSkip {
-                    Button {
-                        coordinator.downloadHDOriginalFromMatch(match, replaceItem: wallpaper)
-                        dismiss()
-                    } label: {
-                        Label(
-                            isUpgrading ? "正在覆盖..." : "下载并覆盖本地原图",
-                            systemImage: "arrow.down.circle.fill"
+                if match.hasDownloadableOriginal {
+                    if isUpgrade {
+                        Button {
+                            coordinator.downloadHDOriginalFromMatch(match, replaceItem: wallpaper)
+                            dismiss()
+                        } label: {
+                            Label(
+                                isUpgrading ? "正在覆盖..." : "下载并覆盖本地原图",
+                                systemImage: "arrow.down.circle.fill"
+                            )
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .fixedSize()
+                        .disabled(isUpgrading)
+                    } else {
+                        Button {
+                            coordinator.downloadHDOriginalFromMatch(match, replaceItem: wallpaper)
+                            dismiss()
+                        } label: {
+                            Label(
+                                isUpgrading ? "正在覆盖..." : "下载并覆盖本地原图",
+                                systemImage: "arrow.down.circle"
+                            )
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .fixedSize()
+                        .disabled(isUpgrading)
+                        .help(
+                            shouldSkip
+                                ? "即使系统判定规格无需升级，若放大对比发现细节或差分不同，仍可手动下载覆盖（自动无损备份当前原图，支持一键撤回）"
+                                : "下载该候选源原图并原位覆盖本地图片（自动无损备份当前原图，支持一键撤回）"
                         )
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .disabled(isUpgrading)
                 }
             }
             .padding(14)

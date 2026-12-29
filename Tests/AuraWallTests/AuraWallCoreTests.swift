@@ -328,6 +328,10 @@ final class AuraWallCoreTests: XCTestCase {
             remoteEncoding: .lossless(formatName: "PNG")
         )
         XCTAssertEqual(largerFileSameLossless4K.assessQuality(against: localLossless4K).recommendation, .skipDownload)
+        XCTAssertTrue(
+            largerFileSameLossless4K.hasDownloadableOriginal,
+            "即使系统判定已达最优画质无需下载，只要携带有效原图直链就必须保留手动下载入口供肉眼细节/差分裁决"
+        )
 
         // 4. 场景 C：来源图分辨率低于本地图 (1920x1080 < 3840x2160) -> 无需下载
         let lowerResMatch = OriginalSearchMatch(
@@ -341,6 +345,17 @@ final class AuraWallCoreTests: XCTestCase {
             pixelHeight: 1080
         )
         XCTAssertEqual(lowerResMatch.assessQuality(against: localLossless4K).recommendation, .skipDownload)
+        XCTAssertTrue(lowerResMatch.hasDownloadableOriginal)
+
+        let webPageOnlyMatch = OriginalSearchMatch(
+            engineBadge: "纯网页溯源",
+            similarityPercent: 92,
+            title: "仅网页无原图直链",
+            platform: .web,
+            sourcePageUrl: "https://example.com/post/2",
+            hdImageUrl: "   "
+        )
+        XCTAssertFalse(webPageOnlyMatch.hasDownloadableOriginal)
 
         // 5. 场景 D：本地图片被裁切过 (1920x1080)，来源保留了未裁切完整高度 (1920x1360) -> 推荐升级覆盖
         let croppedLocal = LocalImageQualitySummary(
@@ -1240,6 +1255,20 @@ final class AuraWallCoreTests: XCTestCase {
                 width: 296,
                 height: 980,
                 filename: "09d_inspector_overwrite_undo.png"
+            )
+
+            // 9e. 并排大图对比弹窗在「无需下载 (.skipDownload)」+「作者主页」+「撤回上次覆盖」满载场景下仍保留手动下载按钮且无截断快照
+            _ = await ThumbnailCache.shared.remotePreviewImage(primaryURL: previewURL1, maxPixel: 1600)
+            try snapshotView(
+                OriginalMatchComparisonSheet(
+                    coordinator: coord,
+                    wallpaper: undoSampleWP,
+                    localQuality: LocalImageQualitySummary.from(wallpaper: undoSampleWP),
+                    match: overwrittenMatch
+                ),
+                width: 860,
+                height: 560,
+                filename: "09e_original_match_comparison_skip.png"
             )
 
             // 快照生成后恢复清理该临时测试壁纸，避免影响后续编号快照计数

@@ -315,6 +315,12 @@ public struct OriginalSearchMatch: Identifiable, Codable, Equatable, Sendable {
         self.isLowConfidenceCandidate = try c.decodeIfPresent(Bool.self, forKey: .isLowConfidenceCandidate) ?? false
     }
 
+    /// 是否携带可直接下载的远端原图直链（即使系统画质评估判定无需升级，用户仍可凭肉眼细节对比手动触发下载覆盖）
+    public var hasDownloadableOriginal: Bool {
+        guard let hd = hdImageUrl?.trimmingCharacters(in: .whitespacesAndNewlines) else { return false }
+        return !hd.isEmpty
+    }
+
     public var formattedDimensions: String? {
         guard let w = pixelWidth, let h = pixelHeight, w > 0, h > 0 else {
             if remoteEncoding != .unknown {
@@ -461,7 +467,7 @@ public struct OriginalSearchMatch: Identifiable, Codable, Equatable, Sendable {
             return MatchQualityAssessment(
                 recommendation: .skipDownload,
                 badgeText: "✓ 已是最高画质 · 无需下载",
-                reasonDetail: "本地已是同等尺寸的\(local.encoding.badgeLabel)原图，画质已达最优，仅同步标签即可"
+                reasonDetail: "本地已是同等尺寸的\(local.encoding.badgeLabel)原图，规格已达最优（若对比发现细节或差分不同仍可手动下载）"
             )
         }
 
