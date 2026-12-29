@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 // MARK: - 主管理窗口视图（现代分组导航边栏 + 画廊/规则/采集/设置 + 全局拖拽导入）
 
 public struct MainWindowView: View {
+    @Environment(\.colorScheme) private var colorScheme
     @Bindable var coordinator: AppCoordinator
 
     @State private var isDropTargeted: Bool = false
@@ -24,7 +25,7 @@ public struct MainWindowView: View {
     public var body: some View {
         VStack(spacing: 0) {
             // 顶部贯穿全窗口的平整分隔线，与下方左右分栏垂直分割线严丝合缝直角正交，彻底消除 NavigationSplitView 左上角怪异半圆弧与点击热区错位
-            Divider().opacity(0.65)
+            Divider().opacity(colorScheme == .dark ? 0.88 : 0.65)
 
             HStack(spacing: 0) {
                 if isShowingSidebar {
@@ -32,7 +33,7 @@ public struct MainWindowView: View {
                         .frame(width: 236)
                         .background(AuraWallSurfaceColors.sidebarBackground)
 
-                    Divider().opacity(0.65)
+                    Divider().opacity(colorScheme == .dark ? 0.88 : 0.65)
                 }
 
                 detailContent
@@ -41,7 +42,11 @@ public struct MainWindowView: View {
             }
         }
         .background(AuraWallSurfaceColors.canvasBackground)
-        .background(HighRefreshWindowConfigurator().frame(width: 0, height: 0))
+        .background(
+            HighRefreshWindowConfigurator(appearanceMode: coordinator.appAppearanceMode)
+                .frame(width: 0, height: 0)
+        )
+        .preferredColorScheme(coordinator.appAppearanceMode.preferredColorScheme)
         .toolbar {
             ToolbarItem(placement: .navigation) {
                 Button {
@@ -60,6 +65,13 @@ public struct MainWindowView: View {
                 }
                 .sharedBackgroundVisibility(.hidden)
 
+                ToolbarSpacer(.fixed, placement: .primaryAction)
+
+                ToolbarItem(placement: .primaryAction) {
+                    ToolbarAppearanceCapsuleView(coordinator: coordinator)
+                }
+                .sharedBackgroundVisibility(.hidden)
+
                 if isGalleryMode {
                     ToolbarSpacer(.fixed, placement: .primaryAction)
 
@@ -70,6 +82,10 @@ public struct MainWindowView: View {
             } else {
                 ToolbarItem(placement: .primaryAction) {
                     ToolbarRotationCapsuleView(coordinator: coordinator)
+                }
+
+                ToolbarItem(placement: .primaryAction) {
+                    ToolbarAppearanceCapsuleView(coordinator: coordinator)
                 }
 
                 if isGalleryMode {
@@ -251,11 +267,44 @@ public struct MainWindowView: View {
         }
     }
 
-    // MARK: - 左侧三段式智能导航边栏（上部纯净图库滚动树 + 底部常驻工作台与系统底座）
+    // MARK: - 左侧三段式智能导航边栏（顶部品牌铭牌 + 中部纯净图库滚动树 + 底部常驻工作台底座）
+
+    private var sidebarBrandHeader: some View {
+        HStack(spacing: 10) {
+            AuraWallLogoView(size: 38)
+                .shadow(
+                    color: .black.opacity(colorScheme == .dark ? 0.38 : 0.14),
+                    radius: colorScheme == .dark ? 4 : 3,
+                    x: 0,
+                    y: 1.5
+                )
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("AuraWall")
+                    .font(.system(size: 15, weight: .bold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+
+                Text("灵境壁纸管理与智能调度")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 12)
+        .padding(.top, 12)
+        .padding(.bottom, 11)
+    }
 
     private var sidebarContent: some View {
         VStack(spacing: 0) {
-            // 上部：专注图库浏览与目录/相册/题材分类的可滚动区
+            // 顶部：常驻固定的灵境家族品牌徽标与定位副标题铭牌
+            sidebarBrandHeader
+            Divider().opacity(colorScheme == .dark ? 0.85 : 0.6)
+
+            // 中部：专注图库浏览与目录/相册/题材分类的可滚动区
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 14) {
                     // 1. 图库核心概览与每日灵感推荐

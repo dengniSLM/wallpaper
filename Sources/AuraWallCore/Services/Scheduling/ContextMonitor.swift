@@ -392,11 +392,18 @@ public final class ContextMonitor {
     // MARK: - macOS 原生硬件与系统状态探测
 
     public static func detectSystemAppearance() -> SystemAppearanceMode {
+        if let globalStyle = CFPreferencesCopyAppValue(
+            "AppleInterfaceStyle" as CFString,
+            kCFPreferencesAnyApplication
+        ) as? String {
+            return globalStyle.lowercased() == "dark" ? .dark : .light
+        }
         if let style = UserDefaults.standard.string(forKey: "AppleInterfaceStyle"),
            style.lowercased() == "dark" {
             return .dark
         }
-        if let app = NSApp {
+        // 仅当应用自身未覆盖 NSApp.appearance（即跟随系统）时，才回退参考 effectiveAppearance，避免应用内深色主题污染系统环境感知
+        if let app = NSApp, app.appearance == nil {
             let match = app.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua])
             if match == .darkAqua { return .dark }
         }

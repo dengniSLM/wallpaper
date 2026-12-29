@@ -4,6 +4,7 @@ import AppKit
 // MARK: - 右侧壁纸详情检视面板（预览模拟、色板复制、标签编辑、网页溯源、多屏精准应用）
 
 public struct WallpaperInspectorView: View {
+    @Environment(\.colorScheme) private var colorScheme
     @Bindable var coordinator: AppCoordinator
     private let forceHoverFocalButtonForPreview: Bool
     private let forceHoverFinderButtonForPreview: Bool
@@ -145,7 +146,7 @@ public struct WallpaperInspectorView: View {
         return VStack(alignment: .leading, spacing: 8) {
             GeometryReader { geo in
                 let backdropNS = (NSColor(hexString: item.primaryHex) ?? .darkGray)
-                    .ambientBackdropColor(preferDark: coordinator.environment.appearance == .dark)
+                    .ambientBackdropColor(preferDark: colorScheme == .dark)
                 ZStack {
                     Color(nsColor: backdropNS)
 

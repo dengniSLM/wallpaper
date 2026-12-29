@@ -4,6 +4,7 @@ import AppKit
 // MARK: - 主窗口顶部常驻「壁纸自动轮播控制舱」与弹出式快捷控制面板
 
 public struct ToolbarRotationCapsuleView: View {
+    @Environment(\.colorScheme) private var colorScheme
     @Bindable var coordinator: AppCoordinator
     @State private var isShowingPopover: Bool = false
     @State private var isHoveringToggle: Bool = false
@@ -66,8 +67,8 @@ public struct ToolbarRotationCapsuleView: View {
             RoundedRectangle(cornerRadius: 15, style: .continuous)
                 .strokeBorder(
                     coordinator.isWallpaperLocked
-                    ? Color.orange.opacity(0.32)
-                    : Color.primary.opacity(0.11),
+                    ? Color.orange.opacity(colorScheme == .dark ? 0.42 : 0.32)
+                    : Color.primary.opacity(colorScheme == .dark ? 0.145 : 0.11),
                     lineWidth: 1
                 )
         )
@@ -700,4 +701,148 @@ public struct RotationControlPopoverView: View {
             .buttonStyle(.borderedProminent)
         }
     }
+}
+
+// MARK: - 主窗口顶部工具栏「界面外观主题切换胶囊」（跟随系统 / 浅色外观 / 深色外观）
+
+public struct ToolbarAppearanceCapsuleView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Bindable var coordinator: AppCoordinator
+    @State private var isHovering: Bool = false
+    @State private var anchorHolder = AppearanceMenuAnchorHolder()
+
+    public init(coordinator: AppCoordinator) {
+        self.coordinator = coordinator
+    }
+
+    public var body: some View {
+        let isDark = (colorScheme == .dark)
+        Button {
+            anchorHolder.presentMenu(currentMode: coordinator.appAppearanceMode) { selected in
+                withAnimation(AuraWallAnimation.pillMicro) {
+                    coordinator.appAppearanceMode = selected
+                }
+            }
+        } label: {
+            HStack(spacing: 5.5) {
+                Image(systemName: coordinator.appAppearanceMode.iconName)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.primary.opacity(0.88))
+
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 8.5, weight: .bold))
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 30)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(AuraWallSurfaceColors.elevatedCardBackground)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(Color.primary.opacity(isHovering ? (isDark ? 0.08 : 0.05) : 0.0))
+                    )
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(
+                        Color.primary.opacity(isDark ? 0.145 : 0.11),
+                        lineWidth: 1
+                    )
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .fixedSize()
+        .background(
+            AppearanceMenuAnchorRepresentable(holder: anchorHolder)
+                .allowsHitTesting(false)
+        )
+        .onHover { isHovering = $0 }
+        .animation(.easeOut(duration: 0.14), value: isHovering)
+        .help("切换界面外观主题（当前：\(coordinator.appAppearanceMode.displayName)）")
+    }
+}
+
+@MainActor
+private final class AppearanceMenuAnchorHolder {
+    weak var anchorView: NSView?
+    private var activeTarget: AppearanceMenuActionTarget?
+
+    func presentMenu(
+        currentMode: AppAppearanceMode,
+        onSelect: @escaping @MainActor (AppAppearanceMode) -> Void
+    ) {
+        guard let view = anchorView else { return }
+        let target = AppearanceMenuActionTarget(onSelect: onSelect)
+        self.activeTarget = target
+
+        let menu = NSMenu(title: "界面外观")
+        menu.showsStateColumn = false
+        menu.autoenablesItems = false
+        menu.appearance = view.effectiveAppearance
+
+        let symbolConfig = NSImage.SymbolConfiguration(pointSize: 12.5, weight: .medium)
+        for mode in AppAppearanceMode.allCases {
+            let item = NSMenuItem(
+                title: mode.displayName,
+                action: #selector(AppearanceMenuActionTarget.selectMode(_:)),
+                keyEquivalent: ""
+            )
+            item.target = target
+            item.representedObject = mode.rawValue
+            item.isEnabled = true
+            item.image = NSImage(
+                systemSymbolName: mode.iconName,
+                accessibilityDescription: mode.displayName
+            )?.withSymbolConfiguration(symbolConfig)
+
+            let font = NSFont.systemFont(
+                ofSize: 13,
+                weight: mode == currentMode ? .semibold : .regular
+            )
+            item.attributedTitle = NSAttributedString(
+                string: mode.displayName,
+                attributes: [.font: font]
+            )
+            menu.addItem(item)
+        }
+
+        let origin = NSPoint(x: 0, y: view.bounds.height + 5)
+        menu.popUp(positioning: nil, at: origin, in: view)
+    }
+}
+
+@MainActor
+private final class AppearanceMenuActionTarget: NSObject {
+    let onSelect: @MainActor (AppAppearanceMode) -> Void
+
+    init(onSelect: @escaping @MainActor (AppAppearanceMode) -> Void) {
+        self.onSelect = onSelect
+    }
+
+    @objc func selectMode(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let mode = AppAppearanceMode(rawValue: raw) else { return }
+        onSelect(mode)
+    }
+}
+
+private struct AppearanceMenuAnchorRepresentable: NSViewRepresentable {
+    let holder: AppearanceMenuAnchorHolder
+
+    func makeNSView(context: Context) -> AppearanceMenuAnchorNSView {
+        let view = AppearanceMenuAnchorNSView()
+        holder.anchorView = view
+        return view
+    }
+
+    func updateNSView(_ nsView: AppearanceMenuAnchorNSView, context: Context) {
+        holder.anchorView = nsView
+    }
+}
+
+private final class AppearanceMenuAnchorNSView: NSView {
+    override var isFlipped: Bool { true }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
