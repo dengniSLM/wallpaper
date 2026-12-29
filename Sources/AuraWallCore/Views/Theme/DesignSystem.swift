@@ -41,20 +41,11 @@ public struct AsyncThumbnailView: View {
                     .aspectRatio(contentMode: contentMode)
                     .background(Color(hex: primaryHex).opacity(0.24))
             } else {
-                ZStack {
-                    // 主色调柔和渐变骨架底色，杜绝首次加载白屏闪烁
-                    LinearGradient(
-                        colors: [
-                            Color(hex: primaryHex).opacity(0.55),
-                            Color(hex: primaryHex).opacity(0.22)
-                        ],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    )
-                    Image(systemName: "photo")
-                        .font(.system(size: 18, weight: .light))
-                        .foregroundStyle(.white.opacity(0.35))
-                }
+                BreathingTintPlaceholderView(
+                    primaryHex: primaryHex,
+                    systemIcon: "photo",
+                    iconSize: 18
+                )
             }
         }
         .task(id: currentKey) {
@@ -331,7 +322,109 @@ public struct PulseDotView: View {
     }
 }
 
-// MARK: - 呼吸微光骨架占位块（纯 CoreAnimation 图层透明度插值，零 CPU 轮询开销）
+// MARK: - 共享时钟高辨识度呼吸流光骨架体系（免疫父级弹簧事务覆盖 · 卸载即零开销）
+
+/// 骨架呼吸与斜向流光连续相位纯函数计算器（支持跨卡片空间波浪错峰与单元测试确定性校验）
+public enum SkeletonBreathingMath {
+    /// 单次完整呼+吸往复周期（秒）
+    public static let breathPeriod: Double = 1.65
+    /// 单次对角丝绸流光扫掠周期（秒）
+    public static let shimmerPeriod: Double = 1.85
+
+    /// 计算指定时刻与相位延迟下的平滑余弦呼吸强度 ∈ [0.0, 1.0]
+    public static func breathIntensity(at timestamp: TimeInterval, phaseDelay: Double = 0) -> Double {
+        let shifted = timestamp - phaseDelay
+        var mod = shifted.truncatingRemainder(dividingBy: breathPeriod)
+        if mod < 0 { mod += breathPeriod }
+        let ratio = mod / breathPeriod
+        return 0.5 * (1.0 - cos(2.0 * .pi * ratio))
+    }
+
+    /// 计算指定时刻与相位延迟下的对角流光中心位置 ∈ [-0.65, 1.65]（后 24% 周期自然留白停顿）
+    public static func shimmerCenter(at timestamp: TimeInterval, phaseDelay: Double = 0) -> Double {
+        let shifted = timestamp - phaseDelay
+        var mod = shifted.truncatingRemainder(dividingBy: shimmerPeriod)
+        if mod < 0 { mod += shimmerPeriod }
+        let ratio = mod / shimmerPeriod
+        let activeRatio = min(1.0, max(0.0, ratio / 0.76))
+        let smooth = activeRatio * activeRatio * (3.0 - 2.0 * activeRatio)
+        return -0.65 + 2.30 * smooth
+    }
+
+    /// 计算多阶段/多通道检索胶囊的接力聚光点亮强度 ∈ [0.0, 1.0]
+    public static func stageSpotlightIntensity(
+        at timestamp: TimeInterval,
+        stageIndex: Int,
+        totalStages: Int
+    ) -> Double {
+        let count = max(1, totalStages)
+        let cyclePeriod = max(1.80, Double(count) * 0.62)
+        var mod = timestamp.truncatingRemainder(dividingBy: cyclePeriod)
+        if mod < 0 { mod += cyclePeriod }
+        let cursor = (mod / cyclePeriod) * Double(count)
+        let idx = Double(max(0, stageIndex % count))
+        let rawDist = abs(cursor - idx)
+        let ringDist = min(rawDist, Double(count) - rawDist)
+        let normalized = min(1.0, ringDist / 0.95)
+        return 0.5 * (1.0 + cos(.pi * normalized))
+    }
+}
+
+private struct SkeletonBreathingTimestampKey: EnvironmentKey {
+    static let defaultValue: TimeInterval? = nil
+}
+
+public extension EnvironmentValues {
+    var skeletonBreathingTimestamp: TimeInterval? {
+        get { self[SkeletonBreathingTimestampKey.self] }
+        set { self[SkeletonBreathingTimestampKey.self] = newValue }
+    }
+}
+
+/// 共享呼吸时钟作用域：同屏骨架网格与检索横幅共用单一 30fps 时间源，免疫外层 withAnimation 覆盖且卸载后零 CPU 开销
+public struct BreathingClockScope<Content: View>: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    private let content: () -> Content
+
+    public init(@ViewBuilder content: @escaping () -> Content) {
+        self.content = content
+    }
+
+    public var body: some View {
+        if reduceMotion {
+            content()
+                .environment(\.skeletonBreathingTimestamp, 0.42)
+        } else {
+            TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { context in
+                content()
+                    .environment(\.skeletonBreathingTimestamp, context.date.timeIntervalSinceReferenceDate)
+            }
+        }
+    }
+}
+
+/// 自适应呼吸时间戳读取器：优先复用父级 BreathingClockScope 单一时钟，独立挂载时自动回退局部 30fps 时钟
+public struct BreathingTimeReader<Content: View>: View {
+    @Environment(\.skeletonBreathingTimestamp) private var sharedTimestamp
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    private let content: (TimeInterval, Bool) -> Content
+
+    public init(@ViewBuilder content: @escaping (_ timestamp: TimeInterval, _ reduceMotion: Bool) -> Content) {
+        self.content = content
+    }
+
+    public var body: some View {
+        if let sharedTimestamp {
+            content(sharedTimestamp, reduceMotion)
+        } else if reduceMotion {
+            content(0.42, true)
+        } else {
+            TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { context in
+                content(context.date.timeIntervalSinceReferenceDate, false)
+            }
+        }
+    }
+}
 
 public struct BreathingSkeletonBlock: View {
     public enum Tone {
@@ -341,86 +434,341 @@ public struct BreathingSkeletonBlock: View {
         case cover
     }
 
+    @Environment(\.colorScheme) private var colorScheme
+
     public var cornerRadius: CGFloat = 6
     public var isCapsule: Bool = false
     public var tone: Tone = .neutral
     public var phaseDelay: Double = 0
-
-    @State private var isBreathing: Bool = false
+    public var showShimmer: Bool = true
 
     public init(
         cornerRadius: CGFloat = 6,
         isCapsule: Bool = false,
         tone: Tone = .neutral,
-        phaseDelay: Double = 0
+        phaseDelay: Double = 0,
+        showShimmer: Bool = true
     ) {
         self.cornerRadius = cornerRadius
         self.isCapsule = isCapsule
         self.tone = tone
         self.phaseDelay = phaseDelay
+        self.showShimmer = showShimmer
     }
 
-    private var gradientFill: LinearGradient {
+    private func baseFill(breath b: Double) -> LinearGradient {
+        let isDark = (colorScheme == .dark)
         switch tone {
         case .neutral:
-            return LinearGradient(
-                colors: [
-                    Color.primary.opacity(0.095),
-                    Color.primary.opacity(0.055),
-                    Color.primary.opacity(0.085)
-                ],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
+            if isDark {
+                return LinearGradient(
+                    colors: [
+                        Color.white.opacity(0.060 + 0.125 * b),
+                        Color.accentColor.opacity(0.030 + 0.085 * b),
+                        Color.white.opacity(0.050 + 0.105 * b)
+                    ],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+            } else {
+                return LinearGradient(
+                    colors: [
+                        Color.primary.opacity(0.058 + 0.112 * b),
+                        Color.accentColor.opacity(0.025 + 0.075 * b),
+                        Color.primary.opacity(0.048 + 0.096 * b)
+                    ],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+            }
         case .subtle:
-            return LinearGradient(
-                colors: [
-                    Color.primary.opacity(0.065),
-                    Color.primary.opacity(0.038)
-                ],
-                startPoint: .leading,
-                endPoint: .trailing
-            )
+            if isDark {
+                return LinearGradient(
+                    colors: [
+                        Color.white.opacity(0.042 + 0.096 * b),
+                        Color.white.opacity(0.030 + 0.072 * b)
+                    ],
+                    startPoint: .leading,
+                    endPoint: .trailing
+                )
+            } else {
+                return LinearGradient(
+                    colors: [
+                        Color.primary.opacity(0.042 + 0.088 * b),
+                        Color.accentColor.opacity(0.015 + 0.048 * b),
+                        Color.primary.opacity(0.032 + 0.072 * b)
+                    ],
+                    startPoint: .leading,
+                    endPoint: .trailing
+                )
+            }
         case .accent:
-            return LinearGradient(
-                colors: [
-                    Color.accentColor.opacity(0.16),
-                    Color.accentColor.opacity(0.08)
-                ],
-                startPoint: .leading,
-                endPoint: .trailing
-            )
+            if isDark {
+                return LinearGradient(
+                    colors: [
+                        Color.accentColor.opacity(0.115 + 0.245 * b),
+                        Color.accentColor.opacity(0.075 + 0.185 * b)
+                    ],
+                    startPoint: .leading,
+                    endPoint: .trailing
+                )
+            } else {
+                return LinearGradient(
+                    colors: [
+                        Color.accentColor.opacity(0.095 + 0.215 * b),
+                        Color.accentColor.opacity(0.060 + 0.155 * b)
+                    ],
+                    startPoint: .leading,
+                    endPoint: .trailing
+                )
+            }
         case .cover:
-            return LinearGradient(
-                colors: [
-                    Color.primary.opacity(0.085),
-                    Color.accentColor.opacity(0.055),
-                    Color.primary.opacity(0.045)
-                ],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
+            if isDark {
+                return LinearGradient(
+                    colors: [
+                        Color.white.opacity(0.045 + 0.088 * b),
+                        Color.accentColor.opacity(0.045 + 0.145 * b),
+                        Color.white.opacity(0.035 + 0.070 * b)
+                    ],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+            } else {
+                return LinearGradient(
+                    colors: [
+                        Color.primary.opacity(0.048 + 0.076 * b),
+                        Color.accentColor.opacity(0.034 + 0.118 * b),
+                        Color.primary.opacity(0.036 + 0.064 * b)
+                    ],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+            }
         }
+    }
+
+    private func shimmerOverlay(center sweep: Double) -> LinearGradient {
+        let isDark = (colorScheme == .dark)
+        let peakWhite: Double = {
+            if isDark {
+                return tone == .accent ? 0.22 : 0.16
+            } else {
+                return tone == .accent ? 0.62 : 0.78
+            }
+        }()
+        let wingWhite: Double = isDark ? 0.045 : 0.24
+        let accentTail: Double = isDark ? 0.11 : 0.085
+
+        return LinearGradient(
+            stops: [
+                .init(color: .clear, location: 0.0),
+                .init(color: Color.white.opacity(wingWhite), location: 0.28),
+                .init(color: Color.white.opacity(peakWhite), location: 0.50),
+                .init(color: Color.accentColor.opacity(accentTail), location: 0.72),
+                .init(color: .clear, location: 1.0)
+            ],
+            startPoint: UnitPoint(x: sweep - 0.48, y: 0.16 + (sweep - 0.5) * 0.20),
+            endPoint: UnitPoint(x: sweep + 0.48, y: 0.84 + (sweep - 0.5) * 0.20)
+        )
     }
 
     public var body: some View {
-        Group {
+        BreathingTimeReader { timestamp, reduceMotion in
+            let breath = SkeletonBreathingMath.breathIntensity(at: timestamp, phaseDelay: phaseDelay)
+            let sweep = SkeletonBreathingMath.shimmerCenter(at: timestamp, phaseDelay: phaseDelay)
+
             if isCapsule {
                 Capsule()
-                    .fill(gradientFill)
+                    .fill(baseFill(breath: breath))
+                    .overlay {
+                        if showShimmer && !reduceMotion {
+                            Capsule()
+                                .fill(shimmerOverlay(center: sweep))
+                        }
+                    }
             } else {
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .fill(gradientFill)
+                    .fill(baseFill(breath: breath))
+                    .overlay {
+                        if showShimmer && !reduceMotion {
+                            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                                .fill(shimmerOverlay(center: sweep))
+                        }
+                    }
             }
         }
-        .opacity(isBreathing ? 0.50 : 1.0)
-        .onAppear {
-            withAnimation(
-                .easeInOut(duration: 1.15)
-                .repeatForever(autoreverses: true)
-                .delay(phaseDelay)
-            ) {
-                isBreathing = true
+    }
+}
+
+/// 检索状态横幅与扫描页的双层同心呼吸脉冲光环指示器
+public struct BreathingSpinnerBadge: View {
+    public var size: CGFloat = 36
+    public var controlSize: ControlSize = .small
+    public var tint: Color = .accentColor
+    public var phaseDelay: Double = 0
+
+    public init(
+        size: CGFloat = 36,
+        controlSize: ControlSize = .small,
+        tint: Color = .accentColor,
+        phaseDelay: Double = 0
+    ) {
+        self.size = size
+        self.controlSize = controlSize
+        self.tint = tint
+        self.phaseDelay = phaseDelay
+    }
+
+    public var body: some View {
+        BreathingTimeReader { timestamp, reduceMotion in
+            let b = SkeletonBreathingMath.breathIntensity(at: timestamp, phaseDelay: phaseDelay)
+            let haloScale: CGFloat = reduceMotion ? 1.04 : (0.94 + 0.24 * b)
+
+            ZStack {
+                Circle()
+                    .fill(tint.opacity(0.06 + 0.12 * (1.0 - b * 0.55)))
+                    .frame(width: size, height: size)
+                    .scaleEffect(haloScale)
+
+                Circle()
+                    .fill(tint.opacity(0.11 + 0.12 * b))
+                    .frame(width: size, height: size)
+                    .overlay(
+                        Circle()
+                            .strokeBorder(tint.opacity(0.18 + 0.30 * b), lineWidth: 1)
+                    )
+
+                ProgressView()
+                    .controlSize(controlSize)
+            }
+            .frame(width: size, height: size)
+        }
+    }
+}
+
+/// 多阶段/多通道并发检索跑马灯接力呼吸状态胶囊
+public struct BreathingStagePill: View {
+    public let title: String
+    public let stageIndex: Int
+    public let totalStages: Int
+    public var fontSize: CGFloat = 10.5
+    public var horizontalPadding: CGFloat = 8.5
+    public var verticalPadding: CGFloat = 3.5
+    public var tint: Color = .accentColor
+
+    public init(
+        title: String,
+        stageIndex: Int,
+        totalStages: Int,
+        fontSize: CGFloat = 10.5,
+        horizontalPadding: CGFloat = 8.5,
+        verticalPadding: CGFloat = 3.5,
+        tint: Color = .accentColor
+    ) {
+        self.title = title
+        self.stageIndex = stageIndex
+        self.totalStages = totalStages
+        self.fontSize = fontSize
+        self.horizontalPadding = horizontalPadding
+        self.verticalPadding = verticalPadding
+        self.tint = tint
+    }
+
+    public var body: some View {
+        BreathingTimeReader { timestamp, reduceMotion in
+            let spot = reduceMotion
+                ? (stageIndex == 0 ? 1.0 : 0.45)
+                : SkeletonBreathingMath.stageSpotlightIntensity(
+                    at: timestamp,
+                    stageIndex: stageIndex,
+                    totalStages: totalStages
+                )
+
+            HStack(spacing: 4.5) {
+                ZStack {
+                    Circle()
+                        .fill(tint.opacity(0.24 * spot))
+                        .frame(width: 9, height: 9)
+                    Circle()
+                        .fill(tint.opacity(0.36 + 0.64 * spot))
+                        .frame(width: 5.5, height: 5.5)
+                        .scaleEffect(0.86 + 0.24 * spot)
+                }
+                .frame(width: 8, height: 8)
+
+                Text(title)
+                    .font(.system(size: fontSize, weight: .semibold))
+                    .opacity(0.72 + 0.28 * spot)
+            }
+            .padding(.horizontal, horizontalPadding)
+            .padding(.vertical, verticalPadding)
+            .background(
+                Capsule()
+                    .fill(tint.opacity(0.07 + 0.14 * spot))
+            )
+            .overlay(
+                Capsule()
+                    .strokeBorder(tint.opacity(0.12 + 0.30 * spot), lineWidth: 0.9)
+            )
+            .foregroundStyle(tint)
+            .fixedSize()
+        }
+    }
+}
+
+/// 缩略图异步加载/远程预览下载期间的主色调氛围呼吸流光占位图（加载就绪即销毁，不影响列表高刷滚动）
+public struct BreathingTintPlaceholderView: View {
+    public let primaryHex: String
+    public var systemIcon: String = "sparkles"
+    public var iconSize: CGFloat = 18
+    public var phaseDelay: Double = 0
+
+    public init(
+        primaryHex: String,
+        systemIcon: String = "sparkles",
+        iconSize: CGFloat = 18,
+        phaseDelay: Double = 0
+    ) {
+        self.primaryHex = primaryHex
+        self.systemIcon = systemIcon
+        self.iconSize = iconSize
+        self.phaseDelay = phaseDelay
+    }
+
+    public var body: some View {
+        let baseColor = Color(hex: primaryHex)
+        BreathingTimeReader { timestamp, reduceMotion in
+            let b = SkeletonBreathingMath.breathIntensity(at: timestamp, phaseDelay: phaseDelay)
+            let sweep = SkeletonBreathingMath.shimmerCenter(at: timestamp, phaseDelay: phaseDelay)
+
+            ZStack {
+                LinearGradient(
+                    colors: [
+                        baseColor.opacity(0.46 + 0.22 * b),
+                        baseColor.opacity(0.18 + 0.16 * b)
+                    ],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+
+                if !reduceMotion {
+                    LinearGradient(
+                        stops: [
+                            .init(color: .clear, location: 0.0),
+                            .init(color: Color.white.opacity(0.10), location: 0.32),
+                            .init(color: Color.white.opacity(0.24), location: 0.50),
+                            .init(color: Color.white.opacity(0.08), location: 0.68),
+                            .init(color: .clear, location: 1.0)
+                        ],
+                        startPoint: UnitPoint(x: sweep - 0.45, y: 0.15),
+                        endPoint: UnitPoint(x: sweep + 0.45, y: 0.85)
+                    )
+                }
+
+                Image(systemName: systemIcon)
+                    .font(.system(size: iconSize, weight: .light))
+                    .foregroundStyle(.white.opacity(0.32 + 0.30 * b))
+                    .scaleEffect(reduceMotion ? 1.0 : (0.90 + 0.15 * b))
             }
         }
     }

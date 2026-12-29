@@ -635,61 +635,58 @@ public struct OriginalSearchSheet: View {
     private var originalSearchSkeletonSection: some View {
         let scanningChannels = ["本地线索 / MD5", "SauceNAO 亿级库", "IQDB 多源", "Danbooru / Moebooru", "Ascii2d 特征"]
 
-        return VStack(alignment: .leading, spacing: 10) {
-            VStack(alignment: .leading, spacing: 9) {
-                HStack(spacing: 11) {
-                    ZStack {
-                        Circle()
-                            .fill(Color.accentColor.opacity(0.14))
-                            .frame(width: 34, height: 34)
-                        ProgressView()
-                            .controlSize(.small)
-                    }
+        return BreathingClockScope {
+            BreathingTimeReader { timestamp, _ in
+                let bannerBreath = SkeletonBreathingMath.breathIntensity(at: timestamp)
 
-                    VStack(alignment: .leading, spacing: 2.5) {
-                        Text("正在跨库并发穿透无损原图源并对比远端画质…")
-                            .font(.system(size: 12.5, weight: .bold))
-                            .foregroundStyle(.primary)
-                        Text("已清空上一轮旧匹配信息 · 正在提取精确 MD5 与高清自适应特征图实时检索各大无损插画库")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
+                VStack(alignment: .leading, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 9) {
+                        HStack(spacing: 11) {
+                            BreathingSpinnerBadge(size: 34, controlSize: .small)
 
-                    Spacer(minLength: 0)
-                }
+                            VStack(alignment: .leading, spacing: 2.5) {
+                                Text("正在跨库并发穿透无损原图源并对比远端画质…")
+                                    .font(.system(size: 12.5, weight: .bold))
+                                    .foregroundStyle(.primary)
+                                Text("已清空上一轮旧匹配信息 · 正在提取精确 MD5 与高清自适应特征图实时检索各大无损插画库")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
 
-                FlowTagLayout(spacing: 6) {
-                    ForEach(Array(scanningChannels.enumerated()), id: \.offset) { idx, channel in
-                        HStack(spacing: 4.5) {
-                            Circle()
-                                .fill(Color.accentColor.opacity(idx % 2 == 0 ? 0.85 : 0.45))
-                                .frame(width: 5.5, height: 5.5)
-                            Text("\(channel)：检索中")
-                                .font(.system(size: 10, weight: .semibold))
+                            Spacer(minLength: 0)
                         }
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(Capsule().fill(Color.accentColor.opacity(0.10)))
-                        .foregroundStyle(Color.accentColor)
+
+                        FlowTagLayout(spacing: 6) {
+                            ForEach(Array(scanningChannels.enumerated()), id: \.offset) { idx, channel in
+                                BreathingStagePill(
+                                    title: "\(channel)：检索中",
+                                    stageIndex: idx,
+                                    totalStages: scanningChannels.count,
+                                    fontSize: 10,
+                                    horizontalPadding: 8,
+                                    verticalPadding: 3
+                                )
+                            }
+                        }
+                    }
+                    .padding(12)
+                    .background(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(AuraWallSurfaceColors.elevatedCardBackground)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(Color.accentColor.opacity(0.18 + 0.24 * bannerBreath), lineWidth: 1.05)
+                    )
+
+                    ForEach(0..<3, id: \.self) { idx in
+                        OriginalMatchSkeletonCardView(rowIndex: idx)
                     }
                 }
-            }
-            .padding(12)
-            .background(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(AuraWallSurfaceColors.elevatedCardBackground)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(Color.accentColor.opacity(0.26), lineWidth: 1)
-            )
-
-            ForEach(0..<3, id: \.self) { idx in
-                OriginalMatchSkeletonCardView(rowIndex: idx)
+                .allowsHitTesting(false)
             }
         }
-        .allowsHitTesting(false)
     }
 
     /// 多通道检索执行状态与限流/未配密钥透明诊断胶囊栏
@@ -1416,7 +1413,7 @@ private struct OriginalMatchSkeletonCardView: View {
     let rowIndex: Int
 
     private var baseDelay: Double {
-        Double(rowIndex) * 0.10
+        Double(rowIndex) * 0.16
     }
 
     private var titleWidth: CGFloat {
@@ -1425,74 +1422,90 @@ private struct OriginalMatchSkeletonCardView: View {
     }
 
     var body: some View {
-        HStack(alignment: .top, spacing: 14) {
-            // 左侧 124x88 缩略图骨架占位框
-            ZStack(alignment: .bottomTrailing) {
-                BreathingSkeletonBlock(
-                    cornerRadius: 9,
-                    tone: .cover,
-                    phaseDelay: baseDelay
-                )
-                .frame(width: 124, height: 88)
-                .overlay {
-                    Image(systemName: "photo")
-                        .font(.system(size: 18, weight: .light))
-                        .foregroundStyle(Color.primary.opacity(0.12))
-                }
+        BreathingTimeReader { timestamp, reduceMotion in
+            let cardBreath = SkeletonBreathingMath.breathIntensity(at: timestamp, phaseDelay: baseDelay)
 
-                BreathingSkeletonBlock(isCapsule: true, tone: .neutral, phaseDelay: baseDelay + 0.05)
-                    .frame(width: 54, height: 17)
-                    .padding(5)
-            }
-
-            // 右侧多维画质对比与操作行空白骨架
-            VStack(alignment: .leading, spacing: 7) {
-                HStack(spacing: 6) {
-                    if rowIndex == 0 {
-                        BreathingSkeletonBlock(isCapsule: true, tone: .accent, phaseDelay: baseDelay + 0.03)
-                            .frame(width: 84, height: 19)
+            HStack(alignment: .top, spacing: 14) {
+                // 左侧 124x88 缩略图呼吸流光骨架占位框
+                ZStack(alignment: .bottomTrailing) {
+                    BreathingSkeletonBlock(
+                        cornerRadius: 9,
+                        tone: .cover,
+                        phaseDelay: baseDelay
+                    )
+                    .frame(width: 124, height: 88)
+                    .overlay {
+                        Image(systemName: "photo")
+                            .font(.system(size: 18.5, weight: .light))
+                            .foregroundStyle(Color.accentColor.opacity(0.22 + 0.34 * cardBreath))
+                            .scaleEffect(reduceMotion ? 1.0 : (0.89 + 0.16 * cardBreath))
                     }
-                    BreathingSkeletonBlock(isCapsule: true, tone: .accent, phaseDelay: baseDelay + 0.06)
-                        .frame(width: 96, height: 19)
-                    BreathingSkeletonBlock(isCapsule: true, tone: .subtle, phaseDelay: baseDelay + 0.08)
-                        .frame(width: 68, height: 18)
-                    BreathingSkeletonBlock(isCapsule: true, tone: .subtle, phaseDelay: baseDelay + 0.10)
-                        .frame(width: 78, height: 18)
+
+                    Capsule()
+                        .fill(AuraWallSurfaceColors.elevatedCardBackground.opacity(0.84))
+                        .frame(width: 54, height: 17)
+                        .overlay {
+                            BreathingSkeletonBlock(isCapsule: true, tone: .neutral, phaseDelay: baseDelay + 0.06)
+                        }
+                        .padding(5)
                 }
 
-                HStack(spacing: 8) {
-                    BreathingSkeletonBlock(cornerRadius: 4.5, tone: .neutral, phaseDelay: baseDelay + 0.06)
-                        .frame(width: titleWidth, height: 15)
-                    BreathingSkeletonBlock(isCapsule: true, tone: .subtle, phaseDelay: baseDelay + 0.10)
-                        .frame(width: 76, height: 17)
+                // 右侧多维画质对比与操作行空白骨架
+                VStack(alignment: .leading, spacing: 7) {
+                    HStack(spacing: 6) {
+                        if rowIndex == 0 {
+                            BreathingSkeletonBlock(isCapsule: true, tone: .accent, phaseDelay: baseDelay + 0.03)
+                                .frame(width: 84, height: 19)
+                        }
+                        BreathingSkeletonBlock(isCapsule: true, tone: .accent, phaseDelay: baseDelay + 0.06)
+                            .frame(width: 96, height: 19)
+                        BreathingSkeletonBlock(isCapsule: true, tone: .subtle, phaseDelay: baseDelay + 0.09)
+                            .frame(width: 68, height: 18)
+                        BreathingSkeletonBlock(isCapsule: true, tone: .subtle, phaseDelay: baseDelay + 0.12)
+                            .frame(width: 78, height: 18)
+                    }
+
+                    HStack(spacing: 8) {
+                        BreathingSkeletonBlock(cornerRadius: 4.5, tone: .neutral, phaseDelay: baseDelay + 0.07)
+                            .frame(width: titleWidth, height: 15)
+                        BreathingSkeletonBlock(isCapsule: true, tone: .subtle, phaseDelay: baseDelay + 0.11)
+                            .frame(width: 76, height: 17)
+                    }
+
+                    HStack(spacing: 6) {
+                        BreathingSkeletonBlock(cornerRadius: 6, tone: .subtle, phaseDelay: baseDelay + 0.09)
+                            .frame(width: 112, height: 19)
+                        BreathingSkeletonBlock(cornerRadius: 6, tone: .subtle, phaseDelay: baseDelay + 0.12)
+                            .frame(width: 86, height: 19)
+                        BreathingSkeletonBlock(cornerRadius: 6, tone: .subtle, phaseDelay: baseDelay + 0.14)
+                            .frame(width: 94, height: 19)
+                    }
+
+                    HStack(spacing: 6) {
+                        BreathingSkeletonBlock(cornerRadius: 6, tone: .accent, phaseDelay: baseDelay + 0.11)
+                            .frame(width: 108, height: 22)
+                        BreathingSkeletonBlock(cornerRadius: 6, tone: .subtle, phaseDelay: baseDelay + 0.13)
+                            .frame(width: 98, height: 22)
+                        BreathingSkeletonBlock(cornerRadius: 6, tone: .subtle, phaseDelay: baseDelay + 0.15)
+                            .frame(width: 76, height: 22)
+                        BreathingSkeletonBlock(cornerRadius: 6, tone: .subtle, phaseDelay: baseDelay + 0.17)
+                            .frame(width: 72, height: 22)
+                    }
+                    .padding(.top, 2)
                 }
 
-                HStack(spacing: 6) {
-                    BreathingSkeletonBlock(cornerRadius: 6, tone: .subtle, phaseDelay: baseDelay + 0.08)
-                        .frame(width: 112, height: 19)
-                    BreathingSkeletonBlock(cornerRadius: 6, tone: .subtle, phaseDelay: baseDelay + 0.11)
-                        .frame(width: 86, height: 19)
-                    BreathingSkeletonBlock(cornerRadius: 6, tone: .subtle, phaseDelay: baseDelay + 0.13)
-                        .frame(width: 94, height: 19)
-                }
-
-                HStack(spacing: 6) {
-                    BreathingSkeletonBlock(cornerRadius: 6, tone: .accent, phaseDelay: baseDelay + 0.10)
-                        .frame(width: 108, height: 22)
-                    BreathingSkeletonBlock(cornerRadius: 6, tone: .subtle, phaseDelay: baseDelay + 0.12)
-                        .frame(width: 98, height: 22)
-                    BreathingSkeletonBlock(cornerRadius: 6, tone: .subtle, phaseDelay: baseDelay + 0.14)
-                        .frame(width: 76, height: 22)
-                    BreathingSkeletonBlock(cornerRadius: 6, tone: .subtle, phaseDelay: baseDelay + 0.16)
-                        .frame(width: 72, height: 22)
-                }
-                .padding(.top, 2)
+                Spacer(minLength: 0)
             }
-
-            Spacer(minLength: 0)
+            .padding(13)
+            .glassCard(cornerRadius: 12)
+            .overlay {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(
+                        Color.accentColor.opacity(0.04 + 0.22 * cardBreath),
+                        lineWidth: 1.05
+                    )
+            }
         }
-        .padding(13)
-        .glassCard(cornerRadius: 12)
     }
 }
 
@@ -1542,8 +1555,11 @@ public struct RemoteMatchPreviewView: View {
                     .resizable()
                     .aspectRatio(contentMode: contentMode)
             } else if isLoading {
-                ProgressView()
-                    .controlSize(.small)
+                ZStack {
+                    BreathingSkeletonBlock(cornerRadius: 0, tone: .cover)
+                    ProgressView()
+                        .controlSize(.small)
+                }
             } else {
                 VStack(spacing: 3) {
                     Image(systemName: "photo")
