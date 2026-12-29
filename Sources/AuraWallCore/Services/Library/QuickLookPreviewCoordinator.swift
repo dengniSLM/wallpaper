@@ -289,6 +289,9 @@ public final class QuickLookPreviewCoordinator: NSResponder, QLPreviewPanelDataS
     public func pushSheetPreviewSession(_ session: SheetPreviewSession) {
         sheetSessionStack.removeAll { $0.id == session.id }
         sheetSessionStack.append(session)
+        if isPreviewPanelVisible {
+            syncWithCoordinatorState()
+        }
     }
 
     /// 卸载指定的图片类 Sheet 会话，并在需要时同步或收起预览面板
