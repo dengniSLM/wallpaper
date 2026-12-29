@@ -158,6 +158,7 @@ public enum RuleEngine {
 
         // 2. 按规则目标源提取基础候选池
         var basePool: [WallpaperItem]
+        var hasExplicitAspectIntent = false
         if let rule = rule {
             switch rule.targetType {
             case .singleWallpaper:
@@ -179,6 +180,9 @@ public enum RuleEngine {
 
             case .smartFilter:
                 let filter = rule.smartFilter
+                if !filter.aspectCategories.isEmpty {
+                    hasExplicitAspectIntent = true
+                }
                 let matched = available.filter { $0.matches(criteria: filter) }
                 basePool = matched
             }
@@ -201,33 +205,16 @@ public enum RuleEngine {
             return basePool
         }
 
-        // 3. 比例容差保护（带优雅降级，确保候选池不为空）
+        // 3. 屏幕尺寸自适应优选（仅当未手动锁定具体画幅尺寸且开启屏幕比例匹配时生效，带同向比例优雅降级）
         let enforceAspect = rule?.enforceAspectMatch ?? true
         let scalingMode = rule?.scalingMode ?? .fill
 
-        if enforceAspect {
-            let screenCat = screen.aspectCategory
-            let aspectFiltered = basePool.filter { item in
-                switch screenCat {
-                case .portrait:
-                    return item.aspectCategory == .portrait || item.aspectCategory == .square
-                case .ultrawide:
-                    if scalingMode == .fitWithDominantColor {
-                        return item.aspectCategory != .portrait
-                    }
-                    return item.aspectCategory == .ultrawide || item.aspectCategory == .standardLandscape
-                case .standardLandscape:
-                    if scalingMode == .fitWithDominantColor {
-                        return true // 适应留白模式下竖幅插画配主色调底色同样美观
-                    }
-                    return item.aspectCategory == .standardLandscape || item.aspectCategory == .ultrawide
-                case .square:
-                    return true
-                }
-            }
-            if !aspectFiltered.isEmpty {
-                basePool = aspectFiltered
-            }
+        if !hasExplicitAspectIntent && enforceAspect {
+            basePool = filterWallpapersAdaptiveToScreen(
+                basePool,
+                screen: screen,
+                scalingMode: scalingMode
+            )
         }
 
         // 4. 分辨率防糊过滤（长边至少达到屏幕长边的 65%，若无满足则优雅降级保留最高清子集）
@@ -240,6 +227,101 @@ public enum RuleEngine {
         }
 
         return basePool
+    }
+
+    /// 根据目标显示器的真实画幅比例自适应优选候选壁纸（优先精准同画幅，无匹配时同方向近似画幅优雅降级，保底不空）
+    public static func filterWallpapersAdaptiveToScreen(
+        _ pool: [WallpaperItem],
+        screen: ConnectedScreenInfo,
+        scalingMode: WallpaperScalingMode = .fill
+    ) -> [WallpaperItem] {
+        guard !pool.isEmpty else { return [] }
+        let screenCat = screen.aspectCategory
+
+        // 1. 优先精准匹配与当前显示器画幅一致的壁纸（横屏对横屏、21:9 宽屏对宽屏、竖屏对竖屏、方屏对方屏）
+        let exactMatches = pool.filter { $0.aspectCategory == screenCat }
+        if !exactMatches.isEmpty {
+            return exactMatches
+        }
+
+        // 2. 当前筛选池无精准同画幅壁纸时，按同方向相近比例优雅降级
+        let compatibleFallback: [WallpaperItem]
+        switch screenCat {
+        case .standardLandscape:
+            if scalingMode == .fitWithDominantColor {
+                compatibleFallback = pool
+            } else {
+                compatibleFallback = pool.filter { $0.aspectCategory == .ultrawide }
+            }
+        case .ultrawide:
+            if scalingMode == .fitWithDominantColor {
+                compatibleFallback = pool.filter { $0.aspectCategory != .portrait }
+            } else {
+                compatibleFallback = pool.filter { $0.aspectCategory == .standardLandscape }
+            }
+        case .portrait:
+            compatibleFallback = pool.filter { $0.aspectCategory == .square }
+        case .square:
+            compatibleFallback = pool
+        }
+
+        return compatibleFallback.isEmpty ? pool : compatibleFallback
+    }
+
+    /// 供规则编辑弹窗实时统计动态智能筛选池匹配数量（纯值计算，避免在 SwiftUI 渲染中临时实例化 SwiftData @Model）
+    public static func previewSmartFilterCandidates(
+        smartFilter: SmartFilterCriteria,
+        excludedWallpaperIds: Set<UUID> = [],
+        enforceAspectMatch: Bool = true,
+        enforceResolutionCheck: Bool = false,
+        scalingMode: WallpaperScalingMode = .fill,
+        screen: ConnectedScreenInfo?,
+        allWallpapers: [WallpaperItem],
+        allowR18: Bool = false,
+        checkFileExistence: Bool = false
+    ) -> (baseMatchedCount: Int, effectiveScreenMatchedCount: Int) {
+        let available = allWallpapers.filter { item in
+            guard !item.isGlobalBlocked else { return false }
+            guard !excludedWallpaperIds.contains(item.id) else { return false }
+            if !allowR18 && item.isR18 {
+                return false
+            }
+            let maxEdge = max(item.pixelWidth, item.pixelHeight)
+            if maxEdge < 960 && item.aspectCategory == .square {
+                return false
+            }
+            if item.tags.contains(where: { $0.source == .folder && $0.name == "头像" }) {
+                return false
+            }
+            if checkFileExistence {
+                return FileManager.default.fileExists(atPath: item.filePath)
+            }
+            return true
+        }
+
+        let basePool = available.filter { $0.matches(criteria: smartFilter) }
+        guard !basePool.isEmpty, let screen = screen else {
+            return (basePool.count, basePool.count)
+        }
+
+        var effectivePool = basePool
+        if smartFilter.aspectCategories.isEmpty && enforceAspectMatch {
+            effectivePool = filterWallpapersAdaptiveToScreen(
+                effectivePool,
+                screen: screen,
+                scalingMode: scalingMode
+            )
+        }
+
+        if enforceResolutionCheck {
+            let minRequiredEdge = Int(Double(max(screen.pixelWidth, screen.pixelHeight)) * 0.65)
+            let hiRes = effectivePool.filter { max($0.pixelWidth, $0.pixelHeight) >= minRequiredEdge }
+            if !hiRes.isEmpty {
+                effectivePool = hiRes
+            }
+        }
+
+        return (basePool.count, effectivePool.count)
     }
 
     /// 构建直连一键轮播模式（全部壁纸 / 仅收藏 / 指定画廊列表或筛选池）针对特定显示器的候选壁纸列表

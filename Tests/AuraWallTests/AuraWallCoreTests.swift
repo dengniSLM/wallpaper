@@ -948,9 +948,67 @@ final class AuraWallCoreTests: XCTestCase {
             coord.dismissToast()
         }
 
-        // 3. 智能条件规则引擎页
+        // 3. 智能条件规则引擎页 + 规则编辑弹窗（验证「根据屏幕自适应」与手动指定「横屏/宽屏/竖屏/方屏」两种状态）
         coord.selectedSection = .rulesEngine
         try snapshotView(MainWindowView(coordinator: coord), width: 1240, height: 800, filename: "03_rules_engine.png")
+
+        func snapshotRuleEditorScrolledToBottom(_ sheet: RuleEditorSheet, filename: String) throws {
+            let width: CGFloat = 660
+            let height: CGFloat = 680
+            let win = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: width, height: height),
+                styleMask: [.titled, .closable],
+                backing: .buffered,
+                defer: false
+            )
+            win.isReleasedWhenClosed = false
+            win.appearance = NSAppearance(named: .aqua)
+            let hosting = NSHostingView(rootView: sheet)
+            hosting.frame = NSRect(x: 0, y: 0, width: width, height: height)
+            win.contentView = hosting
+            hosting.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.25))
+            hosting.layoutSubtreeIfNeeded()
+
+            func findFirstScrollView(in view: NSView) -> NSScrollView? {
+                if let sv = view as? NSScrollView { return sv }
+                for sub in view.subviews {
+                    if let found = findFirstScrollView(in: sub) { return found }
+                }
+                return nil
+            }
+            if let sv = findFirstScrollView(in: hosting), let docView = sv.documentView {
+                let targetY = max(0, docView.bounds.height - sv.contentView.bounds.height)
+                let scrollPoint = docView.isFlipped ? NSPoint(x: 0, y: targetY) : NSPoint(x: 0, y: 0)
+                sv.contentView.scroll(to: scrollPoint)
+                sv.reflectScrolledClipView(sv.contentView)
+            }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+            hosting.layoutSubtreeIfNeeded()
+
+            guard let rep = hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds) else { return }
+            hosting.cacheDisplay(in: hosting.bounds, to: rep)
+            if let png = rep.representation(using: .png, properties: [:]) {
+                try png.write(to: outDir.appendingPathComponent(filename))
+            }
+            win.close()
+        }
+
+        if let daytimeRule = coord.rules.first(where: { $0.name.contains("日间") }) ?? coord.rules.first {
+            try snapshotRuleEditorScrolledToBottom(
+                RuleEditorSheet(coordinator: coord, existingRule: daytimeRule),
+                filename: "03b_rule_editor_adaptive.png"
+            )
+            var explicitFilter = daytimeRule.smartFilter
+            explicitFilter.aspectCategories = [.standardLandscape, .ultrawide]
+            let prevFilter = daytimeRule.smartFilter
+            daytimeRule.smartFilter = explicitFilter
+            try snapshotRuleEditorScrolledToBottom(
+                RuleEditorSheet(coordinator: coord, existingRule: daytimeRule),
+                filename: "03c_rule_editor_explicit_aspects.png"
+            )
+            daytimeRule.smartFilter = prevFilter
+        }
 
         // 4. 网页原图采集页（含一条已入库记录缩略图与空格预览选中态检验）
         if let firstCollected = coord.wallpapers.first {
@@ -5346,6 +5404,167 @@ final class AuraWallCoreTests: XCTestCase {
         XCTAssertEqual(coord.selectedSection, .allWallpapers)
         XCTAssertEqual(coord.selectedWallpaperId, wpB.id)
         XCTAssertTrue(coord.isShowingInspector)
+    }
+
+    // MARK: - 33. 智能条件规则壁纸尺寸样式（横屏 / 宽屏 / 竖屏 / 方屏 / 根据屏幕自适应）测试
+
+    func testRuleAspectStyleSelectionAndScreenAdaptiveMatching() {
+        // 1. 校验四类尺寸样式短标签与所有用到的 SF Symbols 图标均在系统真实存在
+        XCTAssertEqual(AspectCategory.standardLandscape.ruleStyleLabel, "横屏")
+        XCTAssertEqual(AspectCategory.ultrawide.ruleStyleLabel, "宽屏")
+        XCTAssertEqual(AspectCategory.portrait.ruleStyleLabel, "竖屏")
+        XCTAssertEqual(AspectCategory.square.ruleStyleLabel, "方屏")
+
+        for symbol in ["display", "aspectratio"] + AspectCategory.allCases.map(\.iconName) {
+            XCTAssertNotNil(
+                NSImage(systemSymbolName: symbol, accessibilityDescription: nil),
+                "SF Symbol 图标 \(symbol) 必须有效且非空白"
+            )
+        }
+
+        let wpLandscape = WallpaperItem(
+            title: "标准横屏风景",
+            filePath: "/tmp/rule_aspect_land.jpg",
+            fileHash: "hash_rule_aspect_land",
+            pixelWidth: 3840,
+            pixelHeight: 2160,
+            brightness: .light
+        )
+        let wpUltrawide = WallpaperItem(
+            title: "21:9 超宽带鱼屏星河",
+            filePath: "/tmp/rule_aspect_ultra.jpg",
+            fileHash: "hash_rule_aspect_ultra",
+            pixelWidth: 3440,
+            pixelHeight: 1440,
+            brightness: .light
+        )
+        let wpPortrait = WallpaperItem(
+            title: "竖版插画",
+            filePath: "/tmp/rule_aspect_port.jpg",
+            fileHash: "hash_rule_aspect_port",
+            pixelWidth: 1600,
+            pixelHeight: 2560,
+            brightness: .light
+        )
+        let wpSquare = WallpaperItem(
+            title: "高清方屏艺术",
+            filePath: "/tmp/rule_aspect_sq.jpg",
+            fileHash: "hash_rule_aspect_sq",
+            pixelWidth: 2048,
+            pixelHeight: 2048,
+            brightness: .light
+        )
+        let allItems = [wpLandscape, wpUltrawide, wpPortrait, wpSquare]
+
+        let screenLandscape = ConnectedScreenInfo(id: "s_land", localizedName: "MacBook Pro", pixelWidth: 3024, pixelHeight: 1964, isBuiltIn: true)
+        let screenUltrawide = ConnectedScreenInfo(id: "s_ultra", localizedName: "LG UltraWide", pixelWidth: 3440, pixelHeight: 1440, isBuiltIn: false)
+        let screenPortrait = ConnectedScreenInfo(id: "s_port", localizedName: "Vertical Side", pixelWidth: 1440, pixelHeight: 2560, isBuiltIn: false)
+        let screenSquare = ConnectedScreenInfo(id: "s_sq", localizedName: "DualUp Square", pixelWidth: 2560, pixelHeight: 2880, isBuiltIn: false)
+
+        // 2. 「根据屏幕自适应」模式（aspectCategories 为空且 enforceAspectMatch = true）：四类显示器各自优先精准匹配同画幅壁纸
+        let adaptiveRule = ScheduleRuleItem(
+            name: "屏幕自适应测试",
+            priority: 0,
+            targetType: .smartFilter,
+            smartFilter: SmartFilterCriteria(brightnessLevels: [.light]),
+            enforceAspectMatch: true
+        )
+
+        XCTAssertEqual(
+            RuleEngine.candidateWallpapers(for: adaptiveRule, screen: screenLandscape, allWallpapers: allItems, albums: [], checkFileExistence: false).map(\.id),
+            [wpLandscape.id],
+            "标准横屏显示器在屏幕自适应下应优先精准匹配标准横屏壁纸，不混入 21:9 超宽图"
+        )
+        XCTAssertEqual(
+            RuleEngine.candidateWallpapers(for: adaptiveRule, screen: screenUltrawide, allWallpapers: allItems, albums: [], checkFileExistence: false).map(\.id),
+            [wpUltrawide.id],
+            "21:9 超宽显示器在屏幕自适应下应优先精准匹配宽屏壁纸"
+        )
+        XCTAssertEqual(
+            RuleEngine.candidateWallpapers(for: adaptiveRule, screen: screenPortrait, allWallpapers: allItems, albums: [], checkFileExistence: false).map(\.id),
+            [wpPortrait.id],
+            "竖屏显示器在屏幕自适应下应优先精准匹配竖屏壁纸"
+        )
+        XCTAssertEqual(
+            RuleEngine.candidateWallpapers(for: adaptiveRule, screen: screenSquare, allWallpapers: allItems, albums: [], checkFileExistence: false).map(\.id),
+            [wpSquare.id],
+            "方屏显示器在屏幕自适应下应优先精准匹配方屏壁纸"
+        )
+
+        // 验证同向比例优雅降级：当池中无 21:9 宽屏图时，超宽显示器自动降级使用标准横屏图，不会选到竖图
+        XCTAssertEqual(
+            RuleEngine.candidateWallpapers(for: adaptiveRule, screen: screenUltrawide, allWallpapers: [wpLandscape, wpPortrait], albums: [], checkFileExistence: false).map(\.id),
+            [wpLandscape.id]
+        )
+        // 当池中无竖图时，竖屏显示器自动降级使用近似方屏图
+        XCTAssertEqual(
+            RuleEngine.candidateWallpapers(for: adaptiveRule, screen: screenPortrait, allWallpapers: [wpLandscape, wpSquare], albums: [], checkFileExistence: false).map(\.id),
+            [wpSquare.id]
+        )
+
+        // 3. 显式指定具体尺寸组合（如在横屏显示器上手动勾选「横屏 + 竖屏」或单独勾选「方屏」）：严格尊重用户勾选，不被屏幕比例二次过滤吞掉
+        let explicitMixedRule = ScheduleRuleItem(
+            name: "显式横屏+竖屏",
+            priority: 10,
+            targetType: .smartFilter,
+            smartFilter: SmartFilterCriteria(
+                brightnessLevels: [.light],
+                aspectCategories: [.standardLandscape, .portrait]
+            ),
+            enforceAspectMatch: true
+        )
+        XCTAssertEqual(
+            Set(RuleEngine.candidateWallpapers(for: explicitMixedRule, screen: screenLandscape, allWallpapers: allItems, albums: [], checkFileExistence: false).map(\.id)),
+            Set([wpLandscape.id, wpPortrait.id]),
+            "手动指定横屏+竖屏组合时，横屏显示器也应完整保留用户显式选中的竖屏壁纸"
+        )
+        XCTAssertEqual(explicitMixedRule.smartFilter.summaryDescription, "亮色系 + 标准横屏/竖屏")
+
+        let explicitSquareRule = ScheduleRuleItem(
+            name: "仅方屏",
+            priority: 20,
+            targetType: .smartFilter,
+            smartFilter: SmartFilterCriteria(aspectCategories: [.square]),
+            enforceAspectMatch: true
+        )
+        XCTAssertEqual(
+            RuleEngine.candidateWallpapers(for: explicitSquareRule, screen: screenLandscape, allWallpapers: allItems, albums: [], checkFileExistence: false).map(\.id),
+            [wpSquare.id]
+        )
+
+        // 4. 关闭「根据屏幕自适应」且未指定尺寸（不限尺寸混播）：四类画幅全部保留
+        let unrestrictedRule = ScheduleRuleItem(
+            name: "全画幅不限",
+            priority: 30,
+            targetType: .smartFilter,
+            smartFilter: SmartFilterCriteria(brightnessLevels: [.light]),
+            enforceAspectMatch: false
+        )
+        XCTAssertEqual(
+            RuleEngine.candidateWallpapers(for: unrestrictedRule, screen: screenLandscape, allWallpapers: allItems, albums: [], checkFileExistence: false).count,
+            4
+        )
+
+        // 5. 验证弹窗实时预览统计与 RuleEngine 实际候选池计数严格一致
+        let adaptivePreview = RuleEngine.previewSmartFilterCandidates(
+            smartFilter: adaptiveRule.smartFilter,
+            enforceAspectMatch: true,
+            screen: screenLandscape,
+            allWallpapers: allItems,
+            checkFileExistence: false
+        )
+        XCTAssertEqual(adaptivePreview.baseMatchedCount, 4)
+        XCTAssertEqual(adaptivePreview.effectiveScreenMatchedCount, 1)
+
+        let explicitPreview = RuleEngine.previewSmartFilterCandidates(
+            smartFilter: explicitMixedRule.smartFilter,
+            enforceAspectMatch: true,
+            screen: screenLandscape,
+            allWallpapers: allItems,
+            checkFileExistence: false
+        )
+        XCTAssertEqual(explicitPreview.baseMatchedCount, 2)
+        XCTAssertEqual(explicitPreview.effectiveScreenMatchedCount, 2)
     }
 }
 

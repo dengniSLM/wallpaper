@@ -131,6 +131,26 @@ public enum AspectCategory: String, Codable, CaseIterable, Identifiable, Sendabl
         }
     }
 
+    /// 面向智能条件规则「尺寸」胶囊栏的精炼样式名称
+    public var ruleStyleLabel: String {
+        switch self {
+        case .standardLandscape: return "横屏"
+        case .ultrawide: return "宽屏"
+        case .portrait: return "竖屏"
+        case .square: return "方屏"
+        }
+    }
+
+    /// 面向智能条件规则「尺寸」胶囊栏的悬停比例说明
+    public var ruleStyleTooltip: String {
+        switch self {
+        case .standardLandscape: return "标准横屏壁纸（16:9 / 16:10 / 3:2 / 4:3）"
+        case .ultrawide: return "超宽带鱼屏壁纸（21:9 / 32:9）"
+        case .portrait: return "竖屏构图壁纸（9:16 / 2:3 / 3:4）"
+        case .square: return "方形构图壁纸（1:1）"
+        }
+    }
+
     public var iconName: String {
         switch self {
         case .standardLandscape: return "rectangle"

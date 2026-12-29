@@ -211,7 +211,10 @@ public struct SmartFilterCriteria: Codable, Equatable, Sendable {
             parts.append(styleCategories.map(\.rawValue).sorted().joined(separator: "/"))
         }
         if !aspectCategories.isEmpty {
-            parts.append(aspectCategories.map(\.shortLabel).sorted().joined(separator: "/"))
+            let orderedLabels = AspectCategory.allCases
+                .filter { aspectCategories.contains($0) }
+                .map(\.shortLabel)
+            parts.append(orderedLabels.joined(separator: "/"))
         }
         if let minRes = minimumResolution {
             parts.append("≥\(minRes.rawValue)")
