@@ -893,6 +893,14 @@ struct DuplicateGroupCardView: View {
                 }
                 .clipped()
                 .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .background {
+                    if isPreviewFocused {
+                        QuickLookSelectedCardAnchor(
+                            anchorKey: tileAnchorKey,
+                            layout: .aspectFill(topCornerRadius: 9, bottomCornerRadius: 9)
+                        )
+                    }
+                }
                 .overlay(alignment: .bottomTrailing) {
                     if wallpaper.isFavorite {
                         Image(systemName: "heart.fill")
@@ -977,11 +985,6 @@ struct DuplicateGroupCardView: View {
         }
         .padding(11)
         .id("dup_tile_\(wallpaper.id.uuidString)")
-        .background {
-            if isPreviewFocused {
-                QuickLookSelectedCardAnchor(anchorKey: tileAnchorKey)
-            }
-        }
         .nativeCardClick(
             onSingleClick: {
                 QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
@@ -2184,7 +2187,12 @@ public struct DuplicateMultiZoomComparisonSheet: View {
             }
             .background {
                 if isZoomFocused {
-                    QuickLookSelectedCardAnchor(anchorKey: "dup_zoom:\(wallpaper.id.uuidString)")
+                    QuickLookSelectedCardAnchor(
+                        anchorKey: "dup_zoom:\(wallpaper.id.uuidString)",
+                        layout: zoomOption == .fit
+                            ? .aspectFit(horizontalInset: 6, verticalInset: 6, cornerRadius: 0)
+                            : .aspectFill(topCornerRadius: 10, bottomCornerRadius: 10)
+                    )
                 }
             }
             .background(RoundedRectangle(cornerRadius: 10).fill(Color.black.opacity(0.18)))

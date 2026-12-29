@@ -305,6 +305,14 @@ public struct WebCollectorView: View {
                                 }
                                 .clipped()
                                 .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                .background {
+                                    if isSelectedForPreview {
+                                        QuickLookSelectedCardAnchor(
+                                            anchorKey: "collector:\(wp.id.uuidString)",
+                                            layout: .aspectFill(topCornerRadius: 6, bottomCornerRadius: 6)
+                                        )
+                                    }
+                                }
                                 .overlay(
                                     RoundedRectangle(cornerRadius: 6, style: .continuous)
                                         .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.8)
@@ -375,11 +383,6 @@ public struct WebCollectorView: View {
                         }
                     }
                     .padding(12)
-                    .background {
-                        if isSelectedForPreview, let wp = linkedWP {
-                            QuickLookSelectedCardAnchor(anchorKey: "collector:\(wp.id.uuidString)")
-                        }
-                    }
                     .nativeCardClick(
                         isEnabled: linkedWP != nil && !(linkedWP?.isGlobalBlocked ?? true),
                         onSingleClick: {

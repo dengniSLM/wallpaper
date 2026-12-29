@@ -517,7 +517,10 @@ public struct RuleEditorSheet: View {
                                 }
                                 .clipped()
                                 .background {
-                                    QuickLookSelectedCardAnchor(anchorKey: "rule_single:\(wp.id.uuidString)")
+                                    QuickLookSelectedCardAnchor(
+                                        anchorKey: "rule_single:\(wp.id.uuidString)",
+                                        layout: .aspectFill(topCornerRadius: 8, bottomCornerRadius: 8)
+                                    )
                                 }
                                 .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                                 .overlay(

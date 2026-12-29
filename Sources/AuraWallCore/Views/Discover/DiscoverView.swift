@@ -327,7 +327,10 @@ public struct DiscoverView: View {
                     .clipped()
                     .background {
                         if isSeedSelected {
-                            QuickLookSelectedCardAnchor(anchorKey: "discover_seed:\(seed.seedKey)")
+                            QuickLookSelectedCardAnchor(
+                                anchorKey: "discover_seed:\(seed.seedKey)",
+                                layout: .aspectFill(topCornerRadius: 7, bottomCornerRadius: 7)
+                            )
                         }
                     }
                     .nativeCardClick(
@@ -1594,6 +1597,14 @@ public struct DiscoverView: View {
                                             }
                                         }
                                         .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                                        .background {
+                                            if isQuickSeedFocused {
+                                                QuickLookSelectedCardAnchor(
+                                                    anchorKey: "discover_quickseed:\(item.id.uuidString)",
+                                                    layout: .aspectFill(topCornerRadius: 9, bottomCornerRadius: 9)
+                                                )
+                                            }
+                                        }
 
                                     HStack(spacing: 4) {
                                         Circle()
@@ -1608,11 +1619,6 @@ public struct DiscoverView: View {
                                     .allowsHitTesting(false)
                                 }
                                 .padding(7)
-                                .background {
-                                    if isQuickSeedFocused {
-                                        QuickLookSelectedCardAnchor(anchorKey: "discover_quickseed:\(item.id.uuidString)")
-                                    }
-                                }
                                 .nativeCardClick(
                                     onSingleClick: {
                                         QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
@@ -1740,6 +1746,14 @@ public struct DiscoverView: View {
                                         .allowsHitTesting(false)
                                 }
                                 .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                .background {
+                                    if isLocalSimilarSelected {
+                                        QuickLookSelectedCardAnchor(
+                                            anchorKey: "discover_local:\(wp.id.uuidString)",
+                                            layout: .aspectFill(topCornerRadius: 8, bottomCornerRadius: 8)
+                                        )
+                                    }
+                                }
 
                             HStack(spacing: 5) {
                                 Text(wp.displayTitle)
@@ -1810,11 +1824,6 @@ public struct DiscoverView: View {
                             }
                         }
                         .padding(7)
-                        .background {
-                            if isLocalSimilarSelected {
-                                QuickLookSelectedCardAnchor(anchorKey: "discover_local:\(wp.id.uuidString)")
-                            }
-                        }
                         .nativeCardClick(
                             onSingleClick: {
                                 QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
@@ -2677,6 +2686,16 @@ private struct DiscoverCandidateCardView: View {
                     .padding(8)
                     .help("更多反馈与画师屏蔽选项")
                 }
+                .background {
+                    if isQuickLookSelected && !isSoftDisliked {
+                        QuickLookSelectedCardAnchor(
+                            anchorKey: "discover:\(candidate.uniqueKey)",
+                            layout: isPortraitArtwork
+                                ? .aspectFit(horizontalInset: 8, verticalInset: 5, cornerRadius: 6)
+                                : .aspectFill(topCornerRadius: 13, bottomCornerRadius: 0)
+                        )
+                    }
+                }
 
             // 2. 卡片底部信息与操作底座
             VStack(alignment: .leading, spacing: 8) {
@@ -2989,11 +3008,6 @@ private struct DiscoverCandidateCardView: View {
                 .padding(.top, 2)
             }
         .padding(11)
-        }
-        .background {
-            if isQuickLookSelected && !isSoftDisliked {
-                QuickLookSelectedCardAnchor(anchorKey: "discover:\(candidate.uniqueKey)")
-            }
         }
         .nativeCardClick(
             isEnabled: !isSoftDisliked,
@@ -3537,7 +3551,10 @@ struct DiscoverCandidateDetailSheet: View {
                     .padding(14)
                 }
                 .background {
-                    QuickLookSelectedCardAnchor(anchorKey: "discover_sheet:\(candidate.uniqueKey)")
+                    QuickLookSelectedCardAnchor(
+                        anchorKey: "discover_sheet:\(candidate.uniqueKey)",
+                        layout: .aspectFit(horizontalInset: 14, verticalInset: 14, cornerRadius: 0)
+                    )
                 }
                 .nativeCardClick(
                     onSingleClick: {
