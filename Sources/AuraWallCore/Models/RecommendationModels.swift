@@ -1163,6 +1163,8 @@ public struct DesktopTrialSession: Equatable, Sendable {
     public let startedAt: Date
     public let savedActiveScreenWallpapers: [String: UUID]
     public let savedActiveScreenScalingModes: [String: WallpaperScalingMode]
+    public let savedActiveSpaceWallpapers: [String: UUID]
+    public let savedActiveSpaceScalingModes: [String: WallpaperScalingMode]
     public let savedSystemDesktopURLsByScreenId: [String: URL]
     public let wasEnginePausedBeforeTrial: Bool
 
@@ -1172,6 +1174,8 @@ public struct DesktopTrialSession: Equatable, Sendable {
         startedAt: Date = Date(),
         savedActiveScreenWallpapers: [String: UUID],
         savedActiveScreenScalingModes: [String: WallpaperScalingMode],
+        savedActiveSpaceWallpapers: [String: UUID] = [:],
+        savedActiveSpaceScalingModes: [String: WallpaperScalingMode] = [:],
         savedSystemDesktopURLsByScreenId: [String: URL],
         wasEnginePausedBeforeTrial: Bool
     ) {
@@ -1180,6 +1184,8 @@ public struct DesktopTrialSession: Equatable, Sendable {
         self.startedAt = startedAt
         self.savedActiveScreenWallpapers = savedActiveScreenWallpapers
         self.savedActiveScreenScalingModes = savedActiveScreenScalingModes
+        self.savedActiveSpaceWallpapers = savedActiveSpaceWallpapers
+        self.savedActiveSpaceScalingModes = savedActiveSpaceScalingModes
         self.savedSystemDesktopURLsByScreenId = savedSystemDesktopURLsByScreenId
         self.wasEnginePausedBeforeTrial = wasEnginePausedBeforeTrial
     }

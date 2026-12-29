@@ -230,8 +230,12 @@ public struct SettingsView: View {
             Toggle("默认兜底池自动优先抽取与当前 macOS 浅色 / 深色外观相匹配的壁纸", isOn: $coordinator.fallbackFollowAppearance)
                 .font(.system(size: 13))
 
-            Toggle("切换 macOS 桌面空间（Spaces）时自动同步当前壁纸（防止未开「在所有空间中显示」时残留旧壁纸或系统轮播）", isOn: $coordinator.syncWallpaperAcrossSpaces)
-                .font(.system(size: 13))
+            desktopSpaceStrategyControlBox
+
+            if !coordinator.isIndependentSpaceWallpaperMode {
+                Toggle("切换 macOS 桌面空间（Spaces）时自动同步当前壁纸（防止未开「在所有空间中显示」时残留旧壁纸或系统轮播）", isOn: $coordinator.syncWallpaperAcrossSpaces)
+                    .font(.system(size: 13))
+            }
 
             Divider().opacity(0.45)
 
@@ -284,10 +288,14 @@ public struct SettingsView: View {
             }
 
             HStack(spacing: 8) {
-                Image(systemName: "sparkles.rectangle.stack")
+                Image(systemName: coordinator.isIndependentSpaceWallpaperMode ? "squares.leading.rectangle" : "sparkles.rectangle.stack")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
-                Text("原生桌面层永驻桌面图标下方零闪烁托底，并在后台防抖通知系统同步锁屏与空间缩略图。建议在系统墙纸设置中开启「在所有空间中显示」以停用系统残留的旧文件夹轮播。")
+                Text(
+                    coordinator.isIndependentSpaceWallpaperMode
+                    ? "多桌面独立模式下，各桌面空间拥有专属原生桌面层并在切换空间时自动更新调度中心缩略图；请保持系统墙纸设置中关闭「在所有空间中显示」。"
+                    : "原生桌面层永驻桌面图标下方零闪烁托底，并在后台防抖通知系统同步锁屏与空间缩略图。建议在系统墙纸设置中开启「在所有空间中显示」以停用系统残留的旧文件夹轮播。"
+                )
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                 Spacer(minLength: 8)
@@ -300,7 +308,7 @@ public struct SettingsView: View {
                         .font(.system(size: 11))
                 }
                 .controlSize(.mini)
-                .help("打开 macOS「系统设置 -> 墙纸」，可开启「在所有空间中显示」以彻底停用系统后台历史空间的文件夹轮播")
+                .help("打开 macOS「系统设置 -> 墙纸」配置「在所有空间中显示」开关")
 
                 Button {
                     coordinator.releaseDesktopOverlayToSystem()
@@ -314,6 +322,139 @@ public struct SettingsView: View {
         }
         .padding(16)
         .glassCard(cornerRadius: 14)
+    }
+
+    @ViewBuilder
+    private var desktopSpaceStrategyControlBox: some View {
+        let screenCount = coordinator.environment.screens.count
+        let primarySpaceCount = max(1, coordinator.primaryScreenSpaces.count)
+        let totalSpaces = coordinator.environment.totalDesktopSpaceCount
+        let summaryBadgeText = screenCount >= 2
+            ? "主屏 \(primarySpaceCount) 个桌面 · 全屏共 \(totalSpaces) 个"
+            : "当前共 \(primarySpaceCount) 个桌面"
+
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 10) {
+                Label("同一屏幕多桌面（Spaces）：", systemImage: "squares.leading.rectangle")
+                    .font(.system(size: 12.5, weight: .medium))
+
+                HStack(spacing: 4) {
+                    ForEach(DesktopSpaceWallpaperMode.allCases) { mode in
+                        let selected = (coordinator.desktopSpaceMode == mode)
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.16)) {
+                                coordinator.desktopSpaceMode = mode
+                            }
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: mode.iconName)
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                Text(mode.displayName)
+                                    .font(.system(size: 11.5, weight: selected ? .semibold : .regular))
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4.5)
+                            .background(
+                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                    .fill(selected ? Color.accentColor : Color.clear)
+                            )
+                            .foregroundStyle(selected ? .white : .primary)
+                            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(3)
+                .background(
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .fill(Color.primary.opacity(0.055))
+                )
+
+                Text(summaryBadgeText)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Capsule().fill(Color.primary.opacity(0.05)))
+
+                Spacer(minLength: 4)
+
+                if coordinator.isIndependentSpaceWallpaperMode {
+                    Button {
+                        coordinator.switchNextWallpaper(reason: "为各桌面空间重新分配不同壁纸")
+                    } label: {
+                        Label("各桌面重抽壁纸", systemImage: "arrow.triangle.2.circlepath")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .controlSize(.small)
+                    .help("立即为每个桌面空间重新抽取互不重复的壁纸")
+                }
+            }
+
+            if coordinator.isIndependentSpaceWallpaperMode {
+                let multiScreens = coordinator.environment.screens.count >= 2
+                FlowTagLayout(spacing: 6) {
+                    ForEach(coordinator.environment.screens) { sc in
+                        let screenSpaces = coordinator.spaces(for: sc)
+                        ForEach(screenSpaces) { sp in
+                            let boundItem = coordinator.activeWallpaper(for: sc, space: sp)
+                            let spacePrefix = multiScreens ? "\(sc.localizedName) · \(sp.displayTitle)" : sp.displayTitle
+                            Button {
+                                if let wp = boundItem {
+                                    coordinator.selectedWallpaperId = wp.id
+                                    coordinator.selectedSection = .allWallpapers
+                                }
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Circle()
+                                        .fill(sp.isActive ? Color.green : Color.secondary.opacity(0.45))
+                                        .frame(width: 6, height: 6)
+                                    Text(sp.isActive ? "\(spacePrefix) (当前)" : spacePrefix)
+                                        .font(.system(size: 11, weight: sp.isActive ? .semibold : .medium))
+                                    if let wp = boundItem {
+                                        Text("· \( String(wp.displayTitle.prefix(12)) )")
+                                            .font(.system(size: 10.5))
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                .padding(.horizontal, 8.5)
+                                .padding(.vertical, 3.5)
+                                .background(
+                                    Capsule()
+                                        .fill(sp.isActive ? Color.accentColor.opacity(0.13) : Color.primary.opacity(0.045))
+                                )
+                                .overlay(
+                                    Capsule()
+                                        .strokeBorder(sp.isActive ? Color.accentColor.opacity(0.42) : Color.primary.opacity(0.08), lineWidth: 0.8)
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .help(boundItem.map { "\(spacePrefix) 当前壁纸：\($0.displayTitle)（点击前往图库定位）" } ?? spacePrefix)
+                        }
+                    }
+                }
+
+                if coordinator.isMacOSSystemShowOnAllSpacesEnabled {
+                    HStack(spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.orange)
+                        Text("检测到 macOS 系统墙纸开启了「在所有空间中显示」，建议在系统墙纸设置中将其关闭，以便调度中心（Mission Control）顶部缩略图也能独立展示各桌面壁纸。")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.orange)
+                    }
+                }
+            }
+        }
+        .padding(11)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(Color.primary.opacity(0.03))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.07), lineWidth: 0.8)
+        )
     }
 
     private var privacyAndContentRatingSection: some View {

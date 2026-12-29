@@ -17,6 +17,29 @@ public final class WallpaperApplier {
     public static let systemSyncDebounceSeconds: TimeInterval = 3.2
     /// 切换 macOS 多桌面空间（Spaces）后向系统补发新空间壁纸通知的静默防抖秒数
     public static let spaceSyncDebounceSeconds: TimeInterval = 2.5
+    /// 多桌面独立壁纸模式下首次切入尚未同步缩略图的空间时的轻快防抖秒数
+    public static let perSpaceSyncDebounceSeconds: TimeInterval = 0.95
+
+    /// 只读检测 macOS「系统设置 -> 墙纸」是否开启了「在所有空间中显示」：
+    /// 当系统 Index.plist 顶层 `AllSpacesAndDisplays` 下存在 `Desktop` 配置（或 Type 为 all/linked）时代表开启了全空间联动。
+    nonisolated public static func isSystemShowOnAllSpacesEnabled(plistURL: URL? = nil) -> Bool {
+        let targetURL = plistURL ?? FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/com.apple.wallpaper/Store/Index.plist")
+        guard FileManager.default.fileExists(atPath: targetURL.path),
+              let data = try? Data(contentsOf: targetURL),
+              let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
+              let allSpaces = plist["AllSpacesAndDisplays"] as? [String: Any] else {
+            return false
+        }
+        if allSpaces["Desktop"] != nil {
+            return true
+        }
+        if let rawType = (allSpaces["Type"] as? String)?.lowercased(),
+           rawType == "all" || rawType == "linked" || rawType == "desktop" {
+            return true
+        }
+        return false
+    }
 
     /// 综合环境变量、XCTest 运行时类与进程/参数特征，可靠识别所有测试运行器（含 SwiftPM `swift test`）
     nonisolated public static func detectTestEnvironment(
@@ -69,14 +92,25 @@ public final class WallpaperApplier {
         attributes: .concurrent
     )
 
-    /// 各显示器最近一次已请求应用的目标壁纸轻量元数据（内存 O(1) 权威状态，避免跨进程轮询 NSWorkspace）
-    private var lastAppliedByScreen: [UInt32: LastAppliedMetadata] = [:]
-    /// 各显示器最近一次已通知 macOS WallpaperAgent 落盘成功的记录（按空间代数幂等去重并复用本地桥接图）
-    private var lastSystemSyncedByScreen: [UInt32: SystemSyncedRecord] = [:]
-    /// 各显示器对应的原生桌面层窗口状态（Key: NSScreenNumber，动画完毕立即原子落底释放旧纹理，仅保留单层静态 CALayer）
-    private var transitionStates: [UInt32: ScreenTransitionState] = [:]
-    /// 各显示器异步解码请求代际序号（防止极速连点时慢盘旧解码结果晚到覆盖新请求）
-    private var renderGenerationByScreen: [UInt32: UInt64] = [:]
+    /// 桌面承载表面复合键（spaceNumber == nil 代表跨所有空间统一层；非 nil 代表专属绑定至该桌面空间的单空间层）
+    public struct DesktopSurfaceKey: Hashable, Sendable {
+        public let screenNumber: UInt32
+        public let spaceNumber: UInt64?
+
+        public init(screenNumber: UInt32, spaceNumber: UInt64? = nil) {
+            self.screenNumber = screenNumber
+            self.spaceNumber = spaceNumber
+        }
+    }
+
+    /// 各桌面表面最近一次已请求应用的目标壁纸轻量元数据（内存 O(1) 权威状态，避免跨进程轮询 NSWorkspace）
+    private var lastAppliedBySurface: [DesktopSurfaceKey: LastAppliedMetadata] = [:]
+    /// 各桌面表面最近一次已通知 macOS WallpaperAgent 落盘成功的记录（按空间幂等去重并复用本地桥接图）
+    private var lastSystemSyncedBySurface: [DesktopSurfaceKey: SystemSyncedRecord] = [:]
+    /// 各桌面表面对应的原生桌面层窗口状态（动画完毕立即原子落底释放旧纹理，仅保留单层静态 CALayer）
+    private var transitionStates: [DesktopSurfaceKey: ScreenTransitionState] = [:]
+    /// 各桌面表面异步解码请求代际序号（防止极速连点时慢盘旧解码结果晚到覆盖新请求）
+    private var renderGenerationBySurface: [DesktopSurfaceKey: UInt64] = [:]
 
     /// 待防抖稳定后通知 NSWorkspace（更新锁屏、系统设置墙纸面板与调度中心空间缩略图）的每块显示器最终作业
     private var pendingJobsByScreen: [UInt32: PendingSystemWallpaperJob] = [:]
@@ -134,11 +168,47 @@ public final class WallpaperApplier {
         )
     }
 
-    /// 判断指定物理显示器当前是否已挂载可见的 AuraWall 原生桌面托底层
-    public func hasVisibleOverlay(for screen: NSScreen) -> Bool {
+    /// 判断指定物理显示器（及可选特定桌面空间）当前是否已挂载可见的 AuraWall 原生桌面托底层
+    public func hasVisibleOverlay(for screen: NSScreen, spaceNumber: UInt64? = nil) -> Bool {
+        guard !isReleasingOverlays else { return false }
         let screenNum = Self.extractScreenNumber(from: screen)
-        guard let state = transitionStates[screenNum] else { return false }
-        return state.window.isVisible && state.activeTargetSpec != nil && !isReleasingOverlays
+        let effectiveSpace = (spaceNumber != nil && SpaceWindowBinder.isAvailable) ? spaceNumber : nil
+        let key = DesktopSurfaceKey(screenNumber: screenNum, spaceNumber: effectiveSpace)
+        guard let state = transitionStates[key] else { return false }
+        return state.window.isVisible && state.activeTargetSpec != nil
+    }
+
+    /// 清理用户在调度中心已关闭的失效桌面空间窗口与纹理缓存，防止显存残留
+    public func pruneStaleSpaceOverlays(validSpacesByScreen: [(screen: NSScreen, spaceNumbers: Set<UInt64>)]) {
+        var validMap: [UInt32: Set<UInt64>] = [:]
+        for entry in validSpacesByScreen {
+            let num = Self.extractScreenNumber(from: entry.screen)
+            validMap[num] = entry.spaceNumbers
+        }
+
+        let staleKeys = transitionStates.keys.filter { key in
+            guard let sp = key.spaceNumber else { return false }
+            guard let allowed = validMap[key.screenNumber] else { return false }
+            return !allowed.contains(sp)
+        }
+
+        for key in staleKeys {
+            removeAndCloseSurface(forKey: key)
+        }
+    }
+
+    private func removeAndCloseSurface(forKey key: DesktopSurfaceKey) {
+        lastAppliedBySurface.removeValue(forKey: key)
+        lastSystemSyncedBySurface.removeValue(forKey: key)
+        renderGenerationBySurface[key] = (renderGenerationBySurface[key] ?? 0) &+ 1
+        if let removed = transitionStates.removeValue(forKey: key) {
+            removed.settleTask?.cancel()
+            removed.settleTask = nil
+            removed.window.orderOut(nil)
+            removed.backdropView.releaseLayerContents()
+            removed.activeTargetSpec = nil
+            removed.window.close()
+        }
     }
 
     /// 确保所有已激活的原生桌面托底层保持可见并稳居 kCGDesktopWindowLevel（不受应用隐藏、关闭主窗口切 .accessory 或空间切换影响）
@@ -148,7 +218,7 @@ public final class WallpaperApplier {
         let iconLevel = Int(CGWindowLevelForKey(.desktopIconWindow))
         let targetLevel = NSWindow.Level(rawValue: min(desktopLevel, iconLevel - 1))
 
-        for state in transitionStates.values where state.activeTargetSpec != nil {
+        for (key, state) in transitionStates where state.activeTargetSpec != nil {
             if state.window.level != targetLevel {
                 state.window.level = targetLevel
             }
@@ -156,12 +226,20 @@ public final class WallpaperApplier {
                 state.window.alphaValue = 1.0
             }
             state.window.orderFrontRegardless()
+            if let sp = key.spaceNumber {
+                SpaceWindowBinder.bindWindow(
+                    state.window,
+                    exclusivelyTo: sp,
+                    knownSiblingSpaces: state.knownSiblingSpaces
+                )
+            }
         }
     }
 
-    /// 为单个 NSScreen 设置桌面壁纸：
+    /// 为单个 NSScreen（或该屏幕下的指定桌面空间 Space）设置桌面壁纸：
     /// 1. 后台高优硬件降采样解码（不阻塞主线程 UI），随后在 kCGDesktopWindowLevel 执行零撕裂 GPU 柔和淡入并单层静态常驻托底；
-    /// 2. 后台采用防抖节流 + 本地高速实体桥接图通知 macOS WallpaperAgent（同步更新锁屏、调度中心缩略图并覆盖系统文件夹轮播，杜绝 OneDrive 超时与 XPC 4099 崩溃）。
+    /// 2. 当指定了 `targetSpaceNumber` 时，创建并精确绑定专属该桌面空间的原生托底层（后台空间零闪烁静默就位，三指滑动原生视差跟随）；
+    /// 3. 对当前激活桌面空间采用防抖节流 + 本地高速实体桥接图通知 macOS WallpaperAgent（同步更新锁屏与调度中心各空间独立缩略图）。
     @discardableResult
     public func applyWallpaper(
         fileURL: URL,
@@ -169,6 +247,9 @@ public final class WallpaperApplier {
         scalingMode: WallpaperScalingMode,
         preferDarkBackdrop: Bool,
         to screen: NSScreen,
+        targetSpaceNumber: UInt64? = nil,
+        isTargetSpaceCurrentlyActive: Bool = true,
+        siblingSpaceNumbersOnScreen: [UInt64] = [],
         transition overrideTransition: WallpaperTransitionStyle? = nil,
         syncToSystem: Bool = true
     ) -> Bool {
@@ -178,24 +259,36 @@ public final class WallpaperApplier {
 
         isReleasingOverlays = false
         let screenNum = Self.extractScreenNumber(from: screen)
+        let canBindPerSpace = SpaceWindowBinder.isAvailable
+        let effectiveSurfaceSpace: UInt64? = (targetSpaceNumber != nil && canBindPerSpace) ? targetSpaceNumber : nil
+        let logicalKey = DesktopSurfaceKey(screenNumber: screenNum, spaceNumber: targetSpaceNumber)
+        let surfaceKey = DesktopSurfaceKey(screenNumber: screenNum, spaceNumber: effectiveSurfaceSpace)
+
         let targetStandard = fileURL.resolvingSymlinksInPath().standardizedFileURL
         let baseColor = NSColor(hexString: primaryHex) ?? NSColor(srgbRed: 0.12, green: 0.13, blue: 0.16, alpha: 1.0)
         let backdropColor = baseColor.ambientBackdropColor(preferDark: preferDarkBackdrop)
         let options = Self.buildDesktopImageOptions(scalingMode: scalingMode, backdropColor: backdropColor)
-        let previousApplied = lastAppliedByScreen[screenNum]
+        let previousApplied = lastAppliedBySurface[surfaceKey] ?? lastAppliedBySurface[logicalKey]
 
-        lastAppliedByScreen[screenNum] = LastAppliedMetadata(
+        let newAppliedMeta = LastAppliedMetadata(
             standardizedFileURL: targetStandard,
             scalingMode: scalingMode,
             backdropColor: backdropColor
         )
+        lastAppliedBySurface[logicalKey] = newAppliedMeta
+        lastAppliedBySurface[surfaceKey] = newAppliedMeta
 
         if isRunningTests {
             return true
         }
 
+        // 极端兜底：若运行环境不支持跨空间窗口绑定且目标空间并非当前激活空间，仅记录元数据，待用户切入该空间时即时渲染
+        if targetSpaceNumber != nil && !canBindPerSpace && !isTargetSpaceCurrentlyActive {
+            return true
+        }
+
         let effectiveStyle = overrideTransition ?? transitionStyle
-        let shouldAnimate = shouldPerformCrossfade(
+        let shouldAnimate = isTargetSpaceCurrentlyActive && shouldPerformCrossfade(
             targetStandardURL: targetStandard,
             targetScalingMode: scalingMode,
             targetOptions: options,
@@ -206,8 +299,8 @@ public final class WallpaperApplier {
         )
         let duration = shouldAnimate ? effectiveStyle.durationSeconds : 0
 
-        let generation = (renderGenerationByScreen[screenNum] ?? 0) &+ 1
-        renderGenerationByScreen[screenNum] = generation
+        let generation = (renderGenerationBySurface[surfaceKey] ?? 0) &+ 1
+        renderGenerationBySurface[surfaceKey] = generation
 
         let screenSize = screen.frame.size
         let backingScale = screen.backingScaleFactor
@@ -223,7 +316,7 @@ public final class WallpaperApplier {
             DispatchQueue.main.async { [weak self] in
                 // 若目标显示器在异步解码期间已离线或编号重排，直接丢弃本次过时渲染（严禁回退至 NSScreen.screens.first 导致副屏壁纸错位覆盖主屏幕引发二次跳变）
                 guard let self = self,
-                      self.renderGenerationByScreen[screenNum] == generation,
+                      self.renderGenerationBySurface[surfaceKey] == generation,
                       !self.isReleasingOverlays,
                       let liveScreen = Self.findLiveScreen(forNumber: screenNum),
                       let newLoaded = loaded else {
@@ -240,7 +333,7 @@ public final class WallpaperApplier {
                 )
                 let oldSpec: BackdropRenderSpec? = duration > 0.05
                     ? self.resolveOldBackdropSpec(
-                        screenNumber: screenNum,
+                        surfaceKey: surfaceKey,
                         previousApplied: previousApplied,
                         on: liveScreen
                     )
@@ -250,13 +343,31 @@ public final class WallpaperApplier {
                     oldSpec: oldSpec,
                     newSpec: newSpec,
                     duration: duration,
-                    screenNumber: screenNum,
+                    surfaceKey: surfaceKey,
+                    isTargetSpaceActive: isTargetSpaceCurrentlyActive,
+                    siblingSpaceNumbers: siblingSpaceNumbersOnScreen,
                     on: liveScreen
                 )
 
-                if syncToSystem {
+                // 模式切换衔接：当独立空间窗口就位后自动撤除旧的全空间统一遮挡层；反之切回统一模式后撤除所有旧独立空间子窗口
+                if effectiveSurfaceSpace != nil {
+                    let unifiedKey = DesktopSurfaceKey(screenNumber: screenNum, spaceNumber: nil)
+                    if self.transitionStates[unifiedKey] != nil {
+                        self.removeAndCloseSurface(forKey: unifiedKey)
+                    }
+                } else {
+                    let perSpaceKeys = self.transitionStates.keys.filter {
+                        $0.screenNumber == screenNum && $0.spaceNumber != nil
+                    }
+                    for k in perSpaceKeys {
+                        self.removeAndCloseSurface(forKey: k)
+                    }
+                }
+
+                if syncToSystem && isTargetSpaceCurrentlyActive {
                     self.enqueuePendingSystemSyncJob(
                         screenNumber: screenNum,
+                        targetSpaceNumber: targetSpaceNumber,
                         screen: liveScreen,
                         sourceStandardURL: targetStandard,
                         scalingMode: scalingMode,
@@ -271,38 +382,80 @@ public final class WallpaperApplier {
         return true
     }
 
-    /// 切换 macOS 桌面空间（Spaces）时：第 0ms 零闪烁守护桌面层，并在稳定驻留新空间后后台静默通知系统覆盖新空间的残留轮播与调度中心缩略图
+    /// 切换 macOS 桌面空间（Spaces）时（全空间统一模式兼容入口）
     public func scheduleCurrentSpaceSystemSync(
         targets: [(screen: NSScreen, fileURL: URL, primaryHex: String, scalingMode: WallpaperScalingMode)],
+        preferDarkBackdrop: Bool
+    ) {
+        let mapped = targets.map { (screen: $0.screen, spaceNumber: nil as UInt64?, fileURL: $0.fileURL, primaryHex: $0.primaryHex, scalingMode: $0.scalingMode) }
+        scheduleCurrentSpaceSystemSync(targets: mapped, preferDarkBackdrop: preferDarkBackdrop)
+    }
+
+    /// 切换 macOS 桌面空间（Spaces）时：第 0ms 零闪烁守护桌面层，并在稳定驻留新空间后后台静默通知系统更新该空间的调度中心缩略图
+    public func scheduleCurrentSpaceSystemSync(
+        targets: [(screen: NSScreen, spaceNumber: UInt64?, fileURL: URL, primaryHex: String, scalingMode: WallpaperScalingMode)],
         preferDarkBackdrop: Bool
     ) {
         guard !isRunningTests, !isReleasingOverlays, !targets.isEmpty else { return }
         ensureDesktopOverlaysVisible()
 
         var queuedAny = false
+        var hasPerSpaceTarget = false
+
         for entry in targets {
             guard Self.isLocalRegularImageFileAvailable(at: entry.fileURL) else { continue }
             let screenNum = Self.extractScreenNumber(from: entry.screen)
             let targetStandard = entry.fileURL.resolvingSymlinksInPath().standardizedFileURL
+            let syncKey = DesktopSurfaceKey(screenNumber: screenNum, spaceNumber: entry.spaceNumber)
 
-            // 若当前桌面空间下该显示器已同步过同一张壁纸与缩放模式，直接跳过，零 XPC 开销
-            if let synced = lastSystemSyncedByScreen[screenNum],
-               synced.spaceEpoch == currentSpaceEpoch,
-               synced.standardizedSourceURL == targetStandard,
-               synced.scalingMode == entry.scalingMode {
-                continue
+            if entry.spaceNumber != nil {
+                hasPerSpaceTarget = true
+                // 极端环境不支持跨空间窗口绑定时，在切入该空间瞬间即时切换单窗口画面
+                if !SpaceWindowBinder.isAvailable {
+                    _ = applyWallpaper(
+                        fileURL: entry.fileURL,
+                        primaryHex: entry.primaryHex,
+                        scalingMode: entry.scalingMode,
+                        preferDarkBackdrop: preferDarkBackdrop,
+                        to: entry.screen,
+                        targetSpaceNumber: entry.spaceNumber,
+                        isTargetSpaceCurrentlyActive: true,
+                        transition: WallpaperTransitionStyle.none,
+                        syncToSystem: true
+                    )
+                    continue
+                }
+                // 多桌面独立模式下：若该具体桌面空间已向系统同步过同一张壁纸与缩放模式，直接跳过，零重复 XPC 开销
+                if let synced = lastSystemSyncedBySurface[syncKey],
+                   synced.standardizedSourceURL == targetStandard,
+                   synced.scalingMode == entry.scalingMode {
+                    continue
+                }
+            } else {
+                // 全空间统一模式下：按空间切换代数检查当前空间是否已同步过该壁纸
+                if let synced = lastSystemSyncedBySurface[syncKey],
+                   synced.spaceEpoch == currentSpaceEpoch,
+                   synced.standardizedSourceURL == targetStandard,
+                   synced.scalingMode == entry.scalingMode {
+                    continue
+                }
             }
 
             let baseColor = NSColor(hexString: entry.primaryHex) ?? NSColor(srgbRed: 0.12, green: 0.13, blue: 0.16, alpha: 1.0)
             let backdropColor = baseColor.ambientBackdropColor(preferDark: preferDarkBackdrop)
             let options = Self.buildDesktopImageOptions(scalingMode: entry.scalingMode, backdropColor: backdropColor)
-            let existingCGImage = transitionStates[screenNum]?.activeTargetSpec?.cgImage
+            let surfaceKey = DesktopSurfaceKey(
+                screenNumber: screenNum,
+                spaceNumber: (entry.spaceNumber != nil && SpaceWindowBinder.isAvailable) ? entry.spaceNumber : nil
+            )
+            let existingCGImage = transitionStates[surfaceKey]?.activeTargetSpec?.cgImage
 
             if pendingJobsByScreen[screenNum] == nil {
                 pendingScreenOrder.append(screenNum)
             }
             pendingJobsByScreen[screenNum] = PendingSystemWallpaperJob(
                 screenNumber: screenNum,
+                targetSpaceNumber: entry.spaceNumber,
                 screen: entry.screen,
                 standardizedSourceURL: targetStandard,
                 scalingMode: entry.scalingMode,
@@ -313,7 +466,8 @@ public final class WallpaperApplier {
         }
 
         if queuedAny {
-            scheduleDebouncedSystemSync(delaySeconds: Self.spaceSyncDebounceSeconds)
+            let delay = hasPerSpaceTarget ? Self.perSpaceSyncDebounceSeconds : Self.spaceSyncDebounceSeconds
+            scheduleDebouncedSystemSync(delaySeconds: delay)
         }
     }
 
@@ -324,8 +478,8 @@ public final class WallpaperApplier {
         debouncedSystemSyncTask = nil
         pendingJobsByScreen.removeAll()
         pendingScreenOrder.removeAll()
-        for key in Array(renderGenerationByScreen.keys) {
-            renderGenerationByScreen[key] = (renderGenerationByScreen[key] ?? 0) &+ 1
+        for key in Array(renderGenerationBySurface.keys) {
+            renderGenerationBySurface[key] = (renderGenerationBySurface[key] ?? 0) &+ 1
         }
 
         let visibleStates = transitionStates.values.filter { $0.window.isVisible }
@@ -422,12 +576,18 @@ public final class WallpaperApplier {
         return NSScreen.screens.first(where: { $0.localizedName == info.localizedName })
     }
 
-    /// 判断指定显示器当前正在显示的壁纸文件是否与目标文件一致（优先走内存 O(1) 状态，避免跨进程 NSWorkspace 阻塞）
-    public func isScreenDisplayingWallpaper(fileURL: URL, on screen: NSScreen) -> Bool {
+    /// 判断指定显示器（或可选特定桌面空间）当前正在显示的壁纸文件是否与目标文件一致（优先走内存 O(1) 状态，避免跨进程 NSWorkspace 阻塞）
+    public func isScreenDisplayingWallpaper(fileURL: URL, on screen: NSScreen, spaceNumber: UInt64? = nil) -> Bool {
         let targetStandard = fileURL.resolvingSymlinksInPath().standardizedFileURL
         let screenNum = Self.extractScreenNumber(from: screen)
-        if let last = lastAppliedByScreen[screenNum] {
+        let key = DesktopSurfaceKey(screenNumber: screenNum, spaceNumber: spaceNumber)
+        if let last = lastAppliedBySurface[key] {
             return last.standardizedFileURL == targetStandard
+        }
+        if spaceNumber == nil,
+           let liveSpace = ContextMonitor.liveActiveNormalSpaceNumber(for: screen),
+           let perSpaceLast = lastAppliedBySurface[DesktopSurfaceKey(screenNumber: screenNum, spaceNumber: liveSpace)] {
+            return perSpaceLast.standardizedFileURL == targetStandard
         }
         guard let currentURL = NSWorkspace.shared.desktopImageURL(for: screen) else {
             return false
@@ -494,16 +654,31 @@ public final class WallpaperApplier {
         return true
     }
 
-    /// 解析切换前用于垫底过渡的旧画面渲染规格（优先复用当前已上屏显存纹理，零二次 I/O）
+    /// 解析切换前用于垫底过渡的旧画面渲染规格（优先复用当前已上屏显存纹理，包括跨统一/独立模式切换时的同屏旧窗口纹理，零二次 I/O）
     private func resolveOldBackdropSpec(
-        screenNumber: UInt32,
+        surfaceKey: DesktopSurfaceKey,
         previousApplied: LastAppliedMetadata?,
         on screen: NSScreen
     ) -> BackdropRenderSpec? {
-        if let activeState = transitionStates[screenNumber],
+        if let activeState = transitionStates[surfaceKey],
            activeState.window.isVisible,
            let inFlightSpec = activeState.activeTargetSpec {
             return inFlightSpec
+        }
+        // 跨模式平滑过渡：若当前正在从统一模式切换到每空间独立模式（或反之），优先复用同屏幕正在展示的旧桌面窗口纹理
+        let unifiedFallbackKey = DesktopSurfaceKey(screenNumber: surfaceKey.screenNumber, spaceNumber: nil)
+        if surfaceKey.spaceNumber != nil,
+           let unifiedState = transitionStates[unifiedFallbackKey],
+           unifiedState.window.isVisible,
+           let unifiedSpec = unifiedState.activeTargetSpec {
+            return unifiedSpec
+        }
+        if surfaceKey.spaceNumber == nil,
+           let liveSpace = ContextMonitor.liveActiveNormalSpaceNumber(for: screen),
+           let perSpaceState = transitionStates[DesktopSurfaceKey(screenNumber: surfaceKey.screenNumber, spaceNumber: liveSpace)],
+           perSpaceState.window.isVisible,
+           let perSpaceSpec = perSpaceState.activeTargetSpec {
+            return perSpaceSpec
         }
         if let prev = previousApplied,
            let oldLoaded = Self.loadScreenSizedImage(
@@ -558,22 +733,29 @@ public final class WallpaperApplier {
 
     /// 在 kCGDesktopWindowLevel 原生桌面层呈现新壁纸：
     /// 采用「旧图底层恒定 1.0 + 新图顶层 Model 0.0 配合 CABasicAnimation(0 -> 1, fillMode: .forwards) + 完成后单事务原子落底释放」，
-    /// 彻底杜绝 RenderServer 锚定帧间隙导致的「先闪现新图 1~2 帧再跳回旧图」双闪现象。
+    /// 当 `surfaceKey.spaceNumber` 非空时，将窗口唯一投递至目标桌面空间（后台空间先以 0 透明度绑定迁移再亮起，当前桌面彻底零闪动）。
     private func presentDesktopLayer(
         oldSpec: BackdropRenderSpec?,
         newSpec: BackdropRenderSpec,
         duration: TimeInterval,
-        screenNumber: UInt32,
+        surfaceKey: DesktopSurfaceKey,
+        isTargetSpaceActive: Bool,
+        siblingSpaceNumbers: [UInt64],
         on screen: NSScreen
     ) {
         let state: ScreenTransitionState
-        if let existing = transitionStates[screenNumber] {
+        if let existing = transitionStates[surfaceKey] {
             existing.settleTask?.cancel()
             existing.settleTask = nil
+            existing.knownSiblingSpaces = siblingSpaceNumbers
             state = existing
         } else {
-            let created = ScreenTransitionState(screenFrame: screen.frame)
-            transitionStates[screenNumber] = created
+            let created = ScreenTransitionState(
+                screenFrame: screen.frame,
+                joinsAllSpaces: (surfaceKey.spaceNumber == nil),
+                knownSiblingSpaces: siblingSpaceNumbers
+            )
+            transitionStates[surfaceKey] = created
             state = created
         }
 
@@ -582,6 +764,28 @@ public final class WallpaperApplier {
         state.window.setFrame(screen.frame, display: false)
         let localBounds = CGRect(origin: .zero, size: screen.frame.size)
         let backingScale = screen.backingScaleFactor
+
+        // 后台非激活桌面空间：先以 alpha=0 置顶分配 windowNumber 并绑定到后台空间（从当前激活空间摘除），再恢复 alpha=1.0，杜绝当前桌面任何一帧闪影
+        if let targetSpace = surfaceKey.spaceNumber, !isTargetSpaceActive {
+            NSAnimationContext.runAnimationGroup({ ctx in
+                ctx.duration = 0
+                state.window.animator().alphaValue = 0.0
+            }, completionHandler: nil)
+            state.window.alphaValue = 0.0
+            state.backdropView.configureSingleStaticLayer(
+                newSpec: newSpec,
+                bounds: localBounds,
+                backingScale: backingScale
+            )
+            state.window.orderFrontRegardless()
+            SpaceWindowBinder.bindWindow(
+                state.window,
+                exclusivelyTo: targetSpace,
+                knownSiblingSpaces: siblingSpaceNumbers
+            )
+            state.window.alphaValue = 1.0
+            return
+        }
 
         if let validOldSpec = oldSpec, duration > 0.05 {
             NSAnimationContext.runAnimationGroup({ ctx in
@@ -598,6 +802,13 @@ public final class WallpaperApplier {
                 backingScale: backingScale
             )
             state.window.orderFrontRegardless()
+            if let targetSpace = surfaceKey.spaceNumber {
+                SpaceWindowBinder.bindWindow(
+                    state.window,
+                    exclusivelyTo: targetSpace,
+                    knownSiblingSpaces: siblingSpaceNumbers
+                )
+            }
 
             // 动画完成后在单次禁用隐式动画事务内原子将新图落入底层并释放旧纹理（0% 常驻 CPU、零额外显存）
             let settleDelayNs = UInt64((duration + 0.06) * 1_000_000_000)
@@ -621,6 +832,13 @@ public final class WallpaperApplier {
             )
             state.window.alphaValue = 0.0
             state.window.orderFrontRegardless()
+            if let targetSpace = surfaceKey.spaceNumber {
+                SpaceWindowBinder.bindWindow(
+                    state.window,
+                    exclusivelyTo: targetSpace,
+                    knownSiblingSpaces: siblingSpaceNumbers
+                )
+            }
 
             NSAnimationContext.runAnimationGroup({ ctx in
                 ctx.duration = duration
@@ -640,11 +858,19 @@ public final class WallpaperApplier {
                 backingScale: backingScale
             )
             state.window.orderFrontRegardless()
+            if let targetSpace = surfaceKey.spaceNumber {
+                SpaceWindowBinder.bindWindow(
+                    state.window,
+                    exclusivelyTo: targetSpace,
+                    knownSiblingSpaces: siblingSpaceNumbers
+                )
+            }
         }
     }
 
     private func enqueuePendingSystemSyncJob(
         screenNumber: UInt32,
+        targetSpaceNumber: UInt64?,
         screen: NSScreen,
         sourceStandardURL: URL,
         scalingMode: WallpaperScalingMode,
@@ -654,6 +880,7 @@ public final class WallpaperApplier {
     ) {
         let job = PendingSystemWallpaperJob(
             screenNumber: screenNumber,
+            targetSpaceNumber: targetSpaceNumber,
             screen: screen,
             standardizedSourceURL: sourceStandardURL,
             scalingMode: scalingMode,
@@ -689,13 +916,24 @@ public final class WallpaperApplier {
 
         for num in batchOrder {
             guard let job = pendingJobsByScreen.removeValue(forKey: num) else { continue }
-            let previousSync = lastSystemSyncedByScreen[num]
-            // 同一桌面空间下同一张壁纸与相同填充模式无需重复通知系统
-            if let prev = previousSync,
-               prev.spaceEpoch == targetSpaceEpoch,
-               prev.standardizedSourceURL == job.standardizedSourceURL,
-               prev.scalingMode == job.scalingMode {
-                continue
+            let syncKey = DesktopSurfaceKey(screenNumber: num, spaceNumber: job.targetSpaceNumber)
+            let previousSync = lastSystemSyncedBySurface[syncKey]
+
+            if job.targetSpaceNumber != nil {
+                // 多桌面独立模式：若该具体桌面空间已同步过同一张壁纸，跳过重复 XPC
+                if let prev = previousSync,
+                   prev.standardizedSourceURL == job.standardizedSourceURL,
+                   prev.scalingMode == job.scalingMode {
+                    continue
+                }
+            } else {
+                // 全空间统一模式：同一空间切换代数下同一张壁纸跳过重复 XPC
+                if let prev = previousSync,
+                   prev.spaceEpoch == targetSpaceEpoch,
+                   prev.standardizedSourceURL == job.standardizedSourceURL,
+                   prev.scalingMode == job.scalingMode {
+                    continue
+                }
             }
 
             let reusableBridgeURL: URL? = {
@@ -710,6 +948,7 @@ public final class WallpaperApplier {
 
             batchBoxes.append(SystemWallpaperXPCBox(
                 screenNumber: num,
+                targetSpaceNumber: job.targetSpaceNumber,
                 screen: job.screen,
                 standardizedSourceURL: job.standardizedSourceURL,
                 scalingMode: job.scalingMode,
@@ -731,6 +970,14 @@ public final class WallpaperApplier {
             for (index, box) in batchBoxes.enumerated() {
                 if self?.isReleasingOverlays == true { break }
 
+                // 防竞态锁：在每空间独立模式下，若用户在防抖期间已滑向其他空间（或进入全屏空间），跳过过期写入以免误写其他桌面缩略图
+                if let expectedSpace = box.targetSpaceNumber {
+                    guard let liveSpace = ContextMonitor.liveActiveNormalSpaceNumber(for: box.screen),
+                          liveSpace == expectedSpace else {
+                        continue
+                    }
+                }
+
                 let syncedBridgeURL = await Task.detached(priority: .utility) { () -> URL in
                     let effectiveURL: URL
                     if let existingBridge = box.reusableBridgeURL {
@@ -739,7 +986,8 @@ public final class WallpaperApplier {
                               let localBridge = Self.writeSystemSyncBridgeImage(
                                   cgImage: cgImg,
                                   bridgeDirectory: bridgeDir,
-                                  screenNumber: box.screenNumber
+                                  screenNumber: box.screenNumber,
+                                  spaceNumber: box.targetSpaceNumber
                               ) {
                         effectiveURL = localBridge
                     } else {
@@ -750,7 +998,8 @@ public final class WallpaperApplier {
                 }.value
 
                 if let self = self {
-                    self.lastSystemSyncedByScreen[box.screenNumber] = SystemSyncedRecord(
+                    let syncKey = DesktopSurfaceKey(screenNumber: box.screenNumber, spaceNumber: box.targetSpaceNumber)
+                    self.lastSystemSyncedBySurface[syncKey] = SystemSyncedRecord(
                         standardizedSourceURL: box.standardizedSourceURL,
                         scalingMode: box.scalingMode,
                         spaceEpoch: box.spaceEpoch,
@@ -777,12 +1026,18 @@ public final class WallpaperApplier {
     nonisolated private static func writeSystemSyncBridgeImage(
         cgImage: CGImage,
         bridgeDirectory: URL,
-        screenNumber: UInt32
+        screenNumber: UInt32,
+        spaceNumber: UInt64? = nil
     ) -> URL? {
         let fm = FileManager.default
         try? fm.createDirectory(at: bridgeDirectory, withIntermediateDirectories: true)
 
-        let prefix = "screen_\(screenNumber)_"
+        let prefix: String
+        if let sp = spaceNumber {
+            prefix = "screen_\(screenNumber)_space_\(sp)_"
+        } else {
+            prefix = "screen_\(screenNumber)_unified_"
+        }
         let uniqueTs = Int64(Date().timeIntervalSince1970 * 1000)
         let targetURL = bridgeDirectory.appendingPathComponent("\(prefix)\(uniqueTs).jpg")
 
@@ -826,7 +1081,7 @@ public final class WallpaperApplier {
         return targetURL
     }
 
-    /// 显示器插拔或分辨率缩放变更时：清理离线屏幕窗口，并实时对齐所有在线屏幕托底层边界与层级
+    /// 显示器插拔或分辨率缩放变更时：清理离线屏幕窗口，并实时对齐所有在线屏幕（含各桌面空间）托底层边界与层级
     private func handleScreenParametersChanged() {
         var liveScreensByNum: [UInt32: NSScreen] = [:]
         for (idx, sc) in NSScreen.screens.enumerated() {
@@ -834,22 +1089,15 @@ public final class WallpaperApplier {
             liveScreensByNum[num] = sc
         }
 
-        let staleKeys = transitionStates.keys.filter { liveScreensByNum[$0] == nil }
+        let staleKeys = transitionStates.keys.filter { liveScreensByNum[$0.screenNumber] == nil }
         for key in staleKeys {
-            lastAppliedByScreen.removeValue(forKey: key)
-            lastSystemSyncedByScreen.removeValue(forKey: key)
-            pendingJobsByScreen.removeValue(forKey: key)
-            renderGenerationByScreen[key] = (renderGenerationByScreen[key] ?? 0) &+ 1
-            if let removed = transitionStates.removeValue(forKey: key) {
-                removed.settleTask?.cancel()
-                removed.window.orderOut(nil)
-                removed.backdropView.releaseLayerContents()
-                removed.window.close()
-            }
+            pendingJobsByScreen.removeValue(forKey: key.screenNumber)
+            removeAndCloseSurface(forKey: key)
         }
 
-        for (num, screen) in liveScreensByNum {
-            guard let state = transitionStates[num], let spec = state.activeTargetSpec else { continue }
+        for (key, state) in transitionStates {
+            guard let screen = liveScreensByNum[key.screenNumber],
+                  let spec = state.activeTargetSpec else { continue }
             state.window.setFrame(screen.frame, display: true)
             state.backdropView.configureSingleStaticLayer(
                 newSpec: spec,
@@ -858,6 +1106,13 @@ public final class WallpaperApplier {
             )
             if !isReleasingOverlays {
                 state.window.orderFrontRegardless()
+                if let sp = key.spaceNumber {
+                    SpaceWindowBinder.bindWindow(
+                        state.window,
+                        exclusivelyTo: sp,
+                        knownSiblingSpaces: state.knownSiblingSpaces
+                    )
+                }
             }
         }
     }
@@ -925,6 +1180,7 @@ private struct SystemSyncedRecord {
 
 private struct PendingSystemWallpaperJob {
     let screenNumber: UInt32
+    let targetSpaceNumber: UInt64?
     let screen: NSScreen
     let standardizedSourceURL: URL
     let scalingMode: WallpaperScalingMode
@@ -934,6 +1190,7 @@ private struct PendingSystemWallpaperJob {
 
 private struct SystemWallpaperXPCBox: @unchecked Sendable {
     let screenNumber: UInt32
+    let targetSpaceNumber: UInt64?
     let screen: NSScreen
     let standardizedSourceURL: URL
     let scalingMode: WallpaperScalingMode
@@ -951,14 +1208,82 @@ private struct BackdropRenderSpec {
     let fillColor: NSColor
 }
 
+/// 动态解析 WindowServer 空间窗口绑定符号，将每空间专属桌面托底层唯一锁定到目标桌面空间
+private enum SpaceWindowBinder {
+    typealias MainConnFn = @convention(c) () -> Int32
+    typealias CopyWinSpacesFn = @convention(c) (Int32, Int32, CFArray) -> CFArray?
+    typealias AddWinFn = @convention(c) (Int32, CFArray, CFArray) -> Int32
+    typealias RemWinFn = @convention(c) (Int32, CFArray, CFArray) -> Int32
+
+    private struct Symbols {
+        let mainConn: MainConnFn
+        let copyWinSpaces: CopyWinSpacesFn
+        let addWin: AddWinFn
+        let remWin: RemWinFn
+    }
+
+    private static let loadedSymbols: Symbols? = {
+        guard let handle = dlopen(nil, RTLD_LAZY),
+              let mainSym = dlsym(handle, "CGSMainConnectionID"),
+              let copySym = dlsym(handle, "CGSCopySpacesForWindows"),
+              let addSym = dlsym(handle, "CGSAddWindowsToSpaces"),
+              let remSym = dlsym(handle, "CGSRemoveWindowsFromSpaces") else {
+            return nil
+        }
+        return Symbols(
+            mainConn: unsafeBitCast(mainSym, to: MainConnFn.self),
+            copyWinSpaces: unsafeBitCast(copySym, to: CopyWinSpacesFn.self),
+            addWin: unsafeBitCast(addSym, to: AddWinFn.self),
+            remWin: unsafeBitCast(remSym, to: RemWinFn.self)
+        )
+    }()
+
+    static var isAvailable: Bool {
+        loadedSymbols != nil
+    }
+
+    @MainActor
+    static func bindWindow(
+        _ window: NSWindow,
+        exclusivelyTo targetSpace: UInt64,
+        knownSiblingSpaces: [UInt64]
+    ) {
+        guard window.windowNumber > 0, let syms = loadedSymbols else { return }
+        let cid = syms.mainConn()
+        guard cid != 0 else { return }
+
+        let wid = NSNumber(value: window.windowNumber)
+        let winArr = [wid] as CFArray
+        _ = syms.addWin(cid, winArr, [NSNumber(value: targetSpace)] as CFArray)
+
+        var currentSpaces = Set<UInt64>(knownSiblingSpaces)
+        if let attached = syms.copyWinSpaces(cid, 0x7, winArr) as? [NSNumber] {
+            for num in attached {
+                currentSpaces.insert(num.uint64Value)
+            }
+        }
+        currentSpaces.remove(targetSpace)
+        if !currentSpaces.isEmpty {
+            let removeArr = currentSpaces.map { NSNumber(value: $0) } as CFArray
+            _ = syms.remWin(cid, winArr, removeArr)
+        }
+    }
+}
+
 @MainActor
 private final class ScreenTransitionState {
     let window: NSWindow
     let backdropView: DesktopCrossfadeBackdropView
     var activeTargetSpec: BackdropRenderSpec?
     var settleTask: Task<Void, Never>?
+    var knownSiblingSpaces: [UInt64]
 
-    init(screenFrame: NSRect) {
+    init(
+        screenFrame: NSRect,
+        joinsAllSpaces: Bool = true,
+        knownSiblingSpaces: [UInt64] = []
+    ) {
+        self.knownSiblingSpaces = knownSiblingSpaces
         let view = DesktopCrossfadeBackdropView(frame: NSRect(origin: .zero, size: screenFrame.size))
         let win = NSWindow(
             contentRect: screenFrame,
@@ -980,7 +1305,11 @@ private final class ScreenTransitionState {
         let desktopLevel = Int(CGWindowLevelForKey(.desktopWindow))
         let iconLevel = Int(CGWindowLevelForKey(.desktopIconWindow))
         win.level = NSWindow.Level(rawValue: min(desktopLevel, iconLevel - 1))
-        win.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
+        if joinsAllSpaces {
+            win.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
+        } else {
+            win.collectionBehavior = [.stationary, .ignoresCycle]
+        }
         win.animationBehavior = .none
         win.contentView = view
 

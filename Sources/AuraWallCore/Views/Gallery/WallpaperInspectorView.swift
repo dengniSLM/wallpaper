@@ -198,26 +198,99 @@ public struct WallpaperInspectorView: View {
                 Button {
                     coordinator.applyWallpaperManually(item, scalingMode: previewScaling)
                 } label: {
-                    Label("设为壁纸", systemImage: "desktopcomputer")
+                    Label(
+                        coordinator.isIndependentSpaceWallpaperMode ? "当前桌面" : "设为壁纸",
+                        systemImage: "desktopcomputer"
+                    )
                         .font(.system(size: 12, weight: .semibold))
+                        .lineLimit(1)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 3)
                 }
                 .buttonStyle(.borderedProminent)
+                .help(
+                    coordinator.isIndependentSpaceWallpaperMode
+                    ? "仅设为当前正在查看的桌面空间壁纸（不覆盖其他桌面）"
+                    : "设为桌面壁纸"
+                )
 
-                if coordinator.environment.screens.count >= 2 {
+                let hasMultiScreens = coordinator.environment.screens.count >= 2
+                let hasMultiSpaces = coordinator.environment.hasMultipleSpacesOnAnyScreen || coordinator.isIndependentSpaceWallpaperMode
+
+                if hasMultiScreens || hasMultiSpaces {
                     Menu {
-                        ForEach(Array(coordinator.environment.screens.enumerated()), id: \.element.id) { idx, sc in
-                            Button("屏幕 \(idx + 1): \(sc.localizedName) (\(sc.pixelWidth)×\(sc.pixelHeight))") {
-                                coordinator.applyWallpaperManually(item, toScreen: sc, scalingMode: previewScaling)
+                        if hasMultiScreens {
+                            Section("指定显示器（当前激活桌面）") {
+                                ForEach(Array(coordinator.environment.screens.enumerated()), id: \.element.id) { idx, sc in
+                                    Button("屏幕 \(idx + 1): \(sc.localizedName) (\(sc.pixelWidth)×\(sc.pixelHeight))") {
+                                        coordinator.applyWallpaperManually(item, toScreen: sc, scalingMode: previewScaling)
+                                    }
+                                }
+                            }
+                            if coordinator.environment.hasMultipleSpacesOnAnyScreen {
+                                Divider()
+                                ForEach(coordinator.environment.screens) { sc in
+                                    let scSpaces = coordinator.spaces(for: sc)
+                                    if scSpaces.count >= 2 {
+                                        Menu("\(sc.localizedName) 的各个桌面空间") {
+                                            ForEach(scSpaces) { sp in
+                                                Button(sp.isActive ? "\(sp.displayTitle) (当前)" : sp.displayTitle) {
+                                                    coordinator.applyWallpaperManually(
+                                                        item,
+                                                        toScreen: sc,
+                                                        spaceScope: .specificSpace(sp.spaceNumber),
+                                                        scalingMode: previewScaling
+                                                    )
+                                                }
+                                            }
+                                            Divider()
+                                            Button("该屏幕全部 \(scSpaces.count) 个桌面") {
+                                                coordinator.applyWallpaperManually(
+                                                    item,
+                                                    toScreen: sc,
+                                                    spaceScope: .allSpacesOnScreen,
+                                                    scalingMode: previewScaling
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } else if let primarySc = coordinator.environment.screens.first {
+                            let scSpaces = coordinator.spaces(for: primarySc)
+                            Section("应用到指定桌面空间") {
+                                ForEach(scSpaces) { sp in
+                                    Button(sp.isActive ? "\(sp.displayTitle) (当前)" : sp.displayTitle) {
+                                        coordinator.applyWallpaperManually(
+                                            item,
+                                            toScreen: primarySc,
+                                            spaceScope: .specificSpace(sp.spaceNumber),
+                                            scalingMode: previewScaling
+                                        )
+                                    }
+                                }
+                            }
+                            if scSpaces.count >= 2 {
+                                Divider()
+                                Button("同时应用到全部 \(scSpaces.count) 个桌面") {
+                                    coordinator.applyWallpaperManually(
+                                        item,
+                                        toScreen: primarySc,
+                                        spaceScope: .allSpacesOnScreen,
+                                        scalingMode: previewScaling
+                                    )
+                                }
                             }
                         }
                     } label: {
-                        Label("单屏", systemImage: "display.2")
+                        Label(
+                            hasMultiScreens ? "单屏" : "桌面",
+                            systemImage: hasMultiScreens ? "display.2" : "squares.leading.rectangle"
+                        )
                             .font(.system(size: 11, weight: .medium))
                     }
                     .fixedSize()
-                    .help("单独指定应用到某一台连接的显示器")
+                    .help("单独指定应用到某一个桌面空间（Space）或连接的显示器")
                 }
 
                 Button {

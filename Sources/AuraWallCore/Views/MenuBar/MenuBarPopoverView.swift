@@ -120,8 +120,8 @@ public struct MenuBarPopoverView: View {
                                     .lineLimit(1)
                             }
                             Spacer()
-                            if coordinator.environment.screens.count > 1 {
-                                Text("\(coordinator.environment.screens.count) 台显示器")
+                            if let badgeText = activePreviewBadgeText {
+                                Text(badgeText)
                                     .font(.system(size: 10, weight: .semibold))
                                     .foregroundStyle(.white)
                                     .padding(.horizontal, 7)
@@ -255,6 +255,26 @@ public struct MenuBarPopoverView: View {
                         }
                     }
                 }
+                Divider()
+                Section("多桌面空间 (Spaces)") {
+                    ForEach(DesktopSpaceWallpaperMode.allCases) { spaceMode in
+                        Button {
+                            coordinator.desktopSpaceMode = spaceMode
+                        } label: {
+                            HStack {
+                                Text(spaceMode.displayName)
+                                if coordinator.desktopSpaceMode == spaceMode {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                    }
+                    if coordinator.isIndependentSpaceWallpaperMode && coordinator.environment.hasMultipleSpacesOnAnyScreen {
+                        Button("仅更换当前桌面壁纸") {
+                            coordinator.switchNextWallpaperForCurrentSpaceOnly(reason: "菜单栏仅更换当前桌面壁纸")
+                        }
+                    }
+                }
             } label: {
                 Text(AppCoordinator.formatRotationInterval(max(5, coordinator.effectiveRotationMinutes), compact: true))
                     .font(.system(size: 10.5, weight: .semibold))
@@ -269,6 +289,23 @@ public struct MenuBarPopoverView: View {
             RoundedRectangle(cornerRadius: 9, style: .continuous)
                 .fill(Color.primary.opacity(0.045))
         )
+    }
+
+    private var activePreviewBadgeText: String? {
+        let screenCount = coordinator.environment.screens.count
+        let primarySpaces = coordinator.primaryScreenSpaces
+        if coordinator.isIndependentSpaceWallpaperMode,
+           primarySpaces.count >= 2,
+           let actSpace = coordinator.primaryActiveSpace {
+            if screenCount > 1 {
+                return "\(screenCount) 屏 · \(actSpace.displayTitle)/\(primarySpaces.count)"
+            }
+            return "\(actSpace.displayTitle) / 共 \(primarySpaces.count) 桌面"
+        }
+        if screenCount > 1 {
+            return "\(screenCount) 台显示器"
+        }
+        return nil
     }
 
     private func previewSubtitle(for item: WallpaperItem) -> String {

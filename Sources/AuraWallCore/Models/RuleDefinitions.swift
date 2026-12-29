@@ -440,11 +440,53 @@ public struct ConnectedScreenInfo: Equatable, Identifiable, Sendable {
     }
 }
 
+/// 单个 macOS 桌面空间（Space）结构化快照
+public struct DesktopSpaceInfo: Codable, Equatable, Hashable, Identifiable, Sendable {
+    public let spaceNumber: UInt64   // WindowServer ManagedSpaceID（如 1, 3, 4）
+    public let spaceUUID: String     // 系统空间持久化 UUID（默认首桌面可能为空字符串）
+    public let ordinalIndex: Int     // 在所属显示器常规桌面中的 1-based 序号（1 -> 桌面 1）
+    public let isActive: Bool        // 是否为所属显示器当前激活的桌面空间
+    public let isFullScreenApp: Bool // 是否为全屏应用独立空间
+
+    public var id: String {
+        "\(spaceNumber)_\(stableSlotKey)"
+    }
+
+    /// 跨重启与进程生命周期稳定的空间槽位标识（优先取系统非空 UUID，首桌面回退序号标识）
+    public var stableSlotKey: String {
+        let trimmed = spaceUUID.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            return trimmed
+        }
+        return "primary_ordinal_\(ordinalIndex)"
+    }
+
+    /// 面向 UI 展示的中文桌面名称（如 "桌面 1"、"桌面 2"）
+    public var displayTitle: String {
+        isFullScreenApp ? "全屏空间" : "桌面 \(ordinalIndex)"
+    }
+
+    public init(
+        spaceNumber: UInt64,
+        spaceUUID: String = "",
+        ordinalIndex: Int,
+        isActive: Bool,
+        isFullScreenApp: Bool = false
+    ) {
+        self.spaceNumber = spaceNumber
+        self.spaceUUID = spaceUUID
+        self.ordinalIndex = max(1, ordinalIndex)
+        self.isActive = isActive
+        self.isFullScreenApp = isFullScreenApp
+    }
+}
+
 /// 当前系统的完整多维环境感知快照（供规则引擎纯函数裁决与 UI 仪表盘展示）
 public struct EnvironmentSnapshot: Equatable, Sendable {
     public var timestamp: Date
     public var appearance: SystemAppearanceMode
     public var screens: [ConnectedScreenInfo]
+    public var spacesByScreenId: [String: [DesktopSpaceInfo]]
     public var activeTopologies: Set<DisplayTopologyMode>
     public var frontmostAppName: String
     public var frontmostBundleId: String
@@ -465,6 +507,7 @@ public struct EnvironmentSnapshot: Equatable, Sendable {
         timestamp: Date = Date(),
         appearance: SystemAppearanceMode = .dark,
         screens: [ConnectedScreenInfo] = [],
+        spacesByScreenId: [String: [DesktopSpaceInfo]] = [:],
         activeTopologies: Set<DisplayTopologyMode> = [.builtInOnly],
         frontmostAppName: String = "",
         frontmostBundleId: String = "",
@@ -484,6 +527,7 @@ public struct EnvironmentSnapshot: Equatable, Sendable {
         self.timestamp = timestamp
         self.appearance = appearance
         self.screens = screens
+        self.spacesByScreenId = spacesByScreenId
         self.activeTopologies = activeTopologies
         self.frontmostAppName = frontmostAppName
         self.frontmostBundleId = frontmostBundleId
@@ -499,6 +543,29 @@ public struct EnvironmentSnapshot: Equatable, Sendable {
         self.weatherLocationName = weatherLocationName
         self.powerMode = powerMode
         self.batteryPercentage = batteryPercentage
+    }
+
+    /// 获取指定显示器下的常规桌面空间列表（按桌面 1、桌面 2… 顺序排列）
+    public func spaces(forScreenId screenId: String) -> [DesktopSpaceInfo] {
+        spacesByScreenId[screenId]?.filter { !$0.isFullScreenApp } ?? []
+    }
+
+    /// 获取指定显示器当前激活的常规桌面空间（若正处于全屏应用空间则返回首个桌面作为关联兜底）
+    public func activeSpace(forScreenId screenId: String) -> DesktopSpaceInfo? {
+        let normalSpaces = spaces(forScreenId: screenId)
+        return normalSpaces.first(where: \.isActive) ?? normalSpaces.first
+    }
+
+    /// 所有在线显示器包含的常规桌面空间总数
+    public var totalDesktopSpaceCount: Int {
+        screens.reduce(0) { acc, sc in
+            acc + max(1, spaces(forScreenId: sc.id).count)
+        }
+    }
+
+    /// 是否存在任一显示器拥有 2 个或以上的常规桌面空间
+    public var hasMultipleSpacesOnAnyScreen: Bool {
+        screens.contains { spaces(forScreenId: $0.id).count >= 2 }
     }
 }
 

@@ -684,13 +684,55 @@ struct WallpaperCardView: View, Equatable {
         Button {
             coordinator.applyWallpaperManually(item, scalingMode: .fill)
         } label: {
-            Label("设为全部屏幕壁纸 (充满裁剪)", systemImage: "desktopcomputer")
+            Label(
+                coordinator.isIndependentSpaceWallpaperMode ? "设为当前桌面壁纸 (充满裁剪)" : "设为全部屏幕壁纸 (充满裁剪)",
+                systemImage: "desktopcomputer"
+            )
         }
 
         Button {
             coordinator.applyWallpaperManually(item, scalingMode: .fitWithDominantColor)
         } label: {
-            Label("设为全部屏幕壁纸 (适应+主色留白)", systemImage: "aspectratio")
+            Label(
+                coordinator.isIndependentSpaceWallpaperMode ? "设为当前桌面壁纸 (适应+主色留白)" : "设为全部屏幕壁纸 (适应+主色留白)",
+                systemImage: "aspectratio"
+            )
+        }
+
+        if coordinator.environment.hasMultipleSpacesOnAnyScreen || coordinator.isIndependentSpaceWallpaperMode {
+            Menu("单独应用到指定桌面空间") {
+                if coordinator.environment.screens.count >= 2 {
+                    ForEach(coordinator.environment.screens) { sc in
+                        let scSpaces = coordinator.spaces(for: sc)
+                        Section(sc.localizedName) {
+                            ForEach(scSpaces) { sp in
+                                Button(sp.isActive ? "\(sp.displayTitle) (当前)" : sp.displayTitle) {
+                                    coordinator.applyWallpaperManually(
+                                        item,
+                                        toScreen: sc,
+                                        spaceScope: .specificSpace(sp.spaceNumber)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                } else if let primarySc = coordinator.environment.screens.first {
+                    let scSpaces = coordinator.spaces(for: primarySc)
+                    ForEach(scSpaces) { sp in
+                        Button(sp.isActive ? "\(sp.displayTitle) (当前)" : sp.displayTitle) {
+                            coordinator.applyWallpaperManually(
+                                item,
+                                toScreen: primarySc,
+                                spaceScope: .specificSpace(sp.spaceNumber)
+                            )
+                        }
+                    }
+                }
+                Divider()
+                Button("同时应用到全部桌面空间") {
+                    coordinator.applyWallpaperManually(item, spaceScope: .allSpacesOnScreen)
+                }
+            }
         }
 
         if coordinator.environment.screens.count >= 2 {

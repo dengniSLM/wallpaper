@@ -1352,9 +1352,11 @@ extension AppCoordinator {
         isPreparingTrialKey = candidate.uniqueKey
         let authSnap = currentSiteAuthBundle
 
-        // 若当前已在试映另一张图，继承最初进入试映前备份的原桌面快照（确保连续试映多张后仍能一键恢复原桌面）
+        // 若当前已在试映另一张图，继承最初进入试映前备份的原桌面快照（确保连续试映多张后仍能一键恢复原桌面与各桌面空间）
         let preservedActiveWPs = activeTrialSession?.savedActiveScreenWallpapers ?? activeScreenWallpapers
         let preservedScalingModes = activeTrialSession?.savedActiveScreenScalingModes ?? activeScreenScalingModes
+        let preservedSpaceWPs = activeTrialSession?.savedActiveSpaceWallpapers ?? activeSpaceWallpapers
+        let preservedSpaceScaling = activeTrialSession?.savedActiveSpaceScalingModes ?? activeSpaceScalingModes
         let preservedWasPaused = activeTrialSession?.wasEnginePausedBeforeTrial ?? isEnginePaused
         var preservedSystemURLs = activeTrialSession?.savedSystemDesktopURLsByScreenId ?? [:]
         if activeTrialSession == nil {
@@ -1393,6 +1395,8 @@ extension AppCoordinator {
                     tempFileURL: tempURL,
                     savedActiveScreenWallpapers: preservedActiveWPs,
                     savedActiveScreenScalingModes: preservedScalingModes,
+                    savedActiveSpaceWallpapers: preservedSpaceWPs,
+                    savedActiveSpaceScalingModes: preservedSpaceScaling,
                     savedSystemDesktopURLsByScreenId: preservedSystemURLs,
                     wasEnginePausedBeforeTrial: preservedWasPaused
                 )
@@ -1451,27 +1455,54 @@ extension AppCoordinator {
         let preferDark = (environment.appearance == .dark)
         var restoredFromLibrary = false
 
-        for sc in environment.screens {
-            guard let nsScreen = WallpaperApplier.shared.findNSScreen(matching: sc) else { continue }
-            if let wpId = session.savedActiveScreenWallpapers[sc.id],
-               let wp = wallpapers.first(where: { $0.id == wpId }) {
-                let scale = session.savedActiveScreenScalingModes[sc.id] ?? fallbackScalingMode
-                _ = WallpaperApplier.shared.applyWallpaper(
-                    fileURL: wp.fileURL,
-                    primaryHex: wp.primaryHex,
-                    scalingMode: scale,
-                    preferDarkBackdrop: preferDark,
-                    to: nsScreen
-                )
-                restoredFromLibrary = true
-            } else if let origSysURL = session.savedSystemDesktopURLsByScreenId[sc.id] {
-                _ = WallpaperApplier.shared.applyWallpaper(
-                    fileURL: origSysURL,
-                    primaryHex: "#1E222D",
-                    scalingMode: fallbackScalingMode,
-                    preferDarkBackdrop: preferDark,
-                    to: nsScreen
-                )
+        if isIndependentSpaceWallpaperMode && !session.savedActiveSpaceWallpapers.isEmpty {
+            for sc in environment.screens {
+                guard let nsScreen = WallpaperApplier.shared.findNSScreen(matching: sc) else { continue }
+                let scSpaces = spaces(for: sc)
+                let siblingNums = scSpaces.map(\.spaceNumber)
+                for sp in scSpaces {
+                    let slotKey = Self.makeSpaceSlotKey(screenId: sc.id, spaceNumber: sp.spaceNumber)
+                    if let wpId = session.savedActiveSpaceWallpapers[slotKey],
+                       let wp = wallpapers.first(where: { $0.id == wpId }) {
+                        let scale = session.savedActiveSpaceScalingModes[slotKey] ?? fallbackScalingMode
+                        _ = WallpaperApplier.shared.applyWallpaper(
+                            fileURL: wp.fileURL,
+                            primaryHex: wp.primaryHex,
+                            scalingMode: scale,
+                            preferDarkBackdrop: preferDark,
+                            to: nsScreen,
+                            targetSpaceNumber: sp.spaceNumber,
+                            isTargetSpaceCurrentlyActive: sp.isActive,
+                            siblingSpaceNumbersOnScreen: siblingNums,
+                            syncToSystem: sp.isActive
+                        )
+                        restoredFromLibrary = true
+                    }
+                }
+            }
+        } else {
+            for sc in environment.screens {
+                guard let nsScreen = WallpaperApplier.shared.findNSScreen(matching: sc) else { continue }
+                if let wpId = session.savedActiveScreenWallpapers[sc.id],
+                   let wp = wallpapers.first(where: { $0.id == wpId }) {
+                    let scale = session.savedActiveScreenScalingModes[sc.id] ?? fallbackScalingMode
+                    _ = WallpaperApplier.shared.applyWallpaper(
+                        fileURL: wp.fileURL,
+                        primaryHex: wp.primaryHex,
+                        scalingMode: scale,
+                        preferDarkBackdrop: preferDark,
+                        to: nsScreen
+                    )
+                    restoredFromLibrary = true
+                } else if let origSysURL = session.savedSystemDesktopURLsByScreenId[sc.id] {
+                    _ = WallpaperApplier.shared.applyWallpaper(
+                        fileURL: origSysURL,
+                        primaryHex: "#1E222D",
+                        scalingMode: fallbackScalingMode,
+                        preferDarkBackdrop: preferDark,
+                        to: nsScreen
+                    )
+                }
             }
         }
 
@@ -1479,6 +1510,8 @@ extension AppCoordinator {
             WallpaperApplier.shared.releaseDesktopOverlays()
         }
 
+        activeSpaceWallpapers = session.savedActiveSpaceWallpapers
+        activeSpaceScalingModes = session.savedActiveSpaceScalingModes
         activeScreenWallpapers = session.savedActiveScreenWallpapers
         activeScreenScalingModes = session.savedActiveScreenScalingModes
         if !session.wasEnginePausedBeforeTrial && !isEnginePaused {
