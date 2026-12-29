@@ -149,7 +149,7 @@ public enum RuleEngine {
                 }
             }
             if checkFileExistence {
-                return FileManager.default.fileExists(atPath: item.filePath)
+                return WallpaperApplier.isLocalRegularImageFileAvailable(at: item.fileURL)
             }
             return true
         }
@@ -294,7 +294,7 @@ public enum RuleEngine {
                 return false
             }
             if checkFileExistence {
-                return FileManager.default.fileExists(atPath: item.filePath)
+                return WallpaperApplier.isLocalRegularImageFileAvailable(at: item.fileURL)
             }
             return true
         }
@@ -351,7 +351,7 @@ public enum RuleEngine {
                 return false
             }
             if checkFileExistence {
-                return FileManager.default.fileExists(atPath: item.filePath)
+                return WallpaperApplier.isLocalRegularImageFileAvailable(at: item.fileURL)
             }
             return true
         }

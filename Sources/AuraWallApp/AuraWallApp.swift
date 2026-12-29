@@ -64,8 +64,35 @@ final class AuraWallAppDelegate: NSObject, NSApplicationDelegate {
 @main
 struct AuraWallMainApp: App {
     @NSApplicationDelegateAdaptor(AuraWallAppDelegate.self) private var appDelegate
-    @State private var coordinator = AppCoordinator()
+    @State private var coordinator: AppCoordinator
     @Environment(\.openWindow) private var openWindow
+
+    init() {
+        Self.enforceSingleRunningInstanceIfNeeded()
+        _coordinator = State(initialValue: AppCoordinator())
+    }
+
+    /// 单实例进程互斥守卫：防止双开产生多个后台定时轮播任务（预留 250ms 宽限期兼容 pkill 热重启切换）
+    private static func enforceSingleRunningInstanceIfNeeded() {
+        guard let bundleId = Bundle.main.bundleIdentifier, !bundleId.isEmpty else { return }
+        let currentPID = ProcessInfo.processInfo.processIdentifier
+
+        let findOtherLiveInstances = {
+            NSRunningApplication.runningApplications(withBundleIdentifier: bundleId).filter { app in
+                app.processIdentifier != currentPID && !app.isTerminated
+            }
+        }
+
+        var others = findOtherLiveInstances()
+        guard !others.isEmpty else { return }
+
+        Thread.sleep(forTimeInterval: 0.25)
+        others = findOtherLiveInstances()
+        guard let existing = others.first else { return }
+
+        existing.activate(options: [.activateAllWindows])
+        exit(0)
+    }
 
     var body: some Scene {
         // 1. 独立主管理窗口（图库筛选、智能规则编排、网页原图采集中心、统一设置中心）
