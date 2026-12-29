@@ -3107,6 +3107,21 @@ final class RecommendationTests: XCTestCase {
             return nil
         }
 
+        func findContainingCardRect(for anchorRect: NSRect, in root: NSView) -> NSRect? {
+            if let clickProbe = root as? NativeCardClickProbeNSView {
+                let r = clickProbe.convert(clickProbe.bounds, to: nil)
+                if r.insetBy(dx: -2, dy: -2).contains(anchorRect) {
+                    return r
+                }
+            }
+            for sub in root.subviews {
+                if let hit = findContainingCardRect(for: anchorRect, in: sub) {
+                    return hit
+                }
+            }
+            return nil
+        }
+
         var eventCounter = 100
         func sendClicks(
             at pt: NSPoint,
@@ -3162,12 +3177,32 @@ final class RecommendationTests: XCTestCase {
             RunLoop.current.run(until: Date().addingTimeInterval(0.56))
         }
 
-        // 通过锚点探针获取第一张推荐卡片的真实窗口几何坐标，避免硬编码顶栏偏移
+        // 通过锚点探针验证 Quick Look 缩放锚点严格绑定在顶部 172pt 图片预览框，并通过外层点击探针获取整张卡片几何矩形
         coord.selectDiscoverCandidateForPreview(cand1)
         hosting.layoutSubtreeIfNeeded()
         RunLoop.current.run(until: Date().addingTimeInterval(0.08))
-        let cardRect = try XCTUnwrap(findAnchorRect(in: hosting), "应能定位推荐候选卡片锚点几何矩形")
-        let imageCenterPt = NSPoint(x: cardRect.midX, y: cardRect.maxY - 86)
+        let imageAnchorRect = try XCTUnwrap(findAnchorRect(in: hosting), "应能定位推荐候选卡片顶部图片预览框锚点")
+        let cardRect = try XCTUnwrap(findContainingCardRect(for: imageAnchorRect, in: hosting), "应能定位整张推荐候选卡片几何矩形")
+        XCTAssertEqual(imageAnchorRect.height, 172.0, accuracy: 1.5, "推荐卡片 Quick Look 缩放锚点必须严格对齐顶部 172pt 图片框")
+        XCTAssertLessThan(
+            imageAnchorRect.height,
+            cardRect.height - 90.0,
+            "缩放锚点绝不能包含卡片下半截标题文字与操作按钮区，防止空格关闭缩回时比例压扁与遮挡跳闪"
+        )
+        let imageCenterPt = NSPoint(x: imageAnchorRect.midX, y: imageAnchorRect.midY)
+
+        // 验证生成的 .aspectFill 裁剪圆角过渡图像尺寸与顶部图片框 1:1 严格对齐
+        let qlItem = WallpaperQuickLookItem(
+            anchorKey: "discover:\(cand1.uniqueKey)",
+            logicalIdentityKey: "discover:\(cand1.uniqueKey)",
+            fileURL: imgURL,
+            titleText: cand1.title,
+            pixelSizeHint: CGSize(width: cand1.pixelWidth, height: cand1.pixelHeight)
+        )
+        let builtTransition = try XCTUnwrap(QuickLookPreviewCoordinator.shared.buildTransitionImage(for: qlItem))
+        XCTAssertEqual(builtTransition.image.size.width, imageAnchorRect.width, accuracy: 0.5)
+        XCTAssertEqual(builtTransition.image.size.height, imageAnchorRect.height, accuracy: 0.5)
+        XCTAssertEqual(builtTransition.contentRect, NSRect(origin: .zero, size: builtTransition.image.size))
 
         // 0. 验证单击 0ms 零延迟立即聚焦选中（彻底消除 SwiftUI 355ms 双击消歧等待粘滞）
         resetSheetAndSelection(keepSelected: false)
@@ -3259,7 +3294,9 @@ final class RecommendationTests: XCTestCase {
         hosting.layoutSubtreeIfNeeded()
         RunLoop.current.run(until: Date().addingTimeInterval(0.12))
 
-        let quickSeedRect = try XCTUnwrap(findAnchorRect(in: hosting), "应能定位投放台快选种子卡片锚点几何矩形")
+        let quickSeedImageAnchorRect = try XCTUnwrap(findAnchorRect(in: hosting), "应能定位投放台快选种子图片框锚点")
+        let quickSeedRect = try XCTUnwrap(findContainingCardRect(for: quickSeedImageAnchorRect, in: hosting), "应能定位投放台快选种子整卡矩形")
+        XCTAssertEqual(quickSeedImageAnchorRect.height, 104.0, accuracy: 1.5, "快选卡片缩放锚点应精确对齐 104pt 缩略图框")
         coord.discoverPreviewSelection = nil
         RunLoop.current.run(until: Date().addingTimeInterval(0.56))
 
@@ -3280,5 +3317,51 @@ final class RecommendationTests: XCTestCase {
             .libraryWallpaper(localWP.id),
             "双击快选卡片任意非按钮位置（含底部标题文字区）应立即激活以此图为种子的相似寻觅"
         )
+    }
+
+    // MARK: - 26. Quick Look 关闭/打开缩放几何对位（详情弹窗 .aspectFit 留白扣除 + 滚动边缘防压扁淡出）单元测试
+
+    @MainActor
+    func testQuickLookZoomAnchorAspectFitAndScrollClipThreshold() {
+        // 1. 复现视频场景：详情弹窗容器 820 x 440（四周 padding 14），展示 1878 x 1280 作品
+        let sheetContainer = NSRect(x: 100, y: 120, width: 820, height: 440)
+        let imageAspect: CGFloat = 1878.0 / 1280.0
+        let fitted = QuickLookPreviewCoordinator.computeTargetAnchorRectInWindow(
+            anchorBoundsInWindow: sheetContainer,
+            visibleClipInWindow: nil,
+            layout: .aspectFit(horizontalInset: 14, verticalInset: 14, cornerRadius: 0),
+            imageAspectRatio: imageAspect
+        )
+
+        // 可用区为 792 x 412，图像高占满 412，宽应为 412 * (1878 / 1280) ≈ 604.48，左右各留白 ~107.76pt
+        XCTAssertEqual(fitted.height, 412.0, accuracy: 0.05)
+        XCTAssertEqual(fitted.width, 412.0 * imageAspect, accuracy: 0.05)
+        XCTAssertEqual(fitted.midX, sheetContainer.midX, accuracy: 0.05)
+        XCTAssertEqual(fitted.midY, sheetContainer.midY, accuracy: 0.05)
+        XCTAssertGreaterThan(fitted.minX - sheetContainer.minX, 100.0, "详情弹窗缩回目标框必须扣除左右衬底留白，消除结尾猛缩跳变")
+
+        // 2. 竖版佳作卡片（300 x 172 容器，内边距水平 8 / 垂直 5，展示 1600 x 2800 竖图）
+        let portraitCardBox = NSRect(x: 255, y: 460, width: 300, height: 172)
+        let portraitAspect: CGFloat = 1600.0 / 2800.0
+        let portraitFit = QuickLookPreviewCoordinator.computeTargetAnchorRectInWindow(
+            anchorBoundsInWindow: portraitCardBox,
+            visibleClipInWindow: nil,
+            layout: .aspectFit(horizontalInset: 8, verticalInset: 5, cornerRadius: 6),
+            imageAspectRatio: portraitAspect
+        )
+        XCTAssertEqual(portraitFit.height, 162.0, accuracy: 0.05)
+        XCTAssertEqual(portraitFit.width, 162.0 * portraitAspect, accuracy: 0.05)
+        XCTAssertEqual(portraitFit.midX, portraitCardBox.midX, accuracy: 0.05)
+
+        // 3. 当卡片在 ScrollView 中超过 45% 面积已滚出视口（仅剩 50pt 细条可见）时，应返回 .zero 走系统居中淡出防面条压扁
+        let cardImgBox = NSRect(x: 255, y: 550, width: 300, height: 172)
+        let mostlyScrolledOutClip = NSRect(x: 237, y: 0, width: 963, height: 600) // 仅交集 y in [550, 600] 高 50pt (29% < 55%)
+        let fadedOut = QuickLookPreviewCoordinator.computeTargetAnchorRectInWindow(
+            anchorBoundsInWindow: cardImgBox,
+            visibleClipInWindow: mostlyScrolledOutClip,
+            layout: .aspectFill(topCornerRadius: 13, bottomCornerRadius: 0),
+            imageAspectRatio: 16.0 / 9.0
+        )
+        XCTAssertEqual(fadedOut, .zero, "大部分滚出视口的卡片按空格关闭应优雅居中淡出，绝不缩向残缺窄条")
     }
 }

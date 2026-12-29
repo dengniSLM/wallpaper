@@ -262,7 +262,10 @@ public struct OriginalSearchSheet: View {
                     .clipped()
                     .background {
                         if isLocalFocused {
-                            QuickLookSelectedCardAnchor(anchorKey: "orig_local:\(activeWallpaper.id.uuidString)")
+                            QuickLookSelectedCardAnchor(
+                                anchorKey: "orig_local:\(activeWallpaper.id.uuidString)",
+                                layout: .aspectFill(topCornerRadius: 8, bottomCornerRadius: 8)
+                            )
                         }
                     }
                     .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
@@ -927,6 +930,14 @@ public struct OriginalSearchSheet: View {
                             )
                         }
                         .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        .background {
+                            if focusedSearchMatchId == match.id {
+                                QuickLookSelectedCardAnchor(
+                                    anchorKey: "orig_match:\(match.id.uuidString)",
+                                    layout: .aspectFill(topCornerRadius: 9, bottomCornerRadius: 9)
+                                )
+                            }
+                        }
                         .overlay(
                             RoundedRectangle(cornerRadius: 9, style: .continuous)
                                 .strokeBorder(
@@ -1210,11 +1221,6 @@ public struct OriginalSearchSheet: View {
             }
         }
         .padding(13)
-        .background {
-            if focusedSearchMatchId == match.id {
-                QuickLookSelectedCardAnchor(anchorKey: "orig_match:\(match.id.uuidString)")
-            }
-        }
         .nativeCardClick(
             onSingleClick: {
                 QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
@@ -1736,7 +1742,12 @@ struct OriginalMatchComparisonSheet: View {
                     }
                     .background {
                         if !isRightMatchFocused {
-                            QuickLookSelectedCardAnchor(anchorKey: "orig_cmp_local:\(wallpaper.id.uuidString)")
+                            QuickLookSelectedCardAnchor(
+                                anchorKey: "orig_cmp_local:\(wallpaper.id.uuidString)",
+                                layout: zoomOption == .fit
+                                    ? .aspectFit(horizontalInset: 8, verticalInset: 8, cornerRadius: 0)
+                                    : .aspectFill(topCornerRadius: 10, bottomCornerRadius: 10)
+                            )
                         }
                     }
                     .background(RoundedRectangle(cornerRadius: 10).fill(Color.black.opacity(0.18)))
@@ -1810,7 +1821,12 @@ struct OriginalMatchComparisonSheet: View {
                     }
                     .background {
                         if isRightMatchFocused {
-                            QuickLookSelectedCardAnchor(anchorKey: "orig_cmp_match:\(match.id.uuidString)")
+                            QuickLookSelectedCardAnchor(
+                                anchorKey: "orig_cmp_match:\(match.id.uuidString)",
+                                layout: zoomOption == .fit
+                                    ? .aspectFit(horizontalInset: 8, verticalInset: 8, cornerRadius: 0)
+                                    : .aspectFill(topCornerRadius: 10, bottomCornerRadius: 10)
+                            )
                         }
                     }
                     .background(RoundedRectangle(cornerRadius: 10).fill(Color.black.opacity(0.18)))

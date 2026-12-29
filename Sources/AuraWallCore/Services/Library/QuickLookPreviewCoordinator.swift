@@ -2,6 +2,15 @@ import Foundation
 import AppKit
 import SwiftUI
 import QuickLookUI
+import ImageIO
+
+/// 选中预览锚点在宿主视图内的图像排版几何模式（用于精确驱动系统 Quick Look 飞出/缩回矩形与裁剪过渡图）
+public enum QuickLookAnchorContentLayout: Equatable, Sendable {
+    /// 图像按 `.fill` 居中（或视觉焦点）填满整个锚点视图并裁切溢出，支持独立指定顶/底圆角半径
+    case aspectFill(topCornerRadius: CGFloat = 0, bottomCornerRadius: CGFloat = 0)
+    /// 图像按 `.fit` 等比完整内接居中于锚点视图（扣除水平/垂直内边距），消除外层留白容器造成的缩回跳闪
+    case aspectFit(horizontalInset: CGFloat = 0, verticalInset: CGFloat = 0, cornerRadius: CGFloat = 0)
+}
 
 // MARK: - 系统原生 Quick Look 预览数据项（纯值快照，跨线程安全零 SwiftData 隔离冲突）
 
@@ -46,12 +55,24 @@ public final class WallpaperQuickLookItem: NSObject, QLPreviewItem, @unchecked S
     public let wallpaperId: UUID
     public let fileURL: URL
     public let titleText: String
+    public let pixelSizeHint: CGSize?
+    public let focalPoint: CGPoint
+    public let localFileHash: String?
+    public let remotePreviewURLs: [String]
 
     public init(wallpaper: WallpaperItem, anchorKey: String? = nil) {
         self.anchorKey = anchorKey ?? wallpaper.id.uuidString
         self.logicalIdentityKey = "local_wp:\(wallpaper.id.uuidString)"
         self.wallpaperId = wallpaper.id
         self.fileURL = wallpaper.fileURL
+        if wallpaper.pixelWidth > 0, wallpaper.pixelHeight > 0 {
+            self.pixelSizeHint = CGSize(width: wallpaper.pixelWidth, height: wallpaper.pixelHeight)
+        } else {
+            self.pixelSizeHint = nil
+        }
+        self.focalPoint = wallpaper.resolvedFocalPoint
+        self.localFileHash = wallpaper.fileHash
+        self.remotePreviewURLs = []
         if let author = wallpaper.authorName, !author.isEmpty {
             self.titleText = "\(wallpaper.displayTitle) — @\(author) (\(wallpaper.formattedDimensions))"
         } else {
@@ -65,18 +86,91 @@ public final class WallpaperQuickLookItem: NSObject, QLPreviewItem, @unchecked S
         logicalIdentityKey: String,
         wallpaperId: UUID = UUID(),
         fileURL: URL,
-        titleText: String
+        titleText: String,
+        pixelSizeHint: CGSize? = nil,
+        focalPoint: CGPoint = CGPoint(x: 0.5, y: 0.5),
+        localFileHash: String? = nil,
+        remotePreviewURLs: [String] = []
     ) {
         self.anchorKey = anchorKey
         self.logicalIdentityKey = logicalIdentityKey
         self.wallpaperId = wallpaperId
         self.fileURL = fileURL
         self.titleText = titleText
+        self.pixelSizeHint = pixelSizeHint
+        self.focalPoint = focalPoint
+        self.localFileHash = localFileHash
+        self.remotePreviewURLs = remotePreviewURLs
         super.init()
     }
 
     public var previewItemURL: URL? { fileURL }
     public var previewItemTitle: String? { titleText }
+
+    /// 零原图解码解析预览项真实宽高比（优先读取本地图像文件头以兼容 EXIF 旋转，其次回退元数据像素宽高提示）
+    public func resolvedImageAspectRatio() -> CGFloat? {
+        if let headerSize = Self.probeImageHeaderPixelSize(at: fileURL),
+           headerSize.width > 1, headerSize.height > 1 {
+            return headerSize.width / headerSize.height
+        }
+        if let hint = pixelSizeHint, hint.width > 1, hint.height > 1 {
+            return hint.width / hint.height
+        }
+        return nil
+    }
+
+    /// 优先从一级内存缩略图缓存同步提取过渡源图像，未命中时走 `CGImageSource` 硬件一步降采样（严禁全尺寸解码 4K/8K 原图）
+    public func resolveSourceThumbnailImage() -> NSImage? {
+        if let hash = localFileHash, !hash.isEmpty {
+            if let previewCached = ThumbnailCache.shared.cachedInMemory(fileHash: hash, tier: .preview) {
+                return previewCached
+            }
+            if let gridCached = ThumbnailCache.shared.cachedInMemory(fileHash: hash, tier: .grid) {
+                return gridCached
+            }
+        }
+        for rawURL in remotePreviewURLs where !rawURL.isEmpty {
+            for maxPx in [1600, 720, 480] {
+                if let hit = ThumbnailCache.shared.cachedRemotePreview(url: rawURL, maxPixel: maxPx) {
+                    return hit
+                }
+            }
+        }
+        return Self.fastDownsampledImage(at: fileURL, maxPixel: 720)
+    }
+
+    private static func probeImageHeaderPixelSize(at url: URL) -> CGSize? {
+        let srcOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, srcOpts as CFDictionary),
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let w = props[kCGImagePropertyPixelWidth] as? CGFloat,
+              let h = props[kCGImagePropertyPixelHeight] as? CGFloat,
+              w > 0, h > 0 else {
+            return nil
+        }
+        let orientation = (props[kCGImagePropertyOrientation] as? Int) ?? 1
+        if (5...8).contains(orientation) {
+            return CGSize(width: h, height: w)
+        }
+        return CGSize(width: w, height: h)
+    }
+
+    private static func fastDownsampledImage(at url: URL, maxPixel: Int) -> NSImage? {
+        let srcOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, srcOpts as CFDictionary) else {
+            return nil
+        }
+        let thumbOpts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixel
+        ]
+        guard let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOpts as CFDictionary) else {
+            return nil
+        }
+        return NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+    }
 }
 
 /// 每个宿主窗口（含主窗口与图片类 `.sheet` 模态窗口）独立持有的响应者链桥接器，避免单一 NSResponder 跨窗口串链成环
@@ -520,12 +614,12 @@ public final class QuickLookPreviewCoordinator: NSResponder, QLPreviewPanelDataS
 
         let targetWindow = event.window ?? NSApp?.keyWindow ?? NSApp?.mainWindow
 
-        // 若 Quick Look 浮窗正处于打开可见态，但键盘焦点落在了下方的 Sheet 弹窗或主窗口上，按 Esc 优先收起 Quick Look 浮窗而非连带关闭下方 Sheet
+        // 若 Quick Look 浮窗正处于打开可见态，但键盘焦点落在了下方的 Sheet 弹窗或主窗口上，按 Esc 优先平滑收起 Quick Look 浮窗而非连带关闭下方 Sheet
         if event.keyCode == KeyCode.escape,
            !event.isARepeat,
            isPreviewPanelVisible,
            !Self.isTextInputFocused(in: targetWindow) {
-            closePreviewPanelIfVisible()
+            closePreviewPanelIfVisible(animated: true)
             return nil
         }
 
@@ -559,7 +653,7 @@ public final class QuickLookPreviewCoordinator: NSResponder, QLPreviewPanelDataS
     public func toggleQuickLookPreview() {
         if isPreviewPanelVisible {
             cancelInFlightRemoteOriginalLoad()
-            closePreviewPanelIfVisible()
+            closePreviewPanelIfVisible(animated: true)
             return
         }
         // 若正在后台拉取尚未弹窗的远程原图，再次按空格即取消拉取
@@ -688,13 +782,22 @@ public final class QuickLookPreviewCoordinator: NSResponder, QLPreviewPanelDataS
         }
 
         // 2. 零污染临时缓存目录已存在无损真原图（如先前预览或桌面试映已缓存）：0ms 直接秒开！
+        let candidateSizeHint: CGSize? = (candidate.pixelWidth > 0 && candidate.pixelHeight > 0)
+            ? CGSize(width: candidate.pixelWidth, height: candidate.pixelHeight)
+            : nil
+        let candidateRemoteURLs = [candidate.previewImageUrl, candidate.fallbackPreviewUrl, candidate.originalImageUrl]
+            .compactMap { $0 }
+            .filter { !$0.isEmpty }
+
         if customRemoteOriginalResolver == nil,
            let cachedOrig = AppCoordinator.existingCachedLosslessOriginalURL(for: candidate) {
             let item = WallpaperQuickLookItem(
                 anchorKey: anchorKey,
                 logicalIdentityKey: subject.logicalIdentityKey,
                 fileURL: cachedOrig,
-                titleText: Self.makeCandidatePreviewTitle(candidate, suffix: "无损原图")
+                titleText: Self.makeCandidatePreviewTitle(candidate, suffix: "无损原图"),
+                pixelSizeHint: candidateSizeHint,
+                remotePreviewURLs: candidateRemoteURLs
             )
             applyPreviewItemAndRefreshPanel(item, forceOrderFront: openPanel)
             return
@@ -715,7 +818,9 @@ public final class QuickLookPreviewCoordinator: NSResponder, QLPreviewPanelDataS
                 anchorKey: anchorKey,
                 logicalIdentityKey: subject.logicalIdentityKey,
                 fileURL: stagedURL,
-                titleText: Self.makeCandidatePreviewTitle(candidate, suffix: "正在加载无损原图...")
+                titleText: Self.makeCandidatePreviewTitle(candidate, suffix: "正在加载无损原图..."),
+                pixelSizeHint: candidateSizeHint,
+                remotePreviewURLs: candidateRemoteURLs
             )
             applyPreviewItemAndRefreshPanel(stagedItem, forceOrderFront: openPanel)
         } else if openPanel {
@@ -737,13 +842,25 @@ public final class QuickLookPreviewCoordinator: NSResponder, QLPreviewPanelDataS
         subject: QuickLookPreviewSubject,
         openPanel: Bool
     ) {
+        let matchSizeHint: CGSize? = {
+            if let w = match.pixelWidth, let h = match.pixelHeight, w > 0, h > 0 {
+                return CGSize(width: w, height: h)
+            }
+            return nil
+        }()
+        let matchRemoteURLs = [match.previewImageUrl, match.hdImageUrl, match.fallbackPreviewUrl]
+            .compactMap { $0 }
+            .filter { !$0.isEmpty }
+
         if customRemoteOriginalResolver == nil,
            let cachedOrig = AppCoordinator.existingCachedLosslessOriginalURL(for: match) {
             let item = WallpaperQuickLookItem(
                 anchorKey: anchorKey,
                 logicalIdentityKey: subject.logicalIdentityKey,
                 fileURL: cachedOrig,
-                titleText: Self.makeSearchMatchPreviewTitle(match, suffix: "候选源原图")
+                titleText: Self.makeSearchMatchPreviewTitle(match, suffix: "候选源原图"),
+                pixelSizeHint: matchSizeHint,
+                remotePreviewURLs: matchRemoteURLs
             )
             applyPreviewItemAndRefreshPanel(item, forceOrderFront: openPanel)
             return
@@ -761,7 +878,9 @@ public final class QuickLookPreviewCoordinator: NSResponder, QLPreviewPanelDataS
                 anchorKey: anchorKey,
                 logicalIdentityKey: subject.logicalIdentityKey,
                 fileURL: stagedURL,
-                titleText: Self.makeSearchMatchPreviewTitle(match, suffix: "正在加载候选源原图...")
+                titleText: Self.makeSearchMatchPreviewTitle(match, suffix: "正在加载候选源原图..."),
+                pixelSizeHint: matchSizeHint,
+                remotePreviewURLs: matchRemoteURLs
             )
             applyPreviewItemAndRefreshPanel(stagedItem, forceOrderFront: openPanel)
         } else if openPanel {
@@ -825,11 +944,36 @@ public final class QuickLookPreviewCoordinator: NSResponder, QLPreviewPanelDataS
                 let effectiveAnchor = activeNow?.logicalIdentityKey == targetIdentity
                     ? (activeNow?.anchorKey ?? targetAnchor)
                     : targetAnchor
+                let upgradedSizeHint: CGSize?
+                let upgradedRemoteURLs: [String]
+                switch subject {
+                case .discoverCandidate(let cand, _):
+                    upgradedSizeHint = (cand.pixelWidth > 0 && cand.pixelHeight > 0)
+                        ? CGSize(width: cand.pixelWidth, height: cand.pixelHeight)
+                        : nil
+                    upgradedRemoteURLs = [cand.previewImageUrl, cand.fallbackPreviewUrl, cand.originalImageUrl]
+                        .compactMap { $0 }
+                        .filter { !$0.isEmpty }
+                case .originalSearchMatch(let m, _):
+                    if let w = m.pixelWidth, let h = m.pixelHeight, w > 0, h > 0 {
+                        upgradedSizeHint = CGSize(width: w, height: h)
+                    } else {
+                        upgradedSizeHint = nil
+                    }
+                    upgradedRemoteURLs = [m.previewImageUrl, m.hdImageUrl, m.fallbackPreviewUrl]
+                        .compactMap { $0 }
+                        .filter { !$0.isEmpty }
+                default:
+                    upgradedSizeHint = nil
+                    upgradedRemoteURLs = []
+                }
                 let upgradedItem = WallpaperQuickLookItem(
                     anchorKey: effectiveAnchor,
                     logicalIdentityKey: targetIdentity,
                     fileURL: resolved.url,
-                    titleText: titleBuilder(resolved.isOriginal)
+                    titleText: titleBuilder(resolved.isOriginal),
+                    pixelSizeHint: upgradedSizeHint,
+                    remotePreviewURLs: upgradedRemoteURLs
                 )
 
                 if self.isPreviewPanelVisible {
@@ -873,15 +1017,19 @@ public final class QuickLookPreviewCoordinator: NSResponder, QLPreviewPanelDataS
         panel.refreshCurrentPreviewItem()
     }
 
-    /// 若系统预览面板处于可见状态则平滑收起关闭
-    public func closePreviewPanelIfVisible() {
+    /// 若系统预览面板处于可见状态则收起关闭（用户按键主动关闭时 `animated = true` 走原生缩回锚点动画，窗口卸载/切页无目标时瞬时隐藏）
+    public func closePreviewPanelIfVisible(animated: Bool = false) {
         cancelInFlightRemoteOriginalLoad()
         guard QLPreviewPanel.sharedPreviewPanelExists(),
               let panel = QLPreviewPanel.shared(),
               panel.isVisible else {
             return
         }
-        panel.orderOut(nil)
+        if animated {
+            panel.close()
+        } else {
+            panel.orderOut(nil)
+        }
     }
 
     /// 当选中图片、左侧导航分区、过滤结果或顶层 Sheet 上下文发生变化时同步已打开的预览面板
@@ -963,26 +1111,235 @@ public final class QuickLookPreviewCoordinator: NSResponder, QLPreviewPanelDataS
         unregisterSelectedCardView(view, for: wallpaperId.uuidString)
     }
 
-    private func computeSelectedCardScreenFrame() -> NSRect {
-        guard let key = currentPreviewItem?.anchorKey,
-              let anchorView = anchorViewsByKey[key]?.view,
-              let window = anchorView.window,
-              window.isVisible,
-              !anchorView.isHiddenOrHasHiddenAncestor else {
+    /// 纯几何计算：根据锚点在窗口内的完整矩形、滚动裁剪视口、排版模式（`.aspectFill` / `.aspectFit`）与图像真实宽高比，解析精确缩放目标矩形
+    public static func computeTargetAnchorRectInWindow(
+        anchorBoundsInWindow: NSRect,
+        visibleClipInWindow: NSRect?,
+        layout: QuickLookAnchorContentLayout,
+        imageAspectRatio: CGFloat?
+    ) -> NSRect {
+        guard anchorBoundsInWindow.width >= 20, anchorBoundsInWindow.height >= 20 else {
             return .zero
         }
 
-        var rectInWindow = anchorView.convert(anchorView.bounds, to: nil)
-        // 若卡片位于滚动容器内，裁剪至可见视口；完全滚出视口外时返回 .zero 走系统默认居中缩放动画
-        if let scrollView = anchorView.enclosingScrollView {
-            let visibleClipInWindow = scrollView.contentView.convert(scrollView.contentView.bounds, to: nil)
-            rectInWindow = rectInWindow.intersection(visibleClipInWindow)
-            if rectInWindow.isNull || rectInWindow.width < 24 || rectInWindow.height < 24 {
+        let targetUnclipped: NSRect
+        switch layout {
+        case .aspectFill:
+            targetUnclipped = anchorBoundsInWindow
+
+        case .aspectFit(let hInset, let vInset, _):
+            let avail = anchorBoundsInWindow.insetBy(dx: max(0, hInset), dy: max(0, vInset))
+            guard avail.width >= 16, avail.height >= 16 else {
                 return .zero
+            }
+            if let aspect = imageAspectRatio, aspect > 0.02 {
+                let availAspect = avail.width / avail.height
+                let fitW: CGFloat
+                let fitH: CGFloat
+                if aspect > availAspect {
+                    fitW = avail.width
+                    fitH = max(12, fitW / aspect)
+                } else {
+                    fitH = avail.height
+                    fitW = max(12, fitH * aspect)
+                }
+                targetUnclipped = NSRect(
+                    x: avail.midX - fitW * 0.5,
+                    y: avail.midY - fitH * 0.5,
+                    width: fitW,
+                    height: fitH
+                )
+            } else {
+                targetUnclipped = avail
             }
         }
 
-        return window.convertToScreen(rectInWindow)
+        if let clip = visibleClipInWindow {
+            let clipped = targetUnclipped.intersection(clip)
+            if clipped.isNull || clipped.width < 24 || clipped.height < 24 {
+                return .zero
+            }
+            let fullArea = max(1.0, targetUnclipped.width * targetUnclipped.height)
+            let visibleRatio = (clipped.width * clipped.height) / fullArea
+            // 若图片框超过 45% 已被滚出视口外，直接返回 .zero 触发系统优雅居中淡出，防止缩向残缺细长条造成画面压扁
+            if visibleRatio < 0.55 {
+                return .zero
+            }
+            return clipped
+        }
+
+        return targetUnclipped
+    }
+
+    private func resolveActiveAnchorTarget(
+        for item: WallpaperQuickLookItem?
+    ) -> (anchorView: QuickLookSelectedCardAnchor.AnchorProbeNSView, windowRect: NSRect, fullUnclippedRect: NSRect)? {
+        let activeItem = item ?? currentPreviewItem
+        guard let activeItem,
+              let rawView = anchorViewsByKey[activeItem.anchorKey]?.view as? QuickLookSelectedCardAnchor.AnchorProbeNSView,
+              let window = rawView.window,
+              window.isVisible,
+              !rawView.isHiddenOrHasHiddenAncestor else {
+            return nil
+        }
+
+        let boundsInWin = rawView.convert(rawView.bounds, to: nil)
+        let scrollClip: NSRect? = rawView.enclosingScrollView.map { sv in
+            sv.contentView.convert(sv.contentView.bounds, to: nil)
+        }
+        let aspect = activeItem.resolvedImageAspectRatio()
+        let unclipped = Self.computeTargetAnchorRectInWindow(
+            anchorBoundsInWindow: boundsInWin,
+            visibleClipInWindow: nil,
+            layout: rawView.contentLayout,
+            imageAspectRatio: aspect
+        )
+        let finalRect = Self.computeTargetAnchorRectInWindow(
+            anchorBoundsInWindow: boundsInWin,
+            visibleClipInWindow: scrollClip,
+            layout: rawView.contentLayout,
+            imageAspectRatio: aspect
+        )
+        guard finalRect != .zero else { return nil }
+        return (rawView, finalRect, unclipped)
+    }
+
+    private func computeSelectedCardScreenFrame(for item: WallpaperQuickLookItem? = nil) -> NSRect {
+        guard let resolved = resolveActiveAnchorTarget(for: item),
+              let window = resolved.anchorView.window else {
+            return .zero
+        }
+        return window.convertToScreen(resolved.windowRect)
+    }
+
+    /// 构建与屏幕上缩略图框像素对齐（含 `.fill` 焦点裁剪、`.fit` 等比对齐与顶底圆角裁切）的平滑交叉淡化过渡图像
+    public func buildTransitionImage(
+        for item: WallpaperQuickLookItem? = nil
+    ) -> (image: NSImage, contentRect: NSRect)? {
+        let activeItem = item ?? currentPreviewItem
+        guard let activeItem,
+              let resolved = resolveActiveAnchorTarget(for: activeItem),
+              let sourceImg = activeItem.resolveSourceThumbnailImage() else {
+            return nil
+        }
+
+        let targetSize = resolved.windowRect.size
+        guard targetSize.width >= 16, targetSize.height >= 16 else { return nil }
+
+        let layout = resolved.anchorView.contentLayout
+        let unclippedRect = resolved.fullUnclippedRect
+        let clippedRect = resolved.windowRect
+        let focal = activeItem.focalPoint
+
+        // 计算在 flipped 坐标系（y=0 为顶部）中可见裁剪窗口相对于完整未滚出目标框的偏移
+        // 注意：AppKit 窗口坐标系 y=0 在底部，故顶部被裁掉的像素量为 unclippedRect.maxY - clippedRect.maxY
+        let topTrim = max(0, unclippedRect.maxY - clippedRect.maxY)
+        let leftTrim = max(0, clippedRect.minX - unclippedRect.minX)
+        let fullBoxSize = unclippedRect.size
+
+        let rendered = NSImage(size: targetSize, flipped: true) { drawBounds in
+            guard let cgCtx = NSGraphicsContext.current?.cgContext else { return false }
+
+            let topR: CGFloat
+            let bottomR: CGFloat
+            switch layout {
+            case .aspectFill(let tR, let bR):
+                topR = topTrim < 1.0 ? tR : 0
+                bottomR = (clippedRect.minY - unclippedRect.minY) < 1.0 ? bR : 0
+            case .aspectFit(_, _, let cR):
+                topR = topTrim < 1.0 ? cR : 0
+                bottomR = (clippedRect.minY - unclippedRect.minY) < 1.0 ? cR : 0
+            }
+
+            if topR > 0.5 || bottomR > 0.5 {
+                let clipPath = Self.makeAsymmetricRoundedPath(
+                    in: drawBounds,
+                    topRadius: topR,
+                    bottomRadius: bottomR
+                )
+                cgCtx.addPath(clipPath)
+                cgCtx.clip()
+            }
+
+            switch layout {
+            case .aspectFill:
+                let fullPlacement = FocalPointFillLayout.computeClampedPlacement(
+                    boxSize: fullBoxSize,
+                    imageSize: sourceImg.size,
+                    focalPoint: focal
+                )
+                let shiftedPlacement = CGRect(
+                    x: fullPlacement.minX - leftTrim,
+                    y: fullPlacement.minY - topTrim,
+                    width: fullPlacement.width,
+                    height: fullPlacement.height
+                )
+                sourceImg.draw(
+                    in: shiftedPlacement,
+                    from: .zero,
+                    operation: .copy,
+                    fraction: 1.0,
+                    respectFlipped: true,
+                    hints: [.interpolation: NSImageInterpolation.high]
+                )
+
+            case .aspectFit:
+                let shiftedFit = CGRect(
+                    x: -leftTrim,
+                    y: -topTrim,
+                    width: fullBoxSize.width,
+                    height: fullBoxSize.height
+                )
+                sourceImg.draw(
+                    in: shiftedFit,
+                    from: .zero,
+                    operation: .copy,
+                    fraction: 1.0,
+                    respectFlipped: true,
+                    hints: [.interpolation: NSImageInterpolation.high]
+                )
+            }
+            return true
+        }
+
+        let contentBox = NSRect(origin: .zero, size: targetSize)
+        return (rendered, contentBox)
+    }
+
+    private static func makeAsymmetricRoundedPath(
+        in rect: CGRect,
+        topRadius: CGFloat,
+        bottomRadius: CGFloat
+    ) -> CGPath {
+        let maxR = min(rect.width, rect.height) * 0.5
+        let tR = min(maxR, max(0, topRadius))
+        let bR = min(maxR, max(0, bottomRadius))
+
+        let path = CGMutablePath()
+        // flipped == true 坐标系：minY 为顶边，maxY 为底边
+        path.move(to: CGPoint(x: rect.midX, y: rect.minY))
+        path.addArc(
+            tangent1End: CGPoint(x: rect.maxX, y: rect.minY),
+            tangent2End: CGPoint(x: rect.maxX, y: rect.midY),
+            radius: tR
+        )
+        path.addArc(
+            tangent1End: CGPoint(x: rect.maxX, y: rect.maxY),
+            tangent2End: CGPoint(x: rect.midX, y: rect.maxY),
+            radius: bR
+        )
+        path.addArc(
+            tangent1End: CGPoint(x: rect.minX, y: rect.maxY),
+            tangent2End: CGPoint(x: rect.minX, y: rect.midY),
+            radius: bR
+        )
+        path.addArc(
+            tangent1End: CGPoint(x: rect.minX, y: rect.minY),
+            tangent2End: CGPoint(x: rect.midX, y: rect.minY),
+            radius: tR
+        )
+        path.closeSubpath()
+        return path
     }
 
     // MARK: - 4. QLPreviewPanelController & DataSource & Delegate
@@ -1044,10 +1401,27 @@ public final class QuickLookPreviewCoordinator: NSResponder, QLPreviewPanelDataS
     public nonisolated func previewPanel(_ panel: QLPreviewPanel!, sourceFrameOnScreenFor item: (any QLPreviewItem)!) -> NSRect {
         if Thread.isMainThread {
             return MainActor.assumeIsolated {
-                self.computeSelectedCardScreenFrame()
+                self.computeSelectedCardScreenFrame(for: item as? WallpaperQuickLookItem)
             }
         }
         return .zero
+    }
+
+    public nonisolated func previewPanel(
+        _ panel: QLPreviewPanel!,
+        transitionImageFor item: (any QLPreviewItem)!,
+        contentRect: UnsafeMutablePointer<NSRect>!
+    ) -> Any! {
+        guard Thread.isMainThread else { return nil }
+        return MainActor.assumeIsolated {
+            guard let built = self.buildTransitionImage(for: item as? WallpaperQuickLookItem) else {
+                return nil
+            }
+            if let contentRect {
+                contentRect.pointee = built.contentRect
+            }
+            return built.image
+        }
     }
 }
 
@@ -1055,22 +1429,33 @@ public final class QuickLookPreviewCoordinator: NSResponder, QLPreviewPanelDataS
 
 public struct QuickLookSelectedCardAnchor: NSViewRepresentable {
     public let anchorKey: String
+    public let layout: QuickLookAnchorContentLayout
 
-    public init(anchorKey: String) {
+    public init(
+        anchorKey: String,
+        layout: QuickLookAnchorContentLayout = .aspectFill()
+    ) {
         self.anchorKey = anchorKey
+        self.layout = layout
     }
 
-    public init(wallpaperId: UUID) {
+    public init(
+        wallpaperId: UUID,
+        layout: QuickLookAnchorContentLayout = .aspectFill(topCornerRadius: 11, bottomCornerRadius: 11)
+    ) {
         self.anchorKey = wallpaperId.uuidString
+        self.layout = layout
     }
 
     public func makeNSView(context: Context) -> AnchorProbeNSView {
         let view = AnchorProbeNSView()
         view.anchorKey = anchorKey
+        view.contentLayout = layout
         return view
     }
 
     public func updateNSView(_ nsView: AnchorProbeNSView, context: Context) {
+        nsView.contentLayout = layout
         if nsView.anchorKey != anchorKey {
             if let oldKey = nsView.anchorKey {
                 QuickLookPreviewCoordinator.shared.unregisterSelectedCardView(nsView, for: oldKey)
@@ -1090,6 +1475,7 @@ public struct QuickLookSelectedCardAnchor: NSViewRepresentable {
 
     public final class AnchorProbeNSView: NSView {
         var anchorKey: String?
+        public var contentLayout: QuickLookAnchorContentLayout = .aspectFill()
 
         public override var isOpaque: Bool { false }
 
