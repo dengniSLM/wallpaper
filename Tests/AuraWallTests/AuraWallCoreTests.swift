@@ -6410,5 +6410,59 @@ final class AuraWallCoreTests: XCTestCase {
         XCTAssertEqual(secondRunCount, 0, "迁移仅执行一次，用户后续主动关闭时绝不被二次覆盖")
         XCTAssertFalse(legacyRule.enforceResolutionCheck)
     }
+
+    // MARK: - 27. CloudStorage (OneDrive / FileProvider 云盘域) Code=513 废纸篓拒绝无损回退与同名防覆盖测试
+
+    func testCloudStorageFileProviderTrashFallbackAndCollisionProtection() throws {
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory.appendingPathComponent("aurawall_fp_trash_fallback_\(UUID().uuidString)", isDirectory: true)
+        let mockCloudDir = tempRoot.appendingPathComponent("OneDrive-个人/图片", isDirectory: true)
+        let mockUserTrash = tempRoot.appendingPathComponent("MockUserTrash", isDirectory: true)
+        try fm.createDirectory(at: mockCloudDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: mockUserTrash, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempRoot) }
+
+        let fileName = "[15235]「Death end re;Quest 」崩壊する世界-63950890.png"
+        let cloudFile1 = mockCloudDir.appendingPathComponent(fileName)
+        try Data("first-edition-bytes".utf8).write(to: cloudFile1)
+
+        // 模拟 macOS FileProvider 私有 Trash 容器拒绝第三方应用访问 (NSCocoaErrorDomain Code=513)
+        let simulatedFileProvider513: (URL) throws -> URL? = { url in
+            throw NSError(
+                domain: NSCocoaErrorDomain,
+                code: NSFileWriteNoPermissionError,
+                userInfo: [
+                    NSURLErrorKey: url,
+                    NSLocalizedDescriptionKey: "未能将“\(url.lastPathComponent)”移到废纸篓，因为你没有访问该诊断报告的许可。"
+                ]
+            )
+        }
+
+        // 1. 首次回退移至用户主废纸篓：保持完整原始文件名，原云盘目录文件被干净移出
+        let trashed1 = try StorageService.shared.moveItemToTrash(
+            cloudFile1,
+            fallbackTrashDirectory: mockUserTrash,
+            primaryTrashAttempt: simulatedFileProvider513
+        )
+        XCTAssertFalse(fm.fileExists(atPath: cloudFile1.path), "源云盘目录中的原文件应已移走")
+        XCTAssertTrue(fm.fileExists(atPath: trashed1.path), "文件应成功回退移入用户主废纸篓")
+        XCTAssertEqual(trashed1.lastPathComponent, fileName, "废纸篓无重名文件时应 100% 保留原始文件名")
+        XCTAssertEqual(try Data(contentsOf: trashed1), Data("first-edition-bytes".utf8))
+
+        // 2. 再次移入同名文件：应自动附加时间戳后缀防冲突，绝不覆盖废纸篓中已有的同名旧文件
+        let cloudFile2 = mockCloudDir.appendingPathComponent(fileName)
+        try Data("second-edition-bytes".utf8).write(to: cloudFile2)
+        let trashed2 = try StorageService.shared.moveItemToTrash(
+            cloudFile2,
+            fallbackTrashDirectory: mockUserTrash,
+            primaryTrashAttempt: simulatedFileProvider513
+        )
+        XCTAssertFalse(fm.fileExists(atPath: cloudFile2.path))
+        XCTAssertTrue(fm.fileExists(atPath: trashed2.path))
+        XCTAssertNotEqual(trashed1.path, trashed2.path, "同名文件再次移入废纸篓时必须生成不冲突的新文件名")
+        XCTAssertEqual(trashed2.pathExtension, "png", "防冲突重命名后仍须保留原文件扩展名")
+        XCTAssertEqual(try Data(contentsOf: trashed1), Data("first-edition-bytes".utf8), "废纸篓内既有同名文件绝不可被覆盖破坏")
+        XCTAssertEqual(try Data(contentsOf: trashed2), Data("second-edition-bytes".utf8))
+    }
 }
 

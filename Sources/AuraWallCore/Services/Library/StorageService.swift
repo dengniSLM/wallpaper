@@ -1291,6 +1291,82 @@ public final class StorageService: Sendable {
         let prefix = String(cleaned.prefix(80))
         return prefix.isEmpty ? "Wallpaper" : prefix
     }
+
+    // MARK: - 跨卷与 CloudStorage (OneDrive / iCloud FileProvider) 兼容的安全废纸篓移动
+
+    /// 将本地或外部监听目录（包括 `~/Library/CloudStorage/OneDrive-...` 等 FileProvider 云盘域）中的图片文件安全移入 macOS 废纸篓。
+    /// - 说明：FileProvider 云盘域下直接调用 `FileManager.trashItem` 会尝试写入对应云盘扩展的私有 Group Container 内部 Trash 容器并触发 `NSCocoaErrorDomain Code=513` 权限拒绝；此时自动无损回退为原子移动至用户主废纸篓 `~/.Trash`，并自带重名时间戳与递增序号防覆盖保护。
+    @discardableResult
+    public func moveItemToTrash(
+        _ fileURL: URL,
+        fallbackTrashDirectory: URL? = nil,
+        primaryTrashAttempt: ((URL) throws -> URL?)? = nil
+    ) throws -> URL {
+        let fm = FileManager.default
+
+        var st = stat()
+        if lstat(fileURL.path, &st) == 0 && (st.st_flags & 0x40000000) != 0 {
+            throw NSError(domain: "StorageService", code: -4, userInfo: [
+                NSLocalizedDescriptionKey: "该云盘文件当前仅保存在云端未下载至本地，请先下载或在访达中删除"
+            ])
+        }
+
+        do {
+            if let primaryTrashAttempt {
+                if let out = try primaryTrashAttempt(fileURL) {
+                    return out
+                }
+                return fileURL
+            } else {
+                var resultingURL: NSURL? = nil
+                try fm.trashItem(at: fileURL, resultingItemURL: &resultingURL)
+                return (resultingURL as URL?) ?? fileURL
+            }
+        } catch let primaryError {
+            let trashDir = fallbackTrashDirectory
+                ?? fm.homeDirectoryForCurrentUser.appendingPathComponent(".Trash", isDirectory: true)
+
+            if fileURL.deletingLastPathComponent().standardizedFileURL == trashDir.standardizedFileURL {
+                throw primaryError
+            }
+
+            if !fm.fileExists(atPath: trashDir.path) {
+                try fm.createDirectory(at: trashDir, withIntermediateDirectories: true)
+            }
+
+            let rawName = fileURL.lastPathComponent
+            let ext = fileURL.pathExtension
+            let stem = ext.isEmpty ? rawName : fileURL.deletingPathExtension().lastPathComponent
+
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.dateFormat = "HH-mm-ss-SSS"
+
+            for attempt in 0..<64 {
+                let candidateName: String
+                if attempt == 0 {
+                    candidateName = rawName
+                } else if attempt == 1 {
+                    let stamp = formatter.string(from: Date())
+                    candidateName = ext.isEmpty ? "\(stem) \(stamp)" : "\(stem) \(stamp).\(ext)"
+                } else {
+                    let stamp = formatter.string(from: Date())
+                    candidateName = ext.isEmpty ? "\(stem) \(stamp)-\(attempt)" : "\(stem) \(stamp)-\(attempt).\(ext)"
+                }
+                let destURL = trashDir.appendingPathComponent(candidateName, isDirectory: false)
+                if fm.fileExists(atPath: destURL.path) {
+                    continue
+                }
+                do {
+                    try fm.moveItem(at: fileURL, to: destURL)
+                    return destURL
+                } catch let moveErr as NSError where moveErr.domain == NSCocoaErrorDomain && moveErr.code == NSFileWriteFileExistsError {
+                    continue
+                }
+            }
+            throw primaryError
+        }
+    }
 }
 
 // MARK: - 内置高颜值 4K 艺术演示壁纸集生成器
