@@ -46,6 +46,11 @@ public struct RuleEditorSheet: View {
     @State private var enforceAspectMatch: Bool = true
     @State private var enforceResolutionCheck: Bool = false
 
+    /// 当前动态智能筛选池是否处于「根据屏幕自适应」尺寸模式
+    private var isScreenAdaptiveAspect: Bool {
+        smartFilter.aspectCategories.isEmpty && enforceAspectMatch
+    }
+
     public init(coordinator: AppCoordinator, existingRule: ScheduleRuleItem?) {
         self.coordinator = coordinator
         self.existingRule = existingRule
@@ -360,6 +365,45 @@ public struct RuleEditorSheet: View {
                             .font(.system(size: 11))
                     }
 
+                    // 壁纸尺寸样式（根据屏幕自适应 / 横屏 / 宽屏 / 竖屏 / 方屏）
+                    HStack(alignment: .top, spacing: 6) {
+                        Text("尺寸:").font(.system(size: 11)).foregroundStyle(.secondary).frame(width: 48, alignment: .leading).padding(.top, 5)
+                        FlowTagLayout(spacing: 6) {
+                            FilterPillButton(
+                                title: "根据屏幕自适应",
+                                icon: "display",
+                                isSelected: isScreenAdaptiveAspect
+                            ) {
+                                if isScreenAdaptiveAspect {
+                                    enforceAspectMatch = false
+                                } else {
+                                    smartFilter.aspectCategories.removeAll()
+                                    enforceAspectMatch = true
+                                }
+                            }
+                            .help("根据当前连接的每块显示器屏幕比例（横屏 / 宽屏 / 竖屏 / 方屏）自动匹配对应尺寸壁纸")
+
+                            ForEach(AspectCategory.allCases) { aspect in
+                                let on = smartFilter.aspectCategories.contains(aspect)
+                                FilterPillButton(
+                                    title: aspect.ruleStyleLabel,
+                                    icon: aspect.iconName,
+                                    isSelected: on
+                                ) {
+                                    if on {
+                                        smartFilter.aspectCategories.remove(aspect)
+                                        if smartFilter.aspectCategories.isEmpty {
+                                            enforceAspectMatch = true
+                                        }
+                                    } else {
+                                        smartFilter.aspectCategories.insert(aspect)
+                                    }
+                                }
+                                .help(aspect.ruleStyleTooltip)
+                            }
+                        }
+                    }
+
                     // 样式题材
                     HStack(alignment: .top, spacing: 6) {
                         Text("样式:").font(.system(size: 11)).foregroundStyle(.secondary).frame(width: 48, alignment: .leading).padding(.top, 4)
@@ -386,10 +430,10 @@ public struct RuleEditorSheet: View {
                         }
                     }
 
-                    let previewMatches = coordinator.wallpapers.filter { !$0.isGlobalBlocked && $0.matches(criteria: smartFilter) }.count
-                    Text("实时预览：当前图库共有 \(previewMatches) 张壁纸符合此动态筛选池")
+                    let previewInfo = smartFilterPreviewSummary
+                    Text(previewInfo.text)
                         .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(previewMatches > 0 ? Color.accentColor : Color.orange)
+                        .foregroundStyle(previewInfo.effectiveCount > 0 ? Color.accentColor : Color.orange)
                 }
 
             case .album:
@@ -503,6 +547,7 @@ public struct RuleEditorSheet: View {
                         Text("每 5 分钟").tag(5)
                         Text("每 15 分钟").tag(15)
                         Text("每 30 分钟").tag(30)
+                        Text("每 45 分钟").tag(45)
                         Text("每 1 小时").tag(60)
                         Text("每 2 小时").tag(120)
                     }
@@ -549,15 +594,67 @@ public struct RuleEditorSheet: View {
             }
 
             HStack(spacing: 20) {
-                Toggle("自动过滤与当前屏幕横竖比例严重不符的图片", isOn: $enforceAspectMatch)
-                    .font(.system(size: 11))
+                if targetType == .smartFilter && !smartFilter.aspectCategories.isEmpty {
+                    let selectedNames = AspectCategory.allCases
+                        .filter { smartFilter.aspectCategories.contains($0) }
+                        .map(\.ruleStyleLabel)
+                        .joined(separator: " / ")
+                    Label("已按上方指定尺寸（\(selectedNames)）筛选画幅", systemImage: "aspectratio")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Color.accentColor.opacity(0.9))
+                } else {
+                    Toggle("自动过滤与当前屏幕横竖比例严重不符的图片", isOn: $enforceAspectMatch)
+                        .font(.system(size: 11))
+                }
                 Toggle("自动过滤低于屏幕分辨率的低清小图", isOn: $enforceResolutionCheck)
                     .font(.system(size: 11))
             }
             .foregroundStyle(.secondary)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .padding(14)
         .glassCard(cornerRadius: 12)
+    }
+
+    private var smartFilterPreviewSummary: (text: String, effectiveCount: Int) {
+        let excludedIds = Set(existingRule?.excludedWallpaperIds ?? [])
+        let primaryScreen = coordinator.environment.screens.first
+        let stats = RuleEngine.previewSmartFilterCandidates(
+            smartFilter: smartFilter,
+            excludedWallpaperIds: excludedIds,
+            enforceAspectMatch: enforceAspectMatch,
+            enforceResolutionCheck: enforceResolutionCheck,
+            scalingMode: scalingMode,
+            screen: primaryScreen,
+            allWallpapers: coordinator.wallpapers,
+            allowR18: coordinator.allowLocalR18InRotation,
+            checkFileExistence: false
+        )
+
+        if isScreenAdaptiveAspect, let screen = primaryScreen {
+            let distinctScreenAspects = Set(coordinator.environment.screens.map(\.aspectCategory))
+            if distinctScreenAspects.count > 1 && multiScreenMode == .independentMatch {
+                return (
+                    "实时预览：多屏尺寸自适应已开启，动态池共 \(stats.baseMatchedCount) 张可用壁纸（主屏「\(screen.aspectCategory.ruleStyleLabel)」匹配 \(stats.effectiveScreenMatchedCount) 张）",
+                    stats.effectiveScreenMatchedCount
+                )
+            }
+            if stats.baseMatchedCount != stats.effectiveScreenMatchedCount {
+                return (
+                    "实时预览：按当前屏幕自适应（\(screen.aspectCategory.ruleStyleLabel)）共匹配 \(stats.effectiveScreenMatchedCount) 张壁纸（全尺寸共 \(stats.baseMatchedCount) 张）",
+                    stats.effectiveScreenMatchedCount
+                )
+            }
+            return (
+                "实时预览：按当前屏幕自适应（\(screen.aspectCategory.ruleStyleLabel)）共匹配 \(stats.effectiveScreenMatchedCount) 张壁纸",
+                stats.effectiveScreenMatchedCount
+            )
+        }
+
+        return (
+            "实时预览：当前图库共有 \(stats.effectiveScreenMatchedCount) 张壁纸符合此动态筛选池",
+            stats.effectiveScreenMatchedCount
+        )
     }
 
     // MARK: - 加载与保存逻辑

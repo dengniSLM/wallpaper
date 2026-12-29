@@ -295,6 +295,7 @@ public struct RulesManagerView: View {
             albums: coordinator.albums,
             fallbackFollowAppearance: coordinator.fallbackFollowAppearance,
             currentAppearance: coordinator.environment.appearance,
+            allowR18: coordinator.allowLocalR18InRotation,
             checkFileExistence: false
         ).count
 
@@ -524,7 +525,11 @@ public struct RulesManagerView: View {
     private func targetSummaryText(for rule: ScheduleRuleItem) -> String {
         switch rule.targetType {
         case .smartFilter:
-            return "智能池：\(rule.smartFilter.summaryDescription)"
+            let baseSummary = rule.smartFilter.summaryDescription
+            if rule.smartFilter.aspectCategories.isEmpty && rule.enforceAspectMatch {
+                return "智能池：\(baseSummary) · 屏幕自适应"
+            }
+            return "智能池：\(baseSummary)"
         case .album:
             let name = coordinator.albums.first(where: { $0.id == rule.targetAlbumId })?.name ?? "未指定相册"
             return "固定相册：\(name)"
