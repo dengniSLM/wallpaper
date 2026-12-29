@@ -9,6 +9,7 @@ public struct OriginalSearchSheet: View {
     private let targetWallpaperId: UUID
     let wallpaper: WallpaperItem
     private let hasPresetMatches: Bool
+    private let isStaticSearchingSnapshot: Bool
     private let onNavigateToMainSection: (() -> Void)?
 
     @State private var isSearchingInternal: Bool = false
@@ -30,14 +31,22 @@ public struct OriginalSearchSheet: View {
         presetMatches: [OriginalSearchMatch]? = nil,
         presetChannelReports: [OriginalSearchChannelReport]? = nil,
         initialShowApiKeyConfig: Bool = false,
+        initialIsSearchingForSnapshot: Bool = false,
         onNavigateToMainSection: (() -> Void)? = nil
     ) {
         self.coordinator = coordinator
         self.targetWallpaperId = wallpaper.id
         self.wallpaper = wallpaper
         self.hasPresetMatches = (presetMatches != nil)
+        self.isStaticSearchingSnapshot = initialIsSearchingForSnapshot
         self.onNavigateToMainSection = onNavigateToMainSection
-        if let preset = presetMatches {
+        if initialIsSearchingForSnapshot {
+            self._isSearchingInternal = State(initialValue: true)
+            self._matches = State(initialValue: [])
+            self._channelReports = State(initialValue: [])
+            self._cachedSearchedAt = State(initialValue: nil)
+            self._hasImmediateMemoryCache = State(initialValue: false)
+        } else if let preset = presetMatches {
             self._matches = State(initialValue: OriginalImageSearcher.sortMatchesByQuality(preset))
             self._channelReports = State(initialValue: presetChannelReports ?? [])
             self._cachedSearchedAt = State(initialValue: nil)
@@ -132,7 +141,7 @@ public struct OriginalSearchSheet: View {
                     Text("将把《\(activeWallpaper.displayTitle)》的原始命名更新为「\(match.title)」，并合并 \(match.tags.count) 个原站标签（同时自动校准题材分类，保留手动与文件夹标签）。")
                 }
                 .task {
-                    if !hasPresetMatches && !hasImmediateMemoryCache {
+                    if !isStaticSearchingSnapshot && !hasPresetMatches && !hasImmediateMemoryCache {
                         await performInAppDeepSearch(forceRefresh: false)
                     }
                 }
@@ -209,12 +218,12 @@ public struct OriginalSearchSheet: View {
             Button {
                 Task { await performInAppDeepSearch(forceRefresh: true) }
             } label: {
-                Label("重新检索", systemImage: "arrow.clockwise")
+                Label(isSearchingInternal ? "检索中..." : "重新检索", systemImage: "arrow.clockwise")
                     .font(.system(size: 11))
             }
             .controlSize(.small)
             .disabled(isSearchingInternal)
-            .help("忽略本地缓存并重新向各大无损图站发起实时检索")
+            .help("立即清空当前旧结果并重新向各大无损图站发起实时检索")
 
             Button("关闭") { dismiss() }
                 .keyboardShortcut(.cancelAction)
@@ -507,12 +516,15 @@ public struct OriginalSearchSheet: View {
                 Spacer(minLength: 4)
 
                 if isSearchingInternal {
-                    HStack(spacing: 6) {
-                        ProgressView().controlSize(.mini)
-                        Text("正在跨库检索并对比远端画质...")
-                            .font(.system(size: 11))
+                    HStack(spacing: 5) {
+                        PulseDotView(color: .accentColor)
+                        Text("实时穿透中")
+                            .font(.system(size: 10.5, weight: .semibold))
                             .foregroundStyle(Color.accentColor)
                     }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 2.5)
+                    .background(Capsule().fill(Color.accentColor.opacity(0.10)))
                 } else if let cachedDate = cachedSearchedAt {
                     HStack(spacing: 4) {
                         Image(systemName: "clock.arrow.circlepath")
@@ -532,17 +544,8 @@ public struct OriginalSearchSheet: View {
                 channelDiagnosticsBar
             }
 
-            if isSearchingInternal && matches.isEmpty {
-                VStack(spacing: 10) {
-                    ProgressView()
-                    Text("正在提取本地下载线索 / 精确 MD5，并生成高清自适应特征图并发穿透 SauceNAO / IQDB / Ascii2d -> Pixiv & X...")
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                }
-                .frame(maxWidth: .infinity)
-                .padding(28)
-                .glassCard(cornerRadius: 12)
+            if isSearchingInternal {
+                originalSearchSkeletonSection
             } else if matches.isEmpty {
                 VStack(spacing: 8) {
                     Image(systemName: "magnifyingglass.circle")
@@ -598,6 +601,68 @@ public struct OriginalSearchSheet: View {
                 }
             }
         }
+    }
+
+    // MARK: - 3B. 原图溯源重新检索呼吸微光骨架占位区（彻底清空旧结果横幅与旧卡片，撑住版面高度）
+
+    private var originalSearchSkeletonSection: some View {
+        let scanningChannels = ["本地线索 / MD5", "SauceNAO 亿级库", "IQDB 多源", "Danbooru / Moebooru", "Ascii2d 特征"]
+
+        return VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 9) {
+                HStack(spacing: 11) {
+                    ZStack {
+                        Circle()
+                            .fill(Color.accentColor.opacity(0.14))
+                            .frame(width: 34, height: 34)
+                        ProgressView()
+                            .controlSize(.small)
+                    }
+
+                    VStack(alignment: .leading, spacing: 2.5) {
+                        Text("正在跨库并发穿透无损原图源并对比远端画质…")
+                            .font(.system(size: 12.5, weight: .bold))
+                            .foregroundStyle(.primary)
+                        Text("已清空上一轮旧匹配信息 · 正在提取精确 MD5 与高清自适应特征图实时检索各大无损插画库")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+
+                    Spacer(minLength: 0)
+                }
+
+                FlowTagLayout(spacing: 6) {
+                    ForEach(Array(scanningChannels.enumerated()), id: \.offset) { idx, channel in
+                        HStack(spacing: 4.5) {
+                            Circle()
+                                .fill(Color.accentColor.opacity(idx % 2 == 0 ? 0.85 : 0.45))
+                                .frame(width: 5.5, height: 5.5)
+                            Text("\(channel)：检索中")
+                                .font(.system(size: 10, weight: .semibold))
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Capsule().fill(Color.accentColor.opacity(0.10)))
+                        .foregroundStyle(Color.accentColor)
+                    }
+                }
+            }
+            .padding(12)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(AuraWallSurfaceColors.elevatedCardBackground)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(Color.accentColor.opacity(0.26), lineWidth: 1)
+            )
+
+            ForEach(0..<3, id: \.self) { idx in
+                OriginalMatchSkeletonCardView(rowIndex: idx)
+            }
+        }
+        .allowsHitTesting(false)
     }
 
     /// 多通道检索执行状态与限流/未配密钥透明诊断胶囊栏
@@ -1227,7 +1292,18 @@ public struct OriginalSearchSheet: View {
         }
     }
 
-    // MARK: - 搜索执行动作（优先命中双级本地缓存，支持一键强制刷新）
+    // MARK: - 搜索执行动作（优先命中双级本地缓存，重新检索时第 0 毫秒立即清空旧列表）
+
+    /// 发起实时检索前同步清空所有上一轮结果卡片、选优结论横幅、通道诊断与焦点状态
+    private func resetResultsForActiveSearch() {
+        matches = []
+        channelReports = []
+        cachedSearchedAt = nil
+        searchError = nil
+        focusedSearchMatchId = nil
+        comparingMatch = nil
+        pendingAdoptMatch = nil
+    }
 
     private func performInAppDeepSearch(forceRefresh: Bool) async {
         searchError = nil
@@ -1239,19 +1315,23 @@ public struct OriginalSearchSheet: View {
             styleCategory: wallpaper.styleCategory
         )
 
-        if !forceRefresh,
-           let diskOrMemCached = await OriginalImageSearcher.shared.cachedSearchEntry(
-               for: wallpaper.fileURL,
-               cacheKey: wallpaper.fileHash,
-               auth: authSnapshot
-           ) {
+        if forceRefresh {
+            resetResultsForActiveSearch()
+            isSearchingInternal = true
+        } else if let diskOrMemCached = await OriginalImageSearcher.shared.cachedSearchEntry(
+            for: wallpaper.fileURL,
+            cacheKey: wallpaper.fileHash,
+            auth: authSnapshot
+        ) {
             matches = diskOrMemCached.matches
             channelReports = diskOrMemCached.channelReports
             cachedSearchedAt = diskOrMemCached.searchedAt
             return
+        } else {
+            resetResultsForActiveSearch()
+            isSearchingInternal = true
         }
 
-        isSearchingInternal = true
         do {
             let result = try await OriginalImageSearcher.shared.searchOriginalSourcesWithCache(
                 for: wallpaper.fileURL,
@@ -1300,6 +1380,92 @@ public struct OriginalSearchSheet: View {
         } else {
             return "\(elapsed / 86400) 天前"
         }
+    }
+}
+
+// MARK: - 原图溯源横向候选源呼吸微光骨架占位卡（与真实 matchResultCard 等比例）
+
+private struct OriginalMatchSkeletonCardView: View {
+    let rowIndex: Int
+
+    private var baseDelay: Double {
+        Double(rowIndex) * 0.10
+    }
+
+    private var titleWidth: CGFloat {
+        let widths: [CGFloat] = [230, 186, 208]
+        return widths[rowIndex % widths.count]
+    }
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 14) {
+            // 左侧 124x88 缩略图骨架占位框
+            ZStack(alignment: .bottomTrailing) {
+                BreathingSkeletonBlock(
+                    cornerRadius: 9,
+                    tone: .cover,
+                    phaseDelay: baseDelay
+                )
+                .frame(width: 124, height: 88)
+                .overlay {
+                    Image(systemName: "photo")
+                        .font(.system(size: 18, weight: .light))
+                        .foregroundStyle(Color.primary.opacity(0.12))
+                }
+
+                BreathingSkeletonBlock(isCapsule: true, tone: .neutral, phaseDelay: baseDelay + 0.05)
+                    .frame(width: 54, height: 17)
+                    .padding(5)
+            }
+
+            // 右侧多维画质对比与操作行空白骨架
+            VStack(alignment: .leading, spacing: 7) {
+                HStack(spacing: 6) {
+                    if rowIndex == 0 {
+                        BreathingSkeletonBlock(isCapsule: true, tone: .accent, phaseDelay: baseDelay + 0.03)
+                            .frame(width: 84, height: 19)
+                    }
+                    BreathingSkeletonBlock(isCapsule: true, tone: .accent, phaseDelay: baseDelay + 0.06)
+                        .frame(width: 96, height: 19)
+                    BreathingSkeletonBlock(isCapsule: true, tone: .subtle, phaseDelay: baseDelay + 0.08)
+                        .frame(width: 68, height: 18)
+                    BreathingSkeletonBlock(isCapsule: true, tone: .subtle, phaseDelay: baseDelay + 0.10)
+                        .frame(width: 78, height: 18)
+                }
+
+                HStack(spacing: 8) {
+                    BreathingSkeletonBlock(cornerRadius: 4.5, tone: .neutral, phaseDelay: baseDelay + 0.06)
+                        .frame(width: titleWidth, height: 15)
+                    BreathingSkeletonBlock(isCapsule: true, tone: .subtle, phaseDelay: baseDelay + 0.10)
+                        .frame(width: 76, height: 17)
+                }
+
+                HStack(spacing: 6) {
+                    BreathingSkeletonBlock(cornerRadius: 6, tone: .subtle, phaseDelay: baseDelay + 0.08)
+                        .frame(width: 112, height: 19)
+                    BreathingSkeletonBlock(cornerRadius: 6, tone: .subtle, phaseDelay: baseDelay + 0.11)
+                        .frame(width: 86, height: 19)
+                    BreathingSkeletonBlock(cornerRadius: 6, tone: .subtle, phaseDelay: baseDelay + 0.13)
+                        .frame(width: 94, height: 19)
+                }
+
+                HStack(spacing: 6) {
+                    BreathingSkeletonBlock(cornerRadius: 6, tone: .accent, phaseDelay: baseDelay + 0.10)
+                        .frame(width: 108, height: 22)
+                    BreathingSkeletonBlock(cornerRadius: 6, tone: .subtle, phaseDelay: baseDelay + 0.12)
+                        .frame(width: 98, height: 22)
+                    BreathingSkeletonBlock(cornerRadius: 6, tone: .subtle, phaseDelay: baseDelay + 0.14)
+                        .frame(width: 76, height: 22)
+                    BreathingSkeletonBlock(cornerRadius: 6, tone: .subtle, phaseDelay: baseDelay + 0.16)
+                        .frame(width: 72, height: 22)
+                }
+                .padding(.top, 2)
+            }
+
+            Spacer(minLength: 0)
+        }
+        .padding(13)
+        .glassCard(cornerRadius: 12)
     }
 }
 

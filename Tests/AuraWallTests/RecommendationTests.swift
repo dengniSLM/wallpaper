@@ -2630,4 +2630,115 @@ final class RecommendationTests: XCTestCase {
         coord.discoverAllowNSFW = true
         XCTAssertEqual(coord.activeDiscoverCandidates.count, 2)
     }
+
+    @MainActor
+    func testActiveRefreshImmediatelyClearsStaleCandidatesAndPreservesSilentPrewarm() async {
+        let coord = AppCoordinator(inMemoryOnly: true)
+        let reason = RecommendationReason(
+            kind: .collaborativeStyle,
+            badgeText: "同画风推荐",
+            detailText: "测试推荐理由"
+        )
+        let staleCandidate = RecommendationCandidate(
+            uniqueKey: "pixiv:10001",
+            platform: .pixiv,
+            siteBadge: "Pixiv",
+            artworkId: "10001",
+            title: "上一轮旧推荐壁纸",
+            previewImageUrl: "https://i.pximg.net/c/540x540_70/img-master/10001.jpg",
+            originalImageUrl: "https://i.pximg.net/img-original/10001.png",
+            sourcePageUrl: "https://www.pixiv.net/artworks/10001",
+            pixelWidth: 3840,
+            pixelHeight: 2160,
+            reason: reason
+        )
+        let freshCandidate = RecommendationCandidate(
+            uniqueKey: "pixiv:20002",
+            platform: .pixiv,
+            siteBadge: "Pixiv",
+            artworkId: "20002",
+            title: "新一轮检索壁纸",
+            previewImageUrl: "https://i.pximg.net/c/540x540_70/img-master/20002.jpg",
+            originalImageUrl: "https://i.pximg.net/img-original/20002.png",
+            sourcePageUrl: "https://www.pixiv.net/artworks/20002",
+            pixelWidth: 3840,
+            pixelHeight: 2160,
+            reason: reason
+        )
+
+        coord.injectDiscoverStateForTesting(
+            dailyCandidates: [staleCandidate],
+            dailyPages: [[staleCandidate]],
+            dailyPendingPool: [freshCandidate],
+            isRead: true
+        )
+        coord.discoverFeedMode = .dailyDigest
+        coord.selectDiscoverCandidateForPreview(staleCandidate)
+        coord.inspectingDiscoverCandidate = staleCandidate
+        XCTAssertEqual(coord.activeDiscoverCandidates.map(\.uniqueKey), ["pixiv:10001"])
+
+        // 1. 主动触发「换一批」重新检索：第 0 毫秒立即清空旧候选、旧分页会话与旧焦点，绝不残留上一轮旧图
+        var resumeContinuation: CheckedContinuation<Void, Never>?
+        coord.discoverRecallOverrideForTesting = { _ in
+            await withCheckedContinuation { cont in
+                resumeContinuation = cont
+            }
+            return RecommendationService.FinalizedRecommendationBatch(
+                candidates: [freshCandidate],
+                visualAnchorsByKey: [:]
+            )
+        }
+
+        coord.refreshCurrentDiscoverFeed(forceNextBatch: true)
+        XCTAssertTrue(coord.isDiscoverLoading)
+        XCTAssertFalse(coord.isSilentDiscoverPrewarming)
+        XCTAssertTrue(coord.activeDiscoverCandidates.isEmpty, "主动重新检索期间应立即清空旧候选列表")
+        XCTAssertNil(coord.currentDiscoverPaginationSession, "主动重新检索期间应清空旧分页会话")
+        XCTAssertNil(coord.discoverPreviewSelection, "主动重新检索期间应清除指向已清空旧卡片的预览焦点")
+        XCTAssertNil(coord.inspectingDiscoverCandidate)
+
+        // 让受控异步任务推进至挂起点后放行完成
+        while resumeContinuation == nil {
+            await Task.yield()
+        }
+        resumeContinuation?.resume()
+        await coord.discoverFetchTask?.value
+
+        XCTAssertFalse(coord.isDiscoverLoading)
+        XCTAssertEqual(coord.activeDiscoverCandidates.map(\.uniqueKey), ["pixiv:20002"])
+
+        // 2. 后台每日定时静默自动预热（manual: false）：已有可读快照时不清空当前视图，保持无感更新
+        var silentContinuation: CheckedContinuation<Void, Never>?
+        coord.discoverRecallOverrideForTesting = { _ in
+            await withCheckedContinuation { cont in
+                silentContinuation = cont
+            }
+            return RecommendationService.FinalizedRecommendationBatch(
+                candidates: [staleCandidate],
+                visualAnchorsByKey: [:]
+            )
+        }
+        coord.triggerBackgroundDailyDigestPrewarm(manual: false)
+        XCTAssertTrue(coord.isDiscoverLoading)
+        XCTAssertTrue(coord.isSilentDiscoverPrewarming, "后台自动静默预热在已有快照时应标记为静默态")
+        XCTAssertEqual(coord.activeDiscoverCandidates.map(\.uniqueKey), ["pixiv:20002"], "后台自动静默预热不应突然清空用户正在浏览的列表")
+
+        while silentContinuation == nil {
+            await Task.yield()
+        }
+        silentContinuation?.resume()
+        await coord.discoverFetchTask?.value
+        XCTAssertFalse(coord.isSilentDiscoverPrewarming)
+        XCTAssertEqual(coord.activeDiscoverCandidates.map(\.uniqueKey), ["pixiv:10001"])
+
+        // 3. 手动点击立即刷新今日特辑（manual: true）且返回空结果：立即清空旧快照，失败后呈现错误提示而不残留旧图
+        coord.discoverRecallOverrideForTesting = { _ in
+            RecommendationService.FinalizedRecommendationBatch(candidates: [], visualAnchorsByKey: [:])
+        }
+        coord.triggerBackgroundDailyDigestPrewarm(manual: true)
+        XCTAssertTrue(coord.activeDiscoverCandidates.isEmpty, "手动立即刷新应立即清空旧特辑列表")
+        await coord.discoverFetchTask?.value
+        XCTAssertTrue(coord.activeDiscoverCandidates.isEmpty)
+        XCTAssertNotNil(coord.discoverErrorMessage)
+    }
 }

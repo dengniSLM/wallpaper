@@ -1329,6 +1329,18 @@ final class AuraWallCoreTests: XCTestCase {
                 filename: "09e_original_match_comparison_skip.png"
             )
 
+            // 9f. 原图溯源点击「重新检索」清空旧结果后的呼吸微光骨架占位过渡态快照
+            try snapshotView(
+                OriginalSearchSheet(
+                    coordinator: coord,
+                    wallpaper: sampleWP,
+                    initialIsSearchingForSnapshot: true
+                ),
+                width: 780,
+                height: 700,
+                filename: "09f_original_search_searching_skeleton.png"
+            )
+
             // 快照生成后恢复清理该临时测试壁纸，避免影响后续编号快照计数
             _ = try await coord.undoInPlaceOriginalOverwrite(forWallpaperId: undoSampleWP.id)
             coord.deleteWallpaper(undoSampleWP, alsoTrashManagedFile: false)
@@ -1852,6 +1864,27 @@ final class AuraWallCoreTests: XCTestCase {
                 height: 640,
                 filename: "19h_discover_candidate_detail_sheet.png"
             )
+
+            // 18h. 灵感推荐（每日特辑）点击「换一批」清空旧列表后的呼吸微光骨架网格与状态横幅快照（1200x760 最小宽度）
+            coord.discoverFeedMode = .dailyDigest
+            coord.injectDiscoverStateForTesting(
+                dailyCandidates: [],
+                isRead: true,
+                isLoading: true
+            )
+            try snapshotView(MainWindowView(coordinator: coord), width: 1200, height: 760, filename: "19i_discover_searching_skeleton_1200.png")
+
+            // 18i. 灵感推荐（「以图寻觅」保留顶部种子控制台与本地相似配对栏，清空远端旧卡片）重搜呼吸骨架态快照（1200x820）
+            coord.isShowingLocalSimilarStrip = true
+            coord.injectDiscoverStateForTesting(
+                dailyCandidates: [],
+                isRead: true,
+                similarSeed: demoSeed,
+                similarCandidates: [],
+                isLoading: true
+            )
+            coord.discoverFeedMode = .similarSeed
+            try snapshotView(MainWindowView(coordinator: coord), width: 1200, height: 820, filename: "19j_discover_similar_searching_skeleton_1200.png")
         }
 
         // 19. 0 图新用户冷启动审美破冰引导页快照

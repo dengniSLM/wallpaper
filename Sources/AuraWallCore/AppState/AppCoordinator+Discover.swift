@@ -182,6 +182,26 @@ extension AppCoordinator {
         }
     }
 
+    /// 主动触发重新检索时立即清空指定模式的旧候选列表、旧分页会话与旧卡片焦点（彻底不保留上一轮旧图文信息）
+    public func resetDiscoverFeedForActiveSearch(mode: DiscoverFeedMode) {
+        discoverErrorMessage = nil
+        discoverPaginationByMode[mode] = nil
+        switch mode {
+        case .dailyDigest:
+            dailyDigestSnapshot = nil
+        case .forYou:
+            forYouCandidates = []
+        case .similarSeed:
+            similarSeedCandidates = []
+        }
+        if discoverFeedMode == mode {
+            if case .candidate = discoverPreviewSelection {
+                discoverPreviewSelection = nil
+            }
+            inspectingDiscoverCandidate = nil
+        }
+    }
+
     /// 在后台静默（或从设置页手动触发）跑完一批最新「每日特辑」并预缓存全部预览缩略图
     public func triggerBackgroundDailyDigestPrewarm(manual: Bool = false) {
         if isDiscoverLoading && !manual { return }
@@ -191,10 +211,19 @@ extension AppCoordinator {
         if manual {
             dailyRefreshPageCursor += 1
         }
+        let hasReadableSnapshot = !(dailyDigestSnapshot?.candidates.isEmpty ?? true)
         discoverFetchTask?.cancel()
+        let requestToken = UUID()
+        discoverActiveRequestToken = requestToken
         isAuditingNextDiscoverPage = false
+        if manual {
+            isSilentDiscoverPrewarming = false
+            resetDiscoverFeedForActiveSearch(mode: .dailyDigest)
+        } else {
+            isSilentDiscoverPrewarming = hasReadableSnapshot
+            discoverErrorMessage = nil
+        }
         isDiscoverLoading = true
-        discoverErrorMessage = nil
 
         let ownership = LocalLibraryOwnershipIndex(wallpapers: wallpapers)
         let anchorRefs = LocalAestheticAnchorRef.makeRefs(from: wallpapers)
@@ -209,32 +238,40 @@ extension AppCoordinator {
         let prewarm = discoverPrewarmThumbnails
         let targetCount = discoverDailyTargetCount
         let pageCursor = dailyRefreshPageCursor
+        let testOverride = discoverRecallOverrideForTesting
 
         discoverFetchTask = Task { @MainActor [weak self] in
             guard let self = self else { return }
-            await AnimeQualityAndStyleService.shared.ensureAutoSilentInstallIfNeeded(isInMemoryOnly: isMemOnly)
-            let baseline = prewarm
-                ? await AnimeQualityAndStyleService.shared.buildOrRefreshPersonalBaseline(from: anchorRefs)
-                : nil
-            let batch = await RecommendationService.shared.generateDailyDigest(
-                profile: profile,
-                ownership: ownership,
-                feedback: feedbackSnap,
-                auth: authSnap,
-                filterAI: filterAI,
-                strictScreenAspect: strictAspect,
-                allowNSFW: allowNSFW,
-                popularityStrategy: popStrategy,
-                prewarmThumbnails: prewarm,
-                targetCount: targetCount,
-                pageOffset: pageCursor,
-                personalBaseline: baseline
-            )
-            guard !Task.isCancelled else { return }
+            let batch: RecommendationService.FinalizedRecommendationBatch
+            if let testOverride {
+                batch = await testOverride(.dailyDigest)
+            } else {
+                await AnimeQualityAndStyleService.shared.ensureAutoSilentInstallIfNeeded(isInMemoryOnly: isMemOnly)
+                let baseline = prewarm
+                    ? await AnimeQualityAndStyleService.shared.buildOrRefreshPersonalBaseline(from: anchorRefs)
+                    : nil
+                batch = await RecommendationService.shared.generateDailyDigest(
+                    profile: profile,
+                    ownership: ownership,
+                    feedback: feedbackSnap,
+                    auth: authSnap,
+                    filterAI: filterAI,
+                    strictScreenAspect: strictAspect,
+                    allowNSFW: allowNSFW,
+                    popularityStrategy: popStrategy,
+                    prewarmThumbnails: prewarm,
+                    targetCount: targetCount,
+                    pageOffset: pageCursor,
+                    personalBaseline: baseline
+                )
+            }
+            guard !Task.isCancelled, self.discoverActiveRequestToken == requestToken else { return }
             self.isDiscoverLoading = false
+            self.isSilentDiscoverPrewarming = false
 
             guard !batch.candidates.isEmpty else {
                 if manual {
+                    self.discoverErrorMessage = "当前网络下暂未获取到新推荐，请稍后重试"
                     self.showToast("当前网络下暂未获取到新推荐，请稍后重试")
                 }
                 return
@@ -458,6 +495,9 @@ extension AppCoordinator {
         }
 
         isAuditingNextDiscoverPage = true
+        if case .candidate = discoverPreviewSelection {
+            discoverPreviewSelection = nil
+        }
         let unverifiedSnap = session.pendingUnverifiedPool
         let alreadyAccepted = session.verifiedPages.flatMap { $0 }
         let alreadyAnchors = session.accumulatedAnchors
@@ -478,6 +518,8 @@ extension AppCoordinator {
         let auditCtx = session.auditContext ?? fallbackContext
 
         discoverFetchTask?.cancel()
+        let requestToken = UUID()
+        discoverActiveRequestToken = requestToken
         discoverFetchTask = Task { @MainActor [weak self] in
             guard let self = self else { return }
             let nextBatch = await RecommendationService.shared.auditNextRecommendationPage(
@@ -489,8 +531,10 @@ extension AppCoordinator {
                 context: auditCtx,
                 targetPageSize: pageSize
             )
-            guard !Task.isCancelled else {
-                self.isAuditingNextDiscoverPage = false
+            guard !Task.isCancelled, self.discoverActiveRequestToken == requestToken else {
+                if self.discoverActiveRequestToken == requestToken {
+                    self.isAuditingNextDiscoverPage = false
+                }
                 return
             }
             self.isAuditingNextDiscoverPage = false
@@ -743,6 +787,13 @@ extension AppCoordinator {
             return
         }
 
+        if similarSeedDescriptor != nil {
+            discoverFetchTask?.cancel()
+            discoverActiveRequestToken = UUID()
+            isDiscoverLoading = false
+            isAuditingNextDiscoverPage = false
+            resetDiscoverFeedForActiveSearch(mode: .similarSeed)
+        }
         isAnalyzingExternalSeed = true
         let stemTitle = standardized.deletingPathExtension().lastPathComponent
         let inferredPlatform = StorageService.inferPlatformMetadataFromFilename(stemTitle)
@@ -831,6 +882,13 @@ extension AppCoordinator {
             return false
         }
 
+        if similarSeedDescriptor != nil {
+            discoverFetchTask?.cancel()
+            discoverActiveRequestToken = UUID()
+            isDiscoverLoading = false
+            isAuditingNextDiscoverPage = false
+            resetDiscoverFeedForActiveSearch(mode: .similarSeed)
+        }
         isAnalyzingExternalSeed = true
         let preferredTier = self.preferredAIModelTier
         let charThresh = self.characterConfidenceThreshold
@@ -1023,17 +1081,20 @@ extension AppCoordinator {
         }
     }
 
-    /// 刷新当前激活的推荐流（forceNextBatch == true 表示用户主动点击「换一批」向后翻页，100% 排除已推荐过的壁纸）
+    /// 刷新当前激活的推荐流（forceNextBatch == true 表示用户主动点击「换一批」向后翻页，100% 排除已推荐过的壁纸；主动刷新立即清空旧列表不留残影）
     public func refreshCurrentDiscoverFeed(forceNextBatch: Bool) {
         rebuildDiscoverTasteProfile()
         guard let profile = discoverTasteProfile else { return }
 
-        discoverFetchTask?.cancel()
-        isAuditingNextDiscoverPage = false
-        isDiscoverLoading = true
-        discoverErrorMessage = nil
-
         let mode = discoverFeedMode
+        discoverFetchTask?.cancel()
+        let requestToken = UUID()
+        discoverActiveRequestToken = requestToken
+        isAuditingNextDiscoverPage = false
+        isSilentDiscoverPrewarming = false
+        resetDiscoverFeedForActiveSearch(mode: mode)
+        isDiscoverLoading = true
+
         let ownership = LocalLibraryOwnershipIndex(wallpapers: wallpapers)
         var feedbackSnap = recommendationFeedback
         feedbackSnap.pruneExpiredExposures()
@@ -1064,52 +1125,19 @@ extension AppCoordinator {
         let simPage = similarSeedPageCursor
         let anchorRefs = LocalAestheticAnchorRef.makeRefs(from: wallpapers)
         let isMemOnly = isInMemoryOnly
+        let testOverride = discoverRecallOverrideForTesting
 
         discoverFetchTask = Task { @MainActor [weak self] in
             guard let self = self else { return }
-            await AnimeQualityAndStyleService.shared.ensureAutoSilentInstallIfNeeded(isInMemoryOnly: isMemOnly)
-            let baseline = prewarm
-                ? await AnimeQualityAndStyleService.shared.buildOrRefreshPersonalBaseline(from: anchorRefs)
-                : nil
+            var batch: RecommendationService.FinalizedRecommendationBatch
+            if let testOverride {
+                batch = await testOverride(mode)
+            } else {
+                await AnimeQualityAndStyleService.shared.ensureAutoSilentInstallIfNeeded(isInMemoryOnly: isMemOnly)
+                let baseline = prewarm
+                    ? await AnimeQualityAndStyleService.shared.buildOrRefreshPersonalBaseline(from: anchorRefs)
+                    : nil
 
-            var batch = await Self.executeDiscoverRecall(
-                mode: mode,
-                profile: profile,
-                ownership: ownership,
-                feedback: feedbackSnap,
-                auth: authSnap,
-                filterAI: filterAI,
-                strictAspect: strictAspect,
-                allowNSFW: allowNSFW,
-                popularityStrategy: popStrategy,
-                prewarm: prewarm,
-                dailyTarget: dailyTarget,
-                focusCluster: focusCluster,
-                seedSnap: seedSnap,
-                simFocusMode: simFocusMode,
-                simActiveTags: simActiveTags,
-                dailyPage: dailyPage,
-                fyPage: fyPage,
-                simPage: simPage,
-                personalBaseline: baseline
-            )
-
-            // 若用户连续多次点击「换一批」已耗尽某细分方向近期未见库存，自动清理最早一半曝光历史并回绕页码重新洗牌，避免空屏死锁
-            if batch.candidates.isEmpty && forceNextBatch && !feedbackSnap.recentDailyExposedAt.isEmpty {
-                let sortedKeys = feedbackSnap.recentDailyExposedAt.sorted { $0.value < $1.value }.map(\.key)
-                let dropCount = max(1, sortedKeys.count / 2)
-                for k in sortedKeys.prefix(dropCount) {
-                    feedbackSnap.recentDailyExposedAt.removeValue(forKey: k)
-                    self.recommendationFeedback.recentDailyExposedAt.removeValue(forKey: k)
-                }
-                if feedbackSnap.recentExposedVisualRecords.count > 1 {
-                    let vDrop = max(1, feedbackSnap.recentExposedVisualRecords.count / 2)
-                    feedbackSnap.recentExposedVisualRecords.removeFirst(vDrop)
-                    self.recommendationFeedback.recentExposedVisualRecords = feedbackSnap.recentExposedVisualRecords
-                }
-                self.dailyRefreshPageCursor = 0
-                self.forYouPageCursor = 1
-                self.similarSeedPageCursor = 0
                 batch = await Self.executeDiscoverRecall(
                     mode: mode,
                     profile: profile,
@@ -1126,15 +1154,55 @@ extension AppCoordinator {
                     seedSnap: seedSnap,
                     simFocusMode: simFocusMode,
                     simActiveTags: simActiveTags,
-                    dailyPage: 0,
-                    fyPage: 1,
-                    simPage: 0,
+                    dailyPage: dailyPage,
+                    fyPage: fyPage,
+                    simPage: simPage,
                     personalBaseline: baseline
                 )
+
+                // 若用户连续多次点击「换一批」已耗尽某细分方向近期未见库存，自动清理最早一半曝光历史并回绕页码重新洗牌，避免空屏死锁
+                if batch.candidates.isEmpty && forceNextBatch && !feedbackSnap.recentDailyExposedAt.isEmpty {
+                    let sortedKeys = feedbackSnap.recentDailyExposedAt.sorted { $0.value < $1.value }.map(\.key)
+                    let dropCount = max(1, sortedKeys.count / 2)
+                    for k in sortedKeys.prefix(dropCount) {
+                        feedbackSnap.recentDailyExposedAt.removeValue(forKey: k)
+                        self.recommendationFeedback.recentDailyExposedAt.removeValue(forKey: k)
+                    }
+                    if feedbackSnap.recentExposedVisualRecords.count > 1 {
+                        let vDrop = max(1, feedbackSnap.recentExposedVisualRecords.count / 2)
+                        feedbackSnap.recentExposedVisualRecords.removeFirst(vDrop)
+                        self.recommendationFeedback.recentExposedVisualRecords = feedbackSnap.recentExposedVisualRecords
+                    }
+                    self.dailyRefreshPageCursor = 0
+                    self.forYouPageCursor = 1
+                    self.similarSeedPageCursor = 0
+                    batch = await Self.executeDiscoverRecall(
+                        mode: mode,
+                        profile: profile,
+                        ownership: ownership,
+                        feedback: feedbackSnap,
+                        auth: authSnap,
+                        filterAI: filterAI,
+                        strictAspect: strictAspect,
+                        allowNSFW: allowNSFW,
+                        popularityStrategy: popStrategy,
+                        prewarm: prewarm,
+                        dailyTarget: dailyTarget,
+                        focusCluster: focusCluster,
+                        seedSnap: seedSnap,
+                        simFocusMode: simFocusMode,
+                        simActiveTags: simActiveTags,
+                        dailyPage: 0,
+                        fyPage: 1,
+                        simPage: 0,
+                        personalBaseline: baseline
+                    )
+                }
             }
 
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, self.discoverActiveRequestToken == requestToken else { return }
             self.isDiscoverLoading = false
+            self.isSilentDiscoverPrewarming = false
 
             if batch.candidates.isEmpty {
                 self.discoverErrorMessage = "暂未找到符合当前筛选与网络环境的新壁纸，可尝试关闭严格比例限制或点击重试"
@@ -2317,7 +2385,9 @@ extension AppCoordinator {
         similarCandidates: [RecommendationCandidate] = [],
         similarPages: [[RecommendationCandidate]]? = nil,
         similarPendingPool: [RecommendationCandidate] = [],
-        trialSession: DesktopTrialSession? = nil
+        trialSession: DesktopTrialSession? = nil,
+        isLoading: Bool = false,
+        isAuditingNextPage: Bool = false
     ) {
         rebuildDiscoverTasteProfile()
         let resolvedDailyPages = dailyPages ?? (dailyCandidates.isEmpty ? [] : [dailyCandidates])
@@ -2361,8 +2431,9 @@ extension AppCoordinator {
             )
         }
         self.activeTrialSession = trialSession
-        self.isAuditingNextDiscoverPage = false
-        self.isDiscoverLoading = false
+        self.isAuditingNextDiscoverPage = isAuditingNextPage
+        self.isSilentDiscoverPrewarming = false
+        self.isDiscoverLoading = isLoading
         self.discoverErrorMessage = nil
     }
 }

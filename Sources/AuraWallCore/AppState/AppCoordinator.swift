@@ -680,7 +680,12 @@ public final class AppCoordinator {
     public internal(set) var discoverPaginationByMode: [DiscoverFeedMode: DiscoverFeedPaginationSession] = [:]
     public internal(set) var isAuditingNextDiscoverPage: Bool = false
     public internal(set) var isDiscoverLoading: Bool = false
+    /// 标识当前加载是否仅为后台每日定时静默预热（已有可读快照时不清空当前视图，主动检索则为 false 并立即清空旧列表）
+    public internal(set) var isSilentDiscoverPrewarming: Bool = false
     public internal(set) var discoverErrorMessage: String? = nil
+    @ObservationIgnored internal var discoverActiveRequestToken: UUID = UUID()
+    /// 可注入的推荐召回测试钩子（仅供离线单元测试确定性模拟网络检索过程与结果）
+    @ObservationIgnored public var discoverRecallOverrideForTesting: (@MainActor (DiscoverFeedMode) async -> RecommendationService.FinalizedRecommendationBatch)? = nil
     public internal(set) var collectingCandidateKeys: Set<String> = []
     public internal(set) var collectedWallpaperIdByCandidateKey: [String: UUID] = [:]
     /// 灵感推荐工作台内当前聚焦的图片预览目标（支持推荐卡片网格、以图寻觅本地相似存量栏、当前灵感种子与投放台快选种子）
