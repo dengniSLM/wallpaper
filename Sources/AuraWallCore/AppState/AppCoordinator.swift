@@ -2518,9 +2518,8 @@ public final class AppCoordinator {
             if FileManager.default.fileExists(atPath: fileURL.path) {
                 switch storageType {
                 case .managed:
-                    var trashedURL: NSURL? = nil
-                    if (try? FileManager.default.trashItem(at: fileURL, resultingItemURL: &trashedURL)) != nil {
-                        if let u = trashedURL as URL? { lastTrashedItemURLs = [u] }
+                    if let trashedURL = try? StorageService.shared.moveItemToTrash(fileURL) {
+                        lastTrashedItemURLs = [trashedURL]
                         reclaimedBytes = fileSize
                     } else if (try? FileManager.default.removeItem(at: fileURL)) != nil {
                         lastTrashedItemURLs = []
@@ -2528,9 +2527,8 @@ public final class AppCoordinator {
                     }
                 case .external:
                     do {
-                        var trashedURL: NSURL? = nil
-                        try FileManager.default.trashItem(at: fileURL, resultingItemURL: &trashedURL)
-                        if let u = trashedURL as URL? { lastTrashedItemURLs = [u] }
+                        let trashedURL = try StorageService.shared.moveItemToTrash(fileURL)
+                        lastTrashedItemURLs = [trashedURL]
                         reclaimedBytes = fileSize
                     } catch {
                         showToast("无法将外部目录原文件移至废纸篓：\(error.localizedDescription)")
@@ -2621,18 +2619,16 @@ public final class AppCoordinator {
                 if FileManager.default.fileExists(atPath: fileURL.path) {
                     switch item.storageType {
                     case .managed:
-                        var trashedURL: NSURL? = nil
-                        if (try? FileManager.default.trashItem(at: fileURL, resultingItemURL: &trashedURL)) != nil {
-                            if let u = trashedURL as URL? { batchTrashedURLs.append(u) }
+                        if let trashedURL = try? StorageService.shared.moveItemToTrash(fileURL) {
+                            batchTrashedURLs.append(trashedURL)
                             reclaimedBytes += fileSize
                         } else if (try? FileManager.default.removeItem(at: fileURL)) != nil {
                             reclaimedBytes += fileSize
                         }
                     case .external:
                         do {
-                            var trashedURL: NSURL? = nil
-                            try FileManager.default.trashItem(at: fileURL, resultingItemURL: &trashedURL)
-                            if let u = trashedURL as URL? { batchTrashedURLs.append(u) }
+                            let trashedURL = try StorageService.shared.moveItemToTrash(fileURL)
+                            batchTrashedURLs.append(trashedURL)
                             reclaimedBytes += fileSize
                         } catch {
                             failedTrashCount += 1
@@ -7584,7 +7580,8 @@ public final class AppCoordinator {
         switch item.storageType {
         case .managed:
             if FileManager.default.fileExists(atPath: item.fileURL.path) {
-                if (try? FileManager.default.trashItem(at: item.fileURL, resultingItemURL: nil)) != nil {
+                if let trashedURL = try? StorageService.shared.moveItemToTrash(item.fileURL) {
+                    lastTrashedItemURLs = [trashedURL]
                     reclaimedBytes = max(0, item.fileSizeBytes)
                 } else if (try? FileManager.default.removeItem(at: item.fileURL)) != nil {
                     reclaimedBytes = max(0, item.fileSizeBytes)
@@ -7593,7 +7590,8 @@ public final class AppCoordinator {
         case .external:
             if shouldMoveExternalToTrash &&
                FileManager.default.fileExists(atPath: item.fileURL.path) {
-                if (try? FileManager.default.trashItem(at: item.fileURL, resultingItemURL: nil)) != nil {
+                if let trashedURL = try? StorageService.shared.moveItemToTrash(item.fileURL) {
+                    lastTrashedItemURLs = [trashedURL]
                     reclaimedBytes = max(0, item.fileSizeBytes)
                 } else {
                     updatedIgnoredExternal.insert(stdPath)
@@ -7869,7 +7867,7 @@ public final class AppCoordinator {
                     switch victim.storageType {
                     case .managed:
                         if FileManager.default.fileExists(atPath: victim.fileURL.path) {
-                            if (try? FileManager.default.trashItem(at: victim.fileURL, resultingItemURL: nil)) != nil {
+                            if (try? StorageService.shared.moveItemToTrash(victim.fileURL)) != nil {
                                 totalReclaimedBytes += max(0, victim.fileSizeBytes)
                             } else if (try? FileManager.default.removeItem(at: victim.fileURL)) != nil {
                                 totalReclaimedBytes += max(0, victim.fileSizeBytes)
@@ -7878,7 +7876,7 @@ public final class AppCoordinator {
                     case .external:
                         if duplicateDisposalPolicy == .moveToTrash &&
                            FileManager.default.fileExists(atPath: victim.fileURL.path) {
-                            if (try? FileManager.default.trashItem(at: victim.fileURL, resultingItemURL: nil)) != nil {
+                            if (try? StorageService.shared.moveItemToTrash(victim.fileURL)) != nil {
                                 totalReclaimedBytes += max(0, victim.fileSizeBytes)
                             } else {
                                 // 只读目录无写入废纸篓权限时自动降级写入忽略表，杜绝重复扫入
