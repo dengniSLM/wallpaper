@@ -20,6 +20,10 @@ public struct ImageAnalysisResult: Sendable, Equatable {
     public let visionTags: [WallpaperTagEntry]
     /// 端侧 AI（Camie-v2 / WD-SwinV2）或显式标签/目录信号评估出的内容分级；仅走原生 Vision 且无显式外部 R-18 信号时为 nil
     public let detectedContentRating: WallpaperContentRating?
+    /// 图像左上原点归一化视觉焦点横坐标 (0.0 ... 1.0，默认 0.5)
+    public let focalPointX: Double
+    /// 图像左上原点归一化视觉焦点纵坐标 (0.0 ... 1.0，默认 0.5)
+    public let focalPointY: Double
 
     public init(
         pixelWidth: Int,
@@ -33,7 +37,9 @@ public struct ImageAnalysisResult: Sendable, Equatable {
         warmth: WarmthLevel,
         styleCategory: WallpaperStyleCategory,
         visionTags: [WallpaperTagEntry],
-        detectedContentRating: WallpaperContentRating? = nil
+        detectedContentRating: WallpaperContentRating? = nil,
+        focalPointX: Double = 0.5,
+        focalPointY: Double = 0.5
     ) {
         self.pixelWidth = pixelWidth
         self.pixelHeight = pixelHeight
@@ -47,6 +53,63 @@ public struct ImageAnalysisResult: Sendable, Equatable {
         self.styleCategory = styleCategory
         self.visionTags = visionTags
         self.detectedContentRating = detectedContentRating
+        self.focalPointX = max(0.0, min(1.0, focalPointX))
+        self.focalPointY = max(0.0, min(1.0, focalPointY))
+    }
+}
+
+/// 统一左上原点 (0,0 -> 1,1) 的归一化检测框（消除 CoreGraphics/Vision 左下原点与 UI 左上原点混用歧义）
+public struct NormalizedTopLeftBox: Sendable, Equatable {
+    public let minX: Double
+    public let minY: Double
+    public let maxX: Double
+    public let maxY: Double
+    public let confidence: Double
+
+    public init(minX: Double, minY: Double, maxX: Double, maxY: Double, confidence: Double = 1.0) {
+        let x0 = max(0.0, min(1.0, min(minX, maxX)))
+        let y0 = max(0.0, min(1.0, min(minY, maxY)))
+        let x1 = max(x0, min(1.0, max(minX, maxX)))
+        let y1 = max(y0, min(1.0, max(minY, maxY)))
+        self.minX = x0
+        self.minY = y0
+        self.maxX = x1
+        self.maxY = y1
+        self.confidence = max(0.0, min(1.0, confidence))
+    }
+
+    public var width: Double { maxX - minX }
+    public var height: Double { maxY - minY }
+    public var area: Double { width * height }
+    public var centerX: Double { (minX + maxX) * 0.5 }
+    public var centerY: Double { (minY + maxY) * 0.5 }
+
+    /// 人物面孔眉眼黄金焦点纵坐标（额头到下巴框的 45% 处恰好对齐双眼连线）
+    public var eyeLineY: Double { minY + height * 0.45 }
+
+    /// 从 Vision 左下原点归一化 boundingBox 转换为左上原点归一化框
+    public static func fromVisionBottomLeftRect(_ rect: CGRect, confidence: Double = 1.0) -> NormalizedTopLeftBox {
+        NormalizedTopLeftBox(
+            minX: Double(rect.minX),
+            minY: Double(1.0 - rect.maxY),
+            maxX: Double(rect.maxX),
+            maxY: Double(1.0 - rect.minY),
+            confidence: confidence
+        )
+    }
+
+    /// 从 YOLOv8n-AnimeFace 左上原点像素坐标框转换为归一化框
+    public static func fromAnimeFacePixelBox(_ box: DetectedAnimeFaceBox, imageWidth: Int, imageHeight: Int) -> NormalizedTopLeftBox? {
+        guard imageWidth > 0, imageHeight > 0 else { return nil }
+        let invW = 1.0 / Double(imageWidth)
+        let invH = 1.0 / Double(imageHeight)
+        return NormalizedTopLeftBox(
+            minX: box.minX * invW,
+            minY: box.minY * invH,
+            maxX: box.maxX * invW,
+            maxY: box.maxY * invH,
+            confidence: Double(box.confidence)
+        )
     }
 }
 
@@ -167,6 +230,31 @@ public actor ImageAnalyzer {
             )
         }
 
+        var animeFaceBoxes: [NormalizedTopLeftBox] = []
+        if AnimeQualityAndStyleService.isFaceDetectModelInstalled {
+            let detectedFaces = await AnimeQualityAndStyleService.shared.detectAnimeFacesOnly(in: prep.sampleCG)
+            animeFaceBoxes = detectedFaces.compactMap {
+                NormalizedTopLeftBox.fromAnimeFacePixelBox(
+                    $0,
+                    imageWidth: prep.sampleCG.width,
+                    imageHeight: prep.sampleCG.height
+                )
+            }
+        }
+
+        let hasUprightCharacterPrior = Self.evaluateUprightCharacterPrior(
+            style: outcome.style,
+            wdPrediction: aiPred,
+            nativeSignals: prep.nativeSignals,
+            tags: outcome.tags.map(\.name) + hintTags
+        )
+        let focal = Self.resolveSmartFocalPoint(
+            aspect: prep.aspect,
+            animeFaces: animeFaceBoxes,
+            nativeSignals: prep.nativeSignals,
+            hasUprightCharacterPrior: hasUprightCharacterPrior
+        )
+
         return ImageAnalysisResult(
             pixelWidth: prep.width,
             pixelHeight: prep.height,
@@ -179,7 +267,72 @@ public actor ImageAnalyzer {
             warmth: prep.colorMetrics.warmth,
             styleCategory: outcome.style,
             visionTags: outcome.tags,
-            detectedContentRating: detectedRating
+            detectedContentRating: detectedRating,
+            focalPointX: focal.x,
+            focalPointY: focal.y
+        )
+    }
+
+    /// 专用于存量图库静默定焦与检视栏一键恢复 AI 焦点的极速通道（仅调度 11.5MB AnimeFace + 原生 Vision 空间检测，不启动重型打标模型）
+    public func evaluateFocalPointOnly(
+        at url: URL,
+        styleCategory: WallpaperStyleCategory = .other,
+        hintTags: [String] = []
+    ) async -> (x: Double, y: Double)? {
+        await acquireSlot()
+        defer { releaseSlot() }
+
+        guard StorageService.shared.isSupportedImageFile(url) else {
+            return nil
+        }
+
+        let samplePair: (cg: CGImage, aspect: AspectCategory)? = await Task.detached(priority: .utility) {
+            let dims = StorageService.shared.readImageDimensions(at: url)
+            let sourceOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
+            guard let imgSource = CGImageSourceCreateWithURL(url as CFURL, sourceOpts as CFDictionary) else {
+                return nil
+            }
+            let thumbOpts: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceThumbnailMaxPixelSize: 640
+            ]
+            guard let cg = CGImageSourceCreateThumbnailAtIndex(imgSource, 0, thumbOpts as CFDictionary) else {
+                return nil
+            }
+            let w = dims?.width ?? cg.width
+            let h = dims?.height ?? cg.height
+            return (cg, AspectCategory.classify(width: w, height: h))
+        }.value
+
+        guard let (cg, aspect) = samplePair else { return nil }
+
+        async let animeFacesTask: [DetectedAnimeFaceBox] = {
+            guard AnimeQualityAndStyleService.isFaceDetectModelInstalled else { return [] }
+            return await AnimeQualityAndStyleService.shared.detectAnimeFacesOnly(in: cg)
+        }()
+        async let spatialSignalsTask: NativeVisionSignals = Task.detached(priority: .utility) {
+            Self.extractSpatialFocalSignalsOnly(from: cg)
+        }.value
+
+        let rawAnimeFaces = await animeFacesTask
+        let spatialSignals = await spatialSignalsTask
+
+        let animeFaceBoxes = rawAnimeFaces.compactMap {
+            NormalizedTopLeftBox.fromAnimeFacePixelBox($0, imageWidth: cg.width, imageHeight: cg.height)
+        }
+        let hasUprightPrior = Self.evaluateUprightCharacterPrior(
+            style: styleCategory,
+            wdPrediction: nil,
+            nativeSignals: spatialSignals,
+            tags: hintTags
+        )
+        return Self.resolveSmartFocalPoint(
+            aspect: aspect,
+            animeFaces: animeFaceBoxes,
+            nativeSignals: spatialSignals,
+            hasUprightCharacterPrior: hasUprightPrior
         )
     }
 
@@ -308,6 +461,19 @@ public actor ImageAnalyzer {
             filePath: url.path
         )
 
+        let hasUprightPrior = evaluateUprightCharacterPrior(
+            style: outcome.style,
+            wdPrediction: nil,
+            nativeSignals: prep.nativeSignals,
+            tags: outcome.tags.map(\.name) + hintTags
+        )
+        let focal = resolveSmartFocalPoint(
+            aspect: prep.aspect,
+            animeFaces: [],
+            nativeSignals: prep.nativeSignals,
+            hasUprightCharacterPrior: hasUprightPrior
+        )
+
         return ImageAnalysisResult(
             pixelWidth: prep.width,
             pixelHeight: prep.height,
@@ -320,7 +486,9 @@ public actor ImageAnalyzer {
             warmth: prep.colorMetrics.warmth,
             styleCategory: outcome.style,
             visionTags: outcome.tags,
-            detectedContentRating: detectedRating
+            detectedContentRating: detectedRating,
+            focalPointX: focal.x,
+            focalPointY: focal.y
         )
     }
 
@@ -639,6 +807,18 @@ public actor ImageAnalyzer {
         public var recognizedAnimalConfidence: Double = 0
         public var maxFaceArea: Double = 0
         public var maxHumanArea: Double = 0
+        /// 左上原点归一化原生人脸框列表
+        public var faceBoxes: [NormalizedTopLeftBox] = []
+        /// 左上原点归一化人体上半身框列表
+        public var humanBoxes: [NormalizedTopLeftBox] = []
+        /// 左上原点归一化动物主体框列表
+        public var animalBoxes: [NormalizedTopLeftBox] = []
+        /// 左上原点归一化人体骨骼头颈锚点
+        public var poseHeadAnchor: CGPoint? = nil
+        /// 左上原点归一化注意力显著性高响应峰值质心（无偏置）
+        public var salientPeakPoint: CGPoint? = nil
+        /// 左上原点归一化带温和上半区先验的显著性质心（仅在正立人物竖图且未检出显式头脸框时启用）
+        public var salientUpperBiasedPoint: CGPoint? = nil
 
         public init(
             rawConfidences: [String: Double] = [:],
@@ -646,7 +826,13 @@ public actor ImageAnalyzer {
             recognizedAnimalTag: String? = nil,
             recognizedAnimalConfidence: Double = 0,
             maxFaceArea: Double = 0,
-            maxHumanArea: Double = 0
+            maxHumanArea: Double = 0,
+            faceBoxes: [NormalizedTopLeftBox] = [],
+            humanBoxes: [NormalizedTopLeftBox] = [],
+            animalBoxes: [NormalizedTopLeftBox] = [],
+            poseHeadAnchor: CGPoint? = nil,
+            salientPeakPoint: CGPoint? = nil,
+            salientUpperBiasedPoint: CGPoint? = nil
         ) {
             self.rawConfidences = rawConfidences
             self.attentionConfidences = attentionConfidences
@@ -654,21 +840,28 @@ public actor ImageAnalyzer {
             self.recognizedAnimalConfidence = recognizedAnimalConfidence
             self.maxFaceArea = maxFaceArea
             self.maxHumanArea = maxHumanArea
+            self.faceBoxes = faceBoxes
+            self.humanBoxes = humanBoxes
+            self.animalBoxes = animalBoxes
+            self.poseHeadAnchor = poseHeadAnchor
+            self.salientPeakPoint = salientPeakPoint
+            self.salientUpperBiasedPoint = salientUpperBiasedPoint
         }
     }
 
-    /// 一次并行提取全图分类、显著性注意力框、动物框与人脸/人体框信号
+    /// 一次并行提取全图分类、显著性注意力热力图、动物框、人脸/人体框与头颈骨骼信号
     public static func extractNativeVisionSignals(from cgImage: CGImage) -> NativeVisionSignals {
         var signals = NativeVisionSignals()
         let classifyReq = VNClassifyImageRequest()
         let animalReq = VNRecognizeAnimalsRequest()
         let faceReq = VNDetectFaceRectanglesRequest()
         let humanReq = VNDetectHumanRectanglesRequest()
+        let poseReq = VNDetectHumanBodyPoseRequest()
         let attentionReq = VNGenerateAttentionBasedSaliencyImageRequest()
 
         let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
         do {
-            try handler.perform([classifyReq, animalReq, faceReq, humanReq, attentionReq])
+            try handler.perform([classifyReq, animalReq, faceReq, humanReq, poseReq, attentionReq])
 
             // 1. 收集全图所有有效置信度分类标签（不再使用 .prefix(8) 截断，防止床单层级同义词挤掉主体动物）
             if let observations = classifyReq.results {
@@ -677,30 +870,17 @@ public actor ImageAnalyzer {
                 }
             }
 
-            // 2. 专用猫狗动物框识别
-            if let animals = animalReq.results {
-                for obs in animals {
-                    for label in obs.labels where Double(label.confidence) > signals.recognizedAnimalConfidence {
-                        let id = label.identifier.lowercased()
-                        signals.recognizedAnimalConfidence = Double(label.confidence)
-                        signals.recognizedAnimalTag = id.contains("dog") ? "汪星人" : (id.contains("cat") ? "喵星人" : "萌宠生灵")
-                    }
-                }
-            }
+            // 2. 专用猫狗动物框识别 + 空间锚点收集
+            populateSpatialSignals(
+                into: &signals,
+                animals: animalReq.results,
+                faces: faceReq.results,
+                humans: humanReq.results,
+                poses: poseReq.results,
+                saliencyObservation: attentionReq.results?.first
+            )
 
-            // 3. 人脸与人体显著面积统计
-            if let faces = faceReq.results {
-                for f in faces {
-                    signals.maxFaceArea = max(signals.maxFaceArea, Double(f.boundingBox.width * f.boundingBox.height))
-                }
-            }
-            if let humans = humanReq.results {
-                for h in humans {
-                    signals.maxHumanArea = max(signals.maxHumanArea, Double(h.boundingBox.width * h.boundingBox.height))
-                }
-            }
-
-            // 4. 若显著性注意力框聚焦于局部主体（面积 < 0.72），对该主体 ROI 再做一次快速分类以削弱背景杂物干扰
+            // 3. 若显著性注意力框聚焦于局部主体（面积 < 0.72），对该主体 ROI 再做一次快速分类以削弱背景杂物干扰
             if let salientBox = attentionReq.results?.first?.salientObjects?.first?.boundingBox {
                 let boxArea = Double(salientBox.width * salientBox.height)
                 if boxArea >= 0.05 && boxArea <= 0.74 {
@@ -718,6 +898,402 @@ public actor ImageAnalyzer {
             // 极端纯色或受限沙盒环境安全降级
         }
         return signals
+    }
+
+    /// 轻量空间焦点检测通道（省去全图与 ROI 两次 VNClassifyImageRequest，专供存量壁纸极速静默定焦）
+    public static func extractSpatialFocalSignalsOnly(from cgImage: CGImage) -> NativeVisionSignals {
+        var signals = NativeVisionSignals()
+        let animalReq = VNRecognizeAnimalsRequest()
+        let faceReq = VNDetectFaceRectanglesRequest()
+        let humanReq = VNDetectHumanRectanglesRequest()
+        let poseReq = VNDetectHumanBodyPoseRequest()
+        let attentionReq = VNGenerateAttentionBasedSaliencyImageRequest()
+
+        let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+        do {
+            try handler.perform([animalReq, faceReq, humanReq, poseReq, attentionReq])
+            populateSpatialSignals(
+                into: &signals,
+                animals: animalReq.results,
+                faces: faceReq.results,
+                humans: humanReq.results,
+                poses: poseReq.results,
+                saliencyObservation: attentionReq.results?.first
+            )
+        } catch {
+            // 安全降级
+        }
+        return signals
+    }
+
+    private static func populateSpatialSignals(
+        into signals: inout NativeVisionSignals,
+        animals: [VNRecognizedObjectObservation]?,
+        faces: [VNFaceObservation]?,
+        humans: [VNHumanObservation]?,
+        poses: [VNHumanBodyPoseObservation]?,
+        saliencyObservation: VNSaliencyImageObservation?
+    ) {
+        if let animals {
+            for obs in animals {
+                var bestAnimalConf: Double = 0
+                for label in obs.labels {
+                    let c = Double(label.confidence)
+                    if c > bestAnimalConf { bestAnimalConf = c }
+                    if c > signals.recognizedAnimalConfidence {
+                        let id = label.identifier.lowercased()
+                        signals.recognizedAnimalConfidence = c
+                        signals.recognizedAnimalTag = id.contains("dog") ? "汪星人" : (id.contains("cat") ? "喵星人" : "萌宠生灵")
+                    }
+                }
+                if bestAnimalConf >= 0.25 {
+                    signals.animalBoxes.append(
+                        NormalizedTopLeftBox.fromVisionBottomLeftRect(obs.boundingBox, confidence: bestAnimalConf)
+                    )
+                }
+            }
+        }
+
+        if let faces {
+            for f in faces {
+                let area = Double(f.boundingBox.width * f.boundingBox.height)
+                signals.maxFaceArea = max(signals.maxFaceArea, area)
+                signals.faceBoxes.append(
+                    NormalizedTopLeftBox.fromVisionBottomLeftRect(f.boundingBox, confidence: Double(f.confidence))
+                )
+            }
+        }
+
+        if let humans {
+            for h in humans {
+                let area = Double(h.boundingBox.width * h.boundingBox.height)
+                signals.maxHumanArea = max(signals.maxHumanArea, area)
+                signals.humanBoxes.append(
+                    NormalizedTopLeftBox.fromVisionBottomLeftRect(h.boundingBox, confidence: Double(h.confidence))
+                )
+            }
+        }
+
+        if let poses, !poses.isEmpty {
+            signals.poseHeadAnchor = extractHeadOrNeckAnchorFromPoses(poses)
+        }
+
+        if let salObs = saliencyObservation {
+            let peaks = extractSaliencyPeakCentroids(from: salObs)
+            signals.salientPeakPoint = peaks.unbiased
+            signals.salientUpperBiasedPoint = peaks.upperBiased
+        }
+    }
+
+    private static func extractHeadOrNeckAnchorFromPoses(_ poses: [VNHumanBodyPoseObservation]) -> CGPoint? {
+        let headJoints: [VNHumanBodyPoseObservation.JointName] = [.nose, .leftEye, .rightEye, .leftEar, .rightEar]
+        let neckShoulderJoints: [VNHumanBodyPoseObservation.JointName] = [.neck, .leftShoulder, .rightShoulder]
+
+        var bestScore: Double = 0
+        var bestAnchor: CGPoint? = nil
+
+        for pose in poses {
+            guard let pts = try? pose.recognizedPoints(.all) else { continue }
+            var headWX: Double = 0
+            var headWY: Double = 0
+            var headWeightSum: Double = 0
+
+            for joint in headJoints {
+                if let p = pts[joint], p.confidence >= 0.24 {
+                    let w = Double(p.confidence)
+                    headWX += Double(p.location.x) * w
+                    headWY += Double(1.0 - p.location.y) * w
+                    headWeightSum += w
+                }
+            }
+
+            if headWeightSum > bestScore {
+                bestScore = headWeightSum
+                bestAnchor = CGPoint(x: headWX / headWeightSum, y: headWY / headWeightSum)
+                continue
+            }
+
+            if bestAnchor == nil {
+                var neckWX: Double = 0
+                var neckWY: Double = 0
+                var neckWeightSum: Double = 0
+                for joint in neckShoulderJoints {
+                    if let p = pts[joint], p.confidence >= 0.28 {
+                        let w = Double(p.confidence)
+                        neckWX += Double(p.location.x) * w
+                        neckWY += Double(1.0 - p.location.y) * w
+                        neckWeightSum += w
+                    }
+                }
+                if neckWeightSum > 0 {
+                    let estHeadY = max(0.06, (neckWY / neckWeightSum) - 0.065)
+                    bestAnchor = CGPoint(x: neckWX / neckWeightSum, y: estHeadY)
+                }
+            }
+        }
+        return bestAnchor
+    }
+
+    /// 从 Vision 68×68 注意力显著性热力图提取高响应峰值簇质心（平方抑制背景弥散底噪，自动对齐左上原点坐标系）
+    private static func extractSaliencyPeakCentroids(
+        from observation: VNSaliencyImageObservation
+    ) -> (unbiased: CGPoint?, upperBiased: CGPoint?) {
+        let pb = observation.pixelBuffer
+        CVPixelBufferLockBaseAddress(pb, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+
+        let w = CVPixelBufferGetWidth(pb)
+        let h = CVPixelBufferGetHeight(pb)
+        let bytesPerRow = CVPixelBufferGetBytesPerRow(pb)
+        guard w >= 4, h >= 4,
+              CVPixelBufferGetPixelFormatType(pb) == kCVPixelFormatType_OneComponent32Float,
+              let basePtr = CVPixelBufferGetBaseAddress(pb) else {
+            if let firstObj = observation.salientObjects?.first {
+                let box = NormalizedTopLeftBox.fromVisionBottomLeftRect(firstObj.boundingBox)
+                let pt = CGPoint(x: box.centerX, y: box.centerY)
+                return (pt, pt)
+            }
+            return (nil, nil)
+        }
+
+        // 先扫描全局最大与平均显著度，并检查缓冲区行方向与 Vision salientObjects (左下原点) 的一致性
+        var minVal: Float = .greatestFiniteMagnitude
+        var maxVal: Float = 0
+        var sumVal: Double = 0
+        var rawWeightedRowSum: Double = 0
+        var rawWeightTotal: Double = 0
+
+        for row in 0..<h {
+            let rowPtr = basePtr.advanced(by: row * bytesPerRow).assumingMemoryBound(to: Float.self)
+            for col in 0..<w {
+                let v = rowPtr[col]
+                guard v.isFinite && v >= 0 else { continue }
+                if v < minVal { minVal = v }
+                if v > maxVal { maxVal = v }
+                let dv = Double(v)
+                sumVal += dv
+                rawWeightedRowSum += Double(row) * dv
+                rawWeightTotal += dv
+            }
+        }
+
+        let count = Double(w * h)
+        let meanVal = sumVal / max(1.0, count)
+        let dynamicRange = Double(maxVal) - meanVal
+        guard dynamicRange >= 0.045 else {
+            if let firstObj = observation.salientObjects?.first {
+                let box = NormalizedTopLeftBox.fromVisionBottomLeftRect(firstObj.boundingBox)
+                let boxArea = box.area
+                if boxArea >= 0.01 && boxArea <= 0.82 {
+                    let pt = CGPoint(x: box.centerX, y: box.centerY)
+                    return (pt, pt)
+                }
+            }
+            return (nil, nil)
+        }
+
+        // CoreVideo 单通道缓冲区在 macOS 上标准为 row 0 = 顶部；若存在 salientObjects 且明显位于上下半区，做一次防翻转自校验
+        var isRowZeroAtBottom = false
+        if let objs = observation.salientObjects, !objs.isEmpty, rawWeightTotal > 0 {
+            var objAreaSum = 0.0
+            var objTopLeftYSum = 0.0
+            for o in objs {
+                let tl = NormalizedTopLeftBox.fromVisionBottomLeftRect(o.boundingBox)
+                let a = max(0.001, tl.area)
+                objAreaSum += a
+                objTopLeftYSum += tl.centerY * a
+            }
+            let expectedTopLeftY = objTopLeftYSum / objAreaSum
+            let rawNormRow = (rawWeightedRowSum / rawWeightTotal + 0.5) / Double(h)
+            if abs(expectedTopLeftY - 0.5) > 0.14 &&
+               abs((1.0 - rawNormRow) - expectedTopLeftY) + 0.10 < abs(rawNormRow - expectedTopLeftY) {
+                isRowZeroAtBottom = true
+            }
+        }
+
+        let threshold = meanVal + dynamicRange * 0.56
+        var wx: Double = 0
+        var wy: Double = 0
+        var wTotal: Double = 0
+
+        var ubWx: Double = 0
+        var ubWy: Double = 0
+        var ubWTotal: Double = 0
+
+        for row in 0..<h {
+            let rowPtr = basePtr.advanced(by: row * bytesPerRow).assumingMemoryBound(to: Float.self)
+            let rawY = (Double(row) + 0.5) / Double(h)
+            let topLeftY = isRowZeroAtBottom ? (1.0 - rawY) : rawY
+            // 对正立人物竖图在 y ∈ [0.05, 0.42] 头部区间赋予温和增益（0 * 增益 = 0，绝不把纯黑夜空吸到顶部）
+            let upperGain: Double = (topLeftY >= 0.05 && topLeftY <= 0.42) ? 1.55 : 1.0
+
+            for col in 0..<w {
+                let v = Double(rowPtr[col])
+                guard v.isFinite && v > threshold else { continue }
+                let excess = v - threshold
+                let weight = excess * excess
+                let topLeftX = (Double(col) + 0.5) / Double(w)
+
+                wx += topLeftX * weight
+                wy += topLeftY * weight
+                wTotal += weight
+
+                let biasedW = weight * upperGain
+                ubWx += topLeftX * biasedW
+                ubWy += topLeftY * biasedW
+                ubWTotal += biasedW
+            }
+        }
+
+        guard wTotal > 1e-9 else { return (nil, nil) }
+        let unbiased = CGPoint(x: wx / wTotal, y: wy / wTotal)
+        let upperBiased = ubWTotal > 1e-9
+            ? CGPoint(x: ubWx / ubWTotal, y: ubWy / ubWTotal)
+            : unbiased
+        return (unbiased, upperBiased)
+    }
+
+    // MARK: - 三级视觉焦点瀑布仲裁纯函数（L1 二次元脸/真人脸/萌宠 -> L2 头肩骨骼 -> L3 注意力显著性峰值）
+
+    public static func evaluateUprightCharacterPrior(
+        style: WallpaperStyleCategory,
+        wdPrediction: WDTaggerPrediction?,
+        nativeSignals: NativeVisionSignals,
+        tags: [String]
+    ) -> Bool {
+        let lowerTags = Set(tags.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
+        let nonTopFocusTokens: [String] = [
+            "upside_down", "lying", "on_back", "on_side", "on_stomach",
+            "foot_focus", "feet", "soles", "ass_focus", "from_below"
+        ]
+        if let g = wdPrediction?.generalScores {
+            for tok in nonTopFocusTokens where (g[tok] ?? 0) >= 0.35 {
+                return false
+            }
+            if (g["no_humans"] ?? 0) >= 0.45 {
+                return false
+            }
+        }
+        for tok in nonTopFocusTokens {
+            if lowerTags.contains(tok) || lowerTags.contains(where: { $0.contains("倒立") || $0.contains("卧姿") }) {
+                return false
+            }
+        }
+        if lowerTags.contains("无人风景") || lowerTags.contains("no_humans") {
+            return false
+        }
+
+        if style == .anime || style == .portraitArt {
+            return true
+        }
+        if let wd = wdPrediction {
+            if !wd.characterHits.isEmpty { return true }
+            let personProb = max(wd.generalScores["1girl"] ?? 0, max(wd.generalScores["1boy"] ?? 0, wd.generalScores["solo"] ?? 0))
+            if personProb >= 0.42 { return true }
+        }
+        if nativeSignals.maxHumanArea >= 0.04 || nativeSignals.maxFaceArea >= 0.005 {
+            return true
+        }
+        return false
+    }
+
+    /// 纯函数：融合 L1 面孔锚点、L2 头肩姿态锚点与 L3 注意力显著性热力峰值，输出左上原点归一化焦点 `(x, y)`
+    public static func resolveSmartFocalPoint(
+        aspect: AspectCategory,
+        animeFaces: [NormalizedTopLeftBox],
+        nativeSignals: NativeVisionSignals,
+        hasUprightCharacterPrior: Bool
+    ) -> (x: Double, y: Double) {
+        func clampPoint(_ x: Double, _ y: Double) -> (x: Double, y: Double) {
+            (max(0.03, min(0.97, x)), max(0.03, min(0.97, y)))
+        }
+
+        // L1-A: 专精二次元人脸检测框（YOLOv8n-AnimeFace，最高优先级精准锁眉眼）
+        let validAnimeFaces = animeFaces
+            .filter { $0.area >= 0.0006 && $0.confidence >= 0.30 }
+            .sorted { ($0.area * pow($0.confidence, 1.25)) > ($1.area * pow($1.confidence, 1.25)) }
+
+        if let primary = validAnimeFaces.first {
+            let pt = resolvePrimaryOrDualFaceFocal(validAnimeFaces, primary: primary)
+            return clampPoint(pt.x, pt.y)
+        }
+
+        // L1-B: 原生 Vision 真人/半写实人脸框
+        let validNativeFaces = nativeSignals.faceBoxes
+            .filter { $0.area >= 0.0008 }
+            .sorted { ($0.area * max(0.35, $0.confidence)) > ($1.area * max(0.35, $1.confidence)) }
+
+        if let primaryFace = validNativeFaces.first {
+            let pt = resolvePrimaryOrDualFaceFocal(validNativeFaces, primary: primaryFace)
+            return clampPoint(pt.x, pt.y)
+        }
+
+        // L1-C: 萌宠动物主体框（当非显式人物主图时优先对准小动物头部）
+        if !hasUprightCharacterPrior {
+            let validAnimals = nativeSignals.animalBoxes
+                .filter { $0.area >= 0.006 && $0.confidence >= 0.28 }
+                .sorted { ($0.area * $0.confidence) > ($1.area * $1.confidence) }
+            if let animal = validAnimals.first {
+                return clampPoint(animal.centerX, animal.minY + animal.height * 0.38)
+            }
+        }
+
+        // L2-A: 人体骨骼头颈关键点（覆盖侧颜、低头或背影角色）
+        if let headPose = nativeSignals.poseHeadAnchor {
+            return clampPoint(Double(headPose.x), Double(headPose.y))
+        }
+
+        // L2-B: 人体上半身检测框（取上半身框顶部 26% 头肩核心位）
+        let validHumans = nativeSignals.humanBoxes
+            .filter { $0.area >= 0.012 }
+            .sorted { ($0.area * max(0.35, $0.confidence)) > ($1.area * max(0.35, $1.confidence)) }
+
+        if let human = validHumans.first {
+            return clampPoint(human.centerX, human.minY + human.height * 0.26)
+        }
+
+        // 若含动物框但此前因人物先验跳过，此处作为 L2-C 兜底采纳
+        if let animal = nativeSignals.animalBoxes.sorted(by: { ($0.area * $0.confidence) > ($1.area * $1.confidence) }).first,
+           animal.area >= 0.008 {
+            return clampPoint(animal.centerX, animal.minY + animal.height * 0.38)
+        }
+
+        // L3: Vision 68×68 注意力显著性热力峰值簇质心
+        if hasUprightCharacterPrior && aspect == .portrait,
+           let biased = nativeSignals.salientUpperBiasedPoint {
+            return clampPoint(Double(biased.x), Double(biased.y))
+        }
+        if let peak = nativeSignals.salientPeakPoint {
+            return clampPoint(Double(peak.x), Double(peak.y))
+        }
+
+        // 极端纯色渐变图保底：正立人物竖图微偏黄金上三分位，其余严格几何居中
+        if hasUprightCharacterPrior && aspect == .portrait {
+            return (0.50, 0.28)
+        }
+        return (0.50, 0.50)
+    }
+
+    /// 单主角直接锁定眉眼线；双并列主角在横框可同屏容纳时取加权眉眼中心，纵向跨度过大时果断锁定第一主角防双切
+    private static func resolvePrimaryOrDualFaceFocal(
+        _ sortedFaces: [NormalizedTopLeftBox],
+        primary: NormalizedTopLeftBox
+    ) -> (x: Double, y: Double) {
+        let w1 = primary.area * pow(max(0.30, primary.confidence), 1.25)
+        let x1 = primary.centerX
+        let y1 = primary.eyeLineY
+
+        if sortedFaces.count >= 2 {
+            let second = sortedFaces[1]
+            let w2 = second.area * pow(max(0.30, second.confidence), 1.25)
+            let x2 = second.centerX
+            let y2 = second.eyeLineY
+            if w2 >= w1 * 0.52 && abs(y1 - y2) <= 0.30 && abs(x1 - x2) <= 0.58 {
+                let sumW = max(1e-9, w1 + w2)
+                return ((x1 * w1 + x2 * w2) / sumW, (y1 * w1 + y2 * w2) / sumW)
+            }
+        }
+        return (x1, y1)
     }
 
     /// 融合 WD-SwinV2 CoreML 预测（可选）、原生 Vision 信号、外部原站/目录标签与色彩复杂度，按「主体优先分流法则」裁决最终分类与中文标签

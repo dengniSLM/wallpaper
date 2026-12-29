@@ -21,6 +21,9 @@ public struct WallpaperMetadataRecord: Codable, Equatable, Sendable {
     public var isGlobalBlocked: Bool
     public var contentRating: String?
     public var isRatingManuallyOverridden: Bool?
+    public var focalPointX: Double?
+    public var focalPointY: Double?
+    public var isFocalPointManuallyOverridden: Bool?
     public var sourcePlatform: String
     public var sourcePageUrl: String?
     public var originalImageUrl: String?
@@ -50,6 +53,9 @@ public struct WallpaperMetadataRecord: Codable, Equatable, Sendable {
         isGlobalBlocked: Bool = false,
         contentRating: String? = nil,
         isRatingManuallyOverridden: Bool? = nil,
+        focalPointX: Double? = nil,
+        focalPointY: Double? = nil,
+        isFocalPointManuallyOverridden: Bool? = nil,
         sourcePlatform: String = WallpaperSourcePlatform.local.rawValue,
         sourcePageUrl: String? = nil,
         originalImageUrl: String? = nil,
@@ -78,6 +84,9 @@ public struct WallpaperMetadataRecord: Codable, Equatable, Sendable {
         self.isGlobalBlocked = isGlobalBlocked
         self.contentRating = contentRating
         self.isRatingManuallyOverridden = (isRatingManuallyOverridden == true) ? true : nil
+        self.focalPointX = focalPointX.map { max(0.0, min(1.0, $0)) }
+        self.focalPointY = focalPointY.map { max(0.0, min(1.0, $0)) }
+        self.isFocalPointManuallyOverridden = (isFocalPointManuallyOverridden == true) ? true : nil
         self.sourcePlatform = sourcePlatform
         self.sourcePageUrl = sourcePageUrl
         self.originalImageUrl = originalImageUrl
@@ -103,7 +112,7 @@ public struct WallpaperMetadataRecord: Codable, Equatable, Sendable {
 
     /// 判断某张壁纸是否已拥有值得沉淀/同步的有效附属信息（避免刚扫入未分析的白板记录污染记忆库）
     public static func hasValuableMetadata(_ item: WallpaperItem) -> Bool {
-        if item.isAnalyzed || item.isMetadataFetched || item.isFavorite || item.isGlobalBlocked || item.isContentRatingLockedByUser || item.hasEvaluatedContentRating {
+        if item.isAnalyzed || item.isMetadataFetched || item.isFavorite || item.isGlobalBlocked || item.isContentRatingLockedByUser || item.hasEvaluatedContentRating || item.isFocalPointLockedByUser || item.hasEvaluatedFocalPoint {
             return true
         }
         if let artId = item.artworkId, !artId.isEmpty {
@@ -139,6 +148,9 @@ public struct WallpaperMetadataRecord: Codable, Equatable, Sendable {
             isGlobalBlocked: item.isGlobalBlocked,
             contentRating: item.contentRatingRaw,
             isRatingManuallyOverridden: item.isContentRatingLockedByUser ? true : nil,
+            focalPointX: item.focalPointX,
+            focalPointY: item.focalPointY,
+            isFocalPointManuallyOverridden: item.isFocalPointLockedByUser ? true : nil,
             sourcePlatform: item.sourcePlatformRaw,
             sourcePageUrl: item.sourcePageUrl,
             originalImageUrl: item.originalImageUrl,
@@ -218,6 +230,18 @@ public struct WallpaperMetadataRecord: Codable, Equatable, Sendable {
         } else if (newer.contentRating == nil || newer.contentRating?.isEmpty == true),
                   let oldRating = older.contentRating, !oldRating.isEmpty {
             newer.contentRating = oldRating
+        }
+
+        // 视觉焦点防冲刷合并：手动微调锁定的焦点绝对优先；若新记录尚未定焦则无损继承旧记录焦点
+        if newer.isFocalPointManuallyOverridden != true && older.isFocalPointManuallyOverridden == true,
+           let ox = older.focalPointX, let oy = older.focalPointY {
+            newer.isFocalPointManuallyOverridden = true
+            newer.focalPointX = ox
+            newer.focalPointY = oy
+        } else if (newer.focalPointX == nil || newer.focalPointY == nil),
+                  let ox = older.focalPointX, let oy = older.focalPointY {
+            newer.focalPointX = ox
+            newer.focalPointY = oy
         }
 
         return newer
@@ -318,6 +342,29 @@ public struct WallpaperMetadataRecord: Codable, Equatable, Sendable {
                 } else if item.contentRatingRaw != parsedRating.rawValue {
                     item.contentRating = parsedRating
                     mutated = true
+                }
+            }
+        }
+
+        // 视觉焦点复原：保护本地手动锁定不被外部自动焦点覆盖；记录携带手动锁定或本地未锁定时同步焦点
+        if let fx = focalPointX, let fy = focalPointY {
+            if isFocalPointManuallyOverridden == true {
+                if !additiveMergeWithLocal || !item.isFocalPointLockedByUser {
+                    let prevPt = item.resolvedFocalPoint
+                    let changed = !item.hasEvaluatedFocalPoint ||
+                        !item.isFocalPointLockedByUser ||
+                        abs(Double(prevPt.x) - fx) >= 0.0005 ||
+                        abs(Double(prevPt.y) - fy) >= 0.0005
+                    if changed {
+                        item.setManualFocalPoint(x: fx, y: fy)
+                        mutated = true
+                    }
+                }
+            } else if !item.isFocalPointLockedByUser {
+                if !additiveMergeWithLocal || !item.hasEvaluatedFocalPoint {
+                    if item.applyDetectedFocalPointIfUnlocked(x: fx, y: fy) {
+                        mutated = true
+                    }
                 }
             }
         }

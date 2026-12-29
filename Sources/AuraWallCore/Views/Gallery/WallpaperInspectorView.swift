@@ -8,6 +8,10 @@ public struct WallpaperInspectorView: View {
     @State private var previewScaling: WallpaperScalingMode = .fill
     @State private var newTagInput: String = ""
 
+    private var isEditingFocalPoint: Bool {
+        coordinator.isEditingInspectorFocalPoint
+    }
+
     public init(coordinator: AppCoordinator) {
         self.coordinator = coordinator
     }
@@ -50,9 +54,12 @@ public struct WallpaperInspectorView: View {
         }
     }
 
-    // MARK: - 1. 屏幕填充实时预览框（支持超宽带鱼屏与超长竖图严丝合缝裁剪/留白）
+    // MARK: - 1. 屏幕填充实时预览框（支持超宽带鱼屏与超长竖图严丝合缝裁剪/留白 + 可视化预览焦点微调）
 
     private func previewBoxHeight(for item: WallpaperItem) -> CGFloat {
+        if isEditingFocalPoint && item.aspectCategory == .portrait {
+            return 268
+        }
         switch item.aspectCategory {
         case .portrait: return 224
         case .ultrawide: return 134
@@ -61,37 +68,235 @@ public struct WallpaperInspectorView: View {
         }
     }
 
+    /// 计算全图 `.fit` 在给定容器尺寸中的精确图像矩形（带内边距）
+    private func computeFitImageRect(in containerSize: CGSize, for item: WallpaperItem, inset: CGFloat = 10) -> CGRect {
+        let availW = max(16.0, containerSize.width - inset * 2.0)
+        let availH = max(16.0, containerSize.height - inset * 2.0)
+        let imgW = CGFloat(max(1, item.pixelWidth))
+        let imgH = CGFloat(max(1, item.pixelHeight))
+        let scale = min(availW / imgW, availH / imgH)
+        let fitW = imgW * scale
+        let fitH = imgH * scale
+        let minX = (containerSize.width - fitW) * 0.5
+        let minY = (containerSize.height - fitH) * 0.5
+        return CGRect(x: minX, y: minY, width: fitW, height: fitH)
+    }
+
     private func previewSection(for item: WallpaperItem) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let currentFocal = item.resolvedFocalPoint
+        let rawCardAspect = coordinator.galleryCardAspectRatio
+        let previewWindowAspect: CGFloat = (item.aspectCategory == .portrait && rawCardAspect <= 1.05) ? 1.6 : rawCardAspect
+
+        return VStack(alignment: .leading, spacing: 8) {
             GeometryReader { geo in
                 let backdropNS = (NSColor(hexString: item.primaryHex) ?? .darkGray)
                     .ambientBackdropColor(preferDark: coordinator.environment.appearance == .dark)
                 ZStack {
                     Color(nsColor: backdropNS)
 
-                    AsyncThumbnailView(
-                        fileURL: item.fileURL,
-                        fileHash: item.fileHash,
-                        primaryHex: item.primaryHex,
-                        tier: .preview,
-                        contentMode: previewScaling == .fill ? .fill : .fit
-                    )
-                    .padding(previewScaling == .fitWithDominantColor ? 10 : (previewScaling == .center ? 22 : 0))
-                    .frame(width: geo.size.width, height: geo.size.height)
+                    if isEditingFocalPoint {
+                        let fitRect = computeFitImageRect(in: geo.size, for: item, inset: 8)
+                        let cropWin = FocalPointFillLayout.computeVisibleCropWindowInFitRect(
+                            fitRect: fitRect,
+                            targetCardAspect: previewWindowAspect,
+                            focalPoint: currentFocal
+                        )
+                        let crosshairX = fitRect.minX + currentFocal.x * fitRect.width
+                        let crosshairY = fitRect.minY + currentFocal.y * fitRect.height
+
+                        AsyncThumbnailView(
+                            fileURL: item.fileURL,
+                            fileHash: item.fileHash,
+                            primaryHex: item.primaryHex,
+                            tier: .preview,
+                            contentMode: .fit
+                        )
+                        .padding(8)
+                        .frame(width: geo.size.width, height: geo.size.height)
+
+                        // 压暗可见横向卡片取景窗以外的溢出区域，1:1 映射列表预览实际可见范围
+                        Canvas { ctx, canvasSize in
+                            var outer = Path(CGRect(origin: .zero, size: canvasSize))
+                            let winRounded = Path(roundedRect: cropWin, cornerRadius: 5)
+                            outer.addPath(winRounded)
+                            ctx.fill(
+                                outer,
+                                with: .color(.black.opacity(0.50)),
+                                style: FillStyle(eoFill: true)
+                            )
+                            ctx.stroke(
+                                winRounded,
+                                with: .color(.white.opacity(0.88)),
+                                lineWidth: 1.4
+                            )
+                        }
+                        .allowsHitTesting(false)
+
+                        // 发光十字焦点准星
+                        ZStack {
+                            Circle()
+                                .fill(Color.black.opacity(0.38))
+                                .frame(width: 24, height: 24)
+                            Circle()
+                                .strokeBorder(Color.white, lineWidth: 1.6)
+                                .frame(width: 20, height: 20)
+                            Circle()
+                                .fill(Color.accentColor)
+                                .frame(width: 6, height: 6)
+                        }
+                        .shadow(color: .black.opacity(0.45), radius: 3, y: 1)
+                        .position(x: crosshairX, y: crosshairY)
+                        .allowsHitTesting(false)
+
+                        // 全画布点击与拖拽手势层（帧内零磁盘 I/O 实时联动左侧列表卡片，松手持久化同步）
+                        Color.clear
+                            .contentShape(Rectangle())
+                            .gesture(
+                                DragGesture(minimumDistance: 0)
+                                    .onChanged { value in
+                                        let nx = Double((value.location.x - fitRect.minX) / max(1.0, fitRect.width))
+                                        let ny = Double((value.location.y - fitRect.minY) / max(1.0, fitRect.height))
+                                        coordinator.updateManualFocalPoint(
+                                            for: item,
+                                            x: min(1.0, max(0.0, nx)),
+                                            y: min(1.0, max(0.0, ny)),
+                                            saveImmediately: false
+                                        )
+                                    }
+                                    .onEnded { value in
+                                        let nx = Double((value.location.x - fitRect.minX) / max(1.0, fitRect.width))
+                                        let ny = Double((value.location.y - fitRect.minY) / max(1.0, fitRect.height))
+                                        coordinator.updateManualFocalPoint(
+                                            for: item,
+                                            x: min(1.0, max(0.0, nx)),
+                                            y: min(1.0, max(0.0, ny)),
+                                            saveImmediately: true
+                                        )
+                                    }
+                            )
+                    } else {
+                        AsyncThumbnailView(
+                            fileURL: item.fileURL,
+                            fileHash: item.fileHash,
+                            primaryHex: item.primaryHex,
+                            tier: .preview,
+                            contentMode: previewScaling == .fill ? .fill : .fit,
+                            focalPoint: currentFocal
+                        )
+                        .padding(previewScaling == .fitWithDominantColor ? 10 : (previewScaling == .center ? 22 : 0))
+                        .frame(width: geo.size.width, height: geo.size.height)
+                    }
+                }
+                .overlay(alignment: .topTrailing) {
+                    if !isEditingFocalPoint {
+                        Button {
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
+                                coordinator.isEditingInspectorFocalPoint = true
+                            }
+                        } label: {
+                            HStack(spacing: 3.5) {
+                                Image(systemName: "scope")
+                                    .font(.system(size: 10, weight: .bold))
+                                Text(item.isFocalPointLockedByUser ? "已定焦" : "定焦")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .lineLimit(1)
+                            }
+                            .padding(.horizontal, 7.5)
+                            .padding(.vertical, 4)
+                            .background(
+                                Capsule()
+                                    .fill(item.isFocalPointLockedByUser ? Color.accentColor.opacity(0.88) : Color.black.opacity(0.56))
+                            )
+                            .overlay(
+                                Capsule()
+                                    .strokeBorder(Color.white.opacity(0.22), lineWidth: 0.7)
+                            )
+                            .foregroundStyle(.white)
+                        }
+                        .buttonStyle(.plain)
+                        .padding(8)
+                        .help(
+                            item.isFocalPointLockedByUser
+                            ? "已手动锁定预览焦点，点击可重新微调或恢复 AI 智能焦点"
+                            : "手动微调列表横屏卡片的视觉预览焦点"
+                        )
+                    }
                 }
             }
             .frame(height: previewBoxHeight(for: item))
             .animation(.spring(response: 0.3, dampingFraction: 0.85), value: item.aspectCategory)
+            .animation(.spring(response: 0.28, dampingFraction: 0.84), value: isEditingFocalPoint)
             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(Color.primary.opacity(0.12), lineWidth: 1)
+                    .strokeBorder(
+                        isEditingFocalPoint ? Color.accentColor.opacity(0.85) : Color.primary.opacity(0.12),
+                        lineWidth: isEditingFocalPoint ? 1.6 : 1
+                    )
             )
             .onTapGesture(count: 2) {
+                guard !isEditingFocalPoint else { return }
                 QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
                 QuickLookPreviewCoordinator.shared.presentQuickLook(for: item)
             }
-            .help("按空格键或双击预览框可唤起系统快速查看高清原图")
+            .help(isEditingFocalPoint ? "点击或拖动亮框与准星调整列表预览中心" : "按空格键或双击预览框可唤起系统快速查看高清原图")
+
+            if isEditingFocalPoint {
+                HStack(spacing: 6) {
+                    Image(systemName: "hand.draw")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(Color.accentColor)
+                    Text("拖动准星调整预览焦点")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+
+                    Spacer(minLength: 4)
+
+                    if item.isFocalPointLockedByUser {
+                        Button {
+                            coordinator.resetToAutoFocalPoint(for: item)
+                        } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: "sparkles")
+                                    .font(.system(size: 9.5, weight: .semibold))
+                                Text("自动")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .lineLimit(1)
+                            }
+                            .padding(.horizontal, 7.5)
+                            .padding(.vertical, 3.5)
+                            .background(
+                                Capsule().fill(Color.primary.opacity(0.07))
+                            )
+                            .foregroundStyle(.primary)
+                        }
+                        .buttonStyle(.plain)
+                        .fixedSize()
+                        .help("解除手动锁定，恢复 AI 模型计算的智能视觉焦点")
+                    }
+
+                    Button {
+                        withAnimation(.spring(response: 0.26, dampingFraction: 0.85)) {
+                            coordinator.isEditingInspectorFocalPoint = false
+                        }
+                    } label: {
+                        Text("完成")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .lineLimit(1)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 3.5)
+                            .background(
+                                Capsule().fill(Color.accentColor)
+                            )
+                            .foregroundStyle(.white)
+                    }
+                    .buttonStyle(.plain)
+                    .fixedSize()
+                }
+                .padding(.horizontal, 2)
+                .transition(.opacity.combined(with: .move(edge: .top)))
+            }
 
             // 优先展示原站原始作品命名（若存在原名则同时对照显示本地文件名与画师）
             TextField("作品名称", text: Binding(

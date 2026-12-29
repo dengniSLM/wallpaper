@@ -38,8 +38,8 @@ description: AuraWall (macOS 原生桌面壁纸管理与智能调度工具) AI A
       - `FolderMonitor.swift`：基于 `FSEvents` 的零轮询防抖文件夹实时同步监听器。
       - `DuplicateDetectionService.swift`：三级漏斗式重复图片检测及多维画质择优评分服务。
       - `QuickLookPreviewCoordinator.swift`：原生空格键 QuickLook 大图速览桥接器。
-    - `AI/`（端侧色彩聚类与多引擎视觉打标）：
-      - `ImageAnalyzer.swift`、`CamieTaggerService.swift`、`WDTaggerService.swift`、`AnimeTagKnowledgeBase.swift`、`AnimeTagCompressedLexicon.swift`：后台并发限流（8 槽位）离线分析管线，执行 **12 色系宏观汇聚投票 + 同色系代表色优选** 色彩聚类，以及 **Camie-Tagger-v2 旗舰引擎 / WD-SwinV2-Tagger-v3 轻量 CoreML 引擎 + macOS `Vision` 保底** 的多档位打标与跨语种逆向检索词桥。
+    - `AI/`（端侧色彩聚类、智能视觉定焦与多引擎视觉打标）：
+      - `ImageAnalyzer.swift`、`AnimeQualityAndStyleService.swift`、`CamieTaggerService.swift`、`WDTaggerService.swift`、`AnimeTagKnowledgeBase.swift`、`AnimeTagCompressedLexicon.swift`：后台并发限流（8 槽位）离线分析管线，执行 **12 色系宏观汇聚投票 + 同色系代表色优选** 色彩聚类、**L1 `YOLOv8n-AnimeFace` 二次元锁脸 + L2 头肩骨骼 + L3 注意力显著性热力峰值** 三级视觉焦点定位，以及 **Camie-Tagger-v2 旗舰引擎 / WD-SwinV2-Tagger-v3 轻量 CoreML 引擎 + macOS `Vision` 保底** 的多档位打标与跨语种逆向检索词桥。
     - `Collector/`（网页采集、站点凭证与逆向搜原图）：
       - `LocalCollectorServer.swift`、`SiteURLParser.swift`、`SiteCredentialService.swift`：基于 `Network.framework` 的 `127.0.0.1:27182` 本地 HTTP 接收服务、多站点 Cookie/API 密钥智能解析校验与防盗链下载器。
       - `PlatformMetadataFetcher.swift`：拉取 Pixiv（`?lang=zh` 官方中文标签翻译 + 原始命名）、Wallhaven、Konachan/Yande.re 元数据。

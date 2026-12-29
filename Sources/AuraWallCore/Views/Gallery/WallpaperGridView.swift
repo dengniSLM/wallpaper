@@ -402,7 +402,10 @@ struct WallpaperCardView: View, Equatable {
         lhs.item.aspectCategoryRaw == rhs.item.aspectCategoryRaw &&
         lhs.item.resolutionTierRaw == rhs.item.resolutionTierRaw &&
         lhs.item.contentRatingRaw == rhs.item.contentRatingRaw &&
-        lhs.item.isRatingManuallyOverridden == rhs.item.isRatingManuallyOverridden
+        lhs.item.isRatingManuallyOverridden == rhs.item.isRatingManuallyOverridden &&
+        lhs.item.focalPointX == rhs.item.focalPointX &&
+        lhs.item.focalPointY == rhs.item.focalPointY &&
+        lhs.item.isFocalPointManuallyOverridden == rhs.item.isFocalPointManuallyOverridden
     }
 
     private var effectiveHovering: Bool {
@@ -420,7 +423,8 @@ struct WallpaperCardView: View, Equatable {
                         fileHash: item.fileHash,
                         primaryHex: item.primaryHex,
                         tier: .grid,
-                        contentMode: .fill
+                        contentMode: .fill,
+                        focalPoint: item.resolvedFocalPoint
                     )
                     .scaleEffect(effectiveHovering ? 1.035 : 1.0)
                 }
@@ -729,6 +733,24 @@ struct WallpaperCardView: View, Equatable {
             QuickLookPreviewCoordinator.shared.presentQuickLook(for: item)
         } label: {
             Label("快速查看放大预览 (空格)", systemImage: "eye")
+        }
+
+        Button {
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
+                coordinator.selectedWallpaperId = item.id
+                coordinator.isShowingInspector = true
+                coordinator.isEditingInspectorFocalPoint = true
+            }
+        } label: {
+            Label(item.isFocalPointLockedByUser ? "微调列表预览焦点 (已手动定焦)..." : "微调列表预览焦点...", systemImage: "scope")
+        }
+
+        if item.isFocalPointLockedByUser {
+            Button {
+                coordinator.resetToAutoFocalPoint(for: item)
+            } label: {
+                Label("恢复 AI 智能预览焦点", systemImage: "sparkles")
+            }
         }
 
         Divider()

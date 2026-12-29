@@ -2724,6 +2724,8 @@ extension AppCoordinator {
                     isFavorite: markFavorite,
                     isAnalyzed: true,
                     contentRating: resolvedRating,
+                    focalPointX: analysis?.focalPointX,
+                    focalPointY: analysis?.focalPointY,
                     sourcePlatform: resolvedPlatform,
                     sourcePageUrl: enriched.sourcePageUrl,
                     originalImageUrl: enriched.originalImageUrl,

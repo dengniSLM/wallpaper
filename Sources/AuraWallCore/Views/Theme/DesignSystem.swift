@@ -1,7 +1,116 @@
 import SwiftUI
 import AppKit
 
-// MARK: - 异步硬件降采样缩略图视图（滚动自动取消 + 主色氛围骨架屏）
+// MARK: - 智能视觉焦点防露白填充布局（单次同步数学布局，零 GeometryReader 二次刷新开销）
+
+public struct FocalPointFillLayout: Layout {
+    public let imageSize: CGSize
+    public let focalPoint: CGPoint
+
+    public init(imageSize: CGSize, focalPoint: CGPoint) {
+        self.imageSize = imageSize
+        self.focalPoint = focalPoint
+    }
+
+    /// 纯函数：计算将图像以 `.fill` 填满目标容器框并使归一化焦点 `(0...1)` 尽量对齐容器中心时的防露白放置矩形
+    public static func computeClampedPlacement(
+        boxSize: CGSize,
+        imageSize: CGSize,
+        focalPoint: CGPoint
+    ) -> CGRect {
+        let boxW = max(1.0, boxSize.width)
+        let boxH = max(1.0, boxSize.height)
+        let imgW = max(1.0, imageSize.width)
+        let imgH = max(1.0, imageSize.height)
+
+        let scale = max(boxW / imgW, boxH / imgH)
+        let renderW = imgW * scale
+        let renderH = imgH * scale
+
+        let fx = min(1.0, max(0.0, focalPoint.x))
+        let fy = min(1.0, max(0.0, focalPoint.y))
+
+        let idealX = boxW * 0.5 - fx * renderW
+        let idealY = boxH * 0.5 - fy * renderH
+
+        let clampedX = min(0.0, max(boxW - renderW, idealX))
+        let clampedY = min(0.0, max(boxH - renderH, idealY))
+
+        return CGRect(x: clampedX, y: clampedY, width: renderW, height: renderH)
+    }
+
+    /// 对偶纯函数：给定全图 `.fit` 显示矩形与目标卡片宽高比，反推列表横屏卡片实际可见的取景亮窗矩形（供检视栏微调遮罩 1:1 可视化）
+    public static func computeVisibleCropWindowInFitRect(
+        fitRect: CGRect,
+        targetCardAspect: CGFloat,
+        focalPoint: CGPoint
+    ) -> CGRect {
+        guard fitRect.width > 2, fitRect.height > 2, targetCardAspect > 0.05 else {
+            return fitRect
+        }
+        let imgAspect = fitRect.width / fitRect.height
+        let fx = min(1.0, max(0.0, focalPoint.x))
+        let fy = min(1.0, max(0.0, focalPoint.y))
+
+        if imgAspect < targetCardAspect {
+            // 图比卡片更高（如竖图在横卡中）：宽度占满，高度截取窗口上下滑动
+            let winW = fitRect.width
+            let winH = min(fitRect.height, fitRect.width / targetCardAspect)
+            let idealY = fy * fitRect.height - winH * 0.5
+            let clampedY = min(fitRect.height - winH, max(0.0, idealY))
+            return CGRect(x: fitRect.minX, y: fitRect.minY + clampedY, width: winW, height: winH)
+        } else {
+            // 图比卡片更宽（如 21:9 超宽图在窄卡中）：高度占满，宽度截取窗口左右滑动
+            let winH = fitRect.height
+            let winW = min(fitRect.width, fitRect.height * targetCardAspect)
+            let idealX = fx * fitRect.width - winW * 0.5
+            let clampedX = min(fitRect.width - winW, max(0.0, idealX))
+            return CGRect(x: fitRect.minX + clampedX, y: fitRect.minY, width: winW, height: winH)
+        }
+    }
+
+    public func sizeThatFits(
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout ()
+    ) -> CGSize {
+        let fallbackW = max(1.0, imageSize.width)
+        let fallbackH = max(1.0, imageSize.height)
+        return CGSize(
+            width: proposal.width ?? fallbackW,
+            height: proposal.height ?? fallbackH
+        )
+    }
+
+    public func placeSubviews(
+        in bounds: CGRect,
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout ()
+    ) {
+        guard let subview = subviews.first else { return }
+        guard bounds.width > 1, bounds.height > 1 else {
+            subview.place(
+                at: bounds.origin,
+                anchor: .topLeading,
+                proposal: ProposedViewSize(width: max(0, bounds.width), height: max(0, bounds.height))
+            )
+            return
+        }
+        let placement = Self.computeClampedPlacement(
+            boxSize: bounds.size,
+            imageSize: imageSize,
+            focalPoint: focalPoint
+        )
+        subview.place(
+            at: CGPoint(x: bounds.minX + placement.minX, y: bounds.minY + placement.minY),
+            anchor: .topLeading,
+            proposal: ProposedViewSize(width: placement.width, height: placement.height)
+        )
+    }
+}
+
+// MARK: - 异步硬件降采样缩略图视图（滚动自动取消 + 智能视觉焦点对齐 + 主色氛围骨架屏）
 
 public struct AsyncThumbnailView: View {
     public let fileURL: URL
@@ -9,6 +118,7 @@ public struct AsyncThumbnailView: View {
     public let primaryHex: String
     public let tier: ThumbnailCache.Tier
     public var contentMode: ContentMode = .fill
+    public var focalPoint: CGPoint = CGPoint(x: 0.5, y: 0.5)
 
     @State private var loadedCacheKey: String = ""
     @State private var loadedImage: NSImage? = nil
@@ -18,13 +128,15 @@ public struct AsyncThumbnailView: View {
         fileHash: String,
         primaryHex: String,
         tier: ThumbnailCache.Tier = .grid,
-        contentMode: ContentMode = .fill
+        contentMode: ContentMode = .fill,
+        focalPoint: CGPoint = CGPoint(x: 0.5, y: 0.5)
     ) {
         self.fileURL = fileURL
         self.fileHash = fileHash
         self.primaryHex = primaryHex
         self.tier = tier
         self.contentMode = contentMode
+        self.focalPoint = focalPoint
     }
 
     public var body: some View {
@@ -34,12 +146,21 @@ public struct AsyncThumbnailView: View {
 
         Group {
             if let img = memCached {
-                // 命中预光栅化缩略图时单层纹理直出，省去底层双色渐变与图标合成开销
-                Image(nsImage: img)
-                    .resizable()
-                    .interpolation(tier == .grid ? .medium : .high)
-                    .aspectRatio(contentMode: contentMode)
+                if contentMode == .fill {
+                    FocalPointFillLayout(imageSize: img.size, focalPoint: focalPoint) {
+                        Image(nsImage: img)
+                            .resizable()
+                            .interpolation(tier == .grid ? .medium : .high)
+                    }
                     .background(Color(hex: primaryHex).opacity(0.24))
+                } else {
+                    // 命中预光栅化缩略图时单层纹理直出，省去底层双色渐变与图标合成开销
+                    Image(nsImage: img)
+                        .resizable()
+                        .interpolation(tier == .grid ? .medium : .high)
+                        .aspectRatio(contentMode: contentMode)
+                        .background(Color(hex: primaryHex).opacity(0.24))
+                }
             } else {
                 BreathingTintPlaceholderView(
                     primaryHex: primaryHex,

@@ -417,6 +417,7 @@ public actor AnimeQualityAndStyleService {
     private var statusListeners: [UUID: @Sendable (WDTaggerModelStatus) -> Void] = [:]
     private var currentStatus: WDTaggerModelStatus = .notInstalled
     private var hasTriggeredAutoSilentDownload: Bool = false
+    private var activeFaceOnlyDownloadTask: Task<Bool, Never>? = nil
 
     private var recordCache: [String: VisualQualityAndStyleRecord] = [:]
     private var hasLoadedCacheFromDisk: Bool = false
@@ -551,6 +552,130 @@ public actor AnimeQualityAndStyleService {
         if case .downloading = currentStatus { return }
         hasTriggeredAutoSilentDownload = true
         startDownloadAndInstall()
+    }
+
+    /// 轻量独立预装 11.5MB 二次元人脸检测器（供画廊智能视觉焦点定位按需秒级就绪，无需等待 316MB 全套画风模型）
+    @discardableResult
+    public func ensureFaceDetectorInstalledIfNeeded(isInMemoryOnly: Bool) async -> Bool {
+        if Self.isFaceDetectModelInstalled {
+            return true
+        }
+        guard !isInMemoryOnly else {
+            return false
+        }
+        if case .downloading = currentStatus {
+            return Self.isFaceDetectModelInstalled
+        }
+        if let existingTask = activeFaceOnlyDownloadTask {
+            return await existingTask.value
+        }
+
+        let task = Task<Bool, Never> {
+            defer { self.activeFaceOnlyDownloadTask = nil }
+            let baseDir = Self.modelStorageDirectory
+            let stagingDir = baseDir.appendingPathComponent("staging_face_only", isDirectory: true)
+            try? FileManager.default.removeItem(at: stagingDir)
+            try? FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: stagingDir) }
+
+            if !FileManager.default.fileExists(atPath: Self.localDylibURL.path),
+               FileManager.default.fileExists(atPath: CamieTaggerService.sharedDylibFileURL.path) {
+                try? FileManager.default.linkItem(at: CamieTaggerService.sharedDylibFileURL, to: Self.localDylibURL)
+                if !FileManager.default.fileExists(atPath: Self.localDylibURL.path) {
+                    try? FileManager.default.copyItem(at: CamieTaggerService.sharedDylibFileURL, to: Self.localDylibURL)
+                }
+            }
+
+            do {
+                if Self.resolvedDylibURL == nil {
+                    guard let ortURL = URL(string: Self.ortReleaseArchiveURL) else { return false }
+                    let archiveURL = stagingDir.appendingPathComponent("ort.tgz")
+                    try await QualityModelDownloader.download(from: ortURL, to: archiveURL) { _ in }
+                    let actualSHA = try Self.computeSHA256(for: archiveURL)
+                    guard actualSHA.lowercased() == Self.ortReleaseSHA256 else { return false }
+                    try Self.extractDylibFromArchive(
+                        archiveURL: archiveURL,
+                        stagingDir: stagingDir,
+                        destinationDylibURL: Self.localDylibURL
+                    )
+                    try? FileManager.default.removeItem(at: archiveURL)
+                }
+
+                if !FileManager.default.fileExists(atPath: Self.faceDetectModelURL.path) {
+                    let stagedFace = stagingDir.appendingPathComponent(Self.faceDetectLocalFilename)
+                    try await self.downloadWithMirrorFallback(
+                        urls: Self.faceDetectRemoteURLs,
+                        expectedSHA256: Self.faceDetectSHA256,
+                        destination: stagedFace
+                    ) { _ in }
+                    try? FileManager.default.removeItem(at: Self.faceDetectModelURL)
+                    try FileManager.default.moveItem(at: stagedFace, to: Self.faceDetectModelURL)
+                }
+
+                self.refreshReadyDiskStatusIfNeeded()
+                return Self.isFaceDetectModelInstalled
+            } catch {
+                return Self.isFaceDetectModelInstalled
+            }
+        }
+        activeFaceOnlyDownloadTask = task
+        return await task.value
+    }
+
+    /// 轻量独立二次元人脸/头部检测通道（仅加载 11.5MB YOLOv8n-AnimeFace 引擎，免加载 CaFormer/Kaloscope 大模型）
+    /// 返回原图左上原点像素坐标的人脸框列表（已按「面积 × 置信度」降序排列）
+    public func detectAnimeFacesOnly(
+        in cgImage: CGImage,
+        confThreshold: Float = 0.33
+    ) async -> [DetectedAnimeFaceBox] {
+        guard let fRunner = ensureFaceDetectRunnerLoaded() else {
+            return []
+        }
+
+        idleUnloadTask?.cancel()
+        activeInferenceCount += 1
+        defer {
+            activeInferenceCount = max(0, activeInferenceCount - 1)
+            if activeInferenceCount == 0 {
+                scheduleIdleUnloadTimer()
+            }
+        }
+
+        let imgW = cgImage.width
+        let imgH = cgImage.height
+        return await Task.detached(priority: .utility) {
+            guard let letterbox = Self.renderFaceDetectLetterbox640(from: cgImage) else {
+                return []
+            }
+            let rawCap = 5 * Self.faceDetectAnchorsCount
+            var rawDet = [Float](repeating: 0, count: rawCap)
+            var fErr = [CChar](repeating: 0, count: 256)
+            let frc = letterbox.tensor.withUnsafeBufferPointer { inBuf -> Int32 in
+                rawDet.withUnsafeMutableBufferPointer { outBuf -> Int32 in
+                    guard let inBase = inBuf.baseAddress, let outBase = outBuf.baseAddress else { return -1 }
+                    return aura_ort_run_square_nchw(
+                        fRunner.ptr,
+                        Self.faceDetectInputDim,
+                        inBase,
+                        outBase,
+                        rawCap,
+                        &fErr,
+                        fErr.count
+                    )
+                }
+            }
+            guard frc == 0 else { return [] }
+            return Self.decodeAndNMSAnimeFaces(
+                rawOutput: rawDet,
+                anchorsCount: Self.faceDetectAnchorsCount,
+                scale: letterbox.scale,
+                padX: letterbox.padX,
+                padY: letterbox.padY,
+                imageWidth: imgW,
+                imageHeight: imgH,
+                confThreshold: confThreshold
+            )
+        }.value
     }
 
     // MARK: - 一键下载、双源容灾、SHA-256 严格校验与卸载
