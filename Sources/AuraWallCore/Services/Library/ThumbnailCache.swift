@@ -67,6 +67,67 @@ public actor ThumbnailCache {
         return memoryCache.object(forKey: cacheKey)
     }
 
+    /// 零网络等待快速导出已缓存的远程预览图供 Quick Look 瞬时垫底秒开（优先高分辨率内存缓存 -> 磁盘 JPEG 缓存 -> 网格内存缓存）
+    nonisolated public func exportFastStagedPreviewFileIfAvailable(
+        urls: [String?],
+        destinationURL: URL,
+        candidateMaxPixels: [Int] = [1600, 840, 720, 480, 360]
+    ) -> URL? {
+        let cleanURLs = urls
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !cleanURLs.isEmpty else { return nil }
+
+        // 0. 若传入 URL 本身指向本地已存在文件（如 file:// 测试桩或临时文件），直接原位返回
+        for urlStr in cleanURLs {
+            if let parsed = URL(string: urlStr), parsed.isFileURL,
+               FileManager.default.fileExists(atPath: parsed.path) {
+                return parsed
+            }
+        }
+
+        // 1. 优先检查高清档位（>= 1200px，例如详情弹窗刚渲染过的 1600px 大图）内存缓存
+        for px in candidateMaxPixels where px >= 1200 {
+            for urlStr in cleanURLs {
+                if let memImg = cachedRemotePreview(url: urlStr, maxPixel: px) {
+                    Self.writeJPEGToDisk(image: memImg, destination: destinationURL)
+                    if FileManager.default.fileExists(atPath: destinationURL.path) {
+                        return destinationURL
+                    }
+                }
+            }
+        }
+
+        // 2. 零编码开销直接复用二级磁盘缩略图缓存文件（耗时 < 0.05ms）
+        for px in candidateMaxPixels {
+            for urlStr in cleanURLs {
+                let cacheKey = "remote_prev_\(px)_\(urlStr)"
+                let diskURL = Self.remoteDiskCacheURL(for: cacheKey)
+                if FileManager.default.fileExists(atPath: diskURL.path) {
+                    return diskURL
+                }
+            }
+        }
+
+        // 3. 若此前已写出过垫底临时文件则直接复用
+        if FileManager.default.fileExists(atPath: destinationURL.path) {
+            return destinationURL
+        }
+
+        // 4. 回退导出网格档位内存缓存图片
+        for px in candidateMaxPixels where px < 1200 {
+            for urlStr in cleanURLs {
+                if let memImg = cachedRemotePreview(url: urlStr, maxPixel: px) {
+                    Self.writeJPEGToDisk(image: memImg, destination: destinationURL)
+                    if FileManager.default.fileExists(atPath: destinationURL.path) {
+                        return destinationURL
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
     /// 精确失效单张壁纸在内存与磁盘中的旧缩略图缓存（供原位覆盖升级原图后立即刷新画面）
     public func invalidateCache(for fileHash: String) {
         for tier in [Tier.grid, Tier.preview] {

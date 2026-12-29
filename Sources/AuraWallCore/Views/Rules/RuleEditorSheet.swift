@@ -36,6 +36,7 @@ public struct RuleEditorSheet: View {
     @State private var smartFilter = SmartFilterCriteria()
     @State private var selectedAlbumId: UUID? = nil
     @State private var selectedWallpaperId: UUID? = nil
+    @State private var rulePreviewSessionId: UUID = UUID()
 
     @State private var rotationMinutes: Int = 30
     @State private var shuffleOrder: Bool = true
@@ -96,8 +97,54 @@ public struct RuleEditorSheet: View {
             }
         }
         .frame(width: 660, height: 680)
-        .onAppear(perform: loadExistingValues)
+        .onAppear {
+            loadExistingValues()
+            syncRuleSingleWallpaperPreviewSession()
+        }
+        .onDisappear {
+            QuickLookPreviewCoordinator.shared.popSheetPreviewSession(id: rulePreviewSessionId)
+        }
+        .onChange(of: targetType) { _, _ in
+            syncRuleSingleWallpaperPreviewSession()
+        }
+        .onChange(of: selectedWallpaperId) { _, _ in
+            syncRuleSingleWallpaperPreviewSession()
+            QuickLookPreviewCoordinator.shared.syncWithCoordinatorState()
+        }
         .dismissSheetOnOutsideClick()
+    }
+
+    private func syncRuleSingleWallpaperPreviewSession() {
+        let sid = rulePreviewSessionId
+        guard targetType == .singleWallpaper, selectedWallpaperId != nil else {
+            QuickLookPreviewCoordinator.shared.popSheetPreviewSession(id: sid)
+            return
+        }
+        QuickLookPreviewCoordinator.shared.pushSheetPreviewSession(
+            QuickLookPreviewCoordinator.SheetPreviewSession(
+                id: sid,
+                resolveSubject: {
+                    guard targetType == .singleWallpaper,
+                          let wpId = selectedWallpaperId,
+                          let wp = coordinator.wallpapers.first(where: { $0.id == wpId && !$0.isGlobalBlocked }) else {
+                        return nil
+                    }
+                    return .localWallpaper(wp, anchorKey: "rule_single:\(wp.id.uuidString)")
+                },
+                stepSelection: { step in
+                    guard targetType == .singleWallpaper, step != 0 else { return false }
+                    let pool = coordinator.wallpapers.filter { !$0.isGlobalBlocked }
+                    guard let curId = selectedWallpaperId,
+                          let curIdx = pool.firstIndex(where: { $0.id == curId }) else {
+                        return false
+                    }
+                    let nextIdx = curIdx + step
+                    guard pool.indices.contains(nextIdx) else { return false }
+                    selectedWallpaperId = pool[nextIdx].id
+                    return true
+                }
+            )
+        )
     }
 
     // MARK: - 触发条件配置卡片
@@ -360,10 +407,77 @@ public struct RuleEditorSheet: View {
                 }
 
             case .singleWallpaper:
-                Picker("选择指定单张壁纸：", selection: $selectedWallpaperId) {
-                    Text("请选择壁纸").tag(UUID?.none)
-                    ForEach(coordinator.wallpapers.filter { !$0.isGlobalBlocked }, id: \.id) { wp in
-                        Text("\(wp.title) (\(wp.formattedDimensions))").tag(UUID?.some(wp.id))
+                VStack(alignment: .leading, spacing: 10) {
+                    Picker("选择指定单张壁纸：", selection: $selectedWallpaperId) {
+                        Text("请选择壁纸").tag(UUID?.none)
+                        ForEach(coordinator.wallpapers.filter { !$0.isGlobalBlocked }, id: \.id) { wp in
+                            Text("\(wp.displayTitle) (\(wp.formattedDimensions))").tag(UUID?.some(wp.id))
+                        }
+                    }
+
+                    if let wpId = selectedWallpaperId,
+                       let wp = coordinator.wallpapers.first(where: { $0.id == wpId && !$0.isGlobalBlocked }) {
+                        HStack(spacing: 12) {
+                            Color.clear
+                                .frame(width: 96, height: 60)
+                                .overlay {
+                                    AsyncThumbnailView(
+                                        fileURL: wp.fileURL,
+                                        fileHash: wp.fileHash,
+                                        primaryHex: wp.primaryHex,
+                                        tier: .grid,
+                                        contentMode: .fill
+                                    )
+                                }
+                                .clipped()
+                                .background {
+                                    QuickLookSelectedCardAnchor(anchorKey: "rule_single:\(wp.id.uuidString)")
+                                }
+                                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .strokeBorder(Color.accentColor.opacity(0.65), lineWidth: 1.2)
+                                )
+                                .contentShape(Rectangle())
+                                .onTapGesture {
+                                    QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
+                                }
+                                .onTapGesture(count: 2) {
+                                    QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
+                                    QuickLookPreviewCoordinator.shared.presentQuickLook(
+                                        for: wp,
+                                        anchorKey: "rule_single:\(wp.id.uuidString)"
+                                    )
+                                }
+
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(wp.displayTitle)
+                                    .font(.system(size: 12.5, weight: .semibold))
+                                    .lineLimit(1)
+                                Text("\(wp.formattedDimensions) · \(wp.resolutionTier.rawValue) · \(wp.formattedFileSize)")
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                            }
+
+                            Spacer()
+
+                            Button {
+                                QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
+                                QuickLookPreviewCoordinator.shared.presentQuickLook(
+                                    for: wp,
+                                    anchorKey: "rule_single:\(wp.id.uuidString)"
+                                )
+                            } label: {
+                                Label("预览原图 (空格)", systemImage: "eye")
+                                    .font(.system(size: 11.5))
+                            }
+                            .controlSize(.small)
+                        }
+                        .padding(10)
+                        .background(
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .fill(Color.primary.opacity(0.04))
+                        )
                     }
                 }
             }

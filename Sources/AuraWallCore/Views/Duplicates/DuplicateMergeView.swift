@@ -293,55 +293,66 @@ public struct DuplicateMergeView: View {
                 batchSelectionSubbar(summary: summary)
                 Divider().opacity(0.45)
 
-                ScrollView {
-                    LazyVStack(spacing: 16) {
-                        ForEach(coordinator.duplicateGroups) { group in
-                            let masterId = coordinator.effectiveMasterId(for: group)
-                            let extraKeptIds = coordinator.additionallyKeptIds(for: group)
-                            let isChecked = coordinator.checkedDuplicateGroupIds.contains(group.id)
+                ScrollViewReader { scrollProxy in
+                    ScrollView {
+                        LazyVStack(spacing: 16) {
+                            ForEach(coordinator.duplicateGroups) { group in
+                                let masterId = coordinator.effectiveMasterId(for: group)
+                                let extraKeptIds = coordinator.additionallyKeptIds(for: group)
+                                let isChecked = coordinator.checkedDuplicateGroupIds.contains(group.id)
 
-                            DuplicateGroupCardView(
-                                coordinator: coordinator,
-                                group: group,
-                                selectedMasterId: masterId,
-                                additionallyKeptIds: extraKeptIds,
-                                isChecked: isChecked,
-                                showBatchCheckbox: true,
-                                wallpapersById: lookup,
-                                folderNamesById: folderLookup,
-                                onToggleCheck: {
-                                    coordinator.toggleDuplicateGroupChecked(group.id)
-                                },
-                                onSelectMaster: { newMasterId in
-                                    withAnimation(AuraWallAnimation.pillMicro) {
-                                        coordinator.selectCustomMaster(newMasterId, forGroup: group.id)
-                                    }
-                                },
-                                onOpenZoomCompare: { targetSecondId in
-                                    comparingContext = ZoomCompareContext(
-                                        group: group,
-                                        masterId: masterId,
-                                        initialCompareTargetId: targetSecondId
-                                    )
-                                },
-                                onIgnoreGroup: {
-                                    withAnimation(AuraWallAnimation.galleryFilter) {
-                                        coordinator.ignoreDuplicateGroup(group)
-                                    }
-                                },
-                                onMergeSingleGroup: {
-                                    withAnimation(AuraWallAnimation.galleryFilter) {
-                                        _ = coordinator.mergeDuplicateGroup(
-                                            group,
+                                DuplicateGroupCardView(
+                                    coordinator: coordinator,
+                                    group: group,
+                                    selectedMasterId: masterId,
+                                    additionallyKeptIds: extraKeptIds,
+                                    isChecked: isChecked,
+                                    showBatchCheckbox: true,
+                                    anchorNamespacePrefix: "dup",
+                                    wallpapersById: lookup,
+                                    folderNamesById: folderLookup,
+                                    onToggleCheck: {
+                                        coordinator.toggleDuplicateGroupChecked(group.id)
+                                    },
+                                    onSelectMaster: { newMasterId in
+                                        QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
+                                        withAnimation(AuraWallAnimation.pillMicro) {
+                                            coordinator.selectCustomMaster(newMasterId, forGroup: group.id)
+                                        }
+                                    },
+                                    onOpenZoomCompare: { targetSecondId in
+                                        comparingContext = ZoomCompareContext(
+                                            group: group,
                                             masterId: masterId,
-                                            additionallyKeptIds: extraKeptIds
+                                            initialCompareTargetId: targetSecondId
                                         )
+                                    },
+                                    onIgnoreGroup: {
+                                        withAnimation(AuraWallAnimation.galleryFilter) {
+                                            coordinator.ignoreDuplicateGroup(group)
+                                        }
+                                    },
+                                    onMergeSingleGroup: {
+                                        withAnimation(AuraWallAnimation.galleryFilter) {
+                                            _ = coordinator.mergeDuplicateGroup(
+                                                group,
+                                                masterId: masterId,
+                                                additionallyKeptIds: extraKeptIds
+                                            )
+                                        }
                                     }
-                                }
-                            )
+                                )
+                            }
+                        }
+                        .padding(20)
+                    }
+                    .onChange(of: coordinator.duplicateKeyboardScrollToken) { _, _ in
+                        if let focusedId = coordinator.focusedDuplicateWallpaperId {
+                            withAnimation(AuraWallAnimation.pillMicro) {
+                                scrollProxy.scrollTo("dup_tile_\(focusedId.uuidString)")
+                            }
                         }
                     }
-                    .padding(20)
                 }
             }
         }
@@ -508,6 +519,7 @@ struct DuplicateGroupCardView: View {
     var additionallyKeptIds: Set<UUID> = []
     let isChecked: Bool
     let showBatchCheckbox: Bool
+    var anchorNamespacePrefix: String = "dup"
     let wallpapersById: [UUID: WallpaperItem]
     let folderNamesById: [UUID: String]
     let onToggleCheck: () -> Void
@@ -578,7 +590,7 @@ struct DuplicateGroupCardView: View {
                 .background(Capsule().fill(kindTintColor.opacity(0.14)))
                 .foregroundStyle(kindTintColor)
 
-                Text("共 \(group.members.count) 个版本（单击选主图 · 右键单独操作）")
+                Text("共 \(group.members.count) 个版本（单击选主图 · 空格预览 · ←/→ 切图）")
                     .font(.system(size: 11.5))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -734,6 +746,16 @@ struct DuplicateGroupCardView: View {
         isHighestResInGroup: Bool
     ) -> some View {
         let isKeptAny = isMaster || isAdditionallyKept
+        let isPreviewFocused: Bool = {
+            if let explicitFocus = coordinator.focusedDuplicateWallpaperId {
+                return explicitFocus == wallpaper.id
+            }
+            if anchorNamespacePrefix == "dup_manual" {
+                return isMaster
+            }
+            return coordinator.duplicateGroups.first?.id == group.id && isMaster
+        }()
+        let tileAnchorKey = "\(anchorNamespacePrefix):\(wallpaper.id.uuidString)"
         let roleColor: Color = isMaster ? .green : (isAdditionallyKept ? .teal : .secondary)
         let roleIcon: String = isMaster ? "star.fill" : (isAdditionallyKept ? "checkmark.circle.fill" : "minus.circle")
         let roleText: String = {
@@ -790,6 +812,21 @@ struct DuplicateGroupCardView: View {
                 }
 
                 Button {
+                    QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
+                    coordinator.focusedDuplicateWallpaperId = wallpaper.id
+                    QuickLookPreviewCoordinator.shared.presentQuickLook(
+                        for: wallpaper,
+                        anchorKey: tileAnchorKey
+                    )
+                } label: {
+                    Image(systemName: "eye")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(isPreviewFocused ? Color.accentColor : .secondary)
+                }
+                .buttonStyle(.plain)
+                .help("快速查看无损原图预览 (空格) — 不改变保留主图归属")
+
+                Button {
                     onOpenZoomCompare(wallpaper.id)
                 } label: {
                     Image(systemName: "magnifyingglass.circle")
@@ -834,7 +871,7 @@ struct DuplicateGroupCardView: View {
                 .help("打开此图片的操作下拉菜单（也可直接在图片上点击右键）")
             }
 
-            // 严格锁定边界的缩略图容器（Color.clear + overlay + clipped 防超长竖图或带鱼屏溢出）
+            // 严格锁定边界的缩略图容器（Color.clear + overlay + clipped 防超长竖图或带鱼屏溢出；双击直接预览原图而不改变主图）
             Color.clear
                 .frame(height: 146)
                 .overlay {
@@ -862,6 +899,19 @@ struct DuplicateGroupCardView: View {
                     RoundedRectangle(cornerRadius: 9, style: .continuous)
                         .strokeBorder(Color.primary.opacity(0.09), lineWidth: 1)
                 )
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
+                    onSelectMaster(wallpaper.id)
+                }
+                .onTapGesture(count: 2) {
+                    QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
+                    coordinator.focusedDuplicateWallpaperId = wallpaper.id
+                    QuickLookPreviewCoordinator.shared.presentQuickLook(
+                        for: wallpaper,
+                        anchorKey: tileAnchorKey
+                    )
+                }
 
             // 作品标题与原始文件名
             VStack(alignment: .leading, spacing: 2) {
@@ -928,6 +978,12 @@ struct DuplicateGroupCardView: View {
             }
         }
         .padding(11)
+        .id("dup_tile_\(wallpaper.id.uuidString)")
+        .background {
+            if isPreviewFocused {
+                QuickLookSelectedCardAnchor(anchorKey: tileAnchorKey)
+            }
+        }
         .background(
             RoundedRectangle(cornerRadius: 11, style: .continuous)
                 .fill(isKeptAny ? roleColor.opacity(0.055) : Color.primary.opacity(0.03))
@@ -935,12 +991,15 @@ struct DuplicateGroupCardView: View {
         .overlay(
             RoundedRectangle(cornerRadius: 11, style: .continuous)
                 .strokeBorder(
-                    isKeptAny ? roleColor.opacity(0.68) : Color.primary.opacity(0.09),
-                    lineWidth: isMaster ? 1.8 : (isAdditionallyKept ? 1.55 : 1)
+                    isPreviewFocused
+                        ? Color.accentColor.opacity(0.88)
+                        : (isKeptAny ? roleColor.opacity(0.68) : Color.primary.opacity(0.09)),
+                    lineWidth: isPreviewFocused ? 2.0 : (isMaster ? 1.8 : (isAdditionallyKept ? 1.55 : 1))
                 )
         )
         .contentShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
         .onTapGesture {
+            QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
             onSelectMaster(wallpaper.id)
         }
         .contextMenu {
@@ -1075,8 +1134,13 @@ private struct DuplicateMemberActionMenuContent: View {
 
         Button {
             QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
+            coordinator.focusedDuplicateWallpaperId = wallpaper.id
             coordinator.selectedWallpaperId = wallpaper.id
-            QuickLookPreviewCoordinator.shared.presentQuickLook(for: wallpaper)
+            let prefix = (coordinator.manualMergeSheetGroup?.id == group.id) ? "dup_manual" : "dup"
+            QuickLookPreviewCoordinator.shared.presentQuickLook(
+                for: wallpaper,
+                anchorKey: "\(prefix):\(wallpaper.id.uuidString)"
+            )
         } label: {
             Label("快速查看原图预览 (空格)", systemImage: "eye")
         }
@@ -1226,10 +1290,12 @@ public struct ManualDuplicateMergeSheet: View {
                     additionallyKeptIds: extraKeptIds,
                     isChecked: true,
                     showBatchCheckbox: false,
+                    anchorNamespacePrefix: "dup_manual",
                     wallpapersById: lookup,
                     folderNamesById: folderLookup,
                     onToggleCheck: {},
                     onSelectMaster: { newId in
+                        QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
                         withAnimation(AuraWallAnimation.pillMicro) {
                             coordinator.selectCustomMaster(newId, forGroup: group.id)
                         }
@@ -1343,6 +1409,8 @@ public struct DuplicateMultiZoomComparisonSheet: View {
     @State private var dragBasePan: CGSize? = nil
     @State private var pairLeftId: UUID
     @State private var pairRightId: UUID
+    @State private var focusedZoomWallpaperId: UUID
+    @State private var quickLookSessionId: UUID = UUID()
 
     public init(
         coordinator: AppCoordinator,
@@ -1366,6 +1434,7 @@ public struct DuplicateMultiZoomComparisonSheet: View {
         }()
         self._pairLeftId = State(initialValue: masterId)
         self._pairRightId = State(initialValue: defaultRight)
+        self._focusedZoomWallpaperId = State(initialValue: initialFocusId ?? masterId)
     }
 
     private var liveGroupFromCoordinator: DuplicateGroup? {
@@ -1473,6 +1542,22 @@ public struct DuplicateMultiZoomComparisonSheet: View {
                             .font(.system(size: 11.5))
                     }
                     .controlSize(.small)
+                }
+
+                if let activePreviewWP = lookup[focusedZoomWallpaperId] ?? validMembers.first.flatMap({ lookup[$0.wallpaperId] }) {
+                    Button {
+                        QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
+                        focusedZoomWallpaperId = activePreviewWP.id
+                        QuickLookPreviewCoordinator.shared.presentQuickLook(
+                            for: activePreviewWP,
+                            anchorKey: "dup_zoom:\(activePreviewWP.id.uuidString)"
+                        )
+                    } label: {
+                        Label("预览原图 (空格)", systemImage: "eye")
+                            .font(.system(size: 11.5))
+                    }
+                    .controlSize(.small)
+                    .help("对当前高亮面板唤起 macOS 原生快速查看预览 100% 原图（支持 ← / → 切换面板）")
                 }
 
                 Button("关闭") { dismiss() }
@@ -1585,6 +1670,15 @@ public struct DuplicateMultiZoomComparisonSheet: View {
             height: initialGroup.members.count >= 4 ? 680 : (initialGroup.members.count == 3 ? 640 : 590)
         )
         .dismissSheetOnOutsideClick()
+        .onAppear {
+            registerZoomQuickLookSession()
+        }
+        .onDisappear {
+            QuickLookPreviewCoordinator.shared.popSheetPreviewSession(id: quickLookSessionId)
+        }
+        .onChange(of: focusedZoomWallpaperId) { _, _ in
+            QuickLookPreviewCoordinator.shared.syncWithCoordinatorState()
+        }
         .onChange(of: liveGroupFromCoordinator == nil) { _, isNowRemoved in
             if wasTrackedInCoordinator && isNowRemoved {
                 dismiss()
@@ -1601,7 +1695,66 @@ public struct DuplicateMultiZoomComparisonSheet: View {
             if !currentIds.contains(pairRightId) || pairRightId == pairLeftId {
                 pairRightId = currentIds.first(where: { $0 != pairLeftId }) ?? masterId
             }
+            if !currentIds.contains(focusedZoomWallpaperId) {
+                focusedZoomWallpaperId = currentIds.first ?? masterId
+            }
         }
+    }
+
+    private func visibleOrderedZoomIds(
+        members: [DuplicateMemberEvaluation],
+        masterId: UUID,
+        isMultiGroup: Bool
+    ) -> [UUID] {
+        if !isMultiGroup || layoutMode == .pairFocus {
+            let left = effectivePairLeftId(in: members, masterId: masterId)
+            let right = effectivePairRightId(in: members, masterId: masterId)
+            return left == right ? [left] : [left, right]
+        }
+        return members.map(\.wallpaperId)
+    }
+
+    private func registerZoomQuickLookSession() {
+        let sid = quickLookSessionId
+        QuickLookPreviewCoordinator.shared.pushSheetPreviewSession(
+            QuickLookPreviewCoordinator.SheetPreviewSession(
+                id: sid,
+                resolveSubject: {
+                    let lookup = wallpapersById
+                    let group = activeGroup
+                    let validMembers = group.members.filter { lookup[$0.wallpaperId] != nil }
+                    guard !validMembers.isEmpty else { return nil }
+                    let masterId = coordinator.effectiveMasterId(for: group)
+                    let visibleIds = visibleOrderedZoomIds(
+                        members: validMembers,
+                        masterId: masterId,
+                        isMultiGroup: validMembers.count >= 3
+                    )
+                    let resolvedId = visibleIds.contains(focusedZoomWallpaperId)
+                        ? focusedZoomWallpaperId
+                        : (visibleIds.first ?? masterId)
+                    guard let wp = lookup[resolvedId] else { return nil }
+                    return .localWallpaper(wp, anchorKey: "dup_zoom:\(wp.id.uuidString)")
+                },
+                stepSelection: { step in
+                    let lookup = wallpapersById
+                    let group = activeGroup
+                    let validMembers = group.members.filter { lookup[$0.wallpaperId] != nil }
+                    let masterId = coordinator.effectiveMasterId(for: group)
+                    let visibleIds = visibleOrderedZoomIds(
+                        members: validMembers,
+                        masterId: masterId,
+                        isMultiGroup: validMembers.count >= 3
+                    )
+                    guard !visibleIds.isEmpty else { return false }
+                    let curIdx = visibleIds.firstIndex(of: focusedZoomWallpaperId) ?? 0
+                    let nextIdx = curIdx + step
+                    guard visibleIds.indices.contains(nextIdx) else { return false }
+                    focusedZoomWallpaperId = visibleIds[nextIdx]
+                    return true
+                }
+            )
+        )
     }
 
     private func layoutModeTabButton(
@@ -1802,6 +1955,7 @@ public struct DuplicateMultiZoomComparisonSheet: View {
     ) -> some View {
         let isMaster = (wallpaper.id == selectedMasterId)
         let isKeptAny = isMaster || isAdditionallyKept
+        let isZoomFocused = (focusedZoomWallpaperId == wallpaper.id)
         let badgeColor: Color = isMaster ? .green : (isAdditionallyKept ? .teal : .orange)
         let badgeTitle: String = isMaster ? "★ 保留主图" : (isAdditionallyKept ? "✓ 同样保留" : "⊖ 待合并淘汰")
         let encText = evaluation?.quality.encoding.badgeLabel ?? wallpaper.fileURL.pathExtension.uppercased()
@@ -1940,15 +2094,36 @@ public struct DuplicateMultiZoomComparisonSheet: View {
                             }
                     )
             }
+            .background {
+                if isZoomFocused {
+                    QuickLookSelectedCardAnchor(anchorKey: "dup_zoom:\(wallpaper.id.uuidString)")
+                }
+            }
             .background(RoundedRectangle(cornerRadius: 10).fill(Color.black.opacity(0.18)))
             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .strokeBorder(
-                        badgeColor.opacity(isMaster ? 0.65 : (isAdditionallyKept ? 0.55 : 0.35)),
-                        lineWidth: isKeptAny ? 1.5 : 1.0
+                        isZoomFocused
+                            ? Color.accentColor.opacity(0.9)
+                            : badgeColor.opacity(isMaster ? 0.65 : (isAdditionallyKept ? 0.55 : 0.35)),
+                        lineWidth: isZoomFocused ? 2.0 : (isKeptAny ? 1.5 : 1.0)
                     )
             )
+            .onTapGesture {
+                QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
+                withAnimation(AuraWallAnimation.pillMicro) {
+                    focusedZoomWallpaperId = wallpaper.id
+                }
+            }
+            .onTapGesture(count: 2) {
+                QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
+                focusedZoomWallpaperId = wallpaper.id
+                QuickLookPreviewCoordinator.shared.presentQuickLook(
+                    for: wallpaper,
+                    anchorKey: "dup_zoom:\(wallpaper.id.uuidString)"
+                )
+            }
         }
         .contextMenu {
             DuplicateMemberActionMenuContent(

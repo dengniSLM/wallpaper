@@ -937,9 +937,22 @@ final class AuraWallCoreTests: XCTestCase {
         coord.selectedSection = .rulesEngine
         try snapshotView(MainWindowView(coordinator: coord), width: 1240, height: 800, filename: "03_rules_engine.png")
 
-        // 4. 网页原图采集页
+        // 4. 网页原图采集页（含一条已入库记录缩略图与空格预览选中态检验）
+        if let firstCollected = coord.wallpapers.first {
+            let demoDoneTask = CollectDownloadTaskItem(
+                title: firstCollected.displayTitle,
+                sourceUrl: "https://www.pixiv.net/artworks/108452310",
+                platform: .pixiv,
+                status: .completed,
+                resultingWallpaperId: firstCollected.id
+            )
+            coord.downloadTasks = [demoDoneTask]
+            coord.selectedCollectorWallpaperId = firstCollected.id
+        }
         coord.selectedSection = .webCollector
         try snapshotView(MainWindowView(coordinator: coord), width: 1240, height: 760, filename: "04_web_collector.png")
+        coord.downloadTasks = []
+        coord.selectedCollectorWallpaperId = nil
 
         // 5. 应用设置中心 — Tab 1: 通用与调度（含新增「隐私与内容分级」卡片） & Tab 2: AI 视觉与角色模型
         coord.openSettings(tab: .general)
@@ -1737,7 +1750,21 @@ final class AuraWallCoreTests: XCTestCase {
                 similarPendingPool: mockDiscoverList
             )
             coord.discoverFeedMode = .similarSeed
+            coord.selectDiscoverCandidateForPreview(mixedPage1[0])
             try snapshotView(MainWindowView(coordinator: coord), width: 1200, height: 860, filename: "19g_discover_pagination_and_portrait_1200.png")
+
+            // 18g. 灵感推荐高清详情弹窗（含右上角「预览原图 (空格)」按钮、竖版佳作徽章与底栏完整动作按钮防截断验证）
+            _ = await ThumbnailCache.shared.remotePreviewImage(primaryURL: portraitPreviewStr, maxPixel: 1600)
+            try snapshotView(
+                DiscoverCandidateDetailSheet(
+                    coordinator: coord,
+                    candidate: mixedPage1[1],
+                    onRequestNewAlbumSave: { _ in }
+                ),
+                width: 820,
+                height: 640,
+                filename: "19h_discover_candidate_detail_sheet.png"
+            )
         }
 
         // 19. 0 图新用户冷启动审美破冰引导页快照
@@ -4918,6 +4945,215 @@ final class AuraWallCoreTests: XCTestCase {
         coord.selectedSection = .settings
         coord.refreshCurrentPage()
         XCTAssertEqual(coord.settingsRefreshRevision, prevSettingsRev + 1)
+    }
+
+    @MainActor
+    func testUniversalSpacebarQuickLookAcrossDiscoverDuplicatesSheetsAndRemoteUpgrade() async throws {
+        let coord = AppCoordinator(inMemoryOnly: true)
+        let ql = QuickLookPreviewCoordinator()
+        ql.coordinator = coord
+
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("aurawall_universal_ql_\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let local1URL = tempDir.appendingPathComponent("local_master_4k.png")
+        let local2URL = tempDir.appendingPathComponent("local_dup_2k.jpg")
+        let stagedThumbURL = tempDir.appendingPathComponent("staged_preview_720.jpg")
+        let upgradedOrigURL = tempDir.appendingPathComponent("downloaded_lossless_orig.png")
+        for url in [local1URL, local2URL, stagedThumbURL, upgradedOrigURL] {
+            try Data("valid_fake_image_payload_\(url.lastPathComponent)".utf8).write(to: url)
+        }
+
+        let wp1 = WallpaperItem(
+            title: "信浓·月下白翼",
+            filePath: local1URL.path,
+            fileHash: "uql_hash_1",
+            fileSizeBytes: 8_400_000,
+            pixelWidth: 3840,
+            pixelHeight: 2160,
+            isAnalyzed: true,
+            sourcePlatform: .pixiv,
+            authorName: "白银之君",
+            artworkId: "99001122"
+        )
+        let wp2 = WallpaperItem(
+            title: "信浓·压缩副本",
+            filePath: local2URL.path,
+            fileHash: "uql_hash_2",
+            fileSizeBytes: 920_000,
+            pixelWidth: 1920,
+            pixelHeight: 1080,
+            isAnalyzed: true
+        )
+        coord.modelContext.insert(wp1)
+        coord.modelContext.insert(wp2)
+        try coord.modelContext.save()
+        coord.reloadAllDataFromStore()
+
+        let hostWin = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 800, height: 600),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+
+        // --- 1. 灵感推荐工作台：推荐卡片单击选中、方向键切图与新建相册阻塞弹窗守卫 ---
+        let candOwned = RecommendationCandidate(
+            uniqueKey: "pixiv:99001122",
+            platform: .pixiv,
+            siteBadge: "Pixiv",
+            artworkId: "99001122",
+            title: "信浓·月下白翼",
+            authorName: "白银之君",
+            previewImageUrl: stagedThumbURL.absoluteString,
+            originalImageUrl: "https://i.pximg.net/img-original/img/99001122_p0.png",
+            sourcePageUrl: "https://www.pixiv.net/artworks/99001122",
+            pixelWidth: 3840,
+            pixelHeight: 2160,
+            reason: RecommendationReason(kind: .collaborativeStyle, badgeText: "同画风推荐", detailText: "协同图谱")
+        )
+        let candRemote = RecommendationCandidate(
+            uniqueKey: "pixiv:88776655",
+            platform: .pixiv,
+            siteBadge: "Pixiv",
+            artworkId: "88776655",
+            title: "埃姆登",
+            authorName: "白银之君",
+            previewImageUrl: stagedThumbURL.absoluteString,
+            originalImageUrl: "https://i.pximg.net/img-original/img/88776655_p0.png",
+            sourcePageUrl: "https://www.pixiv.net/artworks/88776655",
+            pixelWidth: 1536,
+            pixelHeight: 2816,
+            reason: RecommendationReason(kind: .similarToSeed, badgeText: "同画风推荐", detailText: "源自《Wisteria.》")
+        )
+        coord.injectDiscoverStateForTesting(dailyCandidates: [candOwned, candRemote], isRead: true)
+        coord.selectedSection = .discover
+
+        // 未选中任何推荐卡片时，按空格不误弹
+        coord.discoverPreviewSelection = nil
+        XCTAssertFalse(ql.canTriggerSpacebarQuickLook(in: hostWin, panelVisibleOverride: false))
+
+        // 单击选中第一张（已在本地图库中）：可触发空格预览且 0ms 直接命中本地原图文件
+        coord.selectDiscoverCandidateForPreview(candOwned)
+        XCTAssertTrue(ql.canTriggerSpacebarQuickLook(in: hostWin, panelVisibleOverride: false))
+        if let subject1 = ql.resolveActivePreviewSubject() {
+            ql.presentQuickLook(subject: subject1, openPanel: false)
+        }
+        XCTAssertEqual(ql.currentPreviewItem?.previewItemURL, local1URL, "已入库推荐卡片应 0ms 直接复用本地无损原图")
+
+        // 按右方向键切换至第二张未入库远程候选卡片，并验证滚动信号递增
+        let prevScrollToken = coord.discoverKeyboardScrollToken
+        XCTAssertTrue(ql.stepPreviewSelection(by: 1))
+        XCTAssertEqual(coord.discoverPreviewSelection, .candidate(candRemote.uniqueKey))
+        XCTAssertEqual(coord.discoverKeyboardScrollToken, prevScrollToken + 1)
+
+        // 当弹出「新建相册」阻塞型输入子 Sheet 时，必须严格放行空格输入
+        let blockToken = ql.pushBlockingModalSheet()
+        XCTAssertFalse(ql.canTriggerSpacebarQuickLook(in: hostWin, panelVisibleOverride: false))
+        ql.popBlockingModalSheet(id: blockToken)
+        XCTAssertTrue(ql.canTriggerSpacebarQuickLook(in: hostWin, panelVisibleOverride: false))
+
+        // --- 2. 推荐高清详情弹窗（DiscoverCandidateDetailSheet）空格预览 + 远程无损原图异步热升级 ---
+        coord.inspectingDiscoverCandidate = candRemote
+        XCTAssertTrue(ql.hasActiveImageSheetContext)
+        XCTAssertTrue(ql.canTriggerSpacebarQuickLook(in: hostWin, panelVisibleOverride: false))
+
+        // 注入离线确定性异步原图解析器：验证先以垫底预览图 0 延迟就绪，随后异步无感升级为真原图 URL
+        var resumeDownload: CheckedContinuation<(url: URL, isOriginal: Bool), Error>?
+        ql.customRemoteOriginalResolver = { _ in
+            try await withCheckedThrowingContinuation { cont in
+                resumeDownload = cont
+            }
+        }
+
+        let detailSubject = try XCTUnwrap(ql.resolveActivePreviewSubject())
+        XCTAssertEqual(detailSubject.anchorKey, "discover_sheet:pixiv:88776655")
+        ql.presentQuickLook(subject: detailSubject, openPanel: false)
+
+        // 垫底阶段立即指向本地已缓存缩略图，且标题明确提示正在加载无损原图
+        XCTAssertEqual(ql.currentPreviewItem?.previewItemURL, stagedThumbURL)
+        XCTAssertEqual(ql.currentPreviewItem?.previewItemTitle?.contains("正在加载无损原图"), true)
+        XCTAssertEqual(ql.loadingRemoteOriginalIdentityKey, "discover:pixiv:88776655")
+
+        // 让后台 Task 进入挂起点后再完成无损原图落盘回调
+        await Task.yield()
+        try? await Task.sleep(nanoseconds: 25_000_000)
+        resumeDownload?.resume(returning: (url: upgradedOrigURL, isOriginal: true))
+        try? await Task.sleep(nanoseconds: 35_000_000)
+
+        XCTAssertNil(ql.loadingRemoteOriginalIdentityKey)
+        XCTAssertEqual(ql.currentPreviewItem?.previewItemURL, upgradedOrigURL, "原图下载完成后应原地热升级为 100% 无损真原图文件")
+        XCTAssertEqual(ql.currentPreviewItem?.previewItemTitle, "埃姆登 — @白银之君 (1536 × 2816) · 无损原图")
+
+        // 在详情弹窗内按左方向键直接翻回上一张推荐作品
+        XCTAssertTrue(ql.stepPreviewSelection(by: -1))
+        XCTAssertEqual(coord.inspectingDiscoverCandidate?.uniqueKey, candOwned.uniqueKey)
+        coord.inspectingDiscoverCandidate = nil
+        ql.customRemoteOriginalResolver = nil
+
+        // --- 3. 重复图片合并页面与二级放大对比弹窗会话栈：方向键切图绝不篡改保留主图 ---
+        coord.presentManualMerge(for: [wp1, wp2])
+        let manualGroup = try XCTUnwrap(coord.manualMergeSheetGroup)
+        let initialMasterId = coord.effectiveMasterId(for: manualGroup)
+        XCTAssertEqual(initialMasterId, wp1.id)
+        XCTAssertTrue(ql.canTriggerSpacebarQuickLook(in: hostWin, panelVisibleOverride: false))
+        XCTAssertEqual(ql.resolveActivePreviewSubject(), .localWallpaper(wp1, anchorKey: "dup_manual:\(wp1.id.uuidString)"))
+
+        // 按右方向键切换预览焦点至待淘汰副本 wp2，验证保留主图仍为 wp1 未被误改！
+        XCTAssertTrue(ql.stepPreviewSelection(by: 1))
+        XCTAssertEqual(coord.focusedDuplicateWallpaperId, wp2.id)
+        XCTAssertEqual(coord.effectiveMasterId(for: manualGroup), wp1.id, "方向键切换空格预览焦点绝不能篡改用户选定的保留主图")
+        XCTAssertEqual(ql.resolveActivePreviewSubject(), .localWallpaper(wp2, anchorKey: "dup_manual:\(wp2.id.uuidString)"))
+
+        // 模拟在此之上压入二级「多图同屏放大对比弹窗」SheetPreviewSession，验证栈顶优先与出栈恢复
+        var zoomFocusedId = wp1.id
+        let zoomSessionId = UUID()
+        ql.pushSheetPreviewSession(
+            QuickLookPreviewCoordinator.SheetPreviewSession(
+                id: zoomSessionId,
+                resolveSubject: {
+                    let target = (zoomFocusedId == wp1.id) ? wp1 : wp2
+                    return .localWallpaper(target, anchorKey: "dup_zoom:\(target.id.uuidString)")
+                },
+                stepSelection: { step in
+                    if step > 0 && zoomFocusedId == wp1.id {
+                        zoomFocusedId = wp2.id
+                        return true
+                    }
+                    if step < 0 && zoomFocusedId == wp2.id {
+                        zoomFocusedId = wp1.id
+                        return true
+                    }
+                    return false
+                }
+            )
+        )
+        XCTAssertEqual(ql.resolveActivePreviewSubject()?.anchorKey, "dup_zoom:\(wp1.id.uuidString)")
+        XCTAssertTrue(ql.stepPreviewSelection(by: 1))
+        XCTAssertEqual(ql.resolveActivePreviewSubject()?.anchorKey, "dup_zoom:\(wp2.id.uuidString)")
+
+        // 关闭二级放大对比弹窗后自动回退至底层手动合并弹窗上下文
+        ql.popSheetPreviewSession(id: zoomSessionId)
+        XCTAssertEqual(ql.resolveActivePreviewSubject()?.anchorKey, "dup_manual:\(wp2.id.uuidString)")
+        coord.manualMergeSheetGroup = nil
+
+        // --- 4. 全网搜原图候选源与网页原图采集中心已入库记录空格预览 ---
+        coord.selectedSection = .webCollector
+        coord.downloadTasks = [
+            CollectDownloadTaskItem(title: wp1.displayTitle, sourceUrl: "https://pixiv.net/1", platform: .pixiv, status: .completed, resultingWallpaperId: wp1.id),
+            CollectDownloadTaskItem(title: wp2.displayTitle, sourceUrl: "https://pixiv.net/2", platform: .pixiv, status: .completed, resultingWallpaperId: wp2.id)
+        ]
+        // 未显式选中某条采集记录时不拦截空格
+        coord.selectedCollectorWallpaperId = nil
+        XCTAssertFalse(ql.canTriggerSpacebarQuickLook(in: hostWin, panelVisibleOverride: false))
+
+        // 选中采集记录后即可按空格预览并通过方向键在已入库记录间切换
+        coord.selectedCollectorWallpaperId = wp1.id
+        XCTAssertTrue(ql.canTriggerSpacebarQuickLook(in: hostWin, panelVisibleOverride: false))
+        XCTAssertEqual(ql.resolveActivePreviewSubject(), .localWallpaper(wp1, anchorKey: "collector:\(wp1.id.uuidString)"))
+        XCTAssertTrue(ql.stepPreviewSelection(by: 1))
+        XCTAssertEqual(coord.selectedCollectorWallpaperId, wp2.id)
     }
 }
 

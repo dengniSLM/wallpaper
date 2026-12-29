@@ -281,9 +281,36 @@ public struct WebCollectorView: View {
                 .padding(28)
                 .glassCard(cornerRadius: 12)
             } else {
+                let wallpapersLookup = Dictionary(
+                    coordinator.wallpapers.map { ($0.id, $0) },
+                    uniquingKeysWith: { first, _ in first }
+                )
                 ForEach(coordinator.downloadTasks) { task in
+                    let linkedWP = task.resultingWallpaperId.flatMap { wallpapersLookup[$0] }
+                    let isSelectedForPreview = (linkedWP != nil && coordinator.selectedCollectorWallpaperId == linkedWP?.id)
+
                     HStack(spacing: 12) {
-                        statusIcon(for: task.status)
+                        if let wp = linkedWP, !wp.isGlobalBlocked {
+                            Color.clear
+                                .frame(width: 56, height: 38)
+                                .overlay {
+                                    AsyncThumbnailView(
+                                        fileURL: wp.fileURL,
+                                        fileHash: wp.fileHash,
+                                        primaryHex: wp.primaryHex,
+                                        tier: .grid,
+                                        contentMode: .fill
+                                    )
+                                }
+                                .clipped()
+                                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.8)
+                                )
+                        } else {
+                            statusIcon(for: task.status)
+                        }
 
                         VStack(alignment: .leading, spacing: 3) {
                             HStack(spacing: 8) {
@@ -324,6 +351,21 @@ public struct WebCollectorView: View {
                                 .disabled(coordinator.upgradingWallpaperIds.contains(wpId))
                             }
 
+                            if let wp = linkedWP, !wp.isGlobalBlocked {
+                                Button {
+                                    QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
+                                    coordinator.selectedCollectorWallpaperId = wp.id
+                                    QuickLookPreviewCoordinator.shared.presentQuickLook(
+                                        for: wp,
+                                        anchorKey: "collector:\(wp.id.uuidString)"
+                                    )
+                                } label: {
+                                    Label("预览", systemImage: "eye")
+                                }
+                                .controlSize(.small)
+                                .help("快速预览已入库无损原图 (空格)")
+                            }
+
                             Button("在图库查看") {
                                 coordinator.selectedWallpaperId = wpId
                                 coordinator.selectedSection = .allWallpapers
@@ -332,7 +374,36 @@ public struct WebCollectorView: View {
                         }
                     }
                     .padding(12)
-                    .glassCard(cornerRadius: 11)
+                    .background {
+                        if isSelectedForPreview, let wp = linkedWP {
+                            QuickLookSelectedCardAnchor(anchorKey: "collector:\(wp.id.uuidString)")
+                        }
+                    }
+                    .glassCard(cornerRadius: 11, isHighlighted: isSelectedForPreview)
+                    .overlay {
+                        if isSelectedForPreview {
+                            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                .strokeBorder(Color.accentColor.opacity(0.88), lineWidth: 1.8)
+                                .allowsHitTesting(false)
+                        }
+                    }
+                    .contentShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                    .onTapGesture {
+                        guard let wp = linkedWP, !wp.isGlobalBlocked else { return }
+                        QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
+                        withAnimation(AuraWallAnimation.pillMicro) {
+                            coordinator.selectedCollectorWallpaperId = wp.id
+                        }
+                    }
+                    .onTapGesture(count: 2) {
+                        guard let wp = linkedWP, !wp.isGlobalBlocked else { return }
+                        QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
+                        coordinator.selectedCollectorWallpaperId = wp.id
+                        QuickLookPreviewCoordinator.shared.presentQuickLook(
+                            for: wp,
+                            anchorKey: "collector:\(wp.id.uuidString)"
+                        )
+                    }
                 }
             }
         }

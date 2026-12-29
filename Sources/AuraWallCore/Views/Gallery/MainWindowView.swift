@@ -11,6 +11,7 @@ public struct MainWindowView: View {
     @State private var isShowingSidebar: Bool = true
     @State private var showingNewAlbumSheet: Bool = false
     @State private var newAlbumName: String = ""
+    @State private var blockingNewAlbumToken: UUID? = nil
 
     public init(coordinator: AppCoordinator) {
         self.coordinator = coordinator
@@ -153,8 +154,35 @@ public struct MainWindowView: View {
         .onChange(of: coordinator.showLocalR18InGallery) { _, _ in
             QuickLookPreviewCoordinator.shared.syncWithCoordinatorState()
         }
+        .onChange(of: coordinator.discoverPreviewSelection) { _, _ in
+            QuickLookPreviewCoordinator.shared.syncWithCoordinatorState()
+        }
+        .onChange(of: coordinator.inspectingDiscoverCandidate?.uniqueKey) { _, _ in
+            QuickLookPreviewCoordinator.shared.syncWithCoordinatorState()
+        }
+        .onChange(of: coordinator.focusedDuplicateWallpaperId) { _, _ in
+            QuickLookPreviewCoordinator.shared.syncWithCoordinatorState()
+        }
+        .onChange(of: coordinator.selectedCollectorWallpaperId) { _, _ in
+            QuickLookPreviewCoordinator.shared.syncWithCoordinatorState()
+        }
+        .onChange(of: coordinator.manualMergeSheetGroup?.id) { _, _ in
+            QuickLookPreviewCoordinator.shared.syncWithCoordinatorState()
+        }
+        .onChange(of: coordinator.searchingOriginalWallpaper?.id) { _, _ in
+            QuickLookPreviewCoordinator.shared.syncWithCoordinatorState()
+        }
         .sheet(isPresented: $showingNewAlbumSheet) {
             newAlbumDialog
+                .onAppear {
+                    blockingNewAlbumToken = QuickLookPreviewCoordinator.shared.pushBlockingModalSheet()
+                }
+                .onDisappear {
+                    if let token = blockingNewAlbumToken {
+                        QuickLookPreviewCoordinator.shared.popBlockingModalSheet(id: token)
+                        blockingNewAlbumToken = nil
+                    }
+                }
         }
         .sheet(item: $coordinator.searchingOriginalWallpaper) { targetWP in
             OriginalSearchSheet(coordinator: coordinator, wallpaper: targetWP)
