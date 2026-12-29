@@ -557,6 +557,7 @@ public final class AppCoordinator {
     public private(set) var detectedClipboardURL: URL? = nil
     public private(set) var toastMessage: String? = nil
     public private(set) var toastAction: ToastAction? = nil
+    @ObservationIgnored internal private(set) var lastTrashedItemURLs: [URL] = []
 
     /// 单推荐模式的固定 20 张自动向前补齐分页与未审大容量储备池会话（翻回已审页 0ms 秒切、不足 20 张自动向前递补与懒审）
     public struct DiscoverFeedPaginationSession: Sendable {
@@ -2475,23 +2476,233 @@ public final class AppCoordinator {
         }
     }
 
-    public func deleteWallpaper(_ item: WallpaperItem, alsoTrashManagedFile: Bool = true) {
-        preserveMetadataBeforeRemoval([item])
-        if alsoTrashManagedFile && item.storageType == .managed {
-            try? FileManager.default.trashItem(at: item.fileURL, resultingItemURL: nil)
+    /// 删除单张壁纸（支持托管图库与外部监听目录图片统一移入 macOS 废纸篓；外部目录亦支持 `moveFileToTrash: false` 仅移除图库引用并防重扫复活）
+    @discardableResult
+    public func deleteWallpaper(_ item: WallpaperItem, moveFileToTrash: Bool = true) -> Bool {
+        let storageType = item.storageType
+        let fileURL = item.fileURL
+        let stdPath = fileURL.standardizedFileURL.path
+        let fileSize = max(0, item.fileSizeBytes)
+        var reclaimedBytes: Int64 = 0
+
+        if moveFileToTrash {
+            if FileManager.default.fileExists(atPath: fileURL.path) {
+                switch storageType {
+                case .managed:
+                    var trashedURL: NSURL? = nil
+                    if (try? FileManager.default.trashItem(at: fileURL, resultingItemURL: &trashedURL)) != nil {
+                        if let u = trashedURL as URL? { lastTrashedItemURLs = [u] }
+                        reclaimedBytes = fileSize
+                    } else if (try? FileManager.default.removeItem(at: fileURL)) != nil {
+                        lastTrashedItemURLs = []
+                        reclaimedBytes = fileSize
+                    }
+                case .external:
+                    do {
+                        var trashedURL: NSURL? = nil
+                        try FileManager.default.trashItem(at: fileURL, resultingItemURL: &trashedURL)
+                        if let u = trashedURL as URL? { lastTrashedItemURLs = [u] }
+                        reclaimedBytes = fileSize
+                    } catch {
+                        showToast("无法将外部目录原文件移至废纸篓：\(error.localizedDescription)")
+                        return false
+                    }
+                }
+            }
         }
+
+        preserveMetadataBeforeRemoval([item])
+
         let deletedId = item.id
         let deletedHash = item.fileHash
+        let affectedFolderId = item.sourceFolderId
+        let wasActiveOnDesktop = activeDesktopWallpaperIds.contains(deletedId)
+
+        if !moveFileToTrash && storageType == .external {
+            var updatedIgnored = mergedIgnoredExternalRecords
+            updatedIgnored.insert(stdPath)
+            updatedIgnored.insert(deletedHash)
+            if updatedIgnored != mergedIgnoredExternalRecords {
+                mergedIgnoredExternalRecords = updatedIgnored
+            }
+        }
+
         cleanupReferencesForDeletedWallpapers([deletedId])
         modelContext.delete(item)
         saveStore()
+        refreshAffectedWatchedFoldersAfterDeletion(affectedFolderIds: affectedFolderId.map { [$0] } ?? [])
         QuickLookPreviewCoordinator.shared.syncWithCoordinatorState()
+
         Task {
             await ThumbnailCache.shared.invalidateCache(for: deletedHash)
             await OriginalImageSearcher.shared.invalidateCache(forKey: deletedHash)
             await DuplicateDetectionService.shared.invalidateCachedSignature(for: deletedHash)
         }
-        showToast("已删除壁纸")
+
+        if !isInMemoryOnly && wasActiveOnDesktop && wallpapers.contains(where: { !$0.isGlobalBlocked }) {
+            switchNextWallpaper(reason: "当前桌面壁纸已被删除")
+        }
+
+        if moveFileToTrash {
+            if reclaimedBytes > 0 {
+                let sizeText = ByteCountFormatter.string(fromByteCount: reclaimedBytes, countStyle: .file)
+                showToast("已删除壁纸并移至废纸篓（释放 \(sizeText)）")
+            } else {
+                showToast("已删除壁纸")
+            }
+        } else if storageType == .external {
+            showToast("已从图库移除此引用（原文件保留在磁盘）")
+        } else {
+            showToast("已删除壁纸")
+        }
+        return true
+    }
+
+    /// 兼容旧参数签名的单张壁纸删除入口
+    @discardableResult
+    public func deleteWallpaper(_ item: WallpaperItem, alsoTrashManagedFile: Bool) -> Bool {
+        deleteWallpaper(item, moveFileToTrash: alsoTrashManagedFile)
+    }
+
+    /// 仅从图库移除外部监听目录图片引用（磁盘原文件保留不变，并记入忽略列表防止后续目录重扫自动复活）
+    public func removeExternalWallpaperReference(_ item: WallpaperItem) {
+        _ = deleteWallpaper(item, moveFileToTrash: false)
+    }
+
+    /// 批量删除多张壁纸（支持托管壁纸与外部目录原文件一并移入 macOS 废纸篓，或仅批量移除外部目录引用）
+    @discardableResult
+    public func deleteWallpapers(_ items: [WallpaperItem], moveFilesToTrash: Bool = true) -> Int {
+        guard !items.isEmpty else { return 0 }
+        if items.count == 1, let single = items.first {
+            return deleteWallpaper(single, moveFileToTrash: moveFilesToTrash) ? 1 : 0
+        }
+
+        var succeededItems: [WallpaperItem] = []
+        var failedTrashCount = 0
+        var reclaimedBytes: Int64 = 0
+        var updatedIgnored = mergedIgnoredExternalRecords
+        var batchTrashedURLs: [URL] = []
+
+        for item in items {
+            let fileURL = item.fileURL
+            let stdPath = fileURL.standardizedFileURL.path
+            let fileSize = max(0, item.fileSizeBytes)
+
+            if moveFilesToTrash {
+                if FileManager.default.fileExists(atPath: fileURL.path) {
+                    switch item.storageType {
+                    case .managed:
+                        var trashedURL: NSURL? = nil
+                        if (try? FileManager.default.trashItem(at: fileURL, resultingItemURL: &trashedURL)) != nil {
+                            if let u = trashedURL as URL? { batchTrashedURLs.append(u) }
+                            reclaimedBytes += fileSize
+                        } else if (try? FileManager.default.removeItem(at: fileURL)) != nil {
+                            reclaimedBytes += fileSize
+                        }
+                    case .external:
+                        do {
+                            var trashedURL: NSURL? = nil
+                            try FileManager.default.trashItem(at: fileURL, resultingItemURL: &trashedURL)
+                            if let u = trashedURL as URL? { batchTrashedURLs.append(u) }
+                            reclaimedBytes += fileSize
+                        } catch {
+                            failedTrashCount += 1
+                            continue
+                        }
+                    }
+                }
+            } else if item.storageType == .external {
+                updatedIgnored.insert(stdPath)
+                updatedIgnored.insert(item.fileHash)
+            }
+
+            succeededItems.append(item)
+        }
+        if !batchTrashedURLs.isEmpty {
+            lastTrashedItemURLs = batchTrashedURLs
+        }
+
+        guard !succeededItems.isEmpty else {
+            if failedTrashCount > 0 {
+                showToast("所选 \(failedTrashCount) 张外部目录图片无法移至废纸篓，请检查目录写入权限")
+            }
+            return 0
+        }
+
+        preserveMetadataBeforeRemoval(succeededItems)
+        if updatedIgnored != mergedIgnoredExternalRecords {
+            mergedIgnoredExternalRecords = updatedIgnored
+        }
+
+        let deletedIds = Set(succeededItems.map(\.id))
+        let deletedHashes = succeededItems.map(\.fileHash)
+        let affectedFolderIds = Set(succeededItems.compactMap(\.sourceFolderId))
+        let wasActiveOnDesktop = !activeDesktopWallpaperIds.isDisjoint(with: deletedIds)
+
+        cleanupReferencesForDeletedWallpapers(deletedIds)
+        for victim in succeededItems {
+            modelContext.delete(victim)
+        }
+        saveStore()
+        refreshAffectedWatchedFoldersAfterDeletion(affectedFolderIds: affectedFolderIds)
+        QuickLookPreviewCoordinator.shared.syncWithCoordinatorState()
+
+        Task {
+            for h in deletedHashes {
+                await ThumbnailCache.shared.invalidateCache(for: h)
+                await OriginalImageSearcher.shared.invalidateCache(forKey: h)
+                await DuplicateDetectionService.shared.invalidateCachedSignature(for: h)
+            }
+        }
+
+        if !isInMemoryOnly && wasActiveOnDesktop && wallpapers.contains(where: { !$0.isGlobalBlocked }) {
+            switchNextWallpaper(reason: "当前桌面壁纸已被删除")
+        }
+
+        let count = succeededItems.count
+        if moveFilesToTrash {
+            let sizeSuffix: String = reclaimedBytes > 0
+                ? "（释放 \(ByteCountFormatter.string(fromByteCount: reclaimedBytes, countStyle: .file))）"
+                : ""
+            if failedTrashCount > 0 {
+                showToast("已删除 \(count) 张壁纸并移至废纸篓\(sizeSuffix)，另有 \(failedTrashCount) 张权限受限未删除")
+            } else {
+                showToast("已删除 \(count) 张壁纸并移至废纸篓\(sizeSuffix)")
+            }
+        } else {
+            showToast("已从图库移除 \(count) 张壁纸引用（外部原文件已保留）")
+        }
+        return count
+    }
+
+    /// 删除外部监听目录图片后即时校准对应目录 `indexedCount`，并在当前子目录被删空时平滑回退至父目录视图
+    private func refreshAffectedWatchedFoldersAfterDeletion(affectedFolderIds: Set<UUID>) {
+        guard !affectedFolderIds.isEmpty else { return }
+        var changed = false
+        for fid in affectedFolderIds {
+            if let folder = watchedFolders.first(where: { $0.id == fid }) {
+                let updatedCount = wallpapers.filter { $0.sourceFolderId == fid }.count
+                if folder.indexedCount != updatedCount {
+                    folder.indexedCount = updatedCount
+                    changed = true
+                }
+            }
+        }
+        if case .folderSubgroup(let curFolderId, let subName) = selectedSection,
+           affectedFolderIds.contains(curFolderId) {
+            let hasRemainingInSubgroup = wallpapers.contains { wp in
+                wp.sourceFolderId == curFolderId &&
+                wp.tags.contains(where: { $0.source == .folder && $0.name == subName })
+            }
+            if !hasRemainingInSubgroup {
+                selectedSection = watchedFolders.contains(where: { $0.id == curFolderId })
+                    ? .folder(curFolderId)
+                    : .allWallpapers
+            }
+        }
+        if changed {
+            try? modelContext.save()
+        }
     }
 
     /// 统一清理即将从 SwiftData 删除的壁纸在选中态、打开弹窗、相册、规则与重复组中的所有引用（杜绝已删除 @Model 悬垂访问）
@@ -7300,8 +7511,18 @@ public final class AppCoordinator {
         return outcome
     }
 
-    /// 在重复合并界面直接删除单张壁纸（不将其标签/收藏属性合并至其他图片，物理文件按当前淘汰处置策略移入废纸篓或隐藏外部引用）
-    public func trashSingleWallpaperFromDuplicateView(_ item: WallpaperItem) {
+    /// 在重复合并界面直接删除单张壁纸（不将其标签/收藏属性合并至其他图片；支持显式指定强制移入废纸篓或仅隐藏外部引用）
+    public func trashSingleWallpaperFromDuplicateView(
+        _ item: WallpaperItem,
+        forceMoveToTrash: Bool? = nil
+    ) {
+        let shouldMoveExternalToTrash = forceMoveToTrash ?? (duplicateDisposalPolicy == .moveToTrash)
+        if item.storageType == .external && shouldMoveExternalToTrash && forceMoveToTrash == true {
+            // 用户在右键菜单明确要求将外部原文件删除移至废纸篓：直接走统一删除管线（失败时安全中止并提示原因）
+            _ = deleteWallpaper(item, moveFileToTrash: true)
+            return
+        }
+
         preserveMetadataBeforeRemoval([item])
         let deletedId = item.id
         let deletedHash = item.fileHash
@@ -7320,7 +7541,7 @@ public final class AppCoordinator {
                 }
             }
         case .external:
-            if duplicateDisposalPolicy == .moveToTrash &&
+            if shouldMoveExternalToTrash &&
                FileManager.default.fileExists(atPath: item.fileURL.path) {
                 if (try? FileManager.default.trashItem(at: item.fileURL, resultingItemURL: nil)) != nil {
                     reclaimedBytes = max(0, item.fileSizeBytes)
@@ -7341,11 +7562,7 @@ public final class AppCoordinator {
         cleanupReferencesForDeletedWallpapers([deletedId])
         modelContext.delete(item)
         saveStore()
-        if let fid = affectedFolderId,
-           let folder = watchedFolders.first(where: { $0.id == fid }) {
-            folder.indexedCount = wallpapers.filter { $0.sourceFolderId == fid }.count
-            try? modelContext.save()
-        }
+        refreshAffectedWatchedFoldersAfterDeletion(affectedFolderIds: affectedFolderId.map { [$0] } ?? [])
         QuickLookPreviewCoordinator.shared.syncWithCoordinatorState()
 
         Task {
@@ -7371,11 +7588,15 @@ public final class AppCoordinator {
         startDuplicateScan(focusWallpaperId: duplicateFocusWallpaperId)
     }
 
-    /// 清空外部目录已合并保留原文件的忽略记录（允许重新同步扫入此前隐藏的外部副本）
-    public func resetMergedIgnoredExternalRecords() {
+    /// 清空外部目录已移除/已合并保留原文件的忽略记录（允许重新同步扫入此前隐藏的外部图片）
+    public func resetMergedIgnoredExternalRecords(resyncNow: Bool = false) {
         guard !mergedIgnoredExternalRecords.isEmpty else { return }
         mergedIgnoredExternalRecords = []
-        showToast("已清空外部目录已合并隐藏记录，可点击同步重新索引")
+        if resyncNow && watchedFolders.contains(where: \.isEnabled) {
+            syncAllWatchedFolders(silent: false)
+        } else {
+            showToast("已清空外部目录已隐藏引用记录，可点击同步重新索引")
+        }
     }
 
     /// 执行单组重复壁纸的无损合并（保留主图及额外标记保留的图片 + 全量融合待淘汰副本的收藏/多源标签/原站溯源/相册/规则 + 安全处置淘汰副本）

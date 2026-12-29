@@ -1611,6 +1611,26 @@ public struct SettingsView: View {
                         .background(RoundedRectangle(cornerRadius: 10).fill(Color.primary.opacity(0.04)))
                     }
                 }
+
+                if !coordinator.mergedIgnoredExternalRecords.isEmpty {
+                    HStack(spacing: 8) {
+                        Image(systemName: "eye.slash")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                        Text("已隐藏 \(max(1, coordinator.mergedIgnoredExternalRecords.count / 2)) 项从图库移除引用的外部目录图片（磁盘原文件未改动）")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        Spacer(minLength: 8)
+                        Button("恢复引用并重扫") {
+                            coordinator.resetMergedIgnoredExternalRecords(resyncNow: true)
+                        }
+                        .controlSize(.mini)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.035)))
+                }
             }
         }
         .padding(16)

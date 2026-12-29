@@ -44,6 +44,7 @@ public struct WallpaperGridView: View {
     public var onRequestBindFolder: () -> Void
 
     @State private var transitionTracker = GalleryFilterTransitionTracker()
+    @State private var showingBatchDeleteConfirm = false
 
     public init(
         coordinator: AppCoordinator,
@@ -92,7 +93,10 @@ public struct WallpaperGridView: View {
                                     isMultiSelected: multiSelectedIds.contains(item.id),
                                     isActiveOnDesktop: activeDesktopIds.contains(item.id),
                                     coordinator: coordinator,
-                                    transitionTracker: transitionTracker
+                                    transitionTracker: transitionTracker,
+                                    onRequestBatchDelete: {
+                                        showingBatchDeleteConfirm = true
+                                    }
                                 )
                                 .equatable()
                                 .id(item.id)
@@ -151,11 +155,46 @@ public struct WallpaperGridView: View {
         }
         .animation(AuraWallAnimation.galleryFilter, value: items.isEmpty)
         .animation(AuraWallAnimation.pillMicro, value: coordinator.multiSelectedWallpaperIds.count >= 2)
+        .alert(
+            "确认将所选 \(multiSelectedWallpapers.count) 张壁纸移至废纸篓？",
+            isPresented: $showingBatchDeleteConfirm
+        ) {
+            let targets = multiSelectedWallpapers
+            Button("删除并移至废纸篓", role: .destructive) {
+                withAnimation(AuraWallAnimation.galleryFilter) {
+                    _ = coordinator.deleteWallpapers(targets, moveFilesToTrash: true)
+                }
+            }
+            if !targets.isEmpty && targets.allSatisfy({ $0.storageType == .external }) {
+                Button("仅从图库移除引用（保留原文件）") {
+                    withAnimation(AuraWallAnimation.galleryFilter) {
+                        _ = coordinator.deleteWallpapers(targets, moveFilesToTrash: false)
+                    }
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            let targets = multiSelectedWallpapers
+            let externalCount = targets.filter { $0.storageType == .external }.count
+            let totalBytes = targets.reduce(Int64(0)) { $0 + max(0, $1.fileSizeBytes) }
+            let sizeStr = ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file)
+            if externalCount > 0 {
+                Text("所选壁纸中包含 \(externalCount) 张外部监听目录的原文件，删除后原图片文件将一并移入 macOS 废纸篓（预计释放 \(sizeStr)，随时可从废纸篓放回还原，已有收藏与标签记忆将自动保全）。")
+            } else {
+                Text("所选 \(targets.count) 张壁纸文件将安全移入 macOS 废纸篓（预计释放 \(sizeStr)）。")
+            }
+        }
+    }
+
+    private var multiSelectedWallpapers: [WallpaperItem] {
+        let ids = coordinator.multiSelectedWallpaperIds
+        guard !ids.isEmpty else { return [] }
+        return coordinator.wallpapers.filter { ids.contains($0.id) }
     }
 
     private var multiSelectMergeFloatingBar: some View {
         let count = coordinator.multiSelectedWallpaperIds.count
-        return HStack(spacing: 12) {
+        return HStack(spacing: 10) {
             HStack(spacing: 6) {
                 Image(systemName: "checkmark.circle.fill")
                     .font(.system(size: 13, weight: .bold))
@@ -174,6 +213,16 @@ public struct WallpaperGridView: View {
                     .font(.system(size: 12, weight: .semibold))
             }
             .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+
+            Button(role: .destructive) {
+                showingBatchDeleteConfirm = true
+            } label: {
+                Label("移至废纸篓", systemImage: "trash")
+                    .font(.system(size: 12, weight: .medium))
+            }
+            .buttonStyle(.bordered)
+            .tint(.red)
             .controlSize(.small)
 
             Button {
@@ -300,6 +349,7 @@ struct WallpaperCardView: View, Equatable {
     let coordinator: AppCoordinator
     var forceHoverState: Bool
     var transitionTracker: GalleryFilterTransitionTracker?
+    var onRequestBatchDelete: (() -> Void)?
 
     @State private var isHovering = false
     @State private var hoverDebounceTask: Task<Void, Never>? = nil
@@ -315,7 +365,8 @@ struct WallpaperCardView: View, Equatable {
         isActiveOnDesktop: Bool,
         coordinator: AppCoordinator,
         forceHoverState: Bool = false,
-        transitionTracker: GalleryFilterTransitionTracker? = nil
+        transitionTracker: GalleryFilterTransitionTracker? = nil,
+        onRequestBatchDelete: (() -> Void)? = nil
     ) {
         self.item = item
         self.cardAspectRatio = cardAspectRatio
@@ -326,6 +377,7 @@ struct WallpaperCardView: View, Equatable {
         self.coordinator = coordinator
         self.forceHoverState = forceHoverState
         self.transitionTracker = transitionTracker
+        self.onRequestBatchDelete = onRequestBatchDelete
         let animateMount = transitionTracker?.shouldAnimateNewCardMount() ?? false
         self._hasEntered = State(initialValue: !animateMount)
     }
@@ -915,10 +967,33 @@ struct WallpaperCardView: View, Equatable {
             Label(item.isGlobalBlocked ? "从屏蔽列表恢复" : "移入屏蔽列表", systemImage: "eye.slash")
         }
 
-        Button(role: .destructive) {
-            coordinator.deleteWallpaper(item)
-        } label: {
-            Label(item.storageType == .managed ? "删除壁纸并移至废纸篓" : "从图库移除此引用", systemImage: "trash")
+        if item.storageType == .external {
+            Button {
+                coordinator.removeExternalWallpaperReference(item)
+            } label: {
+                Label("从图库移除此引用（保留原文件）", systemImage: "minus.circle")
+            }
+
+            Button(role: .destructive) {
+                coordinator.deleteWallpaper(item, moveFileToTrash: true)
+            } label: {
+                Label("删除原文件并移至废纸篓", systemImage: "trash")
+            }
+        } else {
+            Button(role: .destructive) {
+                coordinator.deleteWallpaper(item, moveFileToTrash: true)
+            } label: {
+                Label("删除壁纸并移至废纸篓", systemImage: "trash")
+            }
+        }
+
+        if isMultiSelected && coordinator.multiSelectedWallpaperIds.count >= 2,
+           let onRequestBatchDelete {
+            Button(role: .destructive) {
+                onRequestBatchDelete()
+            } label: {
+                Label("批量删除所选 \(coordinator.multiSelectedWallpaperIds.count) 张壁纸...", systemImage: "trash.fill")
+            }
         }
     }
 }
