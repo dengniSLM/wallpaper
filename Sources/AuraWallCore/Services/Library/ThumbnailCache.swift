@@ -532,6 +532,56 @@ public actor ThumbnailCache {
         return StorageService.shared.thumbnailCacheDirectory.appendingPathComponent("remote_\(hex).jpg")
     }
 
+    /// 计算推荐候选或种子的远程预览 URL 对应的全部可能磁盘缩略图缓存文件名（供后台持久化过期 GC 精确保护活跃引用）
+    nonisolated public static func expectedRemoteDiskFilenames(
+        primaryURL: String?,
+        fallbackURL: String? = nil
+    ) -> Set<String> {
+        let urls = [primaryURL, fallbackURL]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && !$0.hasPrefix("file://") }
+        guard let firstKeyURL = urls.first else { return [] }
+        var names = Set<String>()
+        for px in [360, 480, 720, 768, 840] {
+            let cacheKey = "remote_prev_\(px)_\(firstKeyURL)"
+            names.insert(remoteDiskCacheURL(for: cacheKey).lastPathComponent)
+        }
+        return names
+    }
+
+    /// 后台静默清理已过期或已从推荐历史删除且不再被任何活跃推荐批次引用的远程预览磁盘缓存
+    public func pruneOrphanRemotePreviewDiskCache(
+        referencedFilenames: Set<String>,
+        orphanGraceHours: Double = 24,
+        maxAbsoluteAgeDays: Double = 32,
+        now: Date = Date()
+    ) -> Int {
+        let dir = StorageService.shared.thumbnailCacheDirectory
+        guard let files = try? FileManager.default.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return 0
+        }
+        let orphanCutoff = now.addingTimeInterval(-max(1, orphanGraceHours) * 3600)
+        let absoluteCutoff = now.addingTimeInterval(-max(1, maxAbsoluteAgeDays) * 86400)
+        var removedCount = 0
+        for file in files {
+            let name = file.lastPathComponent
+            guard name.hasPrefix("remote_"), name.hasSuffix(".jpg") else { continue }
+            let modDate = (try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            if modDate < absoluteCutoff {
+                try? FileManager.default.removeItem(at: file)
+                removedCount += 1
+            } else if !referencedFilenames.contains(name) && modDate < orphanCutoff {
+                try? FileManager.default.removeItem(at: file)
+                removedCount += 1
+            }
+        }
+        return removedCount
+    }
+
     private static func downsampleCGImage(at url: URL, maxPixel: Int) -> CGImage? {
         let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
         guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions as CFDictionary) else {

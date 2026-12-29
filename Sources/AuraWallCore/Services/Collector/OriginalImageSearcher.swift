@@ -146,6 +146,8 @@ public struct OriginalSearchLocalHints: Equatable, Sendable {
 /// 全网搜原图持久化缓存条目（内存同步直出 + 磁盘 JSON 持久化 + 通道级异常防锁死）
 public struct OriginalSearchCacheEntry: Codable, Equatable, Sendable {
     public static let currentSchemaVersion: Int = 2
+    /// 搜原图命中结果本地持久化有效期：统一为 1 天（24 小时）
+    public static let hitPersistenceTTL: TimeInterval = 24 * 3600
 
     public let cacheKey: String
     public let matches: [OriginalSearchMatch]
@@ -191,7 +193,7 @@ public struct OriginalSearchCacheEntry: Codable, Equatable, Sendable {
     /// 判断缓存是否仍在有效期内：
     /// - 旧版 (schemaVersion < 2) 的 0 命中负缓存自动失效重搜，解锁新溯源通道；
     /// - 遭遇网络超时或 429 限流的 0 命中条目仅在内存暂留 90 秒，绝不锁死 24 小时；
-    /// - 健康检索 0 命中保留 2 小时，有命中结果保留 30 天。
+    /// - 健康检索 0 命中保留 2 小时，有命中结果持久化保留 1 天（24 小时）。
     public func isValid(forAuthFingerprint expectedFingerprint: String, now: Date = Date()) -> Bool {
         if !expectedFingerprint.isEmpty && !authFingerprint.isEmpty && authFingerprint != expectedFingerprint {
             return false
@@ -203,7 +205,7 @@ public struct OriginalSearchCacheEntry: Codable, Equatable, Sendable {
             let emptyTTL: TimeInterval = hasTransientFailure ? 90 : (2 * 3600)
             return now.timeIntervalSince(searchedAt) < emptyTTL
         }
-        return now.timeIntervalSince(searchedAt) < (30 * 24 * 3600)
+        return now.timeIntervalSince(searchedAt) < Self.hitPersistenceTTL
     }
 }
 
@@ -701,6 +703,12 @@ private final class ThreadSafeSearchMemoryCache: @unchecked Sendable {
         defer { lock.unlock() }
         storage.removeAll()
     }
+
+    func pruneExpired(now: Date = Date()) {
+        lock.lock()
+        defer { lock.unlock() }
+        storage = storage.filter { $0.value.isValid(forAuthFingerprint: "", now: now) }
+    }
 }
 
 // MARK: - 全网多引擎逆向搜原图核心服务
@@ -761,6 +769,10 @@ public actor OriginalImageSearcher {
             return nil
         }
         guard decoded.isValid(forAuthFingerprint: expectedAuth) else {
+            // 若因超过 1 天持久化有效期过期（而非仅凭证不匹配），顺手清理磁盘陈旧 JSON
+            if !decoded.isValid(forAuthFingerprint: "") {
+                try? FileManager.default.removeItem(at: diskURL)
+            }
             return nil
         }
         memoryCache.set(decoded, forKey: resolvedKey)
@@ -848,6 +860,42 @@ public actor OriginalImageSearcher {
         let dir = StorageService.shared.originalSearchCacheDirectory
         try? FileManager.default.removeItem(at: dir)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    }
+
+    /// 后台维护任务：自动清理所有超过 1 天（24 小时）有效期的搜原图内存与磁盘持久化缓存
+    @discardableResult
+    public func pruneExpiredDiskCaches(now: Date = Date()) -> Int {
+        memoryCache.pruneExpired(now: now)
+        let cbirCutoff = now.addingTimeInterval(-OriginalSearchCacheEntry.hitPersistenceTTL)
+        yandexCBIRCache = yandexCBIRCache.filter { $0.value.uploadedAt >= cbirCutoff }
+
+        let dir = StorageService.shared.originalSearchCacheDirectory
+        guard let files = try? FileManager.default.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return 0
+        }
+
+        let decoder = JSONDecoder()
+        var removedCount = 0
+        for file in files where file.pathExtension.lowercased() == "json" {
+            if let data = try? Data(contentsOf: file),
+               let entry = try? decoder.decode(OriginalSearchCacheEntry.self, from: data) {
+                if !entry.isValid(forAuthFingerprint: "", now: now) {
+                    try? FileManager.default.removeItem(at: file)
+                    removedCount += 1
+                }
+            } else {
+                let mod = (try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                if mod < cbirCutoff {
+                    try? FileManager.default.removeItem(at: file)
+                    removedCount += 1
+                }
+            }
+        }
+        return removedCount
     }
 
     private static func resolveCacheKey(explicitKey: String?, fileURL: URL?) -> String? {

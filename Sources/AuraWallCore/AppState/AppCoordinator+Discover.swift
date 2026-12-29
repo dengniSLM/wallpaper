@@ -14,19 +14,70 @@ extension AppCoordinator {
         StorageService.shared.recommendationsDirectory.appendingPathComponent("feedback_store.json")
     }
 
-    private func dailyDigestFileURL(for dateKey: String) -> URL {
-        StorageService.shared.recommendationsDirectory.appendingPathComponent("daily_\(dateKey).json")
-    }
-
-    /// 应用启动时加载历史负反馈与当日已缓存的每日灵感特辑，并启动每日定时后台静默预热调度器
+    /// 应用启动时加载历史负反馈，并在后台独立 SQLite 库中迁移/清理过期记录、恢复三大模式历史推荐与启动每日定时调度器
     internal func bootstrapDiscoverRecommendations() {
-        StorageService.shared.cleanupStaleTrialPreviewFiles(maxAgeHours: 36)
         loadRecommendationFeedbackFromDisk()
-        loadTodayDailyDigestFromDiskIfAvailable()
         rebuildDiscoverTasteProfile()
 
         if !isInMemoryOnly {
             setupDiscoverBackgroundScheduler()
+            bootstrapPersistedDiscoverHistoryInBackground()
+        } else {
+            isDiscoverHistoryLoaded = true
+        }
+    }
+
+    /// 后台异步恢复三大模式未过期的持久化记录，并联动执行过期批次、1天搜原图缓存、临时种子与孤儿缩略图清理
+    public func bootstrapPersistedDiscoverHistoryInBackground(now: Date = Date()) {
+        let feedbackSnap = recommendationFeedback
+        let persistence = discoverPersistence
+        let isMemOnly = isInMemoryOnly
+
+        Task { @MainActor [weak self] in
+            await persistence.migrateLegacyDailyFilesIfNeeded(feedback: feedbackSnap, now: now)
+            _ = await persistence.pruneExpiredAndOrphanCaches(
+                activeTrialTempURL: self?.activeTrialSession?.tempFileURL,
+                activeLiveSeedURL: self?.similarSeedDescriptor?.localFileURL,
+                now: now
+            )
+            if !isMemOnly {
+                _ = await OriginalImageSearcher.shared.pruneExpiredDiskCaches(now: now)
+            }
+            let loadedByMode = await persistence.loadAllValidBatchesByMode(now: now)
+            guard let self = self else { return }
+
+            self.applyLoadedPersistedHistory(loadedByMode, preserveCurrentActiveIfPresent: true)
+            self.isDiscoverHistoryLoaded = true
+
+            if !self.isInMemoryOnly {
+                self.checkAndCatchUpDailyDigestIfNeeded()
+            }
+        }
+    }
+
+    /// 将后台读取的未过期持久化批次同步至内存观察态，默认定位各模式最新一期
+    internal func applyLoadedPersistedHistory(
+        _ loadedByMode: [DiscoverFeedMode: [PersistedDiscoverBatch]],
+        preserveCurrentActiveIfPresent: Bool = true
+    ) {
+        for mode in DiscoverFeedMode.allCases {
+            let batches = loadedByMode[mode] ?? []
+            discoverHistoryByMode[mode] = batches
+
+            if batches.isEmpty {
+                activeBatchIdByMode[mode] = nil
+                continue
+            }
+
+            if preserveCurrentActiveIfPresent,
+               let currentId = activeBatchIdByMode[mode],
+               let existing = batches.first(where: { $0.id == currentId }) {
+                if discoverPaginationByMode[mode] == nil {
+                    restoreBatchIntoModeSession(existing, updateSeedState: mode == .similarSeed && similarSeedDescriptor == nil)
+                }
+            } else if let latest = batches.first {
+                restoreBatchIntoModeSession(latest, updateSeedState: mode == .similarSeed && similarSeedDescriptor == nil)
+            }
         }
     }
 
@@ -83,7 +134,11 @@ extension AppCoordinator {
         return calendar.date(from: tomorrowComps) ?? now.addingTimeInterval(86400)
     }
 
-    /// 判定启动或从睡眠唤醒时是否应当立即在后台补跑今日推荐特辑（纯函数）
+    /// 判定启动或从睡眠唤醒时是否应当立即在后台生成/补跑今日推荐特辑（纯函数）
+    /// - 严格保证「一天固定时间一次，推荐完存下来下次不用刷新」：
+    ///   1. 若今日特辑已存在（`snap.dateKey == todayKey`），当天彻底锁定，绝不重复刷新；
+    ///   2. 若尚未到达今日设定时刻且本地已有近期历史特辑（如昨日特辑），直接展示上一期，严格不抢跑；
+    ///   3. 若已到达或超过今日设定时刻且今日尚未生成（或全新首次启动本地无任何历史特辑），立即后台补跑！
     public nonisolated static func shouldCatchUpScheduledDailyDigest(
         autoRefreshEnabled: Bool,
         scheduledMinuteOfDay: Int,
@@ -94,30 +149,47 @@ extension AppCoordinator {
     ) -> Bool {
         guard autoRefreshEnabled, !isColdStart else { return false }
 
-        // 1. 本地尚无任何有效快照：立即在后台预热首期数据，确保用户首次点开即有完整数据秒出
+        // 1. 本地尚无任何一期有效历史特辑（全新首次使用或超过 30 天均已过期）：立即在后台预热首期数据
         guard let snap = existingSnapshot, !snap.candidates.isEmpty else {
             return true
         }
 
         let todayKey = DailyDigestSnapshot.makeDateKey(for: now, calendar: calendar)
+        // 2. 今日特辑已生成并持久化：一天固定只跑一次，当天彻底锁定不再刷新
+        if snap.dateKey == todayKey {
+            return false
+        }
+
         var todayComps = calendar.dateComponents([.year, .month, .day], from: now)
         todayComps.hour = max(0, min(23, scheduledMinuteOfDay / 60))
         todayComps.minute = max(0, min(59, scheduledMinuteOfDay % 60))
         todayComps.second = 0
         let todayScheduledTime = calendar.date(from: todayComps) ?? now
 
-        // 2. 当前已到达或超过今日设定时刻（如设定 08:30，用户在 09:20 开机或唤醒 Mac）：
-        //    若快照仍停留在昨天，或是在今日设定时刻之前生成的旧快照 -> 自动后台补跑！
-        if now >= todayScheduledTime {
-            if snap.dateKey != todayKey || snap.generatedAt < todayScheduledTime {
-                return true
-            }
+        // 3. 早于今日设定时刻打开时保留展示昨日特辑不抢跑；已到或超过设定时刻（含睡眠唤醒）则立即补跑今日特辑
+        return now >= todayScheduledTime
+    }
+
+    /// 判定今日固定时间更新后是否还需补跑与之同步的「猜你喜欢」每日批次
+    public nonisolated static func shouldCatchUpDailySyncedForYou(
+        autoRefreshEnabled: Bool,
+        hasTodayDailyDigest: Bool,
+        existingForYouBatches: [PersistedDiscoverBatch],
+        isColdStart: Bool,
+        now: Date = Date(),
+        calendar: Calendar = .current
+    ) -> Bool {
+        guard autoRefreshEnabled, !isColdStart, hasTodayDailyDigest else { return false }
+        let todayKey = DailyDigestSnapshot.makeDateKey(for: now, calendar: calendar)
+        let hasTodayScheduledForYou = existingForYouBatches.contains {
+            !$0.isExpired(at: now) && $0.dateKey == todayKey && $0.triggerSource == .scheduledDaily
         }
-        return false
+        return !hasTodayScheduledForYou
     }
 
     internal func setupDiscoverBackgroundScheduler() {
         scheduleDiscoverAutoRefreshTimer()
+        scheduleDiscoverBackgroundMaintenanceTimer()
 
         if discoverWakeObserver == nil {
             discoverWakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
@@ -128,17 +200,49 @@ extension AppCoordinator {
                 Task { @MainActor [weak self] in
                     guard let self = self else { return }
                     self.scheduleDiscoverAutoRefreshTimer()
-                    // 睡眠唤醒后等待 3 秒待 Wi-Fi 网络恢复，按需静默补跑错过的每日特辑
+                    // 睡眠唤醒后等待 3 秒待 Wi-Fi 网络恢复，按需清理过期记录并静默补跑错过的每日特辑与同步猜你喜欢
                     try? await Task.sleep(nanoseconds: 3_000_000_000)
+                    await self.runBackgroundPersistenceMaintenance()
                     self.checkAndCatchUpDailyDigestIfNeeded()
                 }
             }
         }
+    }
 
-        // 启动后延迟 2 秒静默检查是否需要后台预热首期或补跑今日特辑（不抢占主窗口首帧启动资源）
-        Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 2_000_000_000)
-            self?.checkAndCatchUpDailyDigestIfNeeded()
+    private func scheduleDiscoverBackgroundMaintenanceTimer() {
+        discoverMaintenanceTimer?.invalidate()
+        discoverMaintenanceTimer = Timer.scheduledTimer(withTimeInterval: 1800, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                await self?.runBackgroundPersistenceMaintenance()
+            }
+        }
+    }
+
+    /// 后台静默清理超过有效期的三模式推荐记录（30天/7天/1天）及超过 1 天的全网搜原图缓存，并同步刷新内存历史列表
+    public func runBackgroundPersistenceMaintenance(now: Date = Date()) async {
+        let trialURL = activeTrialSession?.tempFileURL
+        let seedURL = similarSeedDescriptor?.localFileURL
+        _ = await discoverPersistence.pruneExpiredAndOrphanCaches(
+            activeTrialTempURL: trialURL,
+            activeLiveSeedURL: seedURL,
+            now: now
+        )
+        if !isInMemoryOnly {
+            _ = await OriginalImageSearcher.shared.pruneExpiredDiskCaches(now: now)
+        }
+        let refreshed = await discoverPersistence.loadAllValidBatchesByMode(now: now)
+        for mode in DiscoverFeedMode.allCases {
+            let validList = refreshed[mode] ?? []
+            discoverHistoryByMode[mode] = validList
+            if let activeId = activeBatchIdByMode[mode],
+               !validList.contains(where: { $0.id == activeId }) {
+                if let nextLatest = validList.first {
+                    restoreBatchIntoModeSession(nextLatest, updateSeedState: mode == .similarSeed)
+                } else {
+                    activeBatchIdByMode[mode] = nil
+                    clearActiveModeSessionState(mode)
+                }
+            }
         }
     }
 
@@ -169,22 +273,33 @@ extension AppCoordinator {
     }
 
     private func checkAndCatchUpDailyDigestIfNeeded() {
-        guard !isInMemoryOnly, !isDiscoverLoading else { return }
+        guard !isInMemoryOnly, isDiscoverHistoryLoaded, !isDiscoverLoading else { return }
         rebuildDiscoverTasteProfile()
         let isCold = discoverTasteProfile?.isColdStart ?? true
+        let latestDailySnap = (discoverHistoryByMode[.dailyDigest]?.first)?.toDailyDigestSnapshot() ?? dailyDigestSnapshot
+
         if Self.shouldCatchUpScheduledDailyDigest(
             autoRefreshEnabled: discoverAutoRefreshEnabled,
             scheduledMinuteOfDay: discoverAutoRefreshMinuteOfDay,
-            existingSnapshot: dailyDigestSnapshot,
+            existingSnapshot: latestDailySnap,
             isColdStart: isCold
         ) {
             triggerBackgroundDailyDigestPrewarm(manual: false)
+        } else if Self.shouldCatchUpDailySyncedForYou(
+            autoRefreshEnabled: discoverAutoRefreshEnabled,
+            hasTodayDailyDigest: hasLockedTodayDailyDigest,
+            existingForYouBatches: discoverHistoryByMode[.forYou] ?? [],
+            isColdStart: isCold
+        ) {
+            triggerBackgroundSyncedForYouOnly()
         }
     }
 
-    /// 主动触发重新检索时立即清空指定模式的旧候选列表、旧分页会话与旧卡片焦点（彻底不保留上一轮旧图文信息）
+    /// 主动触发重新检索时立即清空指定模式的当前显示列表、旧分页会话与旧卡片焦点（历史记录完好保留在持久化库中可随时回看）
     public func resetDiscoverFeedForActiveSearch(mode: DiscoverFeedMode) {
         discoverErrorMessage = nil
+        discoverTopUpTask?.cancel()
+        isAutoToppingUpDiscoverPage = false
         discoverPaginationByMode[mode] = nil
         switch mode {
         case .dailyDigest:
@@ -202,20 +317,50 @@ extension AppCoordinator {
         }
     }
 
-    /// 在后台静默（或从设置页手动触发）跑完一批最新「每日特辑」并预缓存全部预览缩略图
-    public func triggerBackgroundDailyDigestPrewarm(manual: Bool = false) {
+    /// 今日「每日特辑」是否已生成并锁定（一天固定一次，当天不再重复刷新）
+    public var hasLockedTodayDailyDigest: Bool {
+        let todayKey = DailyDigestSnapshot.makeDateKey()
+        if let hit = discoverHistoryByMode[.dailyDigest]?.first(where: { $0.dateKey == todayKey }),
+           !hit.verifiedCandidates.isEmpty {
+            return true
+        }
+        if let snap = dailyDigestSnapshot, snap.dateKey == todayKey, !snap.candidates.isEmpty {
+            return true
+        }
+        return false
+    }
+
+    /// 在后台静默跑完今日「每日特辑（保留30天）」并串行接力同步更新一批「猜你喜欢（保留7天）」
+    public func triggerBackgroundDailyDigestPrewarm(
+        manual: Bool = false,
+        alsoSyncForYou: Bool = true
+    ) {
+        // 当天已生成每日特辑时严格锁定：不再重刷覆盖今日每日特辑（若同步猜你喜欢尚未生成则仅后台补齐猜你喜欢）
+        if hasLockedTodayDailyDigest && discoverRecallOverrideForTesting == nil {
+            if manual {
+                showToast("今日每日特辑已生成并锁定（一天固定一次），可在「猜你喜欢」点击换一批探索更多")
+            } else if alsoSyncForYou && Self.shouldCatchUpDailySyncedForYou(
+                autoRefreshEnabled: true,
+                hasTodayDailyDigest: true,
+                existingForYouBatches: discoverHistoryByMode[.forYou] ?? [],
+                isColdStart: discoverTasteProfile?.isColdStart ?? true
+            ) {
+                triggerBackgroundSyncedForYouOnly()
+            }
+            return
+        }
+
         if isDiscoverLoading && !manual { return }
         rebuildDiscoverTasteProfile()
         guard let profile = discoverTasteProfile else { return }
 
-        if manual {
-            dailyRefreshPageCursor += 1
-        }
         let hasReadableSnapshot = !(dailyDigestSnapshot?.candidates.isEmpty ?? true)
         discoverFetchTask?.cancel()
+        discoverTopUpTask?.cancel()
         let requestToken = UUID()
         discoverActiveRequestToken = requestToken
         isAuditingNextDiscoverPage = false
+        isAutoToppingUpDiscoverPage = false
         if manual {
             isSilentDiscoverPrewarming = false
             resetDiscoverFeedForActiveSearch(mode: .dailyDigest)
@@ -228,85 +373,234 @@ extension AppCoordinator {
         let ownership = LocalLibraryOwnershipIndex(wallpapers: wallpapers)
         let anchorRefs = LocalAestheticAnchorRef.makeRefs(from: wallpapers)
         let isMemOnly = isInMemoryOnly
-        var feedbackSnap = recommendationFeedback
-        feedbackSnap.pruneExpiredExposures()
+        var baseFeedbackSnap = recommendationFeedback
+        baseFeedbackSnap.pruneExpiredExposures()
         let authSnap = currentSiteAuthBundle
         let filterAI = discoverFilterAI
         let strictAspect = discoverMatchScreenAspect
         let allowNSFW = discoverAllowNSFW
         let popStrategy = discoverPopularityStrategy
         let prewarm = discoverPrewarmThumbnails
-        let targetCount = discoverDailyTargetCount
+        let fixedTargetCount = PersistedDiscoverBatch.fixedPageSize
         let pageCursor = dailyRefreshPageCursor
         let testOverride = discoverRecallOverrideForTesting
+        let persistence = discoverPersistence
 
         discoverFetchTask = Task { @MainActor [weak self] in
             guard let self = self else { return }
-            let batch: RecommendationService.FinalizedRecommendationBatch
+            let persistedKeys = await persistence.collectAllActivePersistedIdentityKeys()
+            let feedbackForDaily = baseFeedbackSnap.mergingActivePersistedIdentityKeys(persistedKeys)
+
+            let dailyBatchResult: RecommendationService.FinalizedRecommendationBatch
+            var resolvedBaseline: PersonalAestheticBaseline? = nil
             if let testOverride {
-                batch = await testOverride(.dailyDigest)
+                dailyBatchResult = await testOverride(.dailyDigest)
             } else {
                 await AnimeQualityAndStyleService.shared.ensureAutoSilentInstallIfNeeded(isInMemoryOnly: isMemOnly)
-                let baseline = prewarm
+                resolvedBaseline = prewarm
                     ? await AnimeQualityAndStyleService.shared.buildOrRefreshPersonalBaseline(from: anchorRefs)
                     : nil
-                batch = await RecommendationService.shared.generateDailyDigest(
+                dailyBatchResult = await RecommendationService.shared.generateDailyDigest(
                     profile: profile,
                     ownership: ownership,
-                    feedback: feedbackSnap,
+                    feedback: feedbackForDaily,
                     auth: authSnap,
                     filterAI: filterAI,
                     strictScreenAspect: strictAspect,
                     allowNSFW: allowNSFW,
                     popularityStrategy: popStrategy,
                     prewarmThumbnails: prewarm,
-                    targetCount: targetCount,
+                    targetCount: fixedTargetCount,
                     pageOffset: pageCursor,
-                    personalBaseline: baseline
+                    personalBaseline: resolvedBaseline
                 )
             }
             guard !Task.isCancelled, self.discoverActiveRequestToken == requestToken else { return }
-            self.isDiscoverLoading = false
-            self.isSilentDiscoverPrewarming = false
 
-            guard !batch.candidates.isEmpty else {
+            if dailyBatchResult.candidates.isEmpty {
+                self.isDiscoverLoading = false
+                self.isSilentDiscoverPrewarming = false
                 if manual {
-                    self.discoverErrorMessage = "当前网络下暂未获取到新推荐，请稍后重试"
-                    self.showToast("当前网络下暂未获取到新推荐，请稍后重试")
+                    self.discoverErrorMessage = "当前网络下暂未获取到今日推荐，请稍后重试"
+                    self.showToast("当前网络下暂未获取到今日推荐，请稍后重试")
                 }
                 return
             }
 
             let now = Date()
             let todayKey = DailyDigestSnapshot.makeDateKey(for: now)
-            let snap = DailyDigestSnapshot(
+            let dailyPersisted = PersistedDiscoverBatch(
+                id: PersistedDiscoverBatch.makeDailyBatchId(for: todayKey),
+                mode: .dailyDigest,
                 dateKey: todayKey,
-                generatedAt: now,
-                isRead: self.selectedSection == .discover,
-                candidates: batch.candidates,
-                pages: [batch.candidates]
+                titleLabel: Self.formatDailyBatchTitle(dateKey: todayKey, generatedAt: now),
+                triggerSource: .scheduledDaily,
+                createdAt: now,
+                updatedAt: now,
+                expiresAt: now.addingTimeInterval(DiscoverFeedMode.dailyDigest.persistenceTTLSeconds),
+                isRead: self.selectedSection == .discover && self.discoverFeedMode == .dailyDigest,
+                verifiedCandidates: dailyBatchResult.candidates,
+                pendingUnverifiedPool: dailyBatchResult.remainingUnverifiedPool
             )
-            self.dailyDigestSnapshot = snap
-            self.discoverPaginationByMode[.dailyDigest] = DiscoverFeedPaginationSession(
-                verifiedPages: [batch.candidates],
-                currentPageIndex: 0,
-                pendingUnverifiedPool: batch.remainingUnverifiedPool,
-                auditContext: batch.auditContext,
-                accumulatedAnchors: Array(batch.visualAnchorsByKey.values)
-            )
-            self.saveDailyDigestToDisk(snap)
+
             self.recommendationFeedback.recordExposedBatch(
-                batch.candidates,
-                visualAnchorsByKey: batch.visualAnchorsByKey,
+                dailyBatchResult.candidates,
+                visualAnchorsByKey: dailyBatchResult.visualAnchorsByKey,
                 now: now
             )
             self.recommendationFeedback.pruneExpiredExposures(now: now)
             self.saveRecommendationFeedbackToDisk()
 
+            self.registerAndActivatePersistedBatch(
+                dailyPersisted,
+                auditContext: dailyBatchResult.auditContext,
+                visualAnchors: Array(dailyBatchResult.visualAnchorsByKey.values),
+                makeActiveInUI: true
+            )
+
+            // 每日特辑就绪后立即解除主界面 Loading，使每日特辑 0 等待可浏览；随后在后台串行接力同步更新「猜你喜欢」
+            self.isDiscoverLoading = false
+            self.isSilentDiscoverPrewarming = false
+
             if manual {
-                self.showToast("已更新今日灵感特辑（共 \(batch.candidates.count) 张，缩略图已就绪）")
+                self.showToast("已生成今日灵感特辑（保留 30 天），正在后台同步更新猜你喜欢")
             }
+
+            guard alsoSyncForYou, !Task.isCancelled else { return }
+            // 若为真实网络环境，礼貌间隔 380ms 后串行生成「猜你喜欢」每日同步批次（携带最新今日特辑防重键，确保双流 100% 零重复）
+            if testOverride == nil && !isMemOnly {
+                try? await Task.sleep(nanoseconds: 380_000_000)
+            }
+            guard !Task.isCancelled else { return }
+
+            await self.performBackgroundSyncedForYouGeneration(
+                profile: profile,
+                ownership: ownership,
+                auth: authSnap,
+                filterAI: filterAI,
+                strictAspect: strictAspect,
+                allowNSFW: allowNSFW,
+                popularityStrategy: popStrategy,
+                prewarm: prewarm,
+                personalBaseline: resolvedBaseline,
+                testOverride: testOverride
+            )
+            await self.runBackgroundPersistenceMaintenance()
         }
+    }
+
+    /// 单独补跑今日与每日特辑同步的「猜你喜欢」后台批次
+    private func triggerBackgroundSyncedForYouOnly() {
+        guard !isDiscoverLoading else { return }
+        rebuildDiscoverTasteProfile()
+        guard let profile = discoverTasteProfile else { return }
+        let ownership = LocalLibraryOwnershipIndex(wallpapers: wallpapers)
+        let anchorRefs = LocalAestheticAnchorRef.makeRefs(from: wallpapers)
+        let isMemOnly = isInMemoryOnly
+        let authSnap = currentSiteAuthBundle
+        let filterAI = discoverFilterAI
+        let strictAspect = discoverMatchScreenAspect
+        let allowNSFW = discoverAllowNSFW
+        let popStrategy = discoverPopularityStrategy
+        let prewarm = discoverPrewarmThumbnails
+        let testOverride = discoverRecallOverrideForTesting
+
+        Task { @MainActor [weak self] in
+            guard let self = self else { return }
+            var baseline: PersonalAestheticBaseline? = nil
+            if testOverride == nil {
+                await AnimeQualityAndStyleService.shared.ensureAutoSilentInstallIfNeeded(isInMemoryOnly: isMemOnly)
+                baseline = prewarm
+                    ? await AnimeQualityAndStyleService.shared.buildOrRefreshPersonalBaseline(from: anchorRefs)
+                    : nil
+            }
+            await self.performBackgroundSyncedForYouGeneration(
+                profile: profile,
+                ownership: ownership,
+                auth: authSnap,
+                filterAI: filterAI,
+                strictAspect: strictAspect,
+                allowNSFW: allowNSFW,
+                popularityStrategy: popStrategy,
+                prewarm: prewarm,
+                personalBaseline: baseline,
+                testOverride: testOverride
+            )
+        }
+    }
+
+    private func performBackgroundSyncedForYouGeneration(
+        profile: UserTasteProfile,
+        ownership: LocalLibraryOwnershipIndex,
+        auth: SiteAuthBundle,
+        filterAI: Bool,
+        strictAspect: Bool,
+        allowNSFW: Bool,
+        popularityStrategy: DiscoverPopularityStrategy,
+        prewarm: Bool,
+        personalBaseline: PersonalAestheticBaseline?,
+        testOverride: (@MainActor (DiscoverFeedMode) async -> RecommendationService.FinalizedRecommendationBatch)?
+    ) async {
+        let persistedKeys = await discoverPersistence.collectAllActivePersistedIdentityKeys()
+        var latestFeedback = recommendationFeedback
+        latestFeedback.pruneExpiredExposures()
+        let mergedFeedback = latestFeedback.mergingActivePersistedIdentityKeys(persistedKeys)
+
+        let fyBatchResult: RecommendationService.FinalizedRecommendationBatch
+        if let testOverride {
+            fyBatchResult = await testOverride(.forYou)
+        } else {
+            self.forYouPageCursor += 1
+            fyBatchResult = await RecommendationService.shared.fetchForYouRecommendations(
+                profile: profile,
+                ownership: ownership,
+                feedback: mergedFeedback,
+                auth: auth,
+                focusedClusterId: nil,
+                filterAI: filterAI,
+                strictScreenAspect: strictAspect,
+                allowNSFW: allowNSFW,
+                popularityStrategy: popularityStrategy,
+                prewarmThumbnails: prewarm,
+                page: self.forYouPageCursor,
+                targetCount: PersistedDiscoverBatch.fixedPageSize,
+                personalBaseline: personalBaseline
+            )
+        }
+        guard !Task.isCancelled, !fyBatchResult.candidates.isEmpty else { return }
+
+        let fyNow = Date()
+        let todayKey = DailyDigestSnapshot.makeDateKey(for: fyNow)
+        let fyPersisted = PersistedDiscoverBatch(
+            id: PersistedDiscoverBatch.makeForYouBatchId(at: fyNow),
+            mode: .forYou,
+            dateKey: todayKey,
+            titleLabel: Self.formatForYouBatchTitle(date: fyNow, source: .scheduledDaily),
+            triggerSource: .scheduledDaily,
+            createdAt: fyNow,
+            updatedAt: fyNow,
+            expiresAt: fyNow.addingTimeInterval(DiscoverFeedMode.forYou.persistenceTTLSeconds),
+            isRead: true,
+            verifiedCandidates: fyBatchResult.candidates,
+            pendingUnverifiedPool: fyBatchResult.remainingUnverifiedPool
+        )
+
+        self.recommendationFeedback.recordExposedBatch(
+            fyBatchResult.candidates,
+            visualAnchorsByKey: fyBatchResult.visualAnchorsByKey,
+            now: fyNow
+        )
+        self.recommendationFeedback.pruneExpiredExposures(now: fyNow)
+        self.saveRecommendationFeedbackToDisk()
+
+        // 若用户此时并未停留在旧的猜你喜欢历史批次上，自动将最新同步批次置为猜你喜欢默认批次
+        let shouldActivate = !(self.selectedSection == .discover && self.discoverFeedMode == .forYou && self.isViewingHistoricalBatch)
+        self.registerAndActivatePersistedBatch(
+            fyPersisted,
+            auditContext: fyBatchResult.auditContext,
+            visualAnchors: Array(fyBatchResult.visualAnchorsByKey.values),
+            makeActiveInUI: shouldActivate
+        )
     }
 
     public func rebuildDiscoverTasteProfile() {
@@ -322,74 +616,141 @@ extension AppCoordinator {
 
     /// 左侧边栏「灵感推荐」未读数量徽章（仅当今日特辑已生成且尚未点开浏览时显示）
     public var unreadDailyDiscoverBadgeCount: Int {
+        let todayKey = DailyDigestSnapshot.makeDateKey()
+        if let todayBatch = discoverHistoryByMode[.dailyDigest]?.first(where: { $0.dateKey == todayKey }) {
+            return todayBatch.isRead ? 0 : todayBatch.verifiedCandidates.count
+        }
         guard let snap = dailyDigestSnapshot,
-              snap.dateKey == DailyDigestSnapshot.makeDateKey(),
+              snap.dateKey == todayKey,
               !snap.isRead else {
             return 0
         }
         return snap.candidates.count
     }
 
-    /// 当前激活浏览模式下经过局部兴趣簇、横竖屏与 AI 开关过滤后的可见推荐候选列表
-    public var activeDiscoverCandidates: [RecommendationCandidate] {
-        let rawList: [RecommendationCandidate]
-        if let session = discoverPaginationByMode[discoverFeedMode],
-           session.verifiedPages.indices.contains(session.currentPageIndex) {
-            rawList = session.verifiedPages[session.currentPageIndex]
-        } else {
-            switch discoverFeedMode {
-            case .dailyDigest:
-                rawList = dailyDigestSnapshot?.candidates ?? []
-            case .forYou:
-                rawList = forYouCandidates
-            case .similarSeed:
-                rawList = similarSeedCandidates
-            }
-        }
+    // MARK: - 历史批次状态查询与固定 20 张自动向前补齐动态分页引擎
 
-        let prefersPortraitMonitor = (discoverTasteProfile?.targetAspectCategories.isEmpty == false)
-            && (discoverTasteProfile?.targetAspectCategories.isSubset(of: [.portrait]) == true)
-
-        return rawList.filter { item in
-            if discoverFilterAI && item.isAIGenerated {
-                return false
-            }
-            if !discoverAllowNSFW && item.isRestrictedNSFW {
-                return false
-            }
-            if discoverMatchScreenAspect && !prefersPortraitMonitor && item.aspectCategory == .portrait {
-                return false
-            }
-            if recommendationFeedback.dismissedCandidateKeys.contains(item.uniqueKey) {
-                return false
-            }
-            if let ak = item.normalizedArtistKey, recommendationFeedback.blockedArtists.contains(ak) {
-                return false
-            }
-            if let focusCluster = discoverFocusedClusterId, discoverFeedMode != .similarSeed {
-                if focusCluster == "collab_style" {
-                    return item.reason.kind == .collaborativeStyle || item.matchedClusterId == "collab_style"
-                }
-                if focusCluster == "fav_artists" {
-                    return item.reason.kind == .favoriteArtist || item.matchedClusterId == "fav_artists"
-                }
-                return item.matchedClusterId == focusCluster
-            }
-            return true
-        }
+    /// 当前推荐模式下的全部未过期历史批次（按时间倒序：最新在前）
+    public var currentModeHistoryBatches: [PersistedDiscoverBatch] {
+        discoverHistoryByMode[discoverFeedMode] ?? []
     }
 
-    // MARK: - 灵感推荐零风控多页浏览控制器（翻回已审页 0ms 瞬时直出 · 翻新页从大容量储备池按需抠脸懒审）
+    /// 当前推荐模式正在查看的持久化批次实体
+    public var currentActivePersistedBatch: PersistedDiscoverBatch? {
+        let list = currentModeHistoryBatches
+        if let activeId = activeBatchIdByMode[discoverFeedMode],
+           let hit = list.first(where: { $0.id == activeId }) {
+            return hit
+        }
+        return list.first
+    }
+
+    /// 当前是否正在回看非最新一期的往期历史推荐
+    public var isViewingHistoricalBatch: Bool {
+        let list = currentModeHistoryBatches
+        guard list.count > 1,
+              let currentId = activeBatchIdByMode[discoverFeedMode],
+              let firstId = list.first?.id else {
+            return false
+        }
+        return currentId != firstId
+    }
+
+    /// 判断单张候选是否通过当前视图筛选开关（当次会话未离开的 softDisliked 卡片保留原位展示模糊蒙版，离开后再剔除）
+    private func matchesActiveDiscoverDisplayFilters(
+        _ item: RecommendationCandidate,
+        in mode: DiscoverFeedMode
+    ) -> Bool {
+        if discoverFilterAI && item.isAIGenerated {
+            return false
+        }
+        if !discoverAllowNSFW && item.isRestrictedNSFW {
+            return false
+        }
+        let prefersPortraitMonitor = (discoverTasteProfile?.targetAspectCategories.isEmpty == false)
+            && (discoverTasteProfile?.targetAspectCategories.isSubset(of: [.portrait]) == true)
+        if discoverMatchScreenAspect && !prefersPortraitMonitor && item.aspectCategory == .portrait {
+            return false
+        }
+        if recommendationFeedback.dismissedCandidateKeys.contains(item.uniqueKey) {
+            return false
+        }
+        if let ak = item.normalizedArtistKey, recommendationFeedback.blockedArtists.contains(ak) {
+            return false
+        }
+        if let aname = item.authorName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !aname.isEmpty,
+           recommendationFeedback.blockedArtists.contains(aname) {
+            return false
+        }
+        if let focusCluster = discoverFocusedClusterId, mode != .similarSeed {
+            if focusCluster == "collab_style" {
+                return item.reason.kind == .collaborativeStyle || item.matchedClusterId == "collab_style"
+            }
+            if focusCluster == "fav_artists" {
+                return item.reason.kind == .favoriteArtist || item.matchedClusterId == "fav_artists"
+            }
+            return item.matchedClusterId == focusCluster
+        }
+        return true
+    }
+
+    /// 对指定模式的全部已审候选先执行展示过滤，再按固定每页 20 张动态切片（确保任意删除、剔除或筛选后后续图片自动向前补齐满 20 张）
+    public func effectiveFilteredDiscoverPages(for mode: DiscoverFeedMode) -> [[RecommendationCandidate]] {
+        let rawFlat: [RecommendationCandidate]
+        if let session = discoverPaginationByMode[mode] {
+            rawFlat = session.verifiedFlatCandidates
+        } else {
+            switch mode {
+            case .dailyDigest:
+                rawFlat = dailyDigestSnapshot?.pages?.flatMap { $0 } ?? dailyDigestSnapshot?.candidates ?? []
+            case .forYou:
+                rawFlat = forYouCandidates
+            case .similarSeed:
+                rawFlat = similarSeedCandidates
+            }
+        }
+        let filtered = rawFlat.filter { matchesActiveDiscoverDisplayFilters($0, in: mode) }
+        return PersistedDiscoverBatch.sliceIntoFixedPages(
+            filtered,
+            pageSize: PersistedDiscoverBatch.fixedPageSize
+        )
+    }
+
+    /// 当前激活浏览模式下经过局部兴趣簇、横竖屏与 AI 开关过滤且按每页固定 20 张自动向前补齐后的可见推荐候选列表
+    public var activeDiscoverCandidates: [RecommendationCandidate] {
+        let pages = effectiveFilteredDiscoverPages(for: discoverFeedMode)
+        guard !pages.isEmpty else { return [] }
+        let idx = max(0, min(pages.count - 1, discoverPaginationByMode[discoverFeedMode]?.currentPageIndex ?? 0))
+        return pages[idx]
+    }
+
+    /// 本地筛选条件切换时的响应（0ms 本地重排分页不破坏持久化快照；若当前页不足 20 张且储备池有余量则后台自动精审补齐）
+    internal func handleLocalDiscoverFilterChanged() {
+        let mode = discoverFeedMode
+        let pages = effectiveFilteredDiscoverPages(for: mode)
+        if var session = discoverPaginationByMode[mode] {
+            let maxValidIdx = max(0, pages.count - 1)
+            if session.currentPageIndex > maxValidIdx {
+                session.currentPageIndex = maxValidIdx
+                discoverPaginationByMode[mode] = session
+            }
+        }
+        syncActivePageSlice(for: mode, persistToDatabase: false)
+        scheduleAutoTopUpIfCurrentPageUnderfilled(for: mode)
+    }
+
+    // MARK: - 灵感推荐零风控多页浏览控制器（每页固定 20 张 · 不足 20 自动向前补齐 · 翻新页懒审增量持久化）
 
     public var currentDiscoverPaginationSession: DiscoverFeedPaginationSession? {
         discoverPaginationByMode[discoverFeedMode]
     }
 
     public var currentDiscoverPageIndex: Int {
-        guard let session = currentDiscoverPaginationSession, !session.verifiedPages.isEmpty else {
-            return 0
-        }
-        return max(0, min(session.verifiedPages.count - 1, session.currentPageIndex))
+        let pages = effectiveFilteredDiscoverPages(for: discoverFeedMode)
+        guard !pages.isEmpty else { return 0 }
+        let rawIdx = currentDiscoverPaginationSession?.currentPageIndex ?? 0
+        return max(0, min(pages.count - 1, rawIdx))
     }
 
     public var currentDiscoverPageNumber: Int {
@@ -397,7 +758,7 @@ extension AppCoordinator {
     }
 
     public var verifiedDiscoverPageCount: Int {
-        max(1, currentDiscoverPaginationSession?.verifiedPages.count ?? 1)
+        max(1, effectiveFilteredDiscoverPages(for: discoverFeedMode).count)
     }
 
     public var pendingUnverifiedDiscoverCount: Int {
@@ -405,17 +766,20 @@ extension AppCoordinator {
     }
 
     public var estimatedTotalDiscoverPages: Int {
-        let verified = verifiedDiscoverPageCount
+        let pages = effectiveFilteredDiscoverPages(for: discoverFeedMode)
+        let verifiedCount = max(1, pages.count)
         let pending = pendingUnverifiedDiscoverCount
-        guard pending > 0 else { return verified }
-        let pageUnit = (discoverFeedMode == .dailyDigest) ? max(12, discoverDailyTargetCount) : 20
-        // 考量端侧抠脸与视觉去重约淘汰 35%~45%，按保守系数估算剩余储备可产出的精品页数
-        let extraPages = max(1, (pending + pageUnit) / max(18, Int(Double(pageUnit) * 1.55)))
-        return verified + extraPages
+        guard pending > 0 else { return verifiedCount }
+        let pageUnit = PersistedDiscoverBatch.fixedPageSize
+        let lastPageDeficit = max(0, pageUnit - (pages.last?.count ?? 0))
+        let remainingAfterFillingCurrent = max(0, pending - Int(Double(lastPageDeficit) * 1.45))
+        guard remainingAfterFillingCurrent > 0 else { return verifiedCount }
+        let extraPages = max(1, (remainingAfterFillingCurrent + pageUnit) / max(18, Int(Double(pageUnit) * 1.55)))
+        return verifiedCount + extraPages
     }
 
     public var shouldShowDiscoverPaginationControls: Bool {
-        verifiedDiscoverPageCount > 1 || pendingUnverifiedDiscoverCount > 0 || isAuditingNextDiscoverPage
+        verifiedDiscoverPageCount > 1 || pendingUnverifiedDiscoverCount > 0 || isAuditingNextDiscoverPage || isAutoToppingUpDiscoverPage
     }
 
     public var canGoPreviousDiscoverPage: Bool {
@@ -430,25 +794,36 @@ extension AppCoordinator {
         return pendingUnverifiedDiscoverCount > 0
     }
 
-    /// 同步当前分页会话激活页至各模式主候选数组与快照
-    private func syncActivePageSlice(for mode: DiscoverFeedMode) {
-        guard let session = discoverPaginationByMode[mode],
-              session.verifiedPages.indices.contains(session.currentPageIndex) else {
-            return
+    /// 同步当前分页会话激活页至各模式主候选数组与后台 SQLite 持久化记录
+    internal func syncActivePageSlice(for mode: DiscoverFeedMode, persistToDatabase: Bool = true) {
+        let filteredPages = effectiveFilteredDiscoverPages(for: mode)
+        guard var session = discoverPaginationByMode[mode] else { return }
+        if !filteredPages.isEmpty && session.currentPageIndex >= filteredPages.count {
+            session.currentPageIndex = max(0, filteredPages.count - 1)
+            discoverPaginationByMode[mode] = session
         }
-        let slice = session.verifiedPages[session.currentPageIndex]
+        let slice: [RecommendationCandidate] = {
+            if filteredPages.indices.contains(session.currentPageIndex) {
+                return filteredPages[session.currentPageIndex]
+            }
+            return session.verifiedPages.first ?? []
+        }()
+
         switch mode {
         case .dailyDigest:
             if var snap = dailyDigestSnapshot {
                 snap.candidates = slice
                 snap.pages = session.verifiedPages
                 dailyDigestSnapshot = snap
-                saveDailyDigestToDisk(snap)
             }
         case .forYou:
             forYouCandidates = slice
         case .similarSeed:
             similarSeedCandidates = slice
+        }
+
+        if persistToDatabase {
+            syncActiveSessionToPersistence(for: mode)
         }
     }
 
@@ -459,52 +834,61 @@ extension AppCoordinator {
 
     public func goToDiscoverPage(_ targetIndex: Int) {
         let mode = discoverFeedMode
-        guard var session = discoverPaginationByMode[mode], !session.verifiedPages.isEmpty else {
+        let pages = effectiveFilteredDiscoverPages(for: mode)
+        guard var session = discoverPaginationByMode[mode], !pages.isEmpty else {
             return
         }
-        if session.verifiedPages.indices.contains(targetIndex) {
+        if pages.indices.contains(targetIndex) {
             session.currentPageIndex = targetIndex
             discoverPaginationByMode[mode] = session
-            syncActivePageSlice(for: mode)
+            syncActivePageSlice(for: mode, persistToDatabase: false)
+            scheduleAutoTopUpIfCurrentPageUnderfilled(for: mode)
             return
         }
-        if targetIndex == session.verifiedPages.count && !session.pendingUnverifiedPool.isEmpty {
+        if targetIndex == pages.count && !session.pendingUnverifiedPool.isEmpty {
             nextDiscoverPage()
         }
     }
 
     public func nextDiscoverPage() {
         let mode = discoverFeedMode
-        guard var session = discoverPaginationByMode[mode], !session.verifiedPages.isEmpty else {
+        let pages = effectiveFilteredDiscoverPages(for: mode)
+        guard var session = discoverPaginationByMode[mode], !session.verifiedFlatCandidates.isEmpty else {
             return
         }
-        let nextIdx = session.currentPageIndex + 1
-        // 1. 目标页已通过抠脸质检 -> 0ms 纯内存瞬时切页
-        if session.verifiedPages.indices.contains(nextIdx) {
+        let curIdx = currentDiscoverPageIndex
+        let nextIdx = curIdx + 1
+        // 1. 目标页已存在 -> 0ms 纯内存瞬时切页；若目标尾页不足 20 张且储备池仍有候选，自动后台补齐满 20 张
+        if pages.indices.contains(nextIdx) {
             session.currentPageIndex = nextIdx
             discoverPaginationByMode[mode] = session
-            syncActivePageSlice(for: mode)
+            syncActivePageSlice(for: mode, persistToDatabase: false)
+            scheduleAutoTopUpIfCurrentPageUnderfilled(for: mode)
             return
         }
 
-        // 2. 从单次召回的大容量未审储备池中按需懒执行端侧抠脸精审（无需重发 Pixiv 搜索，零风控）
+        // 2. 从大容量未审储备池中按需懒执行端侧抠脸精审（若当前页本身尚未满 20 张则连同缺口一并补齐 + 精审新页 20 张）
         guard !session.pendingUnverifiedPool.isEmpty,
               !isAuditingNextDiscoverPage,
               !isDiscoverLoading else {
             return
         }
 
+        discoverTopUpTask?.cancel()
+        isAutoToppingUpDiscoverPage = false
         isAuditingNextDiscoverPage = true
         if case .candidate = discoverPreviewSelection {
             discoverPreviewSelection = nil
         }
         let unverifiedSnap = session.pendingUnverifiedPool
-        let alreadyAccepted = session.verifiedPages.flatMap { $0 }
+        let alreadyAccepted = session.verifiedFlatCandidates
         let alreadyAnchors = session.accumulatedAnchors
         let ownership = LocalLibraryOwnershipIndex(wallpapers: wallpapers)
         var feedbackSnap = recommendationFeedback
         feedbackSnap.pruneExpiredExposures()
-        let pageSize = (mode == .dailyDigest) ? discoverDailyTargetCount : 20
+        let currentPageCount = pages.last?.count ?? PersistedDiscoverBatch.fixedPageSize
+        let deficitOnCurrentLastPage = max(0, PersistedDiscoverBatch.fixedPageSize - currentPageCount)
+        let auditTargetCount = PersistedDiscoverBatch.fixedPageSize + deficitOnCurrentLastPage
         let fallbackContext = RecommendationService.PageVisualAuditContext(
             seedForVisualRerank: mode == .similarSeed ? similarSeedDescriptor : nil,
             focusMode: similarExploreFocusMode,
@@ -529,7 +913,7 @@ extension AppCoordinator {
                 ownership: ownership,
                 feedback: feedbackSnap,
                 context: auditCtx,
-                targetPageSize: pageSize
+                targetPageSize: auditTargetCount
             )
             guard !Task.isCancelled, self.discoverActiveRequestToken == requestToken else {
                 if self.discoverActiveRequestToken == requestToken {
@@ -544,7 +928,11 @@ extension AppCoordinator {
 
             if nextBatch.candidates.isEmpty {
                 self.discoverPaginationByMode[mode] = latestSession
-                self.showToast("当前储备池剩余候选均未通过抠脸画功质检，可点击「换一批」拉取全新作品池")
+                self.syncActiveSessionToPersistence(for: mode)
+                let tip = (mode == .dailyDigest)
+                    ? "今日特辑储备池已全部质检完毕"
+                    : "当前储备池剩余候选均未通过抠脸画功质检，可点击「换一批」拉取全新作品池"
+                self.showToast(tip)
                 return
             }
 
@@ -557,11 +945,92 @@ extension AppCoordinator {
             self.recommendationFeedback.pruneExpiredExposures(now: now)
             self.saveRecommendationFeedbackToDisk()
 
-            latestSession.verifiedPages.append(nextBatch.candidates)
-            latestSession.currentPageIndex = latestSession.verifiedPages.count - 1
+            latestSession.verifiedFlatCandidates = PersistedDiscoverBatch.deduplicateOrderedCandidates(
+                latestSession.verifiedFlatCandidates + nextBatch.candidates
+            )
             latestSession.accumulatedAnchors.append(contentsOf: nextBatch.visualAnchorsByKey.values)
             self.discoverPaginationByMode[mode] = latestSession
-            self.syncActivePageSlice(for: mode)
+
+            let newFilteredPages = self.effectiveFilteredDiscoverPages(for: mode)
+            let targetPageIdx = min(nextIdx, max(0, newFilteredPages.count - 1))
+            self.discoverPaginationByMode[mode]?.currentPageIndex = targetPageIdx
+            self.syncActivePageSlice(for: mode, persistToDatabase: true)
+        }
+    }
+
+    /// 当当前页因删除单图、离开剔除不喜欢项或切换筛选开关导致不足 20 张且储备池仍有候选时，后台无感静默精审向前补齐至 20 张
+    internal func scheduleAutoTopUpIfCurrentPageUnderfilled(for mode: DiscoverFeedMode) {
+        guard !isInMemoryOnly,
+              !isDiscoverLoading,
+              !isAuditingNextDiscoverPage,
+              !isAutoToppingUpDiscoverPage,
+              let session = discoverPaginationByMode[mode],
+              !session.pendingUnverifiedPool.isEmpty else {
+            return
+        }
+        let pages = effectiveFilteredDiscoverPages(for: mode)
+        let curIdx = max(0, min(max(0, pages.count - 1), session.currentPageIndex))
+        let currentVisibleCount = pages.indices.contains(curIdx) ? pages[curIdx].count : 0
+        let deficit = PersistedDiscoverBatch.fixedPageSize - currentVisibleCount
+        guard deficit > 0 else { return }
+
+        let targetBatchId = session.batchId
+        let unverifiedSnap = session.pendingUnverifiedPool
+        let alreadyAccepted = session.verifiedFlatCandidates
+        let alreadyAnchors = session.accumulatedAnchors
+        let ownership = LocalLibraryOwnershipIndex(wallpapers: wallpapers)
+        var feedbackSnap = recommendationFeedback
+        feedbackSnap.pruneExpiredExposures()
+        let fallbackContext = RecommendationService.PageVisualAuditContext(
+            seedForVisualRerank: mode == .similarSeed ? similarSeedDescriptor : nil,
+            focusMode: similarExploreFocusMode,
+            personalBaseline: nil,
+            maxPerArtistPerPage: (mode == .similarSeed && similarExploreFocusMode == .sameArtist) ? 0 : 3,
+            maxPerTagPerPage: 2,
+            prewarmThumbnails: discoverPrewarmThumbnails,
+            allowNSFW: discoverAllowNSFW,
+            auth: currentSiteAuthBundle
+        )
+        let auditCtx = session.auditContext ?? fallbackContext
+
+        isAutoToppingUpDiscoverPage = true
+        discoverTopUpTask?.cancel()
+        discoverTopUpTask = Task { @MainActor [weak self] in
+            guard let self = self else { return }
+            let topUpBatch = await RecommendationService.shared.auditNextRecommendationPage(
+                unverifiedPool: unverifiedSnap,
+                alreadyAcceptedAcrossPages: alreadyAccepted,
+                alreadyAcceptedAnchors: alreadyAnchors,
+                ownership: ownership,
+                feedback: feedbackSnap,
+                context: auditCtx,
+                targetPageSize: max(deficit, 4)
+            )
+            self.isAutoToppingUpDiscoverPage = false
+            guard !Task.isCancelled,
+                  var latestSession = self.discoverPaginationByMode[mode],
+                  latestSession.batchId == targetBatchId else {
+                return
+            }
+
+            latestSession.pendingUnverifiedPool = topUpBatch.remainingUnverifiedPool
+            if !topUpBatch.candidates.isEmpty {
+                let now = Date()
+                self.recommendationFeedback.recordExposedBatch(
+                    topUpBatch.candidates,
+                    visualAnchorsByKey: topUpBatch.visualAnchorsByKey,
+                    now: now
+                )
+                self.recommendationFeedback.pruneExpiredExposures(now: now)
+                self.saveRecommendationFeedbackToDisk()
+
+                latestSession.verifiedFlatCandidates = PersistedDiscoverBatch.deduplicateOrderedCandidates(
+                    latestSession.verifiedFlatCandidates + topUpBatch.candidates
+                )
+                latestSession.accumulatedAnchors.append(contentsOf: topUpBatch.visualAnchorsByKey.values)
+            }
+            self.discoverPaginationByMode[mode] = latestSession
+            self.syncActivePageSlice(for: mode, persistToDatabase: true)
         }
     }
 
@@ -570,40 +1039,77 @@ extension AppCoordinator {
         rebuildDiscoverTasteProfile()
         let todayKey = DailyDigestSnapshot.makeDateKey()
 
-        if var snap = dailyDigestSnapshot, snap.dateKey == todayKey {
-            if !snap.isRead {
-                snap.isRead = true
-                dailyDigestSnapshot = snap
-                saveDailyDigestToDisk(snap)
-            }
-            if snap.candidates.isEmpty && !isDiscoverLoading && !isInMemoryOnly {
-                refreshCurrentDiscoverFeed(forceNextBatch: false)
+        // 若存在未读的今日特辑，进入时自动标记已读并同步持久化
+        if let todayIdx = discoverHistoryByMode[.dailyDigest]?.firstIndex(where: { $0.dateKey == todayKey }) {
+            if discoverHistoryByMode[.dailyDigest]?[todayIdx].isRead == false {
+                discoverHistoryByMode[.dailyDigest]?[todayIdx].isRead = true
+                let batchId = discoverHistoryByMode[.dailyDigest]![todayIdx].id
+                if dailyDigestSnapshot?.dateKey == todayKey {
+                    dailyDigestSnapshot?.isRead = true
+                }
+                Task { await discoverPersistence.markBatchRead(id: batchId, isRead: true) }
             }
             return
         }
 
-        if !(discoverTasteProfile?.isColdStart ?? false) && !isInMemoryOnly {
-            refreshCurrentDiscoverFeed(forceNextBatch: false)
+        if var snap = dailyDigestSnapshot, snap.dateKey == todayKey {
+            if !snap.isRead {
+                snap.isRead = true
+                dailyDigestSnapshot = snap
+            }
+            return
+        }
+
+        // 若本地已有近期未过期的历史特辑（如今天尚未到达每日固定更新时间），直接展示该历史期，绝不抢跑刷新！
+        if !(discoverHistoryByMode[.dailyDigest]?.isEmpty ?? true) {
+            checkAndCatchUpDailyDigestIfNeeded()
+            return
+        }
+
+        if isDiscoverHistoryLoaded && !(discoverTasteProfile?.isColdStart ?? false) && !isInMemoryOnly && !isDiscoverLoading {
+            checkAndCatchUpDailyDigestIfNeeded()
+            if !isDiscoverLoading && (discoverHistoryByMode[.dailyDigest]?.isEmpty ?? true) {
+                triggerBackgroundDailyDigestPrewarm(manual: false)
+            }
         }
     }
 
-    /// 切换推荐浏览模式（每日特辑 / 猜你喜欢 / 相似画风）
+    /// 切换推荐浏览模式（每日特辑 / 猜你喜欢 / 以图寻觅）：切换前自动清理当前页不持久化的不喜欢模糊卡片
     public func selectDiscoverFeedMode(_ mode: DiscoverFeedMode) {
         guard discoverFeedMode != mode else { return }
+        purgeSoftDislikedDiscoverCandidatesOnLeave()
         discoverFeedMode = mode
         discoverErrorMessage = nil
 
         switch mode {
         case .dailyDigest:
-            if (dailyDigestSnapshot?.candidates.isEmpty ?? true) && !isDiscoverLoading && !isInMemoryOnly {
-                refreshCurrentDiscoverFeed(forceNextBatch: false)
+            if let activeBatch = currentActivePersistedBatch, discoverPaginationByMode[.dailyDigest] == nil {
+                restoreBatchIntoModeSession(activeBatch, updateSeedState: false)
+            } else if (discoverHistoryByMode[.dailyDigest]?.isEmpty ?? true)
+                        && (dailyDigestSnapshot?.candidates.isEmpty ?? true)
+                        && !isDiscoverLoading
+                        && !isInMemoryOnly
+                        && !(discoverTasteProfile?.isColdStart ?? false) {
+                triggerBackgroundDailyDigestPrewarm(manual: false)
             }
         case .forYou:
-            if forYouCandidates.isEmpty && !isDiscoverLoading && !isInMemoryOnly {
+            if let activeBatch = currentActivePersistedBatch, discoverPaginationByMode[.forYou] == nil {
+                restoreBatchIntoModeSession(activeBatch, updateSeedState: false)
+            } else if (discoverHistoryByMode[.forYou]?.isEmpty ?? true)
+                        && forYouCandidates.isEmpty
+                        && !isDiscoverLoading
+                        && !isInMemoryOnly {
                 refreshCurrentDiscoverFeed(forceNextBatch: false)
             }
         case .similarSeed:
-            if similarSeedCandidates.isEmpty, similarSeedDescriptor != nil, !isDiscoverLoading, !isInMemoryOnly {
+            if similarSeedDescriptor == nil,
+               !hasExplicitlyEnteredSimilarDropzone,
+               let activeBatch = currentActivePersistedBatch {
+                restoreBatchIntoModeSession(activeBatch, updateSeedState: true)
+            } else if similarSeedCandidates.isEmpty,
+                      similarSeedDescriptor != nil,
+                      !isDiscoverLoading,
+                      !isInMemoryOnly {
                 refreshCurrentDiscoverFeed(forceNextBatch: false)
             }
         }
@@ -633,8 +1139,9 @@ extension AppCoordinator {
         activateSimilarSeed(seed, pushCurrentToHistory: discoverFeedMode == .similarSeed)
     }
 
-    /// 统一激活「以图寻觅」种子，自动维护接力历史栈、端侧 Vision 视觉特征提取与无 ID 静默逆向识图桥接
+    /// 统一激活「以图寻觅」种子，自动维护接力历史栈、24 小时持久化秒恢复、端侧 Vision 视觉特征提取与无 ID 静默逆向识图桥接
     public func activateSimilarSeed(_ newSeed: SeedWallpaperDescriptor, pushCurrentToHistory: Bool = true) {
+        purgeSoftDislikedDiscoverCandidatesOnLeave()
         similarSeedBridgeTask?.cancel()
         similarSeedBridgeTask = nil
 
@@ -648,6 +1155,28 @@ extension AppCoordinator {
             }
         }
 
+        self.hasExplicitlyEnteredSimilarDropzone = false
+        self.similarSeedPageCursor = 0
+        self.similarExploreFocusMode = .comprehensive
+        self.similarActiveAnchorTags = nil
+        self.discoverFocusedClusterId = nil
+        self.discoverFeedMode = .similarSeed
+        if selectedSection != .discover {
+            selectedSection = .discover
+        }
+
+        // 若 24 小时持久化记录中已存在该种子的有效检索结果，0ms 直接恢复免重发网络请求
+        let lookupKey = newSeed.persistenceLookupKey(focusMode: .comprehensive, activeAnchorTags: nil)
+        if let cachedBatch = (discoverHistoryByMode[.similarSeed] ?? []).first(where: {
+            !$0.isExpired() && $0.seedLookupKey == lookupKey && !$0.verifiedCandidates.isEmpty
+        }) {
+            let mergedSeed = cachedBatch.seedDescriptor ?? newSeed
+            self.similarSeedDescriptor = mergedSeed
+            restoreBatchIntoModeSession(cachedBatch, updateSeedState: false)
+            prepareSeedFeaturesAndBridgeIfNeeded(for: mergedSeed)
+            return
+        }
+
         var initialSeed = newSeed
         if !initialSeed.hasUpstreamPlatformIdentity,
            initialSeed.localFileURL != nil,
@@ -658,14 +1187,7 @@ extension AppCoordinator {
         self.similarSeedDescriptor = initialSeed
         self.similarSeedCandidates = []
         self.discoverPaginationByMode[.similarSeed] = nil
-        self.similarSeedPageCursor = 0
-        self.similarExploreFocusMode = .comprehensive
-        self.similarActiveAnchorTags = nil
-        self.discoverFocusedClusterId = nil
-        self.discoverFeedMode = .similarSeed
-        if selectedSection != .discover {
-            selectedSection = .discover
-        }
+        self.activeBatchIdByMode[.similarSeed] = nil
 
         prepareSeedFeaturesAndBridgeIfNeeded(for: initialSeed)
         if !isInMemoryOnly {
@@ -683,26 +1205,40 @@ extension AppCoordinator {
         activateSimilarSeed(previous, pushCurrentToHistory: false)
     }
 
-    /// 清空当前选定种子，回到「以图寻觅」灵感投放台以便重新拖图、粘贴或挑选新种子
+    /// 清空当前选定种子，回到「以图寻觅」灵感投放台（24 小时内的寻觅历史记录仍保留在投放台供随时一键切回）
     public func clearSimilarSeedToDropzone() {
+        purgeSoftDislikedDiscoverCandidatesOnLeave()
+        hasExplicitlyEnteredSimilarDropzone = true
         similarSeedBridgeTask?.cancel()
         similarSeedBridgeTask = nil
         discoverFetchTask?.cancel()
+        discoverTopUpTask?.cancel()
         isDiscoverLoading = false
+        isAutoToppingUpDiscoverPage = false
         discoverErrorMessage = nil
         similarSeedDescriptor = nil
         similarSeedCandidates = []
         discoverPaginationByMode[.similarSeed] = nil
+        activeBatchIdByMode[.similarSeed] = nil
         similarSeedPageCursor = 0
         similarActiveAnchorTags = nil
     }
 
-    /// 切换「以图寻觅」探索维度（综合同画风 / 同画师佳作 / 同色调搭子）
+    /// 切换「以图寻觅」探索维度（综合同画风 / 同画师佳作 / 同色调搭子）：若 24h 内已有该维度持久化记录则秒切恢复
     public func setSimilarExploreFocusMode(_ mode: SimilarExploreFocusMode) {
         guard similarExploreFocusMode != mode else { return }
+        purgeSoftDislikedDiscoverCandidatesOnLeave()
         similarExploreFocusMode = mode
         similarSeedPageCursor = 0
-        if !isInMemoryOnly, similarSeedDescriptor != nil {
+        guard let seed = similarSeedDescriptor else { return }
+        let lookupKey = seed.persistenceLookupKey(focusMode: mode, activeAnchorTags: similarActiveAnchorTags)
+        if let cachedBatch = (discoverHistoryByMode[.similarSeed] ?? []).first(where: {
+            !$0.isExpired() && $0.seedLookupKey == lookupKey && !$0.verifiedCandidates.isEmpty
+        }) {
+            restoreBatchIntoModeSession(cachedBatch, updateSeedState: false)
+            return
+        }
+        if !isInMemoryOnly {
             refreshCurrentDiscoverFeed(forceNextBatch: false)
         }
     }
@@ -1076,39 +1612,82 @@ extension AppCoordinator {
             // 若用户在桥接完成前尚未手动自定义标签过滤，保持全选最新融合标签并无感触发一次协同增强重召回
             if unlockedNewIdentity && self.discoverFeedMode == .similarSeed {
                 self.similarSeedPageCursor = 0
-                self.refreshCurrentDiscoverFeed(forceNextBatch: false)
+                self.refreshCurrentDiscoverFeed(forceNextBatch: true)
             }
         }
     }
 
-    /// 刷新当前激活的推荐流（forceNextBatch == true 表示用户主动点击「换一批」向后翻页，100% 排除已推荐过的壁纸；主动刷新立即清空旧列表不留残影）
+    /// 刷新当前激活的推荐流（每日特辑当天生成后严格锁定不再重刷；猜你喜欢「换一批」追加新 7 天持久化批次；以图寻觅持久化 1 天）
     public func refreshCurrentDiscoverFeed(forceNextBatch: Bool) {
+        purgeSoftDislikedDiscoverCandidatesOnLeave()
         rebuildDiscoverTasteProfile()
         guard let profile = discoverTasteProfile else { return }
 
         let mode = discoverFeedMode
+
+        // 1. 每日特辑一天固定一次：若今日特辑已持久化锁定，直接切换到今日特辑展示，绝不重复请求覆盖
+        if mode == .dailyDigest && hasLockedTodayDailyDigest && discoverRecallOverrideForTesting == nil {
+            let todayKey = DailyDigestSnapshot.makeDateKey()
+            if let todayBatch = discoverHistoryByMode[.dailyDigest]?.first(where: { $0.dateKey == todayKey }) {
+                selectPersistedDiscoverBatch(todayBatch.id, in: .dailyDigest)
+            }
+            return
+        }
+
+        // 2. 非强制换一批时，若对应模式已有未过期的持久化记录，0ms 直接复用无需请求远端
+        if !forceNextBatch && discoverRecallOverrideForTesting == nil {
+            switch mode {
+            case .dailyDigest:
+                if let latest = discoverHistoryByMode[.dailyDigest]?.first, !latest.isExpired() {
+                    restoreBatchIntoModeSession(latest, updateSeedState: false)
+                    return
+                }
+            case .forYou:
+                if let latest = discoverHistoryByMode[.forYou]?.first, !latest.isExpired() {
+                    restoreBatchIntoModeSession(latest, updateSeedState: false)
+                    return
+                }
+            case .similarSeed:
+                if let seed = similarSeedDescriptor {
+                    let lookupKey = seed.persistenceLookupKey(
+                        focusMode: similarExploreFocusMode,
+                        activeAnchorTags: similarActiveAnchorTags
+                    )
+                    if let hit = (discoverHistoryByMode[.similarSeed] ?? []).first(where: {
+                        !$0.isExpired() && $0.seedLookupKey == lookupKey && !$0.verifiedCandidates.isEmpty
+                    }) {
+                        restoreBatchIntoModeSession(hit, updateSeedState: false)
+                        return
+                    }
+                }
+            }
+        }
+
         discoverFetchTask?.cancel()
+        discoverTopUpTask?.cancel()
         let requestToken = UUID()
         discoverActiveRequestToken = requestToken
         isAuditingNextDiscoverPage = false
+        isAutoToppingUpDiscoverPage = false
         isSilentDiscoverPrewarming = false
         resetDiscoverFeedForActiveSearch(mode: mode)
         isDiscoverLoading = true
 
         let ownership = LocalLibraryOwnershipIndex(wallpapers: wallpapers)
-        var feedbackSnap = recommendationFeedback
-        feedbackSnap.pruneExpiredExposures()
+        var baseFeedbackSnap = recommendationFeedback
+        baseFeedbackSnap.pruneExpiredExposures()
         let authSnap = currentSiteAuthBundle
         let filterAI = discoverFilterAI
         let strictAspect = discoverMatchScreenAspect
         let allowNSFW = discoverAllowNSFW
         let popStrategy = discoverPopularityStrategy
         let prewarm = discoverPrewarmThumbnails
-        let dailyTarget = discoverDailyTargetCount
+        let fixedTarget = PersistedDiscoverBatch.fixedPageSize
         let focusCluster = discoverFocusedClusterId
         let seedSnap = similarSeedDescriptor
         let simFocusMode = similarExploreFocusMode
         let simActiveTags = similarActiveAnchorTags
+        let persistence = discoverPersistence
 
         if forceNextBatch {
             switch mode {
@@ -1129,12 +1708,16 @@ extension AppCoordinator {
 
         discoverFetchTask = Task { @MainActor [weak self] in
             guard let self = self else { return }
+            let persistedKeys = await persistence.collectAllActivePersistedIdentityKeys()
+            var feedbackSnap = baseFeedbackSnap.mergingActivePersistedIdentityKeys(persistedKeys)
+
             var batch: RecommendationService.FinalizedRecommendationBatch
+            var resolvedBaseline: PersonalAestheticBaseline? = nil
             if let testOverride {
                 batch = await testOverride(mode)
             } else {
                 await AnimeQualityAndStyleService.shared.ensureAutoSilentInstallIfNeeded(isInMemoryOnly: isMemOnly)
-                let baseline = prewarm
+                resolvedBaseline = prewarm
                     ? await AnimeQualityAndStyleService.shared.buildOrRefreshPersonalBaseline(from: anchorRefs)
                     : nil
 
@@ -1149,7 +1732,7 @@ extension AppCoordinator {
                     allowNSFW: allowNSFW,
                     popularityStrategy: popStrategy,
                     prewarm: prewarm,
-                    dailyTarget: dailyTarget,
+                    dailyTarget: fixedTarget,
                     focusCluster: focusCluster,
                     seedSnap: seedSnap,
                     simFocusMode: simFocusMode,
@@ -1157,22 +1740,26 @@ extension AppCoordinator {
                     dailyPage: dailyPage,
                     fyPage: fyPage,
                     simPage: simPage,
-                    personalBaseline: baseline
+                    personalBaseline: resolvedBaseline
                 )
 
-                // 若用户连续多次点击「换一批」已耗尽某细分方向近期未见库存，自动清理最早一半曝光历史并回绕页码重新洗牌，避免空屏死锁
+                // 若连续多次「换一批」耗尽细分方向未见库存，保留当前仍在持久化有效期内的图片不重推，仅释放更早的旧曝光历史并回绕页码
                 if batch.candidates.isEmpty && forceNextBatch && !feedbackSnap.recentDailyExposedAt.isEmpty {
-                    let sortedKeys = feedbackSnap.recentDailyExposedAt.sorted { $0.value < $1.value }.map(\.key)
-                    let dropCount = max(1, sortedKeys.count / 2)
-                    for k in sortedKeys.prefix(dropCount) {
-                        feedbackSnap.recentDailyExposedAt.removeValue(forKey: k)
-                        self.recommendationFeedback.recentDailyExposedAt.removeValue(forKey: k)
+                    let sortedKeys = self.recommendationFeedback.recentDailyExposedAt
+                        .filter { !persistedKeys.contains($0.key) }
+                        .sorted { $0.value < $1.value }
+                        .map(\.key)
+                    if !sortedKeys.isEmpty {
+                        let dropCount = max(1, sortedKeys.count / 2)
+                        for k in sortedKeys.prefix(dropCount) {
+                            self.recommendationFeedback.recentDailyExposedAt.removeValue(forKey: k)
+                        }
                     }
-                    if feedbackSnap.recentExposedVisualRecords.count > 1 {
-                        let vDrop = max(1, feedbackSnap.recentExposedVisualRecords.count / 2)
-                        feedbackSnap.recentExposedVisualRecords.removeFirst(vDrop)
-                        self.recommendationFeedback.recentExposedVisualRecords = feedbackSnap.recentExposedVisualRecords
+                    if self.recommendationFeedback.recentExposedVisualRecords.count > 1 {
+                        let vDrop = max(1, self.recommendationFeedback.recentExposedVisualRecords.count / 2)
+                        self.recommendationFeedback.recentExposedVisualRecords.removeFirst(vDrop)
                     }
+                    feedbackSnap = self.recommendationFeedback.mergingActivePersistedIdentityKeys(persistedKeys)
                     self.dailyRefreshPageCursor = 0
                     self.forYouPageCursor = 1
                     self.similarSeedPageCursor = 0
@@ -1187,7 +1774,7 @@ extension AppCoordinator {
                         allowNSFW: allowNSFW,
                         popularityStrategy: popStrategy,
                         prewarm: prewarm,
-                        dailyTarget: dailyTarget,
+                        dailyTarget: fixedTarget,
                         focusCluster: focusCluster,
                         seedSnap: seedSnap,
                         simFocusMode: simFocusMode,
@@ -1195,7 +1782,7 @@ extension AppCoordinator {
                         dailyPage: 0,
                         fyPage: 1,
                         simPage: 0,
-                        personalBaseline: baseline
+                        personalBaseline: resolvedBaseline
                     )
                 }
             }
@@ -1205,12 +1792,12 @@ extension AppCoordinator {
             self.isSilentDiscoverPrewarming = false
 
             if batch.candidates.isEmpty {
-                self.discoverErrorMessage = "暂未找到符合当前筛选与网络环境的新壁纸，可尝试关闭严格比例限制或点击重试"
+                self.discoverErrorMessage = "暂未找到符合当前筛选与网络环境的新壁纸，可尝试放宽比例限制或点击重试"
                 return
             }
 
             let now = Date()
-            // 全量记录本批展示的每一张壁纸同源 ID、MD5 与 128-bit 视觉感知签名，杜绝下一次「换一批」再次出现
+            let todayKey = DailyDigestSnapshot.makeDateKey(for: now)
             self.recommendationFeedback.recordExposedBatch(
                 batch.candidates,
                 visualAnchorsByKey: batch.visualAnchorsByKey,
@@ -1219,32 +1806,95 @@ extension AppCoordinator {
             self.recommendationFeedback.pruneExpiredExposures(now: now)
             self.saveRecommendationFeedbackToDisk()
 
-            self.discoverPaginationByMode[mode] = DiscoverFeedPaginationSession(
-                verifiedPages: [batch.candidates],
-                currentPageIndex: 0,
-                pendingUnverifiedPool: batch.remainingUnverifiedPool,
-                auditContext: batch.auditContext,
-                accumulatedAnchors: Array(batch.visualAnchorsByKey.values)
-            )
-
+            let persistedBatch: PersistedDiscoverBatch
             switch mode {
             case .dailyDigest:
-                let todayKey = DailyDigestSnapshot.makeDateKey(for: now)
-                let snap = DailyDigestSnapshot(
+                persistedBatch = PersistedDiscoverBatch(
+                    id: PersistedDiscoverBatch.makeDailyBatchId(for: todayKey),
+                    mode: .dailyDigest,
                     dateKey: todayKey,
-                    generatedAt: now,
+                    titleLabel: Self.formatDailyBatchTitle(dateKey: todayKey, generatedAt: now),
+                    triggerSource: .scheduledDaily,
+                    createdAt: now,
+                    updatedAt: now,
+                    expiresAt: now.addingTimeInterval(DiscoverFeedMode.dailyDigest.persistenceTTLSeconds),
                     isRead: self.selectedSection == .discover,
-                    candidates: batch.candidates,
-                    pages: [batch.candidates]
+                    verifiedCandidates: batch.candidates,
+                    pendingUnverifiedPool: batch.remainingUnverifiedPool
                 )
-                self.dailyDigestSnapshot = snap
-                self.saveDailyDigestToDisk(snap)
 
             case .forYou:
-                self.forYouCandidates = batch.candidates
+                persistedBatch = PersistedDiscoverBatch(
+                    id: PersistedDiscoverBatch.makeForYouBatchId(at: now),
+                    mode: .forYou,
+                    dateKey: todayKey,
+                    titleLabel: Self.formatForYouBatchTitle(date: now, source: .manualRefresh),
+                    triggerSource: .manualRefresh,
+                    createdAt: now,
+                    updatedAt: now,
+                    expiresAt: now.addingTimeInterval(DiscoverFeedMode.forYou.persistenceTTLSeconds),
+                    isRead: true,
+                    focusedClusterId: focusCluster,
+                    verifiedCandidates: batch.candidates,
+                    pendingUnverifiedPool: batch.remainingUnverifiedPool
+                )
 
             case .similarSeed:
-                self.similarSeedCandidates = batch.candidates
+                let lookupKey = seedSnap?.persistenceLookupKey(
+                    focusMode: simFocusMode,
+                    activeAnchorTags: simActiveTags
+                ) ?? UUID().uuidString.lowercased()
+                persistedBatch = PersistedDiscoverBatch(
+                    id: PersistedDiscoverBatch.makeSimilarBatchId(lookupKey: lookupKey),
+                    mode: .similarSeed,
+                    dateKey: todayKey,
+                    seedLookupKey: lookupKey,
+                    titleLabel: Self.formatSimilarBatchTitle(seed: seedSnap, focusMode: simFocusMode, date: now),
+                    triggerSource: .seedSearch,
+                    createdAt: now,
+                    updatedAt: now,
+                    expiresAt: now.addingTimeInterval(DiscoverFeedMode.similarSeed.persistenceTTLSeconds),
+                    isRead: true,
+                    seedDescriptor: seedSnap,
+                    similarFocusMode: simFocusMode,
+                    activeAnchorTags: simActiveTags.map { Array($0).sorted() },
+                    verifiedCandidates: batch.candidates,
+                    pendingUnverifiedPool: batch.remainingUnverifiedPool
+                )
+            }
+
+            self.registerAndActivatePersistedBatch(
+                persistedBatch,
+                auditContext: batch.auditContext,
+                visualAnchors: Array(batch.visualAnchorsByKey.values),
+                makeActiveInUI: true
+            )
+            self.scheduleAutoTopUpIfCurrentPageUnderfilled(for: mode)
+
+            // 若本次是在首次冷启动/首进时生成了今日每日特辑，且尚无今日同步的猜你喜欢，后台自动串行同步生成一批猜你喜欢
+            if mode == .dailyDigest && testOverride == nil && !isMemOnly {
+                if Self.shouldCatchUpDailySyncedForYou(
+                    autoRefreshEnabled: true,
+                    hasTodayDailyDigest: true,
+                    existingForYouBatches: self.discoverHistoryByMode[.forYou] ?? [],
+                    isColdStart: false,
+                    now: now
+                ) {
+                    try? await Task.sleep(nanoseconds: 380_000_000)
+                    guard !Task.isCancelled else { return }
+                    await self.performBackgroundSyncedForYouGeneration(
+                        profile: profile,
+                        ownership: ownership,
+                        auth: authSnap,
+                        filterAI: filterAI,
+                        strictAspect: strictAspect,
+                        allowNSFW: allowNSFW,
+                        popularityStrategy: popStrategy,
+                        prewarm: prewarm,
+                        personalBaseline: resolvedBaseline,
+                        testOverride: nil
+                    )
+                }
             }
         }
     }
@@ -2201,6 +2851,8 @@ extension AppCoordinator {
             )
             saveRecommendationFeedbackToDisk()
             rebuildDiscoverTasteProfile()
+            // 用户在未离开页面前点击恢复：将恢复的卡片重新写回当前持久化批次
+            syncActiveSessionToPersistence(for: discoverFeedMode)
             if !silentToast {
                 showToast("已恢复《\(candidate.title)》，刚记录的负向权重已无损撤销")
             }
@@ -2212,7 +2864,7 @@ extension AppCoordinator {
         }
         guard let profile = discoverTasteProfile else { return }
 
-        // 第 0ms 先同步完成轻量元数据贝叶斯归因与老虎机种子降权，确保 UI 蒙版零延迟响应且立即支持点回撤销
+        // 第 0ms 先同步完成轻量元数据贝叶斯归因与老虎机种子降权，保留当前页模糊蒙版防手抖点回；同时立即从后台持久化数据库剔除该图（不喜欢的绝不持久化）
         let tx = DislikeSteeringEngine.recordDislike(
             into: &recommendationFeedback,
             candidate: candidate,
@@ -2221,6 +2873,7 @@ extension AppCoordinator {
         )
         saveRecommendationFeedbackToDisk()
         rebuildDiscoverTasteProfile()
+        syncActiveSessionToPersistence(for: discoverFeedMode)
 
         if !silentToast {
             showToast("已标记不喜欢，后续推荐将自动调整画风与搜索方向（再次点击可恢复）")
@@ -2295,12 +2948,117 @@ extension AppCoordinator {
         rebuildDiscoverTasteProfile()
     }
 
+    // MARK: - 离开页面时自动剔除未持久化的「不喜欢」卡片、单图/单批删除与历史回看管理
+
+    /// 当用户切换模式、切换历史批次、离开灵感推荐页或关闭窗口时，将当次标记为「不喜欢」的模糊卡片从内存与持久化库中彻底清理，并使后续卡片自动向前补齐满 20 张
+    public func purgeSoftDislikedDiscoverCandidatesOnLeave() {
+        let dislikedKeys = recommendationFeedback.softDislikedCandidateKeys
+        guard !dislikedKeys.isEmpty else { return }
+
+        recommendationFeedback.dismissedCandidateKeys.formUnion(dislikedKeys)
+        recommendationFeedback.softDislikedCandidateKeys.removeAll()
+        for key in dislikedKeys {
+            recommendationFeedback.reversalTransactions.removeValue(forKey: key)
+        }
+        saveRecommendationFeedbackToDisk()
+        removeCandidatesAcrossMemoryAndPersistence(candidateKeys: dislikedKeys)
+    }
+
+    /// 纯删除单张持久化推荐图片（立即从列表与 SQLite 持久化记录移除，后续卡片自动向前补齐 20 张，记入不再重复推荐但不扣画风偏好分）
+    public func deletePersistedDiscoverCandidate(_ candidate: RecommendationCandidate) {
+        if isCandidateSoftDisliked(candidate) {
+            _ = DislikeSteeringEngine.revertDislike(
+                in: &recommendationFeedback,
+                candidateKey: candidate.uniqueKey
+            )
+        }
+        recommendationFeedback.dismissedCandidateKeys.insert(candidate.uniqueKey)
+        saveRecommendationFeedbackToDisk()
+        if case .candidate(let key) = discoverPreviewSelection, key == candidate.uniqueKey {
+            discoverPreviewSelection = nil
+        }
+        if inspectingDiscoverCandidate?.uniqueKey == candidate.uniqueKey {
+            inspectingDiscoverCandidate = nil
+        }
+        removeCandidatesAcrossMemoryAndPersistence(candidateKeys: [candidate.uniqueKey])
+        showToast("已从推荐记录中删除《\(candidate.title)》")
+    }
+
+    /// 切换回看指定的某期/某批持久化历史推荐（每日特辑近 30 天 / 猜你喜欢近 7 天 / 以图寻觅近 1 天）
+    public func selectPersistedDiscoverBatch(_ batchId: String, in explicitMode: DiscoverFeedMode? = nil) {
+        purgeSoftDislikedDiscoverCandidatesOnLeave()
+        let targetMode = explicitMode ?? discoverFeedMode
+        if discoverFeedMode != targetMode {
+            discoverFeedMode = targetMode
+        }
+        guard let targetBatch = (discoverHistoryByMode[targetMode] ?? []).first(where: { $0.id == batchId && !$0.isExpired() }) else {
+            return
+        }
+        discoverErrorMessage = nil
+        restoreBatchIntoModeSession(targetBatch, updateSeedState: targetMode == .similarSeed)
+        if targetMode == .dailyDigest && !targetBatch.isRead {
+            if let idx = discoverHistoryByMode[.dailyDigest]?.firstIndex(where: { $0.id == batchId }) {
+                discoverHistoryByMode[.dailyDigest]?[idx].isRead = true
+            }
+            dailyDigestSnapshot?.isRead = true
+            Task { await discoverPersistence.markBatchRead(id: batchId, isRead: true) }
+        }
+        scheduleAutoTopUpIfCurrentPageUnderfilled(for: targetMode)
+    }
+
+    /// 删除指定的单期/单批历史推荐记录（若删除的是当前正在查看的批次，自动切换到剩余最新批次）
+    public func deletePersistedDiscoverBatch(id: String, mode explicitMode: DiscoverFeedMode? = nil) {
+        let targetMode = explicitMode ?? discoverFeedMode
+        var list = discoverHistoryByMode[targetMode] ?? []
+        let deletedTitle = list.first(where: { $0.id == id })?.titleLabel ?? "该历史批次"
+        list.removeAll { $0.id == id }
+        discoverHistoryByMode[targetMode] = list
+
+        let persistence = discoverPersistence
+        Task { await persistence.deleteBatch(id: id) }
+
+        if activeBatchIdByMode[targetMode] == id {
+            if let nextLatest = list.first {
+                restoreBatchIntoModeSession(nextLatest, updateSeedState: targetMode == .similarSeed)
+            } else {
+                activeBatchIdByMode[targetMode] = nil
+                clearActiveModeSessionState(targetMode)
+            }
+        }
+        showToast("已删除推荐记录：\(deletedTitle)")
+    }
+
+    /// 一键清空指定模式的历史持久化记录（`keepLatest == true` 时保留最新一期，如保留今日每日特辑而清理全部往期）
+    public func clearDiscoverModeHistory(_ mode: DiscoverFeedMode, keepLatest: Bool = false) {
+        purgeSoftDislikedDiscoverCandidatesOnLeave()
+        let list = discoverHistoryByMode[mode] ?? []
+        guard !list.isEmpty else { return }
+
+        let keptBatch: PersistedDiscoverBatch? = keepLatest ? list.first : nil
+        if let kept = keptBatch {
+            discoverHistoryByMode[mode] = [kept]
+            restoreBatchIntoModeSession(kept, updateSeedState: mode == .similarSeed)
+        } else {
+            discoverHistoryByMode[mode] = []
+            activeBatchIdByMode[mode] = nil
+            clearActiveModeSessionState(mode)
+        }
+
+        let keepId = keptBatch?.id
+        let persistence = discoverPersistence
+        Task { await persistence.clearHistory(for: mode, keepingBatchId: keepId) }
+
+        if keepLatest {
+            showToast("已清空「\(mode.displayName)」往期历史记录（已保留最新一期）")
+        } else {
+            showToast("已清空「\(mode.displayName)」全部持久化记录")
+        }
+    }
+
     // MARK: - 显式隐藏单图与审美基因黑名单恢复
 
     public func dismissRecommendationCandidate(_ candidate: RecommendationCandidate) {
-        recommendationFeedback.dismissedCandidateKeys.insert(candidate.uniqueKey)
-        saveRecommendationFeedbackToDisk()
-        showToast("已隐藏该推荐壁纸")
+        deletePersistedDiscoverCandidate(candidate)
     }
 
     public func dislikeRecommendationTag(_ tag: String, from candidate: RecommendationCandidate? = nil) {
@@ -2309,6 +3067,7 @@ extension AppCoordinator {
         recommendationFeedback.dislikedTags.insert(cleaned)
         if let c = candidate {
             recommendationFeedback.dismissedCandidateKeys.insert(c.uniqueKey)
+            removeCandidatesAcrossMemoryAndPersistence(candidateKeys: [c.uniqueKey])
         }
         saveRecommendationFeedbackToDisk()
         rebuildDiscoverTasteProfile()
@@ -2322,16 +3081,23 @@ extension AppCoordinator {
     }
 
     public func blockRecommendationArtist(from candidate: RecommendationCandidate) {
+        var blockedSet = Set<String>()
         if let ak = candidate.normalizedArtistKey {
             recommendationFeedback.blockedArtists.insert(ak)
+            blockedSet.insert(ak)
         }
         if let name = candidate.authorName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
            !name.isEmpty {
             recommendationFeedback.blockedArtists.insert(name)
+            blockedSet.insert(name)
         }
         recommendationFeedback.dismissedCandidateKeys.insert(candidate.uniqueKey)
         saveRecommendationFeedbackToDisk()
         rebuildDiscoverTasteProfile()
+        removeCandidatesAcrossMemoryAndPersistence(
+            candidateKeys: [candidate.uniqueKey],
+            blockedArtists: blockedSet
+        )
         let label = candidate.authorName ?? "该作者"
         showToast("已不再推荐画师「\(label)」的作品")
     }
@@ -2342,6 +3108,255 @@ extension AppCoordinator {
         rebuildDiscoverTasteProfile()
     }
 
+    // MARK: - 持久化批次与内存分页会话同步协调器
+
+    internal nonisolated static func formatDailyBatchTitle(dateKey: String, generatedAt: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm"
+        return "\(dateKey) 特辑 (\(formatter.string(from: generatedAt)))"
+    }
+
+    internal nonisolated static func formatForYouBatchTitle(
+        date: Date,
+        source: DiscoverBatchTriggerSource
+    ) -> String {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "MM-dd HH:mm"
+        let prefix = (source == .scheduledDaily) ? "每日同步" : "换一批"
+        return "\(prefix) · \(formatter.string(from: date))"
+    }
+
+    internal nonisolated static func formatSimilarBatchTitle(
+        seed: SeedWallpaperDescriptor?,
+        focusMode: SimilarExploreFocusMode,
+        date: Date
+    ) -> String {
+        let rawTitle = seed?.title.trimmingCharacters(in: .whitespacesAndNewlines) ?? "选定图片"
+        let clippedTitle = rawTitle.count > 16 ? String(rawTitle.prefix(16)) + "…" : rawTitle
+        return "《\(clippedTitle)》· \(focusMode.displayName)"
+    }
+
+    /// 将新生成的持久化批次注册进内存历史列表头部，同步激活视图并后台异步落盘至 SQLite
+    internal func registerAndActivatePersistedBatch(
+        _ batch: PersistedDiscoverBatch,
+        auditContext: RecommendationService.PageVisualAuditContext?,
+        visualAnchors: [DuplicateDetectionService.VisualDedupAnchor] = [],
+        makeActiveInUI: Bool
+    ) {
+        let sanitized = batch.sanitizedForPersistence(using: recommendationFeedback)
+        var list = discoverHistoryByMode[batch.mode] ?? []
+        list.removeAll { $0.id == batch.id }
+        if !sanitized.verifiedCandidates.isEmpty || !sanitized.pendingUnverifiedPool.isEmpty {
+            list.insert(sanitized, at: 0)
+        }
+        discoverHistoryByMode[batch.mode] = list
+
+        if makeActiveInUI {
+            activeBatchIdByMode[batch.mode] = batch.id
+            discoverPaginationByMode[batch.mode] = DiscoverFeedPaginationSession(
+                batchId: batch.id,
+                verifiedFlatCandidates: batch.verifiedCandidates,
+                currentPageIndex: 0,
+                pendingUnverifiedPool: batch.pendingUnverifiedPool,
+                auditContext: auditContext ?? defaultAuditContext(for: batch.mode, seed: batch.seedDescriptor, focusMode: batch.similarFocusMode),
+                accumulatedAnchors: visualAnchors
+            )
+            if batch.mode == .dailyDigest {
+                dailyDigestSnapshot = batch.toDailyDigestSnapshot()
+            }
+            syncActivePageSlice(for: batch.mode, persistToDatabase: false)
+        }
+
+        let feedbackSnap = recommendationFeedback
+        let persistence = discoverPersistence
+        Task {
+            await persistence.upsertBatch(batch, feedback: feedbackSnap)
+        }
+    }
+
+    /// 将某条已持久化的历史批次恢复加载为指定模式的当前激活会话
+    internal func restoreBatchIntoModeSession(
+        _ batch: PersistedDiscoverBatch,
+        updateSeedState: Bool
+    ) {
+        activeBatchIdByMode[batch.mode] = batch.id
+        if updateSeedState && batch.mode == .similarSeed {
+            hasExplicitlyEnteredSimilarDropzone = false
+            if let savedSeed = batch.seedDescriptor {
+                similarSeedDescriptor = savedSeed
+            }
+            if let savedFocus = batch.similarFocusMode {
+                similarExploreFocusMode = savedFocus
+            }
+            if let savedTags = batch.activeAnchorTags {
+                similarActiveAnchorTags = Set(savedTags)
+            } else {
+                similarActiveAnchorTags = nil
+            }
+        }
+
+        discoverPaginationByMode[batch.mode] = DiscoverFeedPaginationSession(
+            batchId: batch.id,
+            verifiedFlatCandidates: batch.verifiedCandidates,
+            currentPageIndex: 0,
+            pendingUnverifiedPool: batch.pendingUnverifiedPool,
+            auditContext: defaultAuditContext(
+                for: batch.mode,
+                seed: batch.seedDescriptor ?? (batch.mode == .similarSeed ? similarSeedDescriptor : nil),
+                focusMode: batch.similarFocusMode ?? similarExploreFocusMode
+            )
+        )
+        switch batch.mode {
+        case .dailyDigest:
+            dailyDigestSnapshot = batch.toDailyDigestSnapshot()
+        case .forYou:
+            forYouCandidates = Array(batch.verifiedCandidates.prefix(PersistedDiscoverBatch.fixedPageSize))
+        case .similarSeed:
+            similarSeedCandidates = Array(batch.verifiedCandidates.prefix(PersistedDiscoverBatch.fixedPageSize))
+        }
+        syncActivePageSlice(for: batch.mode, persistToDatabase: false)
+    }
+
+    private func clearActiveModeSessionState(_ mode: DiscoverFeedMode) {
+        discoverPaginationByMode[mode] = nil
+        switch mode {
+        case .dailyDigest:
+            dailyDigestSnapshot = nil
+        case .forYou:
+            forYouCandidates = []
+        case .similarSeed:
+            similarSeedDescriptor = nil
+            similarSeedCandidates = []
+            similarActiveAnchorTags = nil
+        }
+    }
+
+    private func defaultAuditContext(
+        for mode: DiscoverFeedMode,
+        seed: SeedWallpaperDescriptor?,
+        focusMode: SimilarExploreFocusMode?
+    ) -> RecommendationService.PageVisualAuditContext {
+        let resolvedFocus = focusMode ?? similarExploreFocusMode
+        return RecommendationService.PageVisualAuditContext(
+            seedForVisualRerank: mode == .similarSeed ? seed : nil,
+            focusMode: resolvedFocus,
+            personalBaseline: nil,
+            maxPerArtistPerPage: (mode == .similarSeed && resolvedFocus == .sameArtist) ? 0 : (mode == .dailyDigest ? 2 : 3),
+            maxPerTagPerPage: 2,
+            prewarmThumbnails: discoverPrewarmThumbnails,
+            allowNSFW: discoverAllowNSFW,
+            auth: currentSiteAuthBundle
+        )
+    }
+
+    /// 将当前内存分页会话（如翻页新增的已审候选或点不喜欢后的净化结果）同步写回内存历史表与后台 SQLite 数据库
+    internal func syncActiveSessionToPersistence(for mode: DiscoverFeedMode) {
+        guard let session = discoverPaginationByMode[mode],
+              let batchId = session.batchId ?? activeBatchIdByMode[mode] else {
+            return
+        }
+        var list = discoverHistoryByMode[mode] ?? []
+        guard let idx = list.firstIndex(where: { $0.id == batchId }) else { return }
+
+        var updated = list[idx]
+        updated.verifiedCandidates = session.verifiedFlatCandidates
+        updated.pendingUnverifiedPool = session.pendingUnverifiedPool
+        updated.updatedAt = Date()
+        if mode == .similarSeed, let currentSeed = similarSeedDescriptor {
+            updated.seedDescriptor = currentSeed
+        }
+
+        let sanitized = updated.sanitizedForPersistence(using: recommendationFeedback)
+        if sanitized.verifiedCandidates.isEmpty && sanitized.pendingUnverifiedPool.isEmpty {
+            // 注意：若当次会话中用户只是临时把批次内全部图片标了 softDisliked（尚未离开页面），内存保留会话允许点回，仅在后台库中移除持久化项
+            let persistence = discoverPersistence
+            Task { await persistence.deleteBatch(id: batchId) }
+            return
+        }
+
+        list[idx] = sanitized
+        discoverHistoryByMode[mode] = list
+        if mode == .dailyDigest && activeBatchIdByMode[.dailyDigest] == batchId {
+            var snap = sanitized.toDailyDigestSnapshot()
+            let curPages = effectiveFilteredDiscoverPages(for: .dailyDigest)
+            let pIdx = max(0, min(max(0, curPages.count - 1), session.currentPageIndex))
+            if curPages.indices.contains(pIdx) {
+                snap.candidates = curPages[pIdx]
+            }
+            dailyDigestSnapshot = snap
+        }
+
+        let feedbackSnap = recommendationFeedback
+        let persistence = discoverPersistence
+        Task {
+            await persistence.upsertBatch(sanitized, feedback: feedbackSnap)
+        }
+    }
+
+    /// 从所有内存分页会话、历史批次镜像与后台 SQLite 数据库中永久移除指定候选（触发后续图片自动向前补齐满 20 张）
+    private func removeCandidatesAcrossMemoryAndPersistence(
+        candidateKeys: Set<String>,
+        blockedArtists: Set<String> = []
+    ) {
+        let shouldRemove: (RecommendationCandidate) -> Bool = { item in
+            if candidateKeys.contains(item.uniqueKey) { return true }
+            if let ak = item.normalizedArtistKey, blockedArtists.contains(ak) { return true }
+            if let name = item.authorName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+               !name.isEmpty,
+               blockedArtists.contains(name) {
+                return true
+            }
+            return false
+        }
+
+        for mode in DiscoverFeedMode.allCases {
+            // 1. 更新当前激活分页会话（扁平列表移除后自动按每页 20 张向前紧密递补）
+            if var session = discoverPaginationByMode[mode] {
+                session.verifiedFlatCandidates.removeAll(where: shouldRemove)
+                session.pendingUnverifiedPool.removeAll(where: shouldRemove)
+                let pagesAfter = effectiveFilteredDiscoverPages(for: mode)
+                if !pagesAfter.isEmpty && session.currentPageIndex >= pagesAfter.count {
+                    session.currentPageIndex = max(0, pagesAfter.count - 1)
+                }
+                discoverPaginationByMode[mode] = session
+            }
+
+            // 2. 更新内存中的历史批次列表，若某批次已无任何有效卡片则自动清理该空批次
+            let history = discoverHistoryByMode[mode] ?? []
+            var mutatedHistory: [PersistedDiscoverBatch] = []
+            for var b in history {
+                b.verifiedCandidates.removeAll(where: shouldRemove)
+                b.pendingUnverifiedPool.removeAll(where: shouldRemove)
+                if !b.verifiedCandidates.isEmpty || !b.pendingUnverifiedPool.isEmpty {
+                    mutatedHistory.append(b)
+                }
+            }
+            discoverHistoryByMode[mode] = mutatedHistory
+
+            if let activeId = activeBatchIdByMode[mode],
+               !mutatedHistory.contains(where: { $0.id == activeId }) {
+                if let nextBatch = mutatedHistory.first {
+                    restoreBatchIntoModeSession(nextBatch, updateSeedState: mode == .similarSeed)
+                } else {
+                    activeBatchIdByMode[mode] = nil
+                    clearActiveModeSessionState(mode)
+                }
+            } else {
+                syncActivePageSlice(for: mode, persistToDatabase: false)
+            }
+        }
+
+        let persistence = discoverPersistence
+        Task {
+            await persistence.removeCandidatesFromPersistence(
+                candidateKeys: candidateKeys,
+                blockedArtists: blockedArtists
+            )
+        }
+
+        scheduleAutoTopUpIfCurrentPageUnderfilled(for: discoverFeedMode)
+    }
+
     // MARK: - 磁盘持久化读写与单元测试/快照注入支持
 
     private func loadRecommendationFeedbackFromDisk() {
@@ -2350,6 +3365,12 @@ extension AppCoordinator {
               let data = try? Data(contentsOf: discoverFeedbackFileURL),
               var decoded = try? JSONDecoder().decode(RecommendationFeedbackStore.self, from: data) else {
             return
+        }
+        // 若上次进程关闭前残留了未清理的当次「不喜欢」模糊卡片，重启时统一归档为已排除项，确保重启后列表绝不残留不喜欢项
+        if !decoded.softDislikedCandidateKeys.isEmpty {
+            decoded.dismissedCandidateKeys.formUnion(decoded.softDislikedCandidateKeys)
+            decoded.softDislikedCandidateKeys.removeAll()
+            decoded.reversalTransactions.removeAll()
         }
         decoded.pruneExpiredExposures()
         self.recommendationFeedback = decoded
@@ -2362,99 +3383,123 @@ extension AppCoordinator {
         }
     }
 
-    private func loadTodayDailyDigestFromDiskIfAvailable() {
-        guard !isInMemoryOnly else { return }
-        let todayKey = DailyDigestSnapshot.makeDateKey()
-        let url = dailyDigestFileURL(for: todayKey)
-        if FileManager.default.fileExists(atPath: url.path),
-           let data = try? Data(contentsOf: url),
-           let snap = try? JSONDecoder().decode(DailyDigestSnapshot.self, from: data) {
-            if snap.schemaVersion >= DailyDigestSnapshot.currentSchemaVersion {
-                self.dailyDigestSnapshot = snap
-                let savedPages = (snap.pages?.isEmpty == false) ? (snap.pages ?? [snap.candidates]) : [snap.candidates]
-                self.discoverPaginationByMode[.dailyDigest] = DiscoverFeedPaginationSession(
-                    verifiedPages: savedPages,
-                    currentPageIndex: 0
-                )
-            } else {
-                // 旧版未经过四重视觉去重与 1080P+ 清晰度升级的缓存自动失效重建
-                try? FileManager.default.removeItem(at: url)
-            }
-        }
-
-        // 顺手清理超过 10 天的过期每日快照文件
-        let dir = StorageService.shared.recommendationsDirectory
-        if let files = try? FileManager.default.contentsOfDirectory(
-            at: dir,
-            includingPropertiesForKeys: [.contentModificationDateKey],
-            options: [.skipsHiddenFiles]
-        ) {
-            let cutoff = Date().addingTimeInterval(-10 * 86400)
-            for f in files where f.lastPathComponent.hasPrefix("daily_") {
-                let mod = (try? f.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-                if mod < cutoff {
-                    try? FileManager.default.removeItem(at: f)
-                }
-            }
-        }
-    }
-
-    private func saveDailyDigestToDisk(_ snapshot: DailyDigestSnapshot) {
-        guard !isInMemoryOnly else { return }
-        let url = dailyDigestFileURL(for: snapshot.dateKey)
-        if let data = try? JSONEncoder().encode(snapshot) {
-            try? data.write(to: url, options: .atomic)
-        }
-    }
-
-    /// 供自动化单元测试与离屏 UI 视觉快照生成器注入确定性的推荐列表、多页分页与桌面试映状态
+    /// 供自动化单元测试与离屏 UI 视觉快照生成器注入确定性的推荐列表、历史批次、固定 20 张多页分页与桌面试映状态
     public func injectDiscoverStateForTesting(
         dailyCandidates: [RecommendationCandidate],
         dailyPages: [[RecommendationCandidate]]? = nil,
         dailyPendingPool: [RecommendationCandidate] = [],
+        additionalDailyHistory: [PersistedDiscoverBatch] = [],
         isRead: Bool = false,
         forYouCandidates: [RecommendationCandidate] = [],
+        additionalForYouHistory: [PersistedDiscoverBatch] = [],
         similarSeed: SeedWallpaperDescriptor? = nil,
         similarCandidates: [RecommendationCandidate] = [],
         similarPages: [[RecommendationCandidate]]? = nil,
         similarPendingPool: [RecommendationCandidate] = [],
+        additionalSimilarHistory: [PersistedDiscoverBatch] = [],
         trialSession: DesktopTrialSession? = nil,
         isLoading: Bool = false,
         isAuditingNextPage: Bool = false
     ) {
         rebuildDiscoverTasteProfile()
-        let resolvedDailyPages = dailyPages ?? (dailyCandidates.isEmpty ? [] : [dailyCandidates])
+        isDiscoverHistoryLoaded = true
+        let now = Date()
+        let todayKey = DailyDigestSnapshot.makeDateKey(for: now)
+
+        let resolvedDailyFlat = dailyPages.map { $0.flatMap { $0 } } ?? dailyCandidates
+        let dailyId = PersistedDiscoverBatch.makeDailyBatchId(for: todayKey)
+        let slicedDaily = PersistedDiscoverBatch.sliceIntoFixedPages(resolvedDailyFlat)
         self.dailyDigestSnapshot = DailyDigestSnapshot(
-            dateKey: DailyDigestSnapshot.makeDateKey(),
-            generatedAt: Date(),
+            dateKey: todayKey,
+            generatedAt: now,
             isRead: isRead,
-            candidates: resolvedDailyPages.first ?? dailyCandidates,
-            pages: resolvedDailyPages.isEmpty ? nil : resolvedDailyPages
+            candidates: slicedDaily.first ?? [],
+            pages: slicedDaily.isEmpty ? nil : slicedDaily
         )
-        if !resolvedDailyPages.isEmpty {
+        if !resolvedDailyFlat.isEmpty || !dailyPendingPool.isEmpty {
+            let dailyBatch = PersistedDiscoverBatch(
+                id: dailyId,
+                mode: .dailyDigest,
+                dateKey: todayKey,
+                titleLabel: Self.formatDailyBatchTitle(dateKey: todayKey, generatedAt: now),
+                triggerSource: .scheduledDaily,
+                createdAt: now,
+                isRead: isRead,
+                verifiedCandidates: resolvedDailyFlat,
+                pendingUnverifiedPool: dailyPendingPool
+            )
+            self.discoverHistoryByMode[.dailyDigest] = [dailyBatch] + additionalDailyHistory
+            self.activeBatchIdByMode[.dailyDigest] = dailyId
             self.discoverPaginationByMode[.dailyDigest] = DiscoverFeedPaginationSession(
-                verifiedPages: resolvedDailyPages,
+                batchId: dailyId,
+                verifiedFlatCandidates: resolvedDailyFlat,
                 currentPageIndex: 0,
                 pendingUnverifiedPool: dailyPendingPool,
                 auditContext: RecommendationService.PageVisualAuditContext(prewarmThumbnails: false)
             )
+        } else {
+            self.discoverHistoryByMode[.dailyDigest] = additionalDailyHistory
+            self.activeBatchIdByMode[.dailyDigest] = additionalDailyHistory.first?.id
+            self.discoverPaginationByMode[.dailyDigest] = nil
         }
+
         if !forYouCandidates.isEmpty {
-            self.forYouCandidates = forYouCandidates
+            let fyId = PersistedDiscoverBatch.makeForYouBatchId(at: now)
+            let fyBatch = PersistedDiscoverBatch(
+                id: fyId,
+                mode: .forYou,
+                dateKey: todayKey,
+                titleLabel: Self.formatForYouBatchTitle(date: now, source: .scheduledDaily),
+                triggerSource: .scheduledDaily,
+                createdAt: now,
+                isRead: true,
+                verifiedCandidates: forYouCandidates
+            )
+            self.forYouCandidates = Array(forYouCandidates.prefix(PersistedDiscoverBatch.fixedPageSize))
+            self.discoverHistoryByMode[.forYou] = [fyBatch] + additionalForYouHistory
+            self.activeBatchIdByMode[.forYou] = fyId
             self.discoverPaginationByMode[.forYou] = DiscoverFeedPaginationSession(
-                verifiedPages: [forYouCandidates],
+                batchId: fyId,
+                verifiedFlatCandidates: forYouCandidates,
                 currentPageIndex: 0,
                 auditContext: RecommendationService.PageVisualAuditContext(prewarmThumbnails: false)
             )
+        } else {
+            self.forYouCandidates = []
+            self.discoverHistoryByMode[.forYou] = additionalForYouHistory
+            self.activeBatchIdByMode[.forYou] = additionalForYouHistory.first?.id
+            self.discoverPaginationByMode[.forYou] = nil
         }
-        if let seed = similarSeed {
-            self.similarSeedDescriptor = seed
-        }
-        let resolvedSimPages = similarPages ?? (similarCandidates.isEmpty ? [] : [similarCandidates])
-        if !resolvedSimPages.isEmpty {
-            self.similarSeedCandidates = resolvedSimPages[0]
+
+        self.similarSeedDescriptor = similarSeed
+        self.hasExplicitlyEnteredSimilarDropzone = (similarSeed == nil)
+        let resolvedSimFlat = similarPages.map { $0.flatMap { $0 } } ?? similarCandidates
+        if !resolvedSimFlat.isEmpty || !similarPendingPool.isEmpty {
+            let lookupKey = similarSeed?.persistenceLookupKey(
+                focusMode: similarExploreFocusMode,
+                activeAnchorTags: similarActiveAnchorTags
+            ) ?? "test_seed"
+            let simId = PersistedDiscoverBatch.makeSimilarBatchId(lookupKey: lookupKey)
+            let simBatch = PersistedDiscoverBatch(
+                id: simId,
+                mode: .similarSeed,
+                dateKey: todayKey,
+                seedLookupKey: lookupKey,
+                titleLabel: Self.formatSimilarBatchTitle(seed: similarSeed, focusMode: similarExploreFocusMode, date: now),
+                triggerSource: .seedSearch,
+                createdAt: now,
+                isRead: true,
+                seedDescriptor: similarSeed,
+                similarFocusMode: similarExploreFocusMode,
+                verifiedCandidates: resolvedSimFlat,
+                pendingUnverifiedPool: similarPendingPool
+            )
+            self.similarSeedCandidates = Array(resolvedSimFlat.prefix(PersistedDiscoverBatch.fixedPageSize))
+            self.discoverHistoryByMode[.similarSeed] = [simBatch] + additionalSimilarHistory
+            self.activeBatchIdByMode[.similarSeed] = simId
             self.discoverPaginationByMode[.similarSeed] = DiscoverFeedPaginationSession(
-                verifiedPages: resolvedSimPages,
+                batchId: simId,
+                verifiedFlatCandidates: resolvedSimFlat,
                 currentPageIndex: 0,
                 pendingUnverifiedPool: similarPendingPool,
                 auditContext: RecommendationService.PageVisualAuditContext(
@@ -2462,9 +3507,16 @@ extension AppCoordinator {
                     prewarmThumbnails: false
                 )
             )
+        } else {
+            self.similarSeedCandidates = []
+            self.discoverHistoryByMode[.similarSeed] = additionalSimilarHistory
+            self.activeBatchIdByMode[.similarSeed] = additionalSimilarHistory.first?.id
+            self.discoverPaginationByMode[.similarSeed] = nil
         }
+
         self.activeTrialSession = trialSession
         self.isAuditingNextDiscoverPage = isAuditingNextPage
+        self.isAutoToppingUpDiscoverPage = false
         self.isSilentDiscoverPrewarming = false
         self.isDiscoverLoading = isLoading
         self.discoverErrorMessage = nil

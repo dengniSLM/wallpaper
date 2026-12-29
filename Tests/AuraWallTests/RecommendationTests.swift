@@ -651,6 +651,50 @@ final class RecommendationTests: XCTestCase {
                 calendar: cal
             )
         )
+
+        // 早于今日设定时刻（如 08:00 < 08:30）打开应用且本地已有昨日特辑时，严格不抢跑，保留展示昨日特辑 (false)
+        XCTAssertFalse(
+            AppCoordinator.shouldCatchUpScheduledDailyDigest(
+                autoRefreshEnabled: true,
+                scheduledMinuteOfDay: 510,
+                existingSnapshot: yesterdaySnap,
+                isColdStart: false,
+                now: morning8,
+                calendar: cal
+            ),
+            "早于每日固定设定时间打开应用时不得抢跑生成今日特辑"
+        )
+
+        // 若今日已有特辑（哪怕是在首次安装早于 08:30 生成），当天彻底锁定一天只跑一次，09:20 不得再刷第二次
+        let todayEarlyFirstLaunchSnap = DailyDigestSnapshot(
+            dateKey: "2026-12-28",
+            generatedAt: morning8,
+            isRead: true,
+            candidates: [dummyCand]
+        )
+        XCTAssertFalse(
+            AppCoordinator.shouldCatchUpScheduledDailyDigest(
+                autoRefreshEnabled: true,
+                scheduledMinuteOfDay: 510,
+                existingSnapshot: todayEarlyFirstLaunchSnap,
+                isColdStart: false,
+                now: morning920,
+                calendar: cal
+            ),
+            "今日特辑一旦生成必须全天锁定，一天固定一次不再重刷"
+        )
+
+        // 验证猜你喜欢每日同步补跑判定
+        XCTAssertTrue(
+            AppCoordinator.shouldCatchUpDailySyncedForYou(
+                autoRefreshEnabled: true,
+                hasTodayDailyDigest: true,
+                existingForYouBatches: [],
+                isColdStart: false,
+                now: morning920,
+                calendar: cal
+            )
+        )
     }
 
     // MARK: - 9. 全局 Sheet 弹窗点击外部空白遮罩收起裁决与 AppKit 遮罩子窗口家族树测试
@@ -2414,9 +2458,8 @@ final class RecommendationTests: XCTestCase {
             )
         }
 
-        let page1 = (0..<8).map { makeCand($0, isPortrait: $0 == 1) }
-        let unverifiedTail = (8..<18).map { makeCand($0, isPortrait: $0 == 9) }
-        coord.discoverDailyTargetCount = 8
+        let page1 = (0..<20).map { makeCand($0, isPortrait: $0 == 1 || $0 == 4) }
+        let unverifiedTail = (20..<45).map { makeCand($0, isPortrait: $0 == 22) }
         coord.injectDiscoverStateForTesting(
             dailyCandidates: page1,
             dailyPages: [page1],
@@ -2425,33 +2468,41 @@ final class RecommendationTests: XCTestCase {
         )
         coord.discoverFeedMode = .dailyDigest
 
+        XCTAssertEqual(PersistedDiscoverBatch.fixedPageSize, 20, "每页推荐容量应固定锁定为 20 张")
         XCTAssertEqual(coord.currentDiscoverPageNumber, 1)
         XCTAssertTrue(coord.canGoNextDiscoverPage)
         XCTAssertFalse(coord.canGoPreviousDiscoverPage)
-        XCTAssertEqual(coord.activeDiscoverCandidates.count, 8)
+        XCTAssertEqual(coord.activeDiscoverCandidates.count, 20)
 
-        // 开启「仅限横屏」后，竖版佳作即时隐藏；关闭后立即恢复
-        coord.discoverMatchScreenAspect = true
-        XCTAssertEqual(coord.activeDiscoverCandidates.count, 7)
-        XCTAssertFalse(coord.activeDiscoverCandidates.contains(where: { $0.aspectCategory == .portrait }))
-        coord.discoverMatchScreenAspect = false
-        XCTAssertEqual(coord.activeDiscoverCandidates.count, 8)
-
-        // 点击下一页：从储备池懒审生成第 2 页（8 张），剩余 2 张保留在储备池供第 3 页
+        // 点击下一页：从储备池懒审生成第 2 页（固定 20 张），剩余 5 张保留在储备池供第 3 页
         coord.nextDiscoverPage()
         for _ in 0..<40 where coord.isAuditingNextDiscoverPage {
             try? await Task.sleep(nanoseconds: 25_000_000)
         }
         XCTAssertEqual(coord.currentDiscoverPageNumber, 2)
         XCTAssertEqual(coord.verifiedDiscoverPageCount, 2)
-        XCTAssertEqual(coord.activeDiscoverCandidates.count, 8)
-        XCTAssertEqual(coord.pendingUnverifiedDiscoverCount, 2)
-        XCTAssertEqual(coord.activeDiscoverCandidates.first?.artworkId, "900008")
+        XCTAssertEqual(coord.activeDiscoverCandidates.count, 20)
+        XCTAssertEqual(coord.pendingUnverifiedDiscoverCount, 5)
+        XCTAssertEqual(coord.activeDiscoverCandidates.first?.artworkId, "900020")
 
         // 点击上一页：0ms 纯内存回到第 1 页
         coord.previousDiscoverPage()
         XCTAssertEqual(coord.currentDiscoverPageNumber, 1)
+        XCTAssertEqual(coord.activeDiscoverCandidates.count, 20)
         XCTAssertEqual(coord.activeDiscoverCandidates.first?.artworkId, "900000")
+
+        // 开启「仅限横屏」后，第 1 页被过滤掉的 2 张竖版佳作空位应立即由第 2 页横屏卡片 0ms 自动向前补齐满 20 张！
+        coord.discoverMatchScreenAspect = true
+        XCTAssertEqual(coord.activeDiscoverCandidates.count, 20, "开启筛选导致第 1 页不足 20 张时，后续已审页图片必须自动向前补齐满 20 张")
+        XCTAssertFalse(coord.activeDiscoverCandidates.contains(where: { $0.aspectCategory == .portrait }))
+        coord.discoverMatchScreenAspect = false
+        XCTAssertEqual(coord.activeDiscoverCandidates.count, 20)
+
+        // 从第 1 页删除单张持久化推荐图后，第 2 页首张图应立即自动向前补齐使第 1 页保持 20 张！
+        coord.deletePersistedDiscoverCandidate(page1[0])
+        XCTAssertEqual(coord.activeDiscoverCandidates.count, 20, "删除单张推荐图后，当前页不足 20 张应自动由后续卡片向前补齐")
+        XCTAssertEqual(coord.activeDiscoverCandidates.first?.artworkId, "900001")
+        XCTAssertEqual(coord.activeDiscoverCandidates.last?.artworkId, "900020")
     }
 
     // MARK: - 25. Pixiv Premium 会员状态、Danbooru 等级标签配额、Yande.re 隔离去重与系统设置 R-18 分级开关测试
@@ -2707,14 +2758,33 @@ final class RecommendationTests: XCTestCase {
         XCTAssertFalse(coord.isDiscoverLoading)
         XCTAssertEqual(coord.activeDiscoverCandidates.map(\.uniqueKey), ["pixiv:20002"])
 
-        // 2. 后台每日定时静默自动预热（manual: false）：已有可读快照时不清空当前视图，保持无感更新
+        // 2. 后台每日定时静默自动预热（manual: false）：已有可读快照时不清空当前视图，同时后台串行接力更新「猜你喜欢」
+        let syncedForYouCandidate = RecommendationCandidate(
+            uniqueKey: "pixiv:30003",
+            platform: .pixiv,
+            siteBadge: "Pixiv",
+            artworkId: "30003",
+            title: "每日同步猜你喜欢壁纸",
+            previewImageUrl: "https://i.pximg.net/c/540x540_70/img-master/30003.jpg",
+            originalImageUrl: "https://i.pximg.net/img-original/30003.png",
+            sourcePageUrl: "https://www.pixiv.net/artworks/30003",
+            pixelWidth: 3840,
+            pixelHeight: 2160,
+            reason: reason
+        )
         var silentContinuation: CheckedContinuation<Void, Never>?
-        coord.discoverRecallOverrideForTesting = { _ in
-            await withCheckedContinuation { cont in
-                silentContinuation = cont
+        coord.discoverRecallOverrideForTesting = { mode in
+            if mode == .dailyDigest {
+                await withCheckedContinuation { cont in
+                    silentContinuation = cont
+                }
+                return RecommendationService.FinalizedRecommendationBatch(
+                    candidates: [staleCandidate],
+                    visualAnchorsByKey: [:]
+                )
             }
             return RecommendationService.FinalizedRecommendationBatch(
-                candidates: [staleCandidate],
+                candidates: [syncedForYouCandidate],
                 visualAnchorsByKey: [:]
             )
         }
@@ -2730,6 +2800,7 @@ final class RecommendationTests: XCTestCase {
         await coord.discoverFetchTask?.value
         XCTAssertFalse(coord.isSilentDiscoverPrewarming)
         XCTAssertEqual(coord.activeDiscoverCandidates.map(\.uniqueKey), ["pixiv:10001"])
+        XCTAssertEqual(coord.forYouCandidates.map(\.uniqueKey), ["pixiv:30003"], "每日特辑后台更新时应同步串行更新猜你喜欢批次")
 
         // 3. 手动点击立即刷新今日特辑（manual: true）且返回空结果：立即清空旧快照，失败后呈现错误提示而不残留旧图
         coord.discoverRecallOverrideForTesting = { _ in
@@ -2740,5 +2811,213 @@ final class RecommendationTests: XCTestCase {
         await coord.discoverFetchTask?.value
         XCTAssertTrue(coord.activeDiscoverCandidates.isEmpty)
         XCTAssertNotNil(coord.discoverErrorMessage)
+    }
+
+    // MARK: - 27. 三模式 SQLite 分级持久化（30天/7天/1天）、不喜欢离开剔除、历史回看删除与跨期全局防重测试
+
+    @MainActor
+    func testThreeModeSQLitePersistenceTTLsDislikeExclusionDeletionAndCrossBatchDedup() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("AuraWallDiscoverSQLiteTest_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let dbURL = tempRoot.appendingPathComponent("DiscoverHistory.sqlite")
+        let reason = RecommendationReason(kind: .collaborativeStyle, badgeText: "同画风推荐", detailText: "测试")
+
+        func makeTestCand(_ id: Int) -> RecommendationCandidate {
+            RecommendationCandidate(
+                uniqueKey: "pixiv:\(880000 + id)",
+                platform: .pixiv,
+                siteBadge: "Pixiv",
+                artworkId: "\(880000 + id)",
+                title: "持久化测试佳作 #\(id)",
+                authorName: "Artist_\(id)",
+                authorId: "\(7000 + id)",
+                tags: ["tag_\(id)"],
+                previewImageUrl: "file:///tmp/mock_\(id).jpg",
+                originalImageUrl: "file:///tmp/mock_\(id).png",
+                sourcePageUrl: "https://www.pixiv.net/artworks/\(880000 + id)",
+                pixelWidth: 3840,
+                pixelHeight: 2160,
+                reason: reason
+            )
+        }
+
+        // 1. 验证旧版 daily_YYYY-MM-DD.json 无损迁移至 SQLite 与 30 天 / 7 天 / 1 天精确过期清理
+        let baseNow = Date()
+        let legacySnap = DailyDigestSnapshot(
+            dateKey: "2026-12-20",
+            generatedAt: baseNow.addingTimeInterval(-9 * 86400),
+            isRead: true,
+            candidates: [makeTestCand(1), makeTestCand(2)]
+        )
+        let legacyFile = tempRoot.appendingPathComponent("daily_2026-12-20.json")
+        try JSONEncoder().encode(legacySnap).write(to: legacyFile)
+
+        let persistence = DiscoverPersistenceService(
+            databaseURL: dbURL,
+            legacyRecommendationsDirectory: tempRoot
+        )
+        let emptyFeedback = RecommendationFeedbackStore()
+        await persistence.migrateLegacyDailyFilesIfNeeded(feedback: emptyFeedback, now: baseNow)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: legacyFile.path), "迁移后应自动清理旧散落 JSON")
+
+        let migratedDaily = await persistence.loadValidBatches(for: .dailyDigest, now: baseNow)
+        XCTAssertEqual(migratedDaily.count, 1)
+        XCTAssertEqual(migratedDaily.first?.dateKey, "2026-12-20")
+
+        // 写入 29 天前与 31 天前的每日特辑（验证 30 天 TTL）
+        let daily29d = PersistedDiscoverBatch(
+            id: "daily:2026-11-30",
+            mode: .dailyDigest,
+            dateKey: "2026-11-30",
+            titleLabel: "29天前特辑",
+            triggerSource: .scheduledDaily,
+            createdAt: baseNow.addingTimeInterval(-29 * 86400),
+            verifiedCandidates: [makeTestCand(3)]
+        )
+        let daily31dExpired = PersistedDiscoverBatch(
+            id: "daily:2026-11-28",
+            mode: .dailyDigest,
+            dateKey: "2026-11-28",
+            titleLabel: "31天前过期特辑",
+            triggerSource: .scheduledDaily,
+            createdAt: baseNow.addingTimeInterval(-31 * 86400),
+            verifiedCandidates: [makeTestCand(4)]
+        )
+        // 写入 6 天前与 8 天前的猜你喜欢（验证 7 天 TTL）
+        let fy6d = PersistedDiscoverBatch(
+            id: "foryou:6d",
+            mode: .forYou,
+            dateKey: "2026-12-23",
+            titleLabel: "6天前猜你喜欢",
+            triggerSource: .manualRefresh,
+            createdAt: baseNow.addingTimeInterval(-6 * 86400),
+            verifiedCandidates: [makeTestCand(5)]
+        )
+        let fy8dExpired = PersistedDiscoverBatch(
+            id: "foryou:8d",
+            mode: .forYou,
+            dateKey: "2026-12-21",
+            titleLabel: "8天前过期猜你喜欢",
+            triggerSource: .manualRefresh,
+            createdAt: baseNow.addingTimeInterval(-8 * 86400),
+            verifiedCandidates: [makeTestCand(6)]
+        )
+        // 写入 20 小时前与 26 小时前的以图寻觅（验证 1 天 = 24h TTL）
+        let seedDesc = SeedWallpaperDescriptor(from: makeTestCand(99))
+        let simLookup = seedDesc.persistenceLookupKey(focusMode: .comprehensive, activeAnchorTags: nil)
+        let sim20h = PersistedDiscoverBatch(
+            id: PersistedDiscoverBatch.makeSimilarBatchId(lookupKey: simLookup),
+            mode: .similarSeed,
+            dateKey: "2026-12-29",
+            seedLookupKey: simLookup,
+            titleLabel: "20小时前寻觅",
+            triggerSource: .seedSearch,
+            createdAt: baseNow.addingTimeInterval(-20 * 3600),
+            seedDescriptor: seedDesc,
+            similarFocusMode: .comprehensive,
+            verifiedCandidates: [makeTestCand(7)]
+        )
+        let sim26hExpired = PersistedDiscoverBatch(
+            id: "similar:expired_26h",
+            mode: .similarSeed,
+            dateKey: "2026-12-28",
+            seedLookupKey: "expired_key",
+            titleLabel: "26小时前过期寻觅",
+            triggerSource: .seedSearch,
+            createdAt: baseNow.addingTimeInterval(-26 * 3600),
+            verifiedCandidates: [makeTestCand(8)]
+        )
+
+        _ = await persistence.upsertBatch(daily29d, feedback: emptyFeedback, now: baseNow)
+        _ = await persistence.upsertBatch(daily31dExpired, feedback: emptyFeedback, now: baseNow)
+        _ = await persistence.upsertBatch(fy6d, feedback: emptyFeedback, now: baseNow)
+        _ = await persistence.upsertBatch(fy8dExpired, feedback: emptyFeedback, now: baseNow)
+        _ = await persistence.upsertBatch(sim20h, feedback: emptyFeedback, now: baseNow)
+        _ = await persistence.upsertBatch(sim26hExpired, feedback: emptyFeedback, now: baseNow)
+        _ = await persistence.pruneExpiredAndOrphanCaches(now: baseNow)
+
+        let validDailyIds = await persistence.loadValidBatches(for: .dailyDigest, now: baseNow).map(\.id)
+        let validForYouIds = await persistence.loadValidBatches(for: .forYou, now: baseNow).map(\.id)
+        let validSimIds = await persistence.loadValidBatches(for: .similarSeed, now: baseNow).map(\.id)
+
+        XCTAssertTrue(validDailyIds.contains("daily:2026-12-20") && validDailyIds.contains("daily:2026-11-30"))
+        XCTAssertFalse(validDailyIds.contains("daily:2026-11-28"), "超过 30 天的每日特辑应自动过期清理")
+        XCTAssertEqual(validForYouIds, ["foryou:6d"], "猜你喜欢应保留 7 天内记录并清理超过 7 天记录")
+        XCTAssertEqual(validSimIds, [sim20h.id], "以图寻觅应保留 1 天（24h）内记录并清理超过 24h 记录")
+
+        // 2. 验证跨期全局防重标识集合提取
+        let activePersistedKeys = await persistence.collectAllActivePersistedIdentityKeys(now: baseNow)
+        XCTAssertTrue(activePersistedKeys.contains("pixiv:880001"))
+        XCTAssertTrue(activePersistedKeys.contains("pixiv:880005"))
+        XCTAssertFalse(activePersistedKeys.contains("pixiv:880006"), "已过期清理的批次不应留在活跃持久化池中")
+
+        // 3. 验证协调器：当次点「不喜欢」原位保留模糊蒙版但数据库绝不持久化，切换模式离开后自动剔除且后续卡片向前补齐满 20 张
+        let coord = AppCoordinator(inMemoryOnly: true, customDiscoverPersistence: persistence)
+        for i in 0..<3 {
+            coord.modelContext.insert(
+                WallpaperItem(
+                    title: "Anchor_\(i)",
+                    filePath: "/tmp/anc_\(i).png",
+                    fileHash: "h_anc_\(i)",
+                    styleCategory: .anime,
+                    tags: [WallpaperTagEntry(name: "星空", source: .vision)],
+                    isFavorite: true
+                )
+            )
+        }
+        try? coord.modelContext.save()
+        coord.reloadAllDataFromStore()
+        await coord.runBackgroundPersistenceMaintenance(now: baseNow)
+
+        let fullBatch22 = (100..<122).map { makeTestCand($0) }
+        let todayKey = DailyDigestSnapshot.makeDateKey(for: baseNow)
+        let todayBatch = PersistedDiscoverBatch(
+            id: PersistedDiscoverBatch.makeDailyBatchId(for: todayKey),
+            mode: .dailyDigest,
+            dateKey: todayKey,
+            titleLabel: "今日特辑",
+            triggerSource: .scheduledDaily,
+            createdAt: baseNow,
+            isRead: true,
+            verifiedCandidates: fullBatch22
+        )
+        coord.registerAndActivatePersistedBatch(todayBatch, auditContext: nil, makeActiveInUI: true)
+        coord.discoverFeedMode = .dailyDigest
+        XCTAssertTrue(coord.hasLockedTodayDailyDigest, "生成今日特辑后当天必须处于锁定态")
+        XCTAssertEqual(coord.activeDiscoverCandidates.count, 20)
+
+        // 对第 1 张卡片点击「不喜欢」：当次留在当前页显示模糊蒙版，但后台 SQLite 持久化记录中立即剔除！
+        let dislikedTarget = fullBatch22[0]
+        coord.toggleSoftDislikeCandidate(dislikedTarget, silentToast: true)
+        XCTAssertTrue(coord.isCandidateSoftDisliked(dislikedTarget))
+        XCTAssertEqual(coord.activeDiscoverCandidates.first?.uniqueKey, dislikedTarget.uniqueKey, "未离开当前页时保留原位模糊蒙版防手抖")
+        try? await Task.sleep(nanoseconds: 40_000_000)
+        let persistedOnDiskWhileBlurred = await persistence.loadBatch(id: todayBatch.id, now: baseNow)
+        XCTAssertFalse(
+            persistedOnDiskWhileBlurred?.verifiedCandidates.contains(where: { $0.uniqueKey == dislikedTarget.uniqueKey }) ?? true,
+            "标记为不喜欢的图片绝不能写入持久化数据库"
+        )
+
+        // 切换到「猜你喜欢」再切回「每日特辑」：不喜欢的模糊卡片已自动剔除，且第 21 张图片自动向前补齐填满第 1 页至 20 张！
+        coord.selectDiscoverFeedMode(.forYou)
+        coord.selectDiscoverFeedMode(.dailyDigest)
+        XCTAssertFalse(coord.activeDiscoverCandidates.contains(where: { $0.uniqueKey == dislikedTarget.uniqueKey }))
+        XCTAssertEqual(coord.activeDiscoverCandidates.count, 20, "离开剔除不喜欢卡片后后续图片必须自动向前补齐满 20 张")
+
+        // 4. 验证回看历史期数与删除历史批次
+        coord.selectPersistedDiscoverBatch("daily:2026-12-20", in: .dailyDigest)
+        XCTAssertTrue(coord.isViewingHistoricalBatch)
+        XCTAssertEqual(coord.activeDiscoverCandidates.count, 2)
+        coord.deletePersistedDiscoverBatch(id: "daily:2026-12-20", mode: .dailyDigest)
+        XCTAssertFalse(coord.isViewingHistoricalBatch, "删除正在查看的历史批次后应自动切回最新一期")
+        XCTAssertEqual(coord.currentActivePersistedBatch?.id, todayBatch.id)
+
+        // 5. 验证「以图寻觅」24 小时内再次激活同一张种子时 0ms 直接命中持久化记录，免发网络请求
+        coord.activateSimilarSeed(seedDesc)
+        XCTAssertFalse(coord.isDiscoverLoading, "24 小时内已持久化的种子应 0ms 直接恢复而不发起网络加载")
+        XCTAssertEqual(coord.activeDiscoverCandidates.map(\.uniqueKey), ["pixiv:880007"])
     }
 }

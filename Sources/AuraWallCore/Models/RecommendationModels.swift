@@ -24,6 +24,19 @@ public enum DiscoverFeedMode: String, Codable, CaseIterable, Identifiable, Senda
         case .similarSeed: return "point.3.connected.trianglepath.dotted"
         }
     }
+
+    /// 各推荐模式的本地持久化保留天数（每日特辑 30 天 · 猜你喜欢 7 天 · 以图寻觅 1 天）
+    public var persistenceTTLDays: Int {
+        switch self {
+        case .dailyDigest: return 30
+        case .forYou: return 7
+        case .similarSeed: return 1
+        }
+    }
+
+    public var persistenceTTLSeconds: TimeInterval {
+        TimeInterval(persistenceTTLDays) * 86400.0
+    }
 }
 
 // MARK: - 「以图寻觅」单图探索维度与种子溯源状态模型
@@ -60,7 +73,7 @@ public enum SimilarExploreFocusMode: String, Codable, CaseIterable, Identifiable
     }
 }
 
-public enum SeedOriginKind: Equatable, Sendable {
+public enum SeedOriginKind: Codable, Equatable, Sendable {
     case libraryWallpaper(UUID)
     case discoverCandidate(String)
     case externalImage
@@ -76,7 +89,7 @@ public enum SeedOriginKind: Equatable, Sendable {
     }
 }
 
-public enum SeedSourceBridgeStatus: Equatable, Sendable {
+public enum SeedSourceBridgeStatus: Codable, Equatable, Sendable {
     case notNeeded
     case bridging
     case bridged(String)
@@ -919,9 +932,9 @@ public struct RecommendationFeedbackStore: Codable, Equatable, Sendable {
     public var dislikedTags: Set<String>
     /// 用户显式选择「屏蔽该画师推荐」的规范化画师标识或画师名（小写）
     public var blockedArtists: Set<String>
-    /// 近期在任意推荐模式（每日特辑 / 猜你喜欢 / 换一批）已展示过的全部同源标识键及其曝光时间（保留 14 天防重）
+    /// 近期在任意推荐模式（每日特辑 / 猜你喜欢 / 换一批）已展示过的全部同源标识键及其曝光时间（保留 30 天对齐每日特辑完整周期防重）
     public var recentDailyExposedAt: [String: Date]
-    /// 近期已展示推荐图片的视觉感知签名（防止「换一批」从另一图站推出同一张画的无 ID 搬运副本，上限滚动保留 240 条）
+    /// 近期已展示推荐图片的视觉感知签名（防止跨图站推出同一张画的无 ID 搬运副本，上限滚动保留 1200 条覆盖 30 天全模式推荐）
     public var recentExposedVisualRecords: [ExposedVisualSignatureRecord]
     /// 0 图冷启动时用户点选的偏好题材流派
     public var coldStartPreferredStyles: Set<WallpaperStyleCategory>
@@ -1083,13 +1096,26 @@ public struct RecommendationFeedbackStore: Codable, Equatable, Sendable {
                 )
             }
         }
-        if recentExposedVisualRecords.count > 240 {
-            recentExposedVisualRecords = Array(recentExposedVisualRecords.suffix(240))
+        if recentExposedVisualRecords.count > 1200 {
+            recentExposedVisualRecords = Array(recentExposedVisualRecords.suffix(1200))
         }
     }
 
-    /// 清理超过 14 天的陈旧曝光记录及过期软负反馈快照，防止 JSON 无限增长
-    public mutating func pruneExpiredExposures(now: Date = Date(), retentionDays: Double = 14) {
+    /// 融合持久化历史库中仍在有效期内的推荐候选同源标识键，构建供新一轮召回使用的零重复反馈快照
+    public func mergingActivePersistedIdentityKeys(
+        _ persistedKeys: Set<String>,
+        now: Date = Date()
+    ) -> RecommendationFeedbackStore {
+        guard !persistedKeys.isEmpty else { return self }
+        var copy = self
+        for key in persistedKeys where copy.recentDailyExposedAt[key] == nil {
+            copy.recentDailyExposedAt[key] = now
+        }
+        return copy
+    }
+
+    /// 清理超过 30 天的陈旧曝光记录及过期软负反馈快照，既覆盖 30 天持久化防重又防止 JSON 无限增长
+    public mutating func pruneExpiredExposures(now: Date = Date(), retentionDays: Double = 30) {
         let cutoff = now.addingTimeInterval(-retentionDays * 86400)
         recentDailyExposedAt = recentDailyExposedAt.filter { $0.value >= cutoff }
         recentExposedVisualRecords = recentExposedVisualRecords.filter { $0.exposedAt >= cutoff }
@@ -1152,6 +1178,194 @@ public struct DailyDigestSnapshot: Codable, Equatable, Sendable {
     public static func makeDateKey(for date: Date = Date(), calendar: Calendar = .current) -> String {
         let comps = calendar.dateComponents([.year, .month, .day], from: date)
         return String(format: "%04d-%02d-%02d", comps.year ?? 2026, comps.month ?? 1, comps.day ?? 1)
+    }
+}
+
+// MARK: - 三模式统一推荐历史持久化批次模型（每日特辑 30 天 · 猜你喜欢 7 天 · 以图寻觅 1 天）
+
+public enum DiscoverBatchTriggerSource: String, Codable, Equatable, Sendable {
+    case scheduledDaily = "scheduledDaily"   // 每日固定时间自动生成（及同步更新猜你喜欢）
+    case manualRefresh = "manualRefresh"     // 用户手动点击「换一批」或首次冷启动生成
+    case seedSearch = "seedSearch"           // 「以图寻觅」种子检索
+    case legacyMigrated = "legacyMigrated"   // 旧版 daily_*.json 自动迁移
+
+    public var shortBadgeText: String {
+        switch self {
+        case .scheduledDaily: return "每日定时"
+        case .manualRefresh: return "手动换批"
+        case .seedSearch: return "以图寻觅"
+        case .legacyMigrated: return "历史特辑"
+        }
+    }
+}
+
+public struct PersistedDiscoverBatch: Codable, Identifiable, Equatable, Sendable {
+    public static let fixedPageSize: Int = 20
+
+    public let id: String
+    public let mode: DiscoverFeedMode
+    public let dateKey: String
+    public var seedLookupKey: String?
+    public var titleLabel: String
+    public let triggerSource: DiscoverBatchTriggerSource
+    public let createdAt: Date
+    public var updatedAt: Date
+    public var expiresAt: Date
+    public var isRead: Bool
+    public var focusedClusterId: String?
+    public var seedDescriptor: SeedWallpaperDescriptor?
+    public var similarFocusMode: SimilarExploreFocusMode?
+    public var activeAnchorTags: [String]?
+    /// 已通过质检的有序推荐候选列表（落盘前已剔除所有不喜欢与已屏蔽项，展示时按每页固定 20 张自动向前补齐切片）
+    public var verifiedCandidates: [RecommendationCandidate]
+    /// 尚未执行端侧抠脸质检的储备池候选（供翻页或当前页不足 20 张时自动精审补位）
+    public var pendingUnverifiedPool: [RecommendationCandidate]
+
+    public init(
+        id: String,
+        mode: DiscoverFeedMode,
+        dateKey: String,
+        seedLookupKey: String? = nil,
+        titleLabel: String,
+        triggerSource: DiscoverBatchTriggerSource,
+        createdAt: Date = Date(),
+        updatedAt: Date? = nil,
+        expiresAt: Date? = nil,
+        isRead: Bool = false,
+        focusedClusterId: String? = nil,
+        seedDescriptor: SeedWallpaperDescriptor? = nil,
+        similarFocusMode: SimilarExploreFocusMode? = nil,
+        activeAnchorTags: [String]? = nil,
+        verifiedCandidates: [RecommendationCandidate],
+        pendingUnverifiedPool: [RecommendationCandidate] = []
+    ) {
+        self.id = id
+        self.mode = mode
+        self.dateKey = dateKey
+        self.seedLookupKey = seedLookupKey
+        self.titleLabel = titleLabel
+        self.triggerSource = triggerSource
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt ?? createdAt
+        self.expiresAt = expiresAt ?? createdAt.addingTimeInterval(mode.persistenceTTLSeconds)
+        self.isRead = isRead
+        self.focusedClusterId = focusedClusterId
+        self.seedDescriptor = seedDescriptor
+        self.similarFocusMode = similarFocusMode
+        self.activeAnchorTags = activeAnchorTags
+        self.verifiedCandidates = Self.deduplicateOrderedCandidates(verifiedCandidates)
+        let verifiedKeys = Set(self.verifiedCandidates.map(\.uniqueKey))
+        self.pendingUnverifiedPool = Self.deduplicateOrderedCandidates(
+            pendingUnverifiedPool.filter { !verifiedKeys.contains($0.uniqueKey) }
+        )
+    }
+
+    public static func makeDailyBatchId(for dateKey: String) -> String {
+        "daily:\(dateKey)"
+    }
+
+    public static func makeForYouBatchId(at date: Date = Date()) -> String {
+        let ms = Int64(date.timeIntervalSince1970 * 1000)
+        let short = UUID().uuidString.prefix(6).lowercased()
+        return "foryou:\(ms)_\(short)"
+    }
+
+    public static func makeSimilarBatchId(lookupKey: String) -> String {
+        "similar:\(lookupKey)"
+    }
+
+    public func isExpired(at now: Date = Date()) -> Bool {
+        expiresAt <= now
+    }
+
+    /// 格式化剩余有效时间标签（如 "剩余 29 天"、"剩余 6 天"、"剩余 21 小时"）
+    public func remainingValidityLabel(at now: Date = Date()) -> String {
+        let remaining = max(0, expiresAt.timeIntervalSince(now))
+        if remaining >= 86400 * 1.5 {
+            let days = Int(ceil(remaining / 86400.0))
+            return "剩余 \(days) 天"
+        } else if remaining >= 3600 {
+            let hours = max(1, Int(ceil(remaining / 3600.0)))
+            return "剩余 \(hours) 小时"
+        } else {
+            let mins = max(1, Int(ceil(remaining / 60.0)))
+            return "剩余 \(mins) 分钟"
+        }
+    }
+
+    /// 按固定每页 20 张将任意有序候选数组切片（不足 20 张自动由后续元素向前紧密补齐）
+    public static func sliceIntoFixedPages(
+        _ orderedCandidates: [RecommendationCandidate],
+        pageSize: Int = Self.fixedPageSize
+    ) -> [[RecommendationCandidate]] {
+        let step = max(1, pageSize)
+        guard !orderedCandidates.isEmpty else { return [] }
+        var pages: [[RecommendationCandidate]] = []
+        pages.reserveCapacity((orderedCandidates.count + step - 1) / step)
+        var offset = 0
+        while offset < orderedCandidates.count {
+            let end = min(offset + step, orderedCandidates.count)
+            pages.append(Array(orderedCandidates[offset..<end]))
+            offset = end
+        }
+        return pages
+    }
+
+    public static func deduplicateOrderedCandidates(
+        _ raw: [RecommendationCandidate]
+    ) -> [RecommendationCandidate] {
+        var seen = Set<String>()
+        var out: [RecommendationCandidate] = []
+        out.reserveCapacity(raw.count)
+        for item in raw {
+            if seen.insert(item.uniqueKey).inserted {
+                out.append(item)
+            }
+        }
+        return out
+    }
+
+    /// 返回剔除所有已标记「不喜欢 / 已隐藏 / 已屏蔽画师」图片后的纯净持久化副本（确保不喜欢的图片绝不落盘保存）
+    public func sanitizedForPersistence(using feedback: RecommendationFeedbackStore) -> PersistedDiscoverBatch {
+        let filterFn: (RecommendationCandidate) -> Bool = { item in
+            if feedback.softDislikedCandidateKeys.contains(item.uniqueKey) {
+                return false
+            }
+            if feedback.dismissedCandidateKeys.contains(item.uniqueKey) {
+                return false
+            }
+            if let ak = item.normalizedArtistKey, feedback.blockedArtists.contains(ak) {
+                return false
+            }
+            if let aname = item.authorName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+               !aname.isEmpty,
+               feedback.blockedArtists.contains(aname) {
+                return false
+            }
+            return true
+        }
+        var copy = self
+        copy.verifiedCandidates = Self.deduplicateOrderedCandidates(copy.verifiedCandidates.filter(filterFn))
+        let vKeys = Set(copy.verifiedCandidates.map(\.uniqueKey))
+        copy.pendingUnverifiedPool = Self.deduplicateOrderedCandidates(
+            copy.pendingUnverifiedPool.filter { !vKeys.contains($0.uniqueKey) && filterFn($0) }
+        )
+        if var seed = copy.seedDescriptor, case .bridging = seed.bridgeStatus {
+            seed.bridgeStatus = seed.hasUpstreamPlatformIdentity ? .notNeeded : .localFeaturesOnly
+            copy.seedDescriptor = seed
+        }
+        return copy
+    }
+
+    public func toDailyDigestSnapshot() -> DailyDigestSnapshot {
+        let sliced = Self.sliceIntoFixedPages(verifiedCandidates, pageSize: Self.fixedPageSize)
+        return DailyDigestSnapshot(
+            dateKey: dateKey,
+            generatedAt: createdAt,
+            isRead: isRead,
+            candidates: sliced.first ?? [],
+            pages: sliced
+        )
     }
 }
 
