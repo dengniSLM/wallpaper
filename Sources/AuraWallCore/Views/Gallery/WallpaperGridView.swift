@@ -736,10 +736,9 @@ struct WallpaperCardView: View, Equatable {
         }
 
         Button {
+            QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
             withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
-                coordinator.selectedWallpaperId = item.id
-                coordinator.isShowingInspector = true
-                coordinator.isEditingInspectorFocalPoint = true
+                coordinator.beginInspectorFocalPointEditing(for: item)
             }
         } label: {
             Label(item.isFocalPointLockedByUser ? "微调列表预览焦点 (已手动定焦)..." : "微调列表预览焦点...", systemImage: "scope")

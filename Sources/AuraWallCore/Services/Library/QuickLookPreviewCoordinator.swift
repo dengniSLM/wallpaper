@@ -539,6 +539,41 @@ public final class QuickLookPreviewCoordinator: NSResponder, QLPreviewPanelDataS
         return resolveActivePreviewSubject() != nil
     }
 
+    /// 校验当前按键与窗口/协调器上下文是否满足「按 Esc 键取消检视栏预览焦点编辑」条件
+    public func canCancelInspectorFocalPointEditingWithEscape(
+        keyCode: UInt16 = KeyCode.escape,
+        modifierFlags: NSEvent.ModifierFlags = [],
+        isARepeat: Bool = false,
+        in window: NSWindow?,
+        panelVisibleOverride: Bool? = nil
+    ) -> Bool {
+        // 1. 必须是纯 Esc 键且非长按重复事件，不含 ⌘ / ⌃ / ⌥ 组合修饰键
+        guard keyCode == KeyCode.escape, !isARepeat else { return false }
+        let disallowedModifiers: NSEvent.ModifierFlags = [.command, .control, .option]
+        guard modifierFlags.intersection(disallowedModifiers).isEmpty else { return false }
+
+        // 2. 若系统 Quick Look 预览浮窗正打开，第一下 Esc 必须优先关闭 Quick Look 而非取消下方定焦编辑
+        let panelOpen = panelVisibleOverride ?? isPreviewPanelVisible
+        guard !panelOpen else { return false }
+
+        // 3. 避让系统级模态窗口、任何子 Sheet 弹窗（含阻塞型输入 Sheet 与图片预览 Sheet）及二次确认框
+        if NSApp?.modalWindow != nil { return false }
+        guard blockingModalSheetIds.isEmpty, !hasActiveImageSheetContext else { return false }
+        guard let coordinator, coordinator.pendingMetadataMutation == nil else { return false }
+
+        if let window, !Self.isEligibleGalleryHostWindow(window) {
+            return false
+        }
+
+        // 4. 焦点不得停留在任何文本输入框内（确保不影响搜索框或标题/标签输入编辑）
+        guard !Self.isTextInputFocused(in: window) else { return false }
+
+        // 5. 必须正处于画廊分区且右侧检视栏可见并开启了预览焦点编辑模式
+        return coordinator.isInGallerySection &&
+            coordinator.isShowingInspector &&
+            coordinator.isEditingInspectorFocalPoint
+    }
+
     // MARK: - 2. 键盘监听挂载与预览唤起/收起/联动
 
     /// 绑定全局协调器并启动主窗口局部键盘监听
@@ -620,6 +655,19 @@ public final class QuickLookPreviewCoordinator: NSResponder, QLPreviewPanelDataS
            isPreviewPanelVisible,
            !Self.isTextInputFocused(in: targetWindow) {
             closePreviewPanelIfVisible(animated: true)
+            return nil
+        }
+
+        // 若主窗口画廊右侧检视栏正处于「预览焦点可视化微调」模式，按 Esc 一键回滚取消本次焦点编辑并消费按键（避免无响应按键警告音）
+        if canCancelInspectorFocalPointEditingWithEscape(
+            keyCode: event.keyCode,
+            modifierFlags: event.modifierFlags,
+            isARepeat: event.isARepeat,
+            in: targetWindow
+        ) {
+            withAnimation(.spring(response: 0.26, dampingFraction: 0.85)) {
+                coordinator?.cancelInspectorFocalPointEditing()
+            }
             return nil
         }
 

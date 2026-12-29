@@ -955,22 +955,35 @@ final class AuraWallCoreTests: XCTestCase {
             coord.dismissToast()
         }
 
-        // 2d. 选中竖屏壁纸并开启右侧检视栏「预览焦点可视化微调」（含横向取景亮窗、发光准星与手动锁定「自动/完成」控制条）最小窗口测试
+        // 2d. 选中竖屏壁纸并开启右侧检视栏「预览焦点可视化微调」（含横向取景亮窗、发光准星与手动锁定「自动/取消/完成」控制条）最小窗口测试
         if let portraitItem = coord.wallpapers.first(where: { $0.aspectCategory == .portrait }) ?? coord.wallpapers.first {
             let prevSelected = coord.selectedWallpaperId
             let prevX = portraitItem.focalPointX
             let prevY = portraitItem.focalPointY
             let prevLocked = portraitItem.isFocalPointManuallyOverridden
             coord.selectedWallpaperId = portraitItem.id
+            coord.beginInspectorFocalPointEditing(for: portraitItem)
             coord.updateManualFocalPoint(
                 for: portraitItem,
                 x: prevX ?? 0.5,
                 y: prevY ?? 0.24,
                 saveImmediately: false
             )
-            coord.isEditingInspectorFocalPoint = true
             try snapshotView(MainWindowView(coordinator: coord), width: 1200, height: 700, filename: "02d_gallery_portrait_focal_editor.png")
-            coord.isEditingInspectorFocalPoint = false
+            coord.cancelInspectorFocalPointEditing()
+
+            // 2e. 检视栏右上角定焦入口「平时纯图标虚化 vs 鼠标悬停展开文案」特写对比快照
+            portraitItem.isFocalPointManuallyOverridden = nil
+            try snapshotView(
+                HStack(spacing: 0) {
+                    WallpaperInspectorView(coordinator: coord, forceHoverFocalButtonForPreview: false)
+                    WallpaperInspectorView(coordinator: coord, forceHoverFocalButtonForPreview: true)
+                },
+                width: 592,
+                height: 420,
+                filename: "02e_inspector_focal_button_hover_states.png"
+            )
+
             portraitItem.focalPointX = prevX
             portraitItem.focalPointY = prevY
             portraitItem.isFocalPointManuallyOverridden = prevLocked
@@ -6688,6 +6701,129 @@ final class AuraWallCoreTests: XCTestCase {
         let overridden = wp.applyDetectedFocalPointIfUnlocked(x: 0.50, y: 0.55)
         XCTAssertFalse(overridden, "用户手动锁定的预览焦点绝不可被后台自动重算覆盖")
         XCTAssertEqual(wp.resolvedFocalPoint.y, 0.18, accuracy: 0.001)
+    }
+
+    @MainActor
+    func testInspectorFocalPointCancelRollbackAndEscapeGuards() throws {
+        let coord = AppCoordinator(inMemoryOnly: true)
+        let wpAuto = WallpaperItem(
+            title: "focal_cancel_auto_item",
+            filePath: "/tmp/focal_cancel_auto_item.png",
+            fileHash: "focal_cancel_auto_\(UUID().uuidString)",
+            pixelWidth: 1440,
+            pixelHeight: 2560,
+            focalPointX: 0.50,
+            focalPointY: 0.22
+        )
+        let wpNext = WallpaperItem(
+            title: "focal_switch_target_item",
+            filePath: "/tmp/focal_switch_target_item.png",
+            fileHash: "focal_switch_target_\(UUID().uuidString)",
+            pixelWidth: 2560,
+            pixelHeight: 1440,
+            focalPointX: 0.50,
+            focalPointY: 0.50
+        )
+        coord.modelContext.insert(wpAuto)
+        coord.modelContext.insert(wpNext)
+        coord.saveStore()
+        coord.reloadAllDataFromStore()
+
+        guard let target = coord.wallpapers.first(where: { $0.id == wpAuto.id }) else {
+            return XCTFail("未能加载测试壁纸")
+        }
+
+        // 1. 未手动锁定的 AI 焦点：进入编辑并拖动准星后点击「取消」 -> 必须完整回滚坐标与未锁定状态
+        XCTAssertFalse(target.isFocalPointLockedByUser)
+        coord.beginInspectorFocalPointEditing(for: target)
+        XCTAssertTrue(coord.isEditingInspectorFocalPoint)
+        XCTAssertNotNil(coord.inspectorFocalPointEditSnapshot)
+
+        coord.updateManualFocalPoint(for: target, x: 0.16, y: 0.84, saveImmediately: false)
+        XCTAssertTrue(target.isFocalPointLockedByUser)
+        XCTAssertEqual(target.resolvedFocalPoint.x, 0.16, accuracy: 0.001)
+        XCTAssertEqual(target.resolvedFocalPoint.y, 0.84, accuracy: 0.001)
+
+        coord.cancelInspectorFocalPointEditing()
+        XCTAssertFalse(coord.isEditingInspectorFocalPoint)
+        XCTAssertNil(coord.inspectorFocalPointEditSnapshot)
+        XCTAssertFalse(target.isFocalPointLockedByUser, "取消定焦编辑后必须恢复原本未手动锁定的 AI 智能焦点状态")
+        XCTAssertEqual(target.resolvedFocalPoint.x, 0.50, accuracy: 0.001)
+        XCTAssertEqual(target.resolvedFocalPoint.y, 0.22, accuracy: 0.001)
+
+        // 2. 点击「完成」确认微调后，再次进入编辑拖动并点击「取消」 -> 必须回滚至上次确认保存的手动定焦点
+        coord.beginInspectorFocalPointEditing(for: target)
+        coord.updateManualFocalPoint(for: target, x: 0.44, y: 0.19, saveImmediately: false)
+        coord.commitInspectorFocalPointEditing()
+        XCTAssertFalse(coord.isEditingInspectorFocalPoint)
+        XCTAssertTrue(target.isFocalPointLockedByUser)
+        XCTAssertEqual(target.resolvedFocalPoint.x, 0.44, accuracy: 0.001)
+        XCTAssertEqual(target.resolvedFocalPoint.y, 0.19, accuracy: 0.001)
+
+        coord.beginInspectorFocalPointEditing(for: target)
+        coord.updateManualFocalPoint(for: target, x: 0.78, y: 0.72, saveImmediately: false)
+        coord.cancelInspectorFocalPointEditing()
+        XCTAssertTrue(target.isFocalPointLockedByUser, "原本已手动定焦的壁纸取消二次编辑后应保留上次锁定的焦点")
+        XCTAssertEqual(target.resolvedFocalPoint.x, 0.44, accuracy: 0.001)
+        XCTAssertEqual(target.resolvedFocalPoint.y, 0.19, accuracy: 0.001)
+
+        // 3. 编辑中直接切换选中另一张壁纸 -> 自动提交保存上一张壁纸的焦点并退出编辑态
+        coord.beginInspectorFocalPointEditing(for: target)
+        coord.updateManualFocalPoint(for: target, x: 0.36, y: 0.28, saveImmediately: false)
+        coord.selectedWallpaperId = wpNext.id
+        XCTAssertFalse(coord.isEditingInspectorFocalPoint)
+        XCTAssertEqual(target.resolvedFocalPoint.x, 0.36, accuracy: 0.001)
+        XCTAssertEqual(target.resolvedFocalPoint.y, 0.28, accuracy: 0.001)
+
+        // 4. Esc 快捷键取消定焦的安全门禁分层校验（避让 Quick Look、Sheet 弹窗、输入框焦点与修饰键）
+        let ql = QuickLookPreviewCoordinator()
+        ql.coordinator = coord
+        coord.selectedSection = .allWallpapers
+        coord.isShowingInspector = true
+
+        let hostWin = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1200, height: 700),
+            styleMask: [.titled, .closable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        hostWin.isReleasedWhenClosed = false
+        defer { hostWin.close() }
+
+        // 非编辑态下按 Esc 不拦截
+        XCTAssertFalse(ql.canCancelInspectorFocalPointEditingWithEscape(in: hostWin, panelVisibleOverride: false))
+
+        // 开启定焦编辑后按纯 Esc 允许拦截取消
+        coord.beginInspectorFocalPointEditing(for: target)
+        XCTAssertTrue(ql.canCancelInspectorFocalPointEditingWithEscape(in: hostWin, panelVisibleOverride: false))
+
+        // Quick Look 面板打开时第一下 Esc 必须优先关闭 Quick Look，不可取消底部定焦
+        XCTAssertFalse(ql.canCancelInspectorFocalPointEditingWithEscape(in: hostWin, panelVisibleOverride: true))
+
+        // 长按重复或携带 ⌘/⌥/⌃ 修饰键不拦截
+        XCTAssertFalse(ql.canCancelInspectorFocalPointEditingWithEscape(isARepeat: true, in: hostWin, panelVisibleOverride: false))
+        XCTAssertFalse(ql.canCancelInspectorFocalPointEditingWithEscape(modifierFlags: [.command], in: hostWin, panelVisibleOverride: false))
+
+        // 存在阻塞型子 Sheet 或图片搜原图 Sheet 时按 Esc 必须让位给顶层 Sheet 关闭
+        let sheetToken = ql.pushBlockingModalSheet()
+        XCTAssertFalse(ql.canCancelInspectorFocalPointEditingWithEscape(in: hostWin, panelVisibleOverride: false))
+        ql.popBlockingModalSheet(id: sheetToken)
+        XCTAssertTrue(ql.canCancelInspectorFocalPointEditingWithEscape(in: hostWin, panelVisibleOverride: false))
+
+        coord.searchingOriginalWallpaper = target
+        XCTAssertFalse(ql.canCancelInspectorFocalPointEditingWithEscape(in: hostWin, panelVisibleOverride: false))
+        coord.searchingOriginalWallpaper = nil
+
+        // 文本输入框获得焦点时按 Esc 不拦截
+        let tf = NSTextField(frame: NSRect(x: 10, y: 10, width: 160, height: 24))
+        tf.isEditable = true
+        hostWin.contentView?.addSubview(tf)
+        _ = hostWin.makeFirstResponder(tf)
+        XCTAssertFalse(ql.canCancelInspectorFocalPointEditingWithEscape(in: hostWin, panelVisibleOverride: false))
+        _ = hostWin.makeFirstResponder(nil)
+        XCTAssertTrue(ql.canCancelInspectorFocalPointEditingWithEscape(in: hostWin, panelVisibleOverride: false))
+
+        coord.cancelInspectorFocalPointEditing()
     }
 }
 
