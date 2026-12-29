@@ -5184,5 +5184,168 @@ final class AuraWallCoreTests: XCTestCase {
         XCTAssertTrue(ql.stepPreviewSelection(by: 1))
         XCTAssertEqual(coord.selectedCollectorWallpaperId, wp2.id)
     }
+
+    @MainActor
+    func testNestedOriginalSearchInDuplicateSheetsAndLiveGroupEvaluationRefresh() throws {
+        let coord = AppCoordinator(inMemoryOnly: true)
+        let ql = QuickLookPreviewCoordinator()
+        ql.coordinator = coord
+
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("aurawall_nested_dup_search_\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        // 构造真实 PNG 与 WebP 魔数头测试文件
+        let pngHeader = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) + Data(repeating: 0x11, count: 128)
+        var webpHeader = Data("RIFF".utf8)
+        webpHeader.append(contentsOf: [0x60, 0x00, 0x00, 0x00])
+        webpHeader.append(Data("WEBP".utf8))
+        webpHeader.append(Data("VP8 ".utf8))
+        webpHeader.append(Data(repeating: 0x22, count: 96))
+
+        let fileA = tempDir.appendingPathComponent("azur_lane_left.png")
+        let fileB = tempDir.appendingPathComponent("azur_lane_right.webp")
+        try pngHeader.write(to: fileA)
+        try webpHeader.write(to: fileB)
+
+        let wpA = WallpaperItem(
+            title: "g3a2ob11m4hn5cn4.png",
+            filePath: fileA.path,
+            fileHash: "nested_dup_hash_a",
+            fileSizeBytes: 2_200_000,
+            pixelWidth: 1920,
+            pixelHeight: 1080,
+            isAnalyzed: true
+        )
+        let wpB = WallpaperItem(
+            title: "碧蓝航线官绘分享贴_1.webp",
+            filePath: fileB.path,
+            fileHash: "nested_dup_hash_b",
+            fileSizeBytes: 126_000,
+            pixelWidth: 1920,
+            pixelHeight: 1080,
+            isAnalyzed: true
+        )
+        coord.modelContext.insert(wpA)
+        coord.modelContext.insert(wpB)
+        try coord.modelContext.save()
+        coord.reloadAllDataFromStore()
+
+        // 1. 构建对比组并同时载入自动重复列表与手动合并弹窗上下文
+        let builtGroup = try XCTUnwrap(
+            DuplicateDetectionService.buildManualMergeGroup(
+                from: [DuplicateCandidateSnapshot.from(wpA), DuplicateCandidateSnapshot.from(wpB)],
+                storagePreference: coord.duplicateStoragePreference
+            )
+        )
+        coord.duplicateGroups = [builtGroup]
+        coord.presentManualMerge(for: [wpA, wpB])
+        XCTAssertNotNil(coord.manualMergeSheetGroup)
+
+        // 2. 模拟在并排对比弹窗（一级/二级 Sheet）之上就近打开嵌套搜原图子 Sheet：
+        //    不得污染主窗口全局 searchingOriginalWallpaper（否则会导致主窗口 Sheet 排队等待关闭对比弹窗后才弹出），
+        //    且空格 Quick Look 会话栈应由栈顶搜原图面板接管，关闭后无缝回退至对比面板。
+        XCTAssertNil(coord.searchingOriginalWallpaper)
+        let zoomSessionId = UUID()
+        let nestedSearchSessionId = UUID()
+        let candidateMatch = OriginalSearchMatch(
+            engineBadge: "SauceNAO · Pixiv 直击",
+            similarityPercent: 98,
+            title: "ゴールデン・ハインド",
+            authorName: "官方画师",
+            authorId: "123456",
+            platform: .pixiv,
+            artworkId: "11223344",
+            sourcePageUrl: "https://www.pixiv.net/artworks/11223344",
+            hdImageUrl: "https://i.pximg.net/img-original/img/11223344_p0.png",
+            pixelWidth: 3840,
+            pixelHeight: 2160,
+            fileSizeBytes: 9_600_000,
+            remoteEncoding: .lossless(formatName: "PNG"),
+            tags: ["碧蓝航线", "金鹿号", "4K原画"]
+        )
+
+        ql.pushSheetPreviewSession(
+            QuickLookPreviewCoordinator.SheetPreviewSession(
+                id: zoomSessionId,
+                resolveSubject: { .localWallpaper(wpB, anchorKey: "dup_zoom:\(wpB.id.uuidString)") },
+                stepSelection: { _ in false }
+            )
+        )
+        XCTAssertEqual(ql.resolveActivePreviewSubject()?.anchorKey, "dup_zoom:\(wpB.id.uuidString)")
+
+        var focusedMatchId: UUID? = nil
+        ql.pushSheetPreviewSession(
+            QuickLookPreviewCoordinator.SheetPreviewSession(
+                id: nestedSearchSessionId,
+                resolveSubject: {
+                    if focusedMatchId == candidateMatch.id {
+                        return .originalSearchMatch(candidateMatch, anchorKey: "orig_match:\(candidateMatch.id.uuidString)")
+                    }
+                    return .localWallpaper(wpB, anchorKey: "orig_local:\(wpB.id.uuidString)")
+                },
+                stepSelection: { step in
+                    if step > 0 && focusedMatchId == nil {
+                        focusedMatchId = candidateMatch.id
+                        return true
+                    }
+                    if step < 0 && focusedMatchId != nil {
+                        focusedMatchId = nil
+                        return true
+                    }
+                    return false
+                }
+            )
+        )
+        // 栈顶优先接管为嵌套搜原图面板，且主窗口 searchingOriginalWallpaper 始终保持 nil 不发生排队冲突
+        XCTAssertNil(coord.searchingOriginalWallpaper)
+        XCTAssertEqual(ql.resolveActivePreviewSubject()?.anchorKey, "orig_local:\(wpB.id.uuidString)")
+        XCTAssertTrue(ql.stepPreviewSelection(by: 1))
+        XCTAssertEqual(ql.resolveActivePreviewSubject()?.anchorKey, "orig_match:\(candidateMatch.id.uuidString)")
+
+        // 3. 在嵌套搜原图面板内执行「采纳命名与标签」，验证底层活跃对比组的 tagCount 与 hasProvenance 即时刷新
+        coord.adoptSearchMatchMetadata(candidateMatch, for: wpB)
+        let refreshedAutoMember = try XCTUnwrap(
+            coord.duplicateGroups.first?.members.first(where: { $0.wallpaperId == wpB.id })
+        )
+        let refreshedManualMember = try XCTUnwrap(
+            coord.manualMergeSheetGroup?.members.first(where: { $0.wallpaperId == wpB.id })
+        )
+        XCTAssertTrue(refreshedAutoMember.hasProvenance)
+        XCTAssertGreaterThanOrEqual(refreshedAutoMember.tagCount, 3)
+        XCTAssertEqual(refreshedManualMember.tagCount, refreshedAutoMember.tagCount)
+
+        // 撤回元数据采纳后对比组指标亦同步回退
+        coord.undoMetadataAdoption(forWallpaperId: wpB.id)
+        let revertedMember = try XCTUnwrap(
+            coord.duplicateGroups.first?.members.first(where: { $0.wallpaperId == wpB.id })
+        )
+        XCTAssertFalse(revertedMember.hasProvenance)
+        XCTAssertEqual(revertedMember.tagCount, 0)
+
+        // 4. 模拟在嵌套搜原图面板内将 wpB 原位覆盖升级为 4K 无损 PNG 后，验证对比组编码徽章与推荐主图即时翻转
+        try pngHeader.write(to: fileB)
+        wpB.pixelWidth = 3840
+        wpB.pixelHeight = 2160
+        wpB.fileSizeBytes = 9_600_000
+        coord.refreshDuplicateGroupsForUpdatedWallpaper(wpB)
+        let upgradedGroup = try XCTUnwrap(coord.duplicateGroups.first)
+        let upgradedMemberB = try XCTUnwrap(upgradedGroup.members.first(where: { $0.wallpaperId == wpB.id }))
+        XCTAssertTrue(upgradedMemberB.quality.encoding.isLossless)
+        XCTAssertEqual(upgradedGroup.recommendedMasterId, wpB.id, "原位覆盖升级为 4K 无损 PNG 后应自动晋升为推荐主图")
+
+        // 5. 关闭嵌套搜原图面板后，Quick Look 焦点自动无缝回退到底层并排对比面板，对比面板保持开启
+        ql.popSheetPreviewSession(id: nestedSearchSessionId)
+        XCTAssertEqual(ql.resolveActivePreviewSubject()?.anchorKey, "dup_zoom:\(wpB.id.uuidString)")
+        ql.popSheetPreviewSession(id: zoomSessionId)
+
+        // 6. 从合并/对比弹窗点击「在壁纸画廊中定位并查看详情」应自动清理 manualMergeSheetGroup 避免弹窗残留遮挡
+        XCTAssertNotNil(coord.manualMergeSheetGroup)
+        coord.revealWallpaperInGallery(wpB)
+        XCTAssertNil(coord.manualMergeSheetGroup)
+        XCTAssertEqual(coord.selectedSection, .allWallpapers)
+        XCTAssertEqual(coord.selectedWallpaperId, wpB.id)
+        XCTAssertTrue(coord.isShowingInspector)
+    }
 }
 

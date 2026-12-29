@@ -351,6 +351,29 @@ public struct DuplicateGroup: Identifiable, Equatable, Sendable {
             recommendedMasterId: updatedMembers.first?.wallpaperId ?? recommendedMasterId
         )
     }
+
+    /// 当组内某张壁纸通过「搜原图」完成原位覆盖或元数据补全后，原位刷新该成员的画质评估与推荐主图排序
+    public func updatingMember(_ updatedMember: DuplicateMemberEvaluation) -> DuplicateGroup {
+        guard members.contains(where: { $0.wallpaperId == updatedMember.wallpaperId }) else {
+            return self
+        }
+        var updatedMembers = members.map { existing in
+            existing.wallpaperId == updatedMember.wallpaperId ? updatedMember : existing
+        }
+        updatedMembers.sort { lhs, rhs in
+            if abs(lhs.rankScore - rhs.rankScore) > 0.001 {
+                return lhs.rankScore > rhs.rankScore
+            }
+            return lhs.wallpaperId.uuidString < rhs.wallpaperId.uuidString
+        }
+        return DuplicateGroup(
+            id: id,
+            matchKind: matchKind,
+            similarityPercent: similarityPercent,
+            members: updatedMembers,
+            recommendedMasterId: updatedMembers.first?.wallpaperId ?? recommendedMasterId
+        )
+    }
 }
 
 /// 合并操作前向用户展示的无损资产继承收益预览
@@ -610,39 +633,46 @@ public actor DuplicateDetectionService {
         return pixelScore + encodingScore + bitrateScore + storageScore + assetBonus
     }
 
+    /// 对单张候选壁纸快照即时评估 64 字节魔数真实编码、像素规格与主图推荐分
+    public static func evaluateMember(
+        from snap: DuplicateCandidateSnapshot,
+        storagePreference: DuplicateStoragePreference
+    ) -> DuplicateMemberEvaluation {
+        let encoding = StorageService.inspectLocalImageEncoding(at: snap.fileURL)
+        let quality = LocalImageQualitySummary(
+            pixelWidth: snap.pixelWidth,
+            pixelHeight: snap.pixelHeight,
+            fileSizeBytes: snap.fileSizeBytes,
+            encoding: encoding
+        )
+        let fastHash = (try? StorageService.shared.computeFastFileHash(for: snap.fileURL))?.hash
+        let score = computeMasterRankScore(
+            snapshot: snap,
+            quality: quality,
+            storagePreference: storagePreference
+        )
+        let hasProv = (snap.artworkId != nil || snap.authorName != nil || snap.originalTitle != nil)
+        return DuplicateMemberEvaluation(
+            wallpaperId: snap.id,
+            quality: quality,
+            contentFastHash: fastHash,
+            storageType: snap.storageType,
+            sourceFolderId: snap.sourceFolderId,
+            tagCount: snap.tags.count,
+            isFavorite: snap.isFavorite,
+            hasProvenance: hasProv,
+            rankScore: score
+        )
+    }
+
     /// 根据给定的多张候选快照（如画廊手动多选），构建单个对比合并组
     public static func buildManualMergeGroup(
         from snapshots: [DuplicateCandidateSnapshot],
         storagePreference: DuplicateStoragePreference
     ) -> DuplicateGroup? {
         guard snapshots.count >= 2 else { return nil }
-        var evals: [DuplicateMemberEvaluation] = []
-        for snap in snapshots {
-            let encoding = StorageService.inspectLocalImageEncoding(at: snap.fileURL)
-            let quality = LocalImageQualitySummary(
-                pixelWidth: snap.pixelWidth,
-                pixelHeight: snap.pixelHeight,
-                fileSizeBytes: snap.fileSizeBytes,
-                encoding: encoding
-            )
-            let fastHash = (try? StorageService.shared.computeFastFileHash(for: snap.fileURL))?.hash
-            let score = computeMasterRankScore(
-                snapshot: snap,
-                quality: quality,
-                storagePreference: storagePreference
-            )
-            let hasProv = (snap.artworkId != nil || snap.authorName != nil || snap.originalTitle != nil)
-            evals.append(DuplicateMemberEvaluation(
-                wallpaperId: snap.id,
-                quality: quality,
-                contentFastHash: fastHash,
-                storageType: snap.storageType,
-                sourceFolderId: snap.sourceFolderId,
-                tagCount: snap.tags.count,
-                isFavorite: snap.isFavorite,
-                hasProvenance: hasProv,
-                rankScore: score
-            ))
+        var evals: [DuplicateMemberEvaluation] = snapshots.map { snap in
+            evaluateMember(from: snap, storagePreference: storagePreference)
         }
         evals.sort { lhs, rhs in
             if abs(lhs.rankScore - rhs.rankScore) > 0.001 {

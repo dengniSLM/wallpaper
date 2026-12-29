@@ -59,8 +59,16 @@ public struct DuplicateMergeView: View {
             DuplicateMultiZoomComparisonSheet(
                 coordinator: coordinator,
                 initialGroup: ctx.group,
-                initialFocusId: ctx.initialCompareTargetId
+                initialFocusId: ctx.initialCompareTargetId,
+                onDismissAllHostSheets: {
+                    comparingContext = nil
+                }
             )
+        }
+        .onChange(of: coordinator.selectedSection) { _, newSection in
+            if newSection != .duplicateMerger, comparingContext != nil {
+                comparingContext = nil
+            }
         }
         .alert("确认批量无损合并已勾选的 \(summary.groupCount) 组重复壁纸？", isPresented: $showingBatchMergeConfirm) {
             Button("确认无损合并") {
@@ -527,6 +535,8 @@ struct DuplicateGroupCardView: View {
     let onOpenZoomCompare: (UUID) -> Void
     let onIgnoreGroup: (() -> Void)?
     let onMergeSingleGroup: () -> Void
+    var onSearchOriginal: ((WallpaperItem) -> Void)? = nil
+    var onDismissHostSheetsForNavigation: (() -> Void)? = nil
 
     private var kindTintColor: Color {
         switch group.matchKind {
@@ -858,7 +868,9 @@ struct DuplicateGroupCardView: View {
                         selectedMasterId: selectedMasterId,
                         isAdditionallyKept: isAdditionallyKept,
                         onSelectMaster: onSelectMaster,
-                        onOpenZoomCompare: onOpenZoomCompare
+                        onOpenZoomCompare: onOpenZoomCompare,
+                        onSearchOriginal: onSearchOriginal,
+                        onDismissHostSheetsForNavigation: onDismissHostSheetsForNavigation
                     )
                 } label: {
                     Image(systemName: "ellipsis.circle")
@@ -968,9 +980,10 @@ struct DuplicateGroupCardView: View {
                     )
                 }
 
-                if member.tagCount > 0 {
+                let liveTagCount = wallpaper.tags.count
+                if liveTagCount > 0 {
                     specChip(
-                        text: "\(member.tagCount) 标签",
+                        text: "\(liveTagCount) 标签",
                         tint: .secondary,
                         highlighted: false
                     )
@@ -1010,7 +1023,9 @@ struct DuplicateGroupCardView: View {
                 selectedMasterId: selectedMasterId,
                 isAdditionallyKept: isAdditionallyKept,
                 onSelectMaster: onSelectMaster,
-                onOpenZoomCompare: onOpenZoomCompare
+                onOpenZoomCompare: onOpenZoomCompare,
+                onSearchOriginal: onSearchOriginal,
+                onDismissHostSheetsForNavigation: onDismissHostSheetsForNavigation
             )
         }
     }
@@ -1038,6 +1053,8 @@ private struct DuplicateMemberActionMenuContent: View {
     let isAdditionallyKept: Bool
     let onSelectMaster: (UUID) -> Void
     let onOpenZoomCompare: ((UUID) -> Void)?
+    var onSearchOriginal: ((WallpaperItem) -> Void)? = nil
+    var onDismissHostSheetsForNavigation: (() -> Void)? = nil
 
     private var isMaster: Bool {
         wallpaper.id == selectedMasterId
@@ -1170,6 +1187,7 @@ private struct DuplicateMemberActionMenuContent: View {
         }
 
         Button {
+            onDismissHostSheetsForNavigation?()
             coordinator.revealWallpaperInGallery(wallpaper)
         } label: {
             Label("在壁纸画廊中定位并查看详情", systemImage: "photo.on.rectangle.angled")
@@ -1184,7 +1202,11 @@ private struct DuplicateMemberActionMenuContent: View {
         }
 
         Button {
-            coordinator.searchingOriginalWallpaper = wallpaper
+            if let onSearchOriginal {
+                onSearchOriginal(wallpaper)
+            } else {
+                coordinator.searchingOriginalWallpaper = wallpaper
+            }
         } label: {
             Label("全网搜高清原图与原始出处...", systemImage: "sparkle.magnifyingglass")
         }
@@ -1215,6 +1237,7 @@ public struct ManualDuplicateMergeSheet: View {
     let initialGroup: DuplicateGroup
 
     @State private var comparingTargetId: UUID? = nil
+    @State private var nestedSearchingOriginalWallpaper: WallpaperItem? = nil
 
     public init(coordinator: AppCoordinator, group: DuplicateGroup) {
         self.coordinator = coordinator
@@ -1306,6 +1329,14 @@ public struct ManualDuplicateMergeSheet: View {
                     onIgnoreGroup: nil,
                     onMergeSingleGroup: {
                         performConfirmMerge(group: group, masterId: masterId, extraKeptIds: extraKeptIds)
+                    },
+                    onSearchOriginal: { targetWP in
+                        nestedSearchingOriginalWallpaper = targetWP
+                    },
+                    onDismissHostSheetsForNavigation: {
+                        nestedSearchingOriginalWallpaper = nil
+                        coordinator.manualMergeSheetGroup = nil
+                        dismiss()
                     }
                 )
                 .padding(18)
@@ -1356,8 +1387,29 @@ public struct ManualDuplicateMergeSheet: View {
                 DuplicateMultiZoomComparisonSheet(
                     coordinator: coordinator,
                     initialGroup: group,
-                    initialFocusId: targetId
+                    initialFocusId: targetId,
+                    onDismissAllHostSheets: {
+                        comparingTargetId = nil
+                        coordinator.manualMergeSheetGroup = nil
+                        dismiss()
+                    }
                 )
+            }
+        }
+        .sheet(item: $nestedSearchingOriginalWallpaper) { targetWP in
+            OriginalSearchSheet(
+                coordinator: coordinator,
+                wallpaper: targetWP,
+                onNavigateToMainSection: {
+                    nestedSearchingOriginalWallpaper = nil
+                    coordinator.manualMergeSheetGroup = nil
+                    dismiss()
+                }
+            )
+        }
+        .onChange(of: group.members.map(\.wallpaperId)) { _, currentIds in
+            if let nested = nestedSearchingOriginalWallpaper, !lookup.keys.contains(nested.id) && !currentIds.contains(nested.id) {
+                nestedSearchingOriginalWallpaper = nil
             }
         }
     }
@@ -1402,6 +1454,7 @@ public struct DuplicateMultiZoomComparisonSheet: View {
     @Bindable var coordinator: AppCoordinator
     let initialGroup: DuplicateGroup
     let wasTrackedInCoordinator: Bool
+    private let onDismissAllHostSheets: (() -> Void)?
 
     @State private var layoutMode: ComparisonLayoutMode = .allSimultaneous
     @State private var zoomOption: ZoomScaleOption = .fit
@@ -1411,14 +1464,17 @@ public struct DuplicateMultiZoomComparisonSheet: View {
     @State private var pairRightId: UUID
     @State private var focusedZoomWallpaperId: UUID
     @State private var quickLookSessionId: UUID = UUID()
+    @State private var nestedSearchingOriginalWallpaper: WallpaperItem? = nil
 
     public init(
         coordinator: AppCoordinator,
         initialGroup: DuplicateGroup,
-        initialFocusId: UUID? = nil
+        initialFocusId: UUID? = nil,
+        onDismissAllHostSheets: (() -> Void)? = nil
     ) {
         self.coordinator = coordinator
         self.initialGroup = initialGroup
+        self.onDismissAllHostSheets = onDismissAllHostSheets
         let tracked = coordinator.duplicateGroups.contains(where: { $0.id == initialGroup.id })
             || (coordinator.manualMergeSheetGroup?.id == initialGroup.id)
         self.wasTrackedInCoordinator = tracked
@@ -1670,6 +1726,17 @@ public struct DuplicateMultiZoomComparisonSheet: View {
             height: initialGroup.members.count >= 4 ? 680 : (initialGroup.members.count == 3 ? 640 : 590)
         )
         .dismissSheetOnOutsideClick()
+        .sheet(item: $nestedSearchingOriginalWallpaper) { targetWP in
+            OriginalSearchSheet(
+                coordinator: coordinator,
+                wallpaper: targetWP,
+                onNavigateToMainSection: {
+                    nestedSearchingOriginalWallpaper = nil
+                    onDismissAllHostSheets?()
+                    dismiss()
+                }
+            )
+        }
         .onAppear {
             registerZoomQuickLookSession()
         }
@@ -1685,6 +1752,10 @@ public struct DuplicateMultiZoomComparisonSheet: View {
             }
         }
         .onChange(of: validMembers.map(\.wallpaperId)) { _, currentIds in
+            if let nested = nestedSearchingOriginalWallpaper,
+               !lookup.keys.contains(nested.id) && !currentIds.contains(nested.id) {
+                nestedSearchingOriginalWallpaper = nil
+            }
             if currentIds.count < 2 && wasTrackedInCoordinator {
                 dismiss()
                 return
@@ -2021,7 +2092,15 @@ public struct DuplicateMultiZoomComparisonSheet: View {
                             coordinator.selectCustomMaster(newId, forGroup: group.id)
                             pairLeftId = newId
                         },
-                        onOpenZoomCompare: nil
+                        onOpenZoomCompare: nil,
+                        onSearchOriginal: { targetWP in
+                            nestedSearchingOriginalWallpaper = targetWP
+                        },
+                        onDismissHostSheetsForNavigation: {
+                            nestedSearchingOriginalWallpaper = nil
+                            onDismissAllHostSheets?()
+                            dismiss()
+                        }
                     )
                 } label: {
                     Image(systemName: "ellipsis.circle")
@@ -2136,7 +2215,15 @@ public struct DuplicateMultiZoomComparisonSheet: View {
                     coordinator.selectCustomMaster(newId, forGroup: group.id)
                     pairLeftId = newId
                 },
-                onOpenZoomCompare: nil
+                onOpenZoomCompare: nil,
+                onSearchOriginal: { targetWP in
+                    nestedSearchingOriginalWallpaper = targetWP
+                },
+                onDismissHostSheetsForNavigation: {
+                    nestedSearchingOriginalWallpaper = nil
+                    onDismissAllHostSheets?()
+                    dismiss()
+                }
             )
         }
     }

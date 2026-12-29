@@ -193,7 +193,7 @@ public final class AppCoordinator {
             savePreference(Array(mergedIgnoredExternalRecords).sorted(), forKey: "AuraWall.MergedIgnoredExternalRecords")
         }
     }
-    public private(set) var duplicateGroups: [DuplicateGroup] = []
+    public internal(set) var duplicateGroups: [DuplicateGroup] = []
     public private(set) var isScanningDuplicates: Bool = false
     public private(set) var duplicateScanProgress: (processed: Int, total: Int) = (0, 0)
     public private(set) var hasCompletedDuplicateScan: Bool = false
@@ -4385,6 +4385,7 @@ public final class AppCoordinator {
         bumpLibraryContentRevision()
         saveStore()
         memorizeWallpaperMetadata(item)
+        refreshDuplicateGroupsForUpdatedWallpaper(item)
         let targetId = item.id
         showToast(
             "已补全原始命名「\(match.title)」与原站标签",
@@ -4417,6 +4418,7 @@ public final class AppCoordinator {
         if WallpaperMetadataRecord.hasValuableMetadata(item) {
             memorizeWallpaperMetadata(item)
         }
+        refreshDuplicateGroupsForUpdatedWallpaper(item)
         showToast("已撤回命名与标签变更，恢复为「\(item.displayTitle)」")
     }
 
@@ -4909,6 +4911,7 @@ public final class AppCoordinator {
         bumpLibraryContentRevision()
         saveStore()
         memorizeWallpaperMetadata(currentTarget)
+        refreshDuplicateGroupsForUpdatedWallpaper(currentTarget)
 
         // 预热高清新缩略图缓存
         _ = await ThumbnailCache.shared.thumbnail(for: finalURL, fileHash: newHash, tier: .grid)
@@ -5163,6 +5166,7 @@ public final class AppCoordinator {
             }
         }
         QuickLookPreviewCoordinator.shared.syncWithCoordinatorState()
+        refreshDuplicateGroupsForUpdatedWallpaper(currentTarget)
 
         return currentTarget
     }
@@ -6080,6 +6084,9 @@ public final class AppCoordinator {
 
     /// 从重复合并页一键跳转回壁纸画廊定位指定壁纸并展开右侧详情检视面板
     public func revealWallpaperInGallery(_ item: WallpaperItem) {
+        if manualMergeSheetGroup != nil {
+            manualMergeSheetGroup = nil
+        }
         selectedSection = .allWallpapers
         if !galleryFilter.isEmpty && !filteredWallpapers.contains(where: { $0.id == item.id }) {
             galleryFilter = SmartFilterCriteria()
@@ -6087,6 +6094,31 @@ public final class AppCoordinator {
         selectedWallpaperId = item.id
         isShowingInspector = true
         keyboardScrollTargetToken &+= 1
+    }
+
+    /// 当某张壁纸通过「搜原图」完成原位覆盖、撤回覆盖或元数据采纳/撤回后，即时刷新活跃重复组与手动合并弹窗内的画质编码评估
+    internal func refreshDuplicateGroupsForUpdatedWallpaper(_ item: WallpaperItem) {
+        let hasInAutoGroups = duplicateGroups.contains { group in
+            group.members.contains { $0.wallpaperId == item.id }
+        }
+        let hasInManualSheet = manualMergeSheetGroup?.members.contains { $0.wallpaperId == item.id } ?? false
+        guard hasInAutoGroups || hasInManualSheet else { return }
+
+        let updatedEval = DuplicateDetectionService.evaluateMember(
+            from: DuplicateCandidateSnapshot.from(item),
+            storagePreference: duplicateStoragePreference
+        )
+
+        if hasInAutoGroups {
+            duplicateGroups = duplicateGroups.map { group in
+                group.members.contains(where: { $0.wallpaperId == item.id })
+                    ? group.updatingMember(updatedEval)
+                    : group
+            }
+        }
+        if hasInManualSheet, let manual = manualMergeSheetGroup {
+            manualMergeSheetGroup = manual.updatingMember(updatedEval)
+        }
     }
 
     /// 退出单图定向过滤，恢复全图库重复组扫描视野
@@ -7214,6 +7246,23 @@ public final class AppCoordinator {
                 }
                 if let searching = searchingOriginalWallpaper, r18Ids.contains(searching.id) {
                     searchingOriginalWallpaper = nil
+                }
+                if let manualGroup = manualMergeSheetGroup {
+                    let safeManualMembers = manualGroup.members.filter { !r18Ids.contains($0.wallpaperId) }
+                    if safeManualMembers.count < 2 {
+                        manualMergeSheetGroup = nil
+                    } else if safeManualMembers.count != manualGroup.members.count {
+                        let newMaster = safeManualMembers.contains(where: { $0.wallpaperId == manualGroup.recommendedMasterId })
+                            ? manualGroup.recommendedMasterId
+                            : safeManualMembers[0].wallpaperId
+                        manualMergeSheetGroup = DuplicateGroup(
+                            id: manualGroup.id,
+                            matchKind: manualGroup.matchKind,
+                            similarityPercent: manualGroup.similarityPercent,
+                            members: safeManualMembers,
+                            recommendedMasterId: newMaster
+                        )
+                    }
                 }
                 if !duplicateGroups.isEmpty {
                     var prunedGroups: [DuplicateGroup] = []

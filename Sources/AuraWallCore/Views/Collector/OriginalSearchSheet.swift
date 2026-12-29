@@ -9,6 +9,7 @@ public struct OriginalSearchSheet: View {
     private let targetWallpaperId: UUID
     let wallpaper: WallpaperItem
     private let hasPresetMatches: Bool
+    private let onNavigateToMainSection: (() -> Void)?
 
     @State private var isSearchingInternal: Bool = false
     @State private var matches: [OriginalSearchMatch]
@@ -28,12 +29,14 @@ public struct OriginalSearchSheet: View {
         wallpaper: WallpaperItem,
         presetMatches: [OriginalSearchMatch]? = nil,
         presetChannelReports: [OriginalSearchChannelReport]? = nil,
-        initialShowApiKeyConfig: Bool = false
+        initialShowApiKeyConfig: Bool = false,
+        onNavigateToMainSection: (() -> Void)? = nil
     ) {
         self.coordinator = coordinator
         self.targetWallpaperId = wallpaper.id
         self.wallpaper = wallpaper
         self.hasPresetMatches = (presetMatches != nil)
+        self.onNavigateToMainSection = onNavigateToMainSection
         if let preset = presetMatches {
             self._matches = State(initialValue: OriginalImageSearcher.sortMatchesByQuality(preset))
             self._channelReports = State(initialValue: presetChannelReports ?? [])
@@ -56,9 +59,12 @@ public struct OriginalSearchSheet: View {
         self._showApiKeyConfig = State(initialValue: initialShowApiKeyConfig)
     }
 
-    /// 优先从协调器存活列表中读取实体（若为未入库的独立预览实例则回退初始引用；若在图库中已被后台移除则安全关闭）
+    /// 优先从协调器存活列表中读取实体（若为未入库的独立预览实例则回退初始引用；若在图库中已被后台移除或因 R-18 隐藏锁定则安全关闭）
     private var liveWallpaper: WallpaperItem? {
         if let found = coordinator.wallpapers.first(where: { $0.id == targetWallpaperId }) {
+            if !coordinator.showLocalR18InGallery && found.isR18 {
+                return nil
+            }
             return found
         }
         return wallpaper.modelContext == nil ? wallpaper : nil
@@ -971,6 +977,7 @@ public struct OriginalSearchSheet: View {
                         ForEach(Array(match.tags.prefix(9)), id: \.self) { tag in
                             Button {
                                 dismiss()
+                                onNavigateToMainSection?()
                                 coordinator.searchByTag(tag, anchorItem: activeWallpaper)
                             } label: {
                                 Text("#\(tag)")
@@ -1044,6 +1051,7 @@ public struct OriginalSearchSheet: View {
 
                     Button {
                         dismiss()
+                        onNavigateToMainSection?()
                         withAnimation(AuraWallAnimation.pillMicro) {
                             coordinator.exploreSimilarStyle(from: match, fallbackWallpaper: activeWallpaper)
                         }
