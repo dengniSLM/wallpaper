@@ -433,13 +433,7 @@ public struct DuplicateMergeView: View {
 
         return VStack(spacing: 16) {
             Spacer()
-            ZStack {
-                Circle()
-                    .fill(Color.accentColor.opacity(0.12))
-                    .frame(width: 78, height: 78)
-                ProgressView()
-                    .controlSize(.large)
-            }
+            BreathingSpinnerBadge(size: 78, controlSize: .large)
 
             Text("正在扫描并比对图库图像特征...")
                 .font(.system(size: 17, weight: .semibold))

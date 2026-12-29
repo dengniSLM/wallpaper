@@ -6006,5 +6006,41 @@ final class AuraWallCoreTests: XCTestCase {
             XCTAssertEqual(coord.activeWallpaperId(for: mainScreen, space: space2Active), switchedSp2, "安全桌面 2 应保持原壁纸不变")
         }
     }
+
+    func testSkeletonBreathingMathContinuityAndWaveStagger() {
+        // 1. 呼吸周期边界与波峰波谷极值校验
+        let t0: TimeInterval = 100.0
+        XCTAssertEqual(SkeletonBreathingMath.breathIntensity(at: t0, phaseDelay: t0), 0.0, accuracy: 1e-6)
+        XCTAssertEqual(
+            SkeletonBreathingMath.breathIntensity(at: t0 + SkeletonBreathingMath.breathPeriod * 0.5, phaseDelay: t0),
+            1.0,
+            accuracy: 1e-6
+        )
+        XCTAssertEqual(
+            SkeletonBreathingMath.breathIntensity(at: t0 + SkeletonBreathingMath.breathPeriod, phaseDelay: t0),
+            0.0,
+            accuracy: 1e-6
+        )
+
+        // 2. 空间卡片错峰相位差应产生可感知的不同呼吸强度，形成网格波浪
+        let sampleT: TimeInterval = 24.35
+        let card0 = SkeletonBreathingMath.breathIntensity(at: sampleT, phaseDelay: 0.0)
+        let card2 = SkeletonBreathingMath.breathIntensity(at: sampleT, phaseDelay: 0.28)
+        XCTAssertGreaterThan(abs(card0 - card2), 0.15, "相邻错峰骨架卡片应呈现清晰可见的呼吸波浪相位差")
+
+        // 3. 对角流光扫掠中心范围与多阶段胶囊跑马灯聚光接力校验
+        for step in 0...40 {
+            let t = Double(step) * 0.09
+            let b = SkeletonBreathingMath.breathIntensity(at: t, phaseDelay: 0.14)
+            let s = SkeletonBreathingMath.shimmerCenter(at: t, phaseDelay: 0.14)
+            XCTAssertTrue((0.0...1.0).contains(b))
+            XCTAssertTrue((-0.65...1.65).contains(s))
+        }
+
+        let stage0AtZero = SkeletonBreathingMath.stageSpotlightIntensity(at: 0.0, stageIndex: 0, totalStages: 3)
+        let stage1AtZero = SkeletonBreathingMath.stageSpotlightIntensity(at: 0.0, stageIndex: 1, totalStages: 3)
+        XCTAssertEqual(stage0AtZero, 1.0, accuracy: 1e-6)
+        XCTAssertLessThan(stage1AtZero, 0.2, "跑马灯聚光在 t=0 聚焦第 0 阶段时，相邻阶段应保持柔和低亮形成接力对比")
+    }
 }
 

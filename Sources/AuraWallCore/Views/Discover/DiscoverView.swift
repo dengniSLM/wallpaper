@@ -1367,14 +1367,13 @@ public struct DiscoverView: View {
             VStack(spacing: 22) {
                 // 1. 拖拽 / 粘贴 / 访达选图投放框
                 VStack(spacing: 14) {
-                    ZStack {
-                        Circle()
-                            .fill(Color.accentColor.opacity(0.12))
-                            .frame(width: 62, height: 62)
-                        if coordinator.isAnalyzingExternalSeed {
-                            ProgressView()
-                                .controlSize(.regular)
-                        } else {
+                    if coordinator.isAnalyzingExternalSeed {
+                        BreathingSpinnerBadge(size: 62, controlSize: .regular)
+                    } else {
+                        ZStack {
+                            Circle()
+                                .fill(Color.accentColor.opacity(0.12))
+                                .frame(width: 62, height: 62)
                             Image(systemName: "point.3.connected.trianglepath.dotted")
                                 .font(.system(size: 26, weight: .semibold))
                                 .foregroundStyle(Color.accentColor)
@@ -2032,26 +2031,28 @@ public struct DiscoverView: View {
             return coordinator.localSimilarMatchesForCurrentSeed
         }()
 
-        return ScrollView(.vertical) {
-            VStack(alignment: .leading, spacing: 14) {
-                if !localSimilar.isEmpty {
-                    localSimilarMatchesSection(matches: localSimilar)
-                }
+        return BreathingClockScope {
+            ScrollView(.vertical) {
+                VStack(alignment: .leading, spacing: 14) {
+                    if !localSimilar.isEmpty {
+                        localSimilarMatchesSection(matches: localSimilar)
+                    }
 
-                discoverSearchingStatusBanner
+                    discoverSearchingStatusBanner
 
-                LazyVGrid(
-                    columns: [GridItem(.adaptive(minimum: 274, maximum: 380), spacing: 14)],
-                    spacing: 14
-                ) {
-                    ForEach(0..<8, id: \.self) { idx in
-                        DiscoverSkeletonCardView(cardIndex: idx)
+                    LazyVGrid(
+                        columns: [GridItem(.adaptive(minimum: 274, maximum: 380), spacing: 14)],
+                        spacing: 14
+                    ) {
+                        ForEach(0..<8, id: \.self) { idx in
+                            DiscoverSkeletonCardView(cardIndex: idx)
+                        }
                     }
                 }
+                .padding(18)
             }
-            .padding(18)
+            .allowsHitTesting(!localSimilar.isEmpty)
         }
-        .allowsHitTesting(!localSimilar.isEmpty)
     }
 
     private var discoverSearchingStatusCopy: (title: String, subtitle: String, stages: [String]) {
@@ -2096,56 +2097,48 @@ public struct DiscoverView: View {
     private var discoverSearchingStatusBanner: some View {
         let copy = discoverSearchingStatusCopy
 
-        return HStack(spacing: 12) {
-            ZStack {
-                Circle()
-                    .fill(Color.accentColor.opacity(0.14))
-                    .frame(width: 36, height: 36)
-                ProgressView()
-                    .controlSize(.small)
-            }
+        return BreathingTimeReader { timestamp, _ in
+            let bannerBreath = SkeletonBreathingMath.breathIntensity(at: timestamp)
 
-            VStack(alignment: .leading, spacing: 3) {
-                Text(copy.title)
-                    .font(.system(size: 13, weight: .bold))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
+            HStack(spacing: 12) {
+                BreathingSpinnerBadge(size: 36, controlSize: .small)
 
-                Text(copy.subtitle)
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(copy.title)
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
 
-            Spacer(minLength: 8)
+                    Text(copy.subtitle)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
 
-            HStack(spacing: 6) {
-                ForEach(Array(copy.stages.enumerated()), id: \.offset) { idx, stage in
-                    HStack(spacing: 4.5) {
-                        Circle()
-                            .fill(Color.accentColor.opacity(idx == 0 ? 0.9 : 0.45))
-                            .frame(width: 5.5, height: 5.5)
-                        Text(stage)
-                            .font(.system(size: 10.5, weight: .semibold))
+                Spacer(minLength: 8)
+
+                HStack(spacing: 6) {
+                    ForEach(Array(copy.stages.enumerated()), id: \.offset) { idx, stage in
+                        BreathingStagePill(
+                            title: stage,
+                            stageIndex: idx,
+                            totalStages: copy.stages.count,
+                            fontSize: 10.5
+                        )
                     }
-                    .padding(.horizontal, 8.5)
-                    .padding(.vertical, 3.5)
-                    .background(Capsule().fill(Color.accentColor.opacity(0.10)))
-                    .foregroundStyle(Color.accentColor)
-                    .fixedSize()
                 }
             }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 11)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(AuraWallSurfaceColors.elevatedCardBackground)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(Color.accentColor.opacity(0.18 + 0.24 * bannerBreath), lineWidth: 1.05)
+            )
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 11)
-        .background(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(AuraWallSurfaceColors.elevatedCardBackground)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(Color.accentColor.opacity(0.24), lineWidth: 1)
-        )
     }
 
     // MARK: - 存入指定相册复用菜单与新建相册弹窗（Menu 显式附加 .fixedSize() 严防拉伸）
@@ -2256,7 +2249,7 @@ private struct DiscoverSkeletonCardView: View {
     let cardIndex: Int
 
     private var baseDelay: Double {
-        Double(cardIndex % 6) * 0.08
+        Double(cardIndex % 8) * 0.14
     }
 
     private var titleWidthRatio: CGFloat {
@@ -2270,70 +2263,92 @@ private struct DiscoverSkeletonCardView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            // 1. 172pt 等高封面骨架框（左上角保留站点与清晰度徽章空白胶囊轮廓）
-            ZStack {
-                BreathingSkeletonBlock(
-                    cornerRadius: 0,
-                    tone: .cover,
-                    phaseDelay: baseDelay
-                )
+        BreathingTimeReader { timestamp, reduceMotion in
+            let cardBreath = SkeletonBreathingMath.breathIntensity(at: timestamp, phaseDelay: baseDelay)
 
-                Image(systemName: "sparkles")
-                    .font(.system(size: 20, weight: .light))
-                    .foregroundStyle(Color.primary.opacity(0.11))
-            }
-            .frame(height: 172)
-            .overlay(alignment: .topLeading) {
-                HStack(spacing: 5) {
-                    BreathingSkeletonBlock(isCapsule: true, tone: .neutral, phaseDelay: baseDelay + 0.04)
-                        .frame(width: 44, height: 18)
-                    BreathingSkeletonBlock(isCapsule: true, tone: .subtle, phaseDelay: baseDelay + 0.08)
-                        .frame(width: 30, height: 18)
+            VStack(alignment: .leading, spacing: 0) {
+                // 1. 172pt 等高封面呼吸流光骨架框（星芒图标联动呼吸缩放，左上角徽章加衬底清晰分离）
+                ZStack {
+                    BreathingSkeletonBlock(
+                        cornerRadius: 0,
+                        tone: .cover,
+                        phaseDelay: baseDelay
+                    )
+
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 21, weight: .light))
+                        .foregroundStyle(
+                            Color.accentColor.opacity(0.22 + 0.34 * cardBreath)
+                        )
+                        .scaleEffect(reduceMotion ? 1.0 : (0.88 + 0.18 * cardBreath))
                 }
-                .padding(8)
-            }
-
-            // 2. 卡片底部信息与操作栏等比例空白骨架（完全零旧文字残留）
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 6) {
-                    BreathingSkeletonBlock(isCapsule: true, tone: .accent, phaseDelay: baseDelay + 0.05)
-                        .frame(width: 124, height: 19)
-                    Spacer(minLength: 4)
-                    BreathingSkeletonBlock(isCapsule: true, tone: .subtle, phaseDelay: baseDelay + 0.10)
-                        .frame(width: 62, height: 18)
-                }
-
-                GeometryReader { geo in
-                    VStack(alignment: .leading, spacing: 5) {
-                        BreathingSkeletonBlock(cornerRadius: 4.5, tone: .neutral, phaseDelay: baseDelay + 0.06)
-                            .frame(width: max(80, geo.size.width * titleWidthRatio), height: 13)
-                        BreathingSkeletonBlock(cornerRadius: 4, tone: .subtle, phaseDelay: baseDelay + 0.12)
-                            .frame(width: max(64, geo.size.width * metaWidthRatio), height: 10.5)
+                .frame(height: 172)
+                .overlay(alignment: .topLeading) {
+                    HStack(spacing: 5) {
+                        Capsule()
+                            .fill(AuraWallSurfaceColors.elevatedCardBackground.opacity(0.84))
+                            .frame(width: 44, height: 18)
+                            .overlay {
+                                BreathingSkeletonBlock(isCapsule: true, tone: .neutral, phaseDelay: baseDelay + 0.05)
+                            }
+                        Capsule()
+                            .fill(AuraWallSurfaceColors.elevatedCardBackground.opacity(0.84))
+                            .frame(width: 30, height: 18)
+                            .overlay {
+                                BreathingSkeletonBlock(isCapsule: true, tone: .subtle, phaseDelay: baseDelay + 0.09)
+                            }
                     }
+                    .padding(8)
                 }
-                .frame(height: 29)
 
-                HStack(spacing: 6) {
-                    BreathingSkeletonBlock(cornerRadius: 7, tone: .subtle, phaseDelay: baseDelay + 0.08)
-                        .frame(width: 74, height: 24)
-                    BreathingSkeletonBlock(cornerRadius: 7, tone: .subtle, phaseDelay: baseDelay + 0.10)
-                        .frame(width: 25, height: 24)
+                // 2. 卡片底部信息与操作栏等比例空白骨架（完全零旧文字残留）
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 6) {
+                        BreathingSkeletonBlock(isCapsule: true, tone: .accent, phaseDelay: baseDelay + 0.06)
+                            .frame(width: 124, height: 19)
+                        Spacer(minLength: 4)
+                        BreathingSkeletonBlock(isCapsule: true, tone: .subtle, phaseDelay: baseDelay + 0.11)
+                            .frame(width: 62, height: 18)
+                    }
 
-                    Spacer(minLength: 4)
+                    GeometryReader { geo in
+                        VStack(alignment: .leading, spacing: 5) {
+                            BreathingSkeletonBlock(cornerRadius: 4.5, tone: .neutral, phaseDelay: baseDelay + 0.08)
+                                .frame(width: max(80, geo.size.width * titleWidthRatio), height: 13)
+                            BreathingSkeletonBlock(cornerRadius: 4, tone: .subtle, phaseDelay: baseDelay + 0.14)
+                                .frame(width: max(64, geo.size.width * metaWidthRatio), height: 10.5)
+                        }
+                    }
+                    .frame(height: 29)
 
-                    BreathingSkeletonBlock(cornerRadius: 7, tone: .subtle, phaseDelay: baseDelay + 0.12)
-                        .frame(width: 28, height: 24)
-                    BreathingSkeletonBlock(cornerRadius: 7, tone: .accent, phaseDelay: baseDelay + 0.14)
-                        .frame(width: 82, height: 24)
+                    HStack(spacing: 6) {
+                        BreathingSkeletonBlock(cornerRadius: 7, tone: .subtle, phaseDelay: baseDelay + 0.10)
+                            .frame(width: 74, height: 24)
+                        BreathingSkeletonBlock(cornerRadius: 7, tone: .subtle, phaseDelay: baseDelay + 0.12)
+                            .frame(width: 25, height: 24)
+
+                        Spacer(minLength: 4)
+
+                        BreathingSkeletonBlock(cornerRadius: 7, tone: .subtle, phaseDelay: baseDelay + 0.14)
+                            .frame(width: 28, height: 24)
+                        BreathingSkeletonBlock(cornerRadius: 7, tone: .accent, phaseDelay: baseDelay + 0.16)
+                            .frame(width: 82, height: 24)
+                    }
+                    .padding(.top, 2)
                 }
-                .padding(.top, 2)
+                .padding(11)
             }
-            .padding(11)
+            .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+            .glassCard(cornerRadius: 13)
+            .overlay {
+                RoundedRectangle(cornerRadius: 13, style: .continuous)
+                    .strokeBorder(
+                        Color.accentColor.opacity(0.04 + 0.22 * cardBreath),
+                        lineWidth: 1.05
+                    )
+            }
+            .allowsHitTesting(false)
         }
-        .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
-        .glassCard(cornerRadius: 13)
-        .allowsHitTesting(false)
     }
 }
 
@@ -3108,19 +3123,11 @@ public struct RemoteDiscoverThumbnailView: View {
                     .aspectRatio(contentMode: contentMode)
                     .background(Color(hex: primaryHex).opacity(0.24))
             } else {
-                ZStack {
-                    LinearGradient(
-                        colors: [
-                            Color(hex: primaryHex).opacity(0.62),
-                            Color(hex: primaryHex).opacity(0.25)
-                        ],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    )
-                    Image(systemName: "sparkles")
-                        .font(.system(size: 18, weight: .light))
-                        .foregroundStyle(.white.opacity(0.38))
-                }
+                BreathingTintPlaceholderView(
+                    primaryHex: primaryHex,
+                    systemIcon: "sparkles",
+                    iconSize: 18
+                )
             }
         }
         .task(id: taskKey) {
