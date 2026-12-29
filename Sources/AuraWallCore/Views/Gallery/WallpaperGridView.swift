@@ -651,14 +651,12 @@ struct WallpaperCardView: View, Equatable {
     @ViewBuilder
     private var hoverActionOverlay: some View {
         let isUltraNarrow = cardMinWidth < 162
-        let isCompactWidth = cardMinWidth < 210
         let outerInset: CGFloat = isUltraNarrow ? 6 : 8
-        let pillSpacing: CGFloat = isUltraNarrow ? 5 : 6
         let pillHeight: CGFloat = isUltraNarrow ? 24 : 26
         let fontSize: CGFloat = isUltraNarrow ? 10 : 11
         let iconSize: CGFloat = isUltraNarrow ? 9.5 : 10.5
 
-        HStack(spacing: pillSpacing) {
+        HStack(spacing: 0) {
             Button {
                 coordinator.applyWallpaperManually(item, scalingMode: .fill)
             } label: {
@@ -670,8 +668,8 @@ struct WallpaperCardView: View, Equatable {
                         .lineLimit(1)
                         .minimumScaleFactor(0.88)
                 }
-                .padding(.horizontal, isUltraNarrow ? 7.5 : 10)
-                .frame(maxWidth: isCompactWidth ? .infinity : nil)
+                .padding(.horizontal, isUltraNarrow ? 8.5 : 10)
+                .frame(maxWidth: isUltraNarrow ? .infinity : nil)
                 .frame(height: pillHeight)
                 .background(
                     Capsule()
@@ -687,31 +685,7 @@ struct WallpaperCardView: View, Equatable {
             .buttonStyle(.plain)
             .help("充满屏幕设为桌面壁纸")
 
-            Button {
-                coordinator.applyWallpaperManually(item, scalingMode: .fitWithDominantColor)
-            } label: {
-                Text("适应留白")
-                    .font(.system(size: fontSize, weight: .medium))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.88)
-                    .padding(.horizontal, isUltraNarrow ? 7.5 : 9.5)
-                    .frame(height: pillHeight)
-                    .fixedSize(horizontal: true, vertical: false)
-                    .background(
-                        Capsule()
-                            .fill(Color.black.opacity(0.62))
-                            .overlay(
-                                Capsule()
-                                    .strokeBorder(Color.white.opacity(0.28), lineWidth: 0.7)
-                            )
-                    )
-                    .foregroundStyle(Color.white.opacity(0.96))
-                    .contentShape(Capsule())
-            }
-            .buttonStyle(.plain)
-            .help("不裁剪原图，自动提取主色调填充屏幕留白区域")
-
-            if !isCompactWidth {
+            if !isUltraNarrow {
                 Spacer(minLength: 0)
             }
         }
