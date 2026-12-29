@@ -22,7 +22,8 @@ public struct OriginalSearchSheet: View {
     @State private var showApiKeyConfig: Bool
     @State private var comparingMatch: OriginalSearchMatch? = nil
     @State private var pendingAdoptMatch: OriginalSearchMatch? = nil
-    @State private var focusedSearchMatchId: UUID? = nil // nil 表示聚焦顶部当前本地图片，非 nil 表示聚焦指定远端匹配卡片
+    @State private var focusedSearchMatchId: UUID? = nil
+    @State private var keyboardScrollToken: UInt64 = 0 // nil 表示聚焦顶部当前本地图片，非 nil 表示聚焦指定远端匹配卡片
     @State private var quickLookSessionId: UUID = UUID()
 
     public init(
@@ -88,13 +89,25 @@ public struct OriginalSearchSheet: View {
                     topHeaderBar
                     Divider()
 
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 16) {
-                            currentLocalImageSummaryCard(activeWallpaper: activeWallpaper, localQuality: localQuality)
-                            inAppAutomatedMatchesSection(activeWallpaper: activeWallpaper, localQuality: localQuality)
-                            externalVisualEnginesSection
+                    ScrollViewReader { scrollProxy in
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 16) {
+                                currentLocalImageSummaryCard(activeWallpaper: activeWallpaper, localQuality: localQuality)
+                                    .id("orig_search_top_local")
+                                inAppAutomatedMatchesSection(activeWallpaper: activeWallpaper, localQuality: localQuality)
+                                externalVisualEnginesSection
+                            }
+                            .padding(18)
                         }
-                        .padding(18)
+                        .onChange(of: keyboardScrollToken) { _, _ in
+                            withAnimation(AuraWallAnimation.pillMicro) {
+                                if let matchId = focusedSearchMatchId {
+                                    scrollProxy.scrollTo("orig_search_match_\(matchId.uuidString)")
+                                } else {
+                                    scrollProxy.scrollTo("orig_search_top_local")
+                                }
+                            }
+                        }
                     }
                 }
                 .overlay(alignment: .bottom) {
@@ -175,14 +188,20 @@ public struct OriginalSearchSheet: View {
                     guard let wp = liveWallpaper else { return nil }
                     return .localWallpaper(wp, anchorKey: "orig_local:\(wp.id.uuidString)")
                 },
-                stepSelection: { step in
-                    guard step != 0 else { return false }
-                    // 顺序：[nil (顶部本地待查原图)] + matches.map(\.id)
+                navigateSelection: { direction in
+                    // 顺序：[nil (顶部本地待查原图)] + matches.map(\.id)，单列垂直排列（columns = 1）
                     let sequence: [UUID?] = [nil] + matches.map { Optional($0.id) }
                     let curIdx = sequence.firstIndex(where: { $0 == focusedSearchMatchId }) ?? 0
-                    let nextIdx = curIdx + step
-                    guard sequence.indices.contains(nextIdx) else { return false }
+                    guard let nextIdx = QuickLookPreviewCoordinator.computeGridNavigationIndex(
+                        currentIndex: curIdx,
+                        itemCount: sequence.count,
+                        columns: 1,
+                        direction: direction
+                    ) else {
+                        return false
+                    }
                     focusedSearchMatchId = sequence[nextIdx]
+                    keyboardScrollToken &+= 1
                     return true
                 }
             )
@@ -630,6 +649,7 @@ public struct OriginalSearchSheet: View {
                         localQuality: localQuality,
                         isTopRecommended: (match.id == bestUpgradeMatch?.id)
                     )
+                    .id("orig_search_match_\(match.id.uuidString)")
                 }
             }
         }
@@ -1953,11 +1973,18 @@ struct OriginalMatchComparisonSheet: View {
                             return .localWallpaper(wallpaper, anchorKey: "orig_cmp_local:\(wallpaper.id.uuidString)")
                         }
                     },
-                    stepSelection: { step in
-                        guard step != 0 else { return false }
-                        let targetRight = (step > 0)
-                        guard isRightMatchFocused != targetRight else { return false }
-                        isRightMatchFocused = targetRight
+                    navigateSelection: { direction in
+                        // 左右并排双栏对比（1 行 2 列）：仅左右方向键在左/右栏间切换，上下方向键不误触发左右跳选
+                        let curIdx = isRightMatchFocused ? 1 : 0
+                        guard let nextIdx = QuickLookPreviewCoordinator.computeGridNavigationIndex(
+                            currentIndex: curIdx,
+                            itemCount: 2,
+                            columns: 2,
+                            direction: direction
+                        ) else {
+                            return false
+                        }
+                        isRightMatchFocused = (nextIdx == 1)
                         return true
                     }
                 )

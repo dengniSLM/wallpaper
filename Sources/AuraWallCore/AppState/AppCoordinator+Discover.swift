@@ -2461,6 +2461,114 @@ extension AppCoordinator {
         return nil
     }
 
+    /// 灵感推荐主候选网格实时列数（对应 `GridItem(.adaptive(minimum: 274, maximum: 380), spacing: 14)`）
+    public var activeDiscoverCandidateGridColumnCount: Int {
+        let width = measuredDiscoverGridInnerWidth > 1 ? measuredDiscoverGridInnerWidth : 920
+        return QuickLookPreviewCoordinator.adaptiveGridColumnCount(
+            containerWidth: width,
+            minItemWidth: 274,
+            spacing: 14
+        )
+    }
+
+    /// 灵感推荐顶栏「本地图库相似存量」网格实时列数（对应 `GridItem(.adaptive(minimum: 182, maximum: 256), spacing: 10)`）
+    public var activeDiscoverLocalSimilarGridColumnCount: Int {
+        let width = measuredDiscoverLocalSimilarGridWidth > 1 ? measuredDiscoverLocalSimilarGridWidth : 896
+        return QuickLookPreviewCoordinator.adaptiveGridColumnCount(
+            containerWidth: width,
+            minItemWidth: 182,
+            spacing: 10
+        )
+    }
+
+    /// 灵感推荐「从本地图库一键点选灵感种子」网格实时列数（对应 `GridItem(.adaptive(minimum: 170, maximum: 230), spacing: 12)`）
+    public var activeDiscoverQuickSeedGridColumnCount: Int {
+        let width = measuredDiscoverQuickSeedGridWidth > 1 ? measuredDiscoverQuickSeedGridWidth : 880
+        return QuickLookPreviewCoordinator.adaptiveGridColumnCount(
+            containerWidth: width,
+            minItemWidth: 170,
+            spacing: 12
+        )
+    }
+
+    /// 在灵感推荐工作台（或推荐详情弹窗）中按二维方向键（↑ 上一行同列 / ↓ 下一行同列 / ← 左一张 / → 右一张）框选切换
+    @discardableResult
+    public func navigateDiscoverPreviewSelection(
+        direction: QuickLookPreviewCoordinator.ArrowNavigationDirection
+    ) -> Bool {
+        if let currentInspecting = inspectingDiscoverCandidate {
+            let list = activeDiscoverCandidates
+            guard let curIdx = list.firstIndex(where: { $0.uniqueKey == currentInspecting.uniqueKey }),
+                  let targetIdx = QuickLookPreviewCoordinator.computeGridNavigationIndex(
+                      currentIndex: curIdx,
+                      itemCount: list.count,
+                      columns: activeDiscoverCandidateGridColumnCount,
+                      direction: direction
+                  ) else {
+                return false
+            }
+            let nextCandidate = list[targetIdx]
+            inspectingDiscoverCandidate = nextCandidate
+            discoverPreviewSelection = .candidate(nextCandidate.uniqueKey)
+            discoverKeyboardScrollToken &+= 1
+            return true
+        }
+
+        guard selectedSection == .discover, let selection = discoverPreviewSelection else {
+            return false
+        }
+
+        switch selection {
+        case .candidate(let key):
+            let list = activeDiscoverCandidates
+            guard let curIdx = list.firstIndex(where: { $0.uniqueKey == key }),
+                  let targetIdx = QuickLookPreviewCoordinator.computeGridNavigationIndex(
+                      currentIndex: curIdx,
+                      itemCount: list.count,
+                      columns: activeDiscoverCandidateGridColumnCount,
+                      direction: direction
+                  ) else {
+                return false
+            }
+            discoverPreviewSelection = .candidate(list[targetIdx].uniqueKey)
+            discoverKeyboardScrollToken &+= 1
+            return true
+
+        case .localSimilar(let wpId):
+            let matches = localSimilarMatchesForCurrentSeed
+            guard let curIdx = matches.firstIndex(where: { $0.item.id == wpId }),
+                  let targetIdx = QuickLookPreviewCoordinator.computeGridNavigationIndex(
+                      currentIndex: curIdx,
+                      itemCount: matches.count,
+                      columns: activeDiscoverLocalSimilarGridColumnCount,
+                      direction: direction
+                  ) else {
+                return false
+            }
+            discoverPreviewSelection = .localSimilar(matches[targetIdx].item.id)
+            discoverKeyboardScrollToken &+= 1
+            return true
+
+        case .dropzoneQuickSeed(let wpId):
+            let seeds = quickPickDiscoverSeedWallpapers
+            guard let curIdx = seeds.firstIndex(where: { $0.id == wpId }),
+                  let targetIdx = QuickLookPreviewCoordinator.computeGridNavigationIndex(
+                      currentIndex: curIdx,
+                      itemCount: seeds.count,
+                      columns: activeDiscoverQuickSeedGridColumnCount,
+                      direction: direction
+                  ) else {
+                return false
+            }
+            discoverPreviewSelection = .dropzoneQuickSeed(seeds[targetIdx].id)
+            discoverKeyboardScrollToken &+= 1
+            return true
+
+        case .currentSeed:
+            return false
+        }
+    }
+
     /// 在灵感推荐工作台（或推荐详情弹窗）中通过左右方向键切换相邻图片焦点
     @discardableResult
     public func stepDiscoverPreviewSelection(by step: Int) -> Bool {

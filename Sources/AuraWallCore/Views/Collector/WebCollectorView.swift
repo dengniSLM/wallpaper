@@ -12,14 +12,24 @@ public struct WebCollectorView: View {
     }
 
     public var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
-                headerAndExtensionBanner
-                batchMetadataSyncCard
-                directURLDownloaderCard
-                downloadQueueSection
+        ScrollViewReader { scrollProxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    headerAndExtensionBanner
+                    batchMetadataSyncCard
+                    directURLDownloaderCard
+                    downloadQueueSection
+                }
+                .padding(22)
             }
-            .padding(22)
+            .onChange(of: coordinator.collectorKeyboardScrollToken) { _, _ in
+                if let selectedId = coordinator.selectedCollectorWallpaperId,
+                   let targetTask = coordinator.downloadTasks.first(where: { $0.resultingWallpaperId == selectedId }) {
+                    withAnimation(AuraWallAnimation.pillMicro) {
+                        scrollProxy.scrollTo("collector_task_\(targetTask.id.uuidString)")
+                    }
+                }
+            }
         }
         .onAppear {
             coordinator.refreshClipboardDetection()
@@ -410,6 +420,7 @@ public struct WebCollectorView: View {
                                 .allowsHitTesting(false)
                         }
                     }
+                    .id("collector_task_\(task.id.uuidString)")
                 }
             }
         }

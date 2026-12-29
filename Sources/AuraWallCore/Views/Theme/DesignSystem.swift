@@ -1890,3 +1890,34 @@ private struct NativeCardClickProbeRepresentable: NSViewRepresentable {
         NativeCardClickCoordinator.shared.unregister(nsView)
     }
 }
+
+// MARK: - 零命中干扰的轻量自适应网格容器内宽探针（供二维方向键跨行框选实时解算真实列数）
+
+public struct GridContainerWidthProbe: View {
+    public let onWidthChange: (CGFloat) -> Void
+    @State private var lastReportedWidth: CGFloat = 0
+
+    public init(onWidthChange: @escaping (CGFloat) -> Void) {
+        self.onWidthChange = onWidthChange
+    }
+
+    public var body: some View {
+        GeometryReader { proxy in
+            Color.clear
+                .onAppear {
+                    reportIfNeeded(proxy.size.width)
+                }
+                .onChange(of: proxy.size.width) { _, newWidth in
+                    reportIfNeeded(newWidth)
+                }
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+
+    private func reportIfNeeded(_ width: CGFloat) {
+        guard width > 1, abs(width - lastReportedWidth) > 0.5 else { return }
+        lastReportedWidth = width
+        onWidthChange(width)
+    }
+}
