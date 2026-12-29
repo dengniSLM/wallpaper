@@ -15,6 +15,7 @@ public struct DiscoverView: View {
     @State private var coldStartSelectedStyles: Set<WallpaperStyleCategory> = [.anime, .nightSky]
     @State private var coldStartBrightness: BrightnessLevel = .dark
     @State private var isSeedDropTargeted: Bool = false
+    @State private var blockingAlbumSheetToken: UUID? = nil
 
     public init(coordinator: AppCoordinator) {
         self.coordinator = coordinator
@@ -72,6 +73,15 @@ public struct DiscoverView: View {
         }
         .sheet(item: $pendingAlbumSaveCandidate) { candidate in
             newAlbumAndSaveSheet(for: candidate)
+                .onAppear {
+                    blockingAlbumSheetToken = QuickLookPreviewCoordinator.shared.pushBlockingModalSheet()
+                }
+                .onDisappear {
+                    if let token = blockingAlbumSheetToken {
+                        QuickLookPreviewCoordinator.shared.popBlockingModalSheet(id: token)
+                        blockingAlbumSheetToken = nil
+                    }
+                }
         }
     }
 
@@ -281,18 +291,42 @@ public struct DiscoverView: View {
                     .help("回退至上一张接力探索的种子图片")
                 }
 
-                // 严格锁定边界的种子缩略图微缩预览框
+                // 严格锁定边界的种子缩略图微缩预览框（支持单击聚焦按空格或直接双击预览原图）
+                let isSeedSelected = (coordinator.discoverPreviewSelection == .currentSeed)
                 Color.clear
                     .frame(width: 66, height: 42)
                     .overlay {
                         seedMiniaturePreview(for: seed)
                     }
                     .clipped()
+                    .background {
+                        if isSeedSelected {
+                            QuickLookSelectedCardAnchor(anchorKey: "discover_seed:\(seed.seedKey)")
+                        }
+                    }
                     .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
                     .overlay(
                         RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.8)
+                            .strokeBorder(
+                                isSeedSelected ? Color.accentColor : Color.primary.opacity(0.14),
+                                lineWidth: isSeedSelected ? 1.8 : 0.8
+                            )
                     )
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
+                        withAnimation(AuraWallAnimation.pillMicro) {
+                            coordinator.discoverPreviewSelection = .currentSeed
+                        }
+                    }
+                    .onTapGesture(count: 2) {
+                        QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
+                        coordinator.discoverPreviewSelection = .currentSeed
+                        if let subject = coordinator.quickLookSubject(for: seed) {
+                            QuickLookPreviewCoordinator.shared.presentQuickLook(subject: subject)
+                        }
+                    }
+                    .help("单击选中后按空格键（或直接双击）预览当前种子原图")
 
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
@@ -878,6 +912,7 @@ public struct DiscoverView: View {
                                         pendingAlbumSaveCandidate = target
                                     }
                                 )
+                                .id("discover_card_\(candidate.uniqueKey)")
                             }
                         }
 
@@ -890,6 +925,13 @@ public struct DiscoverView: View {
                 .onChange(of: coordinator.currentDiscoverPageIndex) { _, _ in
                     withAnimation(.easeOut(duration: 0.2)) {
                         scrollProxy.scrollTo("discover_grid_top", anchor: .top)
+                    }
+                }
+                .onChange(of: coordinator.discoverKeyboardScrollToken) { _, _ in
+                    if case .candidate(let key) = coordinator.discoverPreviewSelection {
+                        withAnimation(AuraWallAnimation.pillMicro) {
+                            scrollProxy.scrollTo("discover_card_\(key)")
+                        }
                     }
                 }
             }
@@ -1218,51 +1260,96 @@ public struct DiscoverView: View {
                             spacing: 12
                         ) {
                             ForEach(quickSeeds, id: \.id) { item in
-                                Button {
-                                    withAnimation(AuraWallAnimation.pillMicro) {
-                                        coordinator.exploreSimilarStyle(for: item)
-                                    }
-                                } label: {
-                                    VStack(alignment: .leading, spacing: 6) {
-                                        Color.clear
-                                            .frame(height: 104)
-                                            .overlay {
-                                                AsyncThumbnailView(
-                                                    fileURL: item.fileURL,
-                                                    fileHash: item.fileHash,
-                                                    primaryHex: item.primaryHex,
-                                                    tier: .grid,
-                                                    contentMode: .fill
-                                                )
-                                            }
-                                            .clipped()
-                                            .overlay(alignment: .topTrailing) {
-                                                if item.isFavorite {
-                                                    Image(systemName: "heart.fill")
-                                                        .font(.system(size: 10))
-                                                        .foregroundStyle(.pink)
-                                                        .padding(5)
-                                                        .background(Circle().fill(.black.opacity(0.5)))
-                                                        .padding(6)
-                                                }
-                                            }
-                                            .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
-
-                                        HStack(spacing: 4) {
-                                            Circle()
-                                                .fill(Color(hex: item.primaryHex))
-                                                .frame(width: 7.5, height: 7.5)
-                                            Text(item.displayTitle)
-                                                .font(.system(size: 11.5, weight: .medium))
-                                                .foregroundStyle(.primary)
-                                                .lineLimit(1)
+                                let isQuickSeedFocused = (coordinator.discoverPreviewSelection == .dropzoneQuickSeed(item.id))
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Color.clear
+                                        .frame(height: 104)
+                                        .overlay {
+                                            AsyncThumbnailView(
+                                                fileURL: item.fileURL,
+                                                fileHash: item.fileHash,
+                                                primaryHex: item.primaryHex,
+                                                tier: .grid,
+                                                contentMode: .fill
+                                            )
                                         }
-                                        .padding(.horizontal, 2)
+                                        .clipped()
+                                        .overlay(alignment: .topLeading) {
+                                            Button {
+                                                QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
+                                                coordinator.discoverPreviewSelection = .dropzoneQuickSeed(item.id)
+                                                QuickLookPreviewCoordinator.shared.presentQuickLook(
+                                                    for: item,
+                                                    anchorKey: "discover_quickseed:\(item.id.uuidString)"
+                                                )
+                                            } label: {
+                                                Image(systemName: "eye.fill")
+                                                    .font(.system(size: 10, weight: .semibold))
+                                                    .foregroundStyle(.white)
+                                                    .padding(5)
+                                                    .background(Circle().fill(.black.opacity(0.52)))
+                                            }
+                                            .buttonStyle(.plain)
+                                            .padding(6)
+                                            .help("快速查看原图预览 (空格)")
+                                        }
+                                        .overlay(alignment: .topTrailing) {
+                                            if item.isFavorite {
+                                                Image(systemName: "heart.fill")
+                                                    .font(.system(size: 10))
+                                                    .foregroundStyle(.pink)
+                                                    .padding(5)
+                                                    .background(Circle().fill(.black.opacity(0.5)))
+                                                    .padding(6)
+                                            }
+                                        }
+                                        .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                                        .contentShape(Rectangle())
+                                        .onTapGesture {
+                                            QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
+                                            withAnimation(AuraWallAnimation.pillMicro) {
+                                                coordinator.exploreSimilarStyle(for: item)
+                                            }
+                                        }
+
+                                    HStack(spacing: 4) {
+                                        Circle()
+                                            .fill(Color(hex: item.primaryHex))
+                                            .frame(width: 7.5, height: 7.5)
+                                        Text(item.displayTitle)
+                                            .font(.system(size: 11.5, weight: .medium))
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(1)
                                     }
-                                    .padding(7)
-                                    .glassCard(cornerRadius: 11)
+                                    .padding(.horizontal, 2)
                                 }
-                                .buttonStyle(.plain)
+                                .padding(7)
+                                .background {
+                                    if isQuickSeedFocused {
+                                        QuickLookSelectedCardAnchor(anchorKey: "discover_quickseed:\(item.id.uuidString)")
+                                    }
+                                }
+                                .glassCard(cornerRadius: 11, isHighlighted: isQuickSeedFocused)
+                                .contextMenu {
+                                    Button {
+                                        withAnimation(AuraWallAnimation.pillMicro) {
+                                            coordinator.exploreSimilarStyle(for: item)
+                                        }
+                                    } label: {
+                                        Label("以此图寻觅相似壁纸", systemImage: "point.3.connected.trianglepath.dotted")
+                                    }
+
+                                    Button {
+                                        QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
+                                        coordinator.discoverPreviewSelection = .dropzoneQuickSeed(item.id)
+                                        QuickLookPreviewCoordinator.shared.presentQuickLook(
+                                            for: item,
+                                            anchorKey: "discover_quickseed:\(item.id.uuidString)"
+                                        )
+                                    } label: {
+                                        Label("快速查看原图预览 (空格)", systemImage: "eye")
+                                    }
+                                }
                             }
                         }
                     }
@@ -1316,6 +1403,7 @@ public struct DiscoverView: View {
                 ) {
                     ForEach(matches, id: \.item.id) { pair in
                         let wp = pair.item
+                        let isLocalSimilarSelected = (coordinator.discoverPreviewSelection == .localSimilar(wp.id))
                         VStack(alignment: .leading, spacing: 6) {
                             Color.clear
                                 .frame(height: 96)
@@ -1350,11 +1438,18 @@ public struct DiscoverView: View {
                                 }
                                 .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                                 .contentShape(Rectangle())
+                                .onTapGesture {
+                                    QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
+                                    withAnimation(AuraWallAnimation.pillMicro) {
+                                        coordinator.discoverPreviewSelection = .localSimilar(wp.id)
+                                    }
+                                }
                                 .onTapGesture(count: 2) {
+                                    QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
                                     coordinator.selectedWallpaperId = wp.id
                                     coordinator.selectedSection = .allWallpapers
                                 }
-                                .help("双击前往画廊定位查看《\(wp.displayTitle)》")
+                                .help("单击选中按空格预览原图 · 双击前往画廊定位查看《\(wp.displayTitle)》")
 
                             HStack(spacing: 5) {
                                 Text(wp.displayTitle)
@@ -1424,14 +1519,49 @@ public struct DiscoverView: View {
                             }
                         }
                         .padding(7)
+                        .background {
+                            if isLocalSimilarSelected {
+                                QuickLookSelectedCardAnchor(anchorKey: "discover_local:\(wp.id.uuidString)")
+                            }
+                        }
                         .background(
                             RoundedRectangle(cornerRadius: 10, style: .continuous)
                                 .fill(AuraWallSurfaceColors.elevatedCardBackground)
                         )
                         .overlay(
                             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.8)
+                                .strokeBorder(
+                                    isLocalSimilarSelected ? Color.accentColor : Color.primary.opacity(0.08),
+                                    lineWidth: isLocalSimilarSelected ? 1.8 : 0.8
+                                )
                         )
+                        .contextMenu {
+                            Button {
+                                QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
+                                coordinator.discoverPreviewSelection = .localSimilar(wp.id)
+                                QuickLookPreviewCoordinator.shared.presentQuickLook(
+                                    for: wp,
+                                    anchorKey: "discover_local:\(wp.id.uuidString)"
+                                )
+                            } label: {
+                                Label("快速查看原图预览 (空格)", systemImage: "eye")
+                            }
+
+                            Button {
+                                withAnimation(AuraWallAnimation.pillMicro) {
+                                    coordinator.exploreSimilarStyle(for: wp)
+                                }
+                            } label: {
+                                Label("切换以此图为新种子寻觅相似", systemImage: "point.3.connected.trianglepath.dotted")
+                            }
+
+                            Button {
+                                coordinator.selectedWallpaperId = wp.id
+                                coordinator.selectedSection = .allWallpapers
+                            } label: {
+                                Label("在壁纸画廊中定位查看", systemImage: "photo.on.rectangle.angled")
+                            }
+                        }
                     }
                 }
             }
@@ -1758,6 +1888,10 @@ private struct DiscoverCandidateCardView: View {
         candidate.aspectCategory == .portrait
     }
 
+    private var isQuickLookSelected: Bool {
+        coordinator.discoverPreviewSelection == .candidate(candidate.uniqueKey)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             // 1. 严格锁定边界的远程硬件降采样预览框（竖版佳作采用柔焦氛围衬底 + .fit 完整竖幅画框防切头）
@@ -2004,12 +2138,25 @@ private struct DiscoverCandidateCardView: View {
                     .help("更多反馈与画师屏蔽选项")
                 }
                 .contentShape(Rectangle())
+                .onTapGesture {
+                    guard !isSoftDisliked else { return }
+                    QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
+                    withAnimation(AuraWallAnimation.pillMicro) {
+                        coordinator.selectDiscoverCandidateForPreview(candidate)
+                    }
+                }
                 .onTapGesture(count: 2) {
                     if !isSoftDisliked {
+                        QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
+                        coordinator.selectDiscoverCandidateForPreview(candidate)
                         coordinator.inspectingDiscoverCandidate = candidate
                     }
                 }
-                .help(isSoftDisliked ? "单击可取消「不喜欢」并恢复原图" : "双击可查看高清预览大图、完整标签与原站出处")
+                .help(
+                    isSoftDisliked
+                        ? "单击可取消「不喜欢」并恢复原图"
+                        : "单击选中后按空格可预览无损原图 · 双击查看详情、完整标签与原站出处"
+                )
 
             // 2. 卡片底部信息与操作底座
             VStack(alignment: .leading, spacing: 8) {
@@ -2279,6 +2426,18 @@ private struct DiscoverCandidateCardView: View {
                             }
 
                             Button {
+                                QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
+                                coordinator.selectDiscoverCandidateForPreview(candidate)
+                                QuickLookPreviewCoordinator.shared.presentQuickLook(
+                                    for: candidate,
+                                    anchorKey: "discover:\(candidate.uniqueKey)"
+                                )
+                            } label: {
+                                Label("快速预览无损原图 (空格)", systemImage: "eye")
+                            }
+
+                            Button {
+                                coordinator.selectDiscoverCandidateForPreview(candidate)
                                 coordinator.inspectingDiscoverCandidate = candidate
                             } label: {
                                 Label("查看高清预览与完整标签...", systemImage: "magnifyingglass")
@@ -2309,12 +2468,21 @@ private struct DiscoverCandidateCardView: View {
                 }
                 .padding(.top, 2)
             }
-            .padding(11)
+        .padding(11)
+        }
+        .background {
+            if isQuickLookSelected && !isSoftDisliked {
+                QuickLookSelectedCardAnchor(anchorKey: "discover:\(candidate.uniqueKey)")
+            }
         }
         .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
-        .glassCard(cornerRadius: 13, isHighlighted: isCurrentlyTrialing)
+        .glassCard(cornerRadius: 13, isHighlighted: isCurrentlyTrialing || (isQuickLookSelected && !isSoftDisliked))
         .overlay {
-            if savedWallpaperId != nil && !isCurrentlyTrialing && !isSoftDisliked {
+            if isQuickLookSelected && !isSoftDisliked {
+                RoundedRectangle(cornerRadius: 13, style: .continuous)
+                    .strokeBorder(Color.accentColor.opacity(0.88), lineWidth: 2.0)
+                    .allowsHitTesting(false)
+            } else if savedWallpaperId != nil && !isCurrentlyTrialing && !isSoftDisliked {
                 RoundedRectangle(cornerRadius: 13, style: .continuous)
                     .strokeBorder(Color.green.opacity(0.45), lineWidth: 1.25)
                     .allowsHitTesting(false)
@@ -2324,8 +2492,27 @@ private struct DiscoverCandidateCardView: View {
                     .allowsHitTesting(false)
             }
         }
+        .contentShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+        .onTapGesture {
+            guard !isSoftDisliked else { return }
+            QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
+            withAnimation(AuraWallAnimation.pillMicro) {
+                coordinator.selectDiscoverCandidateForPreview(candidate)
+            }
+        }
         .onHover { isHovering = $0 }
         .contextMenu {
+            Button {
+                QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
+                coordinator.selectDiscoverCandidateForPreview(candidate)
+                QuickLookPreviewCoordinator.shared.presentQuickLook(
+                    for: candidate,
+                    anchorKey: "discover:\(candidate.uniqueKey)"
+                )
+            } label: {
+                Label("快速预览无损原图 (空格)", systemImage: "eye")
+            }
+
             Button {
                 withAnimation(AuraWallAnimation.pillMicro) {
                     coordinator.exploreSimilarStyle(for: candidate)
@@ -2335,9 +2522,10 @@ private struct DiscoverCandidateCardView: View {
             }
 
             Button {
+                coordinator.selectDiscoverCandidateForPreview(candidate)
                 coordinator.inspectingDiscoverCandidate = candidate
             } label: {
-                Label("查看高清预览大图", systemImage: "magnifyingglass")
+                Label("查看高清详情与完整标签", systemImage: "magnifyingglass")
             }
 
             Button {
@@ -2674,7 +2862,7 @@ private struct TasteDNAPopoverView: View {
 
 // MARK: - 推荐候选高清大图速览弹窗
 
-private struct DiscoverCandidateDetailSheet: View {
+struct DiscoverCandidateDetailSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Bindable var coordinator: AppCoordinator
     let candidate: RecommendationCandidate
@@ -2766,6 +2954,32 @@ private struct DiscoverCandidateDetailSheet: View {
                     }
                 }
                 Spacer()
+
+                let isFetchingOriginal = (QuickLookPreviewCoordinator.shared.loadingRemoteOriginalIdentityKey == "discover:\(candidate.uniqueKey)")
+                Button {
+                    QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
+                    QuickLookPreviewCoordinator.shared.presentQuickLook(
+                        for: candidate,
+                        anchorKey: "discover_sheet:\(candidate.uniqueKey)"
+                    )
+                } label: {
+                    HStack(spacing: 4.5) {
+                        if isFetchingOriginal {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .scaleEffect(0.75)
+                        } else {
+                            Image(systemName: "eye")
+                                .font(.system(size: 11, weight: .semibold))
+                        }
+                        Text(isFetchingOriginal ? "加载原图中..." : "预览原图 (空格)")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .lineLimit(1)
+                    }
+                }
+                .controlSize(.regular)
+                .help("按空格键或双击图片唤起 macOS 原生快速查看预览 100% 无损原图（← / → 可切换上下张）")
+
                 Button("关闭") { dismiss() }
                     .keyboardShortcut(.cancelAction)
             }
@@ -2787,8 +3001,20 @@ private struct DiscoverCandidateDetailSheet: View {
                     )
                     .padding(14)
                 }
+                .background {
+                    QuickLookSelectedCardAnchor(anchorKey: "discover_sheet:\(candidate.uniqueKey)")
+                }
                 .background(Color(hex: candidate.primaryHexHint).opacity(0.14))
                 .clipped()
+                .contentShape(Rectangle())
+                .onTapGesture(count: 2) {
+                    QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
+                    QuickLookPreviewCoordinator.shared.presentQuickLook(
+                        for: candidate,
+                        anchorKey: "discover_sheet:\(candidate.uniqueKey)"
+                    )
+                }
+                .help("按空格键或双击唤起系统快速查看无损原图（支持双指缩放与 ← / → 切换）")
 
             Divider()
 
@@ -2815,13 +3041,14 @@ private struct DiscoverCandidateDetailSheet: View {
                     }
                 }
 
-                HStack(spacing: 10) {
+                HStack(spacing: 8) {
                     if let pageURL = URL(string: candidate.sourcePageUrl) {
                         Button {
                             NSWorkspace.shared.open(pageURL)
                         } label: {
-                            Label("打开原站作品页", systemImage: "safari")
+                            Label("原站作品页", systemImage: "safari")
                         }
+                        .fixedSize()
                     }
 
                     if let dest = PlatformMetadataFetcher.resolveAuthorWorksDestination(
@@ -2834,11 +3061,12 @@ private struct DiscoverCandidateDetailSheet: View {
                         Button {
                             NSWorkspace.shared.open(dest.url)
                         } label: {
-                            Label("查看作者主页 (\(dest.siteDisplayName))", systemImage: "arrow.up.right.square")
+                            Label("作者主页 (\(dest.siteDisplayName))", systemImage: "arrow.up.right.square")
                         }
+                        .fixedSize()
                     }
 
-                    Spacer()
+                    Spacer(minLength: 6)
 
                     Button {
                         withAnimation(AuraWallAnimation.pillMicro) {
@@ -2848,12 +3076,14 @@ private struct DiscoverCandidateDetailSheet: View {
                     } label: {
                         Label("以此图找相似", systemImage: "point.3.connected.trianglepath.dotted")
                     }
+                    .fixedSize()
 
                     Button {
                         coordinator.startDesktopTrial(for: candidate)
                     } label: {
                         Label("桌面试映", systemImage: "desktopcomputer")
                     }
+                    .fixedSize()
 
                     Menu {
                         ForEach(coordinator.albums, id: \.id) { album in
@@ -2885,10 +3115,11 @@ private struct DiscoverCandidateDetailSheet: View {
                             coordinator.inspectingDiscoverCandidate = nil
                             dismiss()
                         } label: {
-                            Label("已在图库（前往查看）", systemImage: "checkmark.circle.fill")
+                            Label("在图库查看", systemImage: "checkmark.circle.fill")
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(Color(red: 0.10, green: 0.65, blue: 0.33))
+                        .fixedSize()
                     } else {
                         Button {
                             coordinator.saveRecommendationCandidate(candidate, markFavorite: false)
@@ -2897,6 +3128,7 @@ private struct DiscoverCandidateDetailSheet: View {
                             Label("无损下载入库", systemImage: "arrow.down.circle.fill")
                         }
                         .buttonStyle(.borderedProminent)
+                        .fixedSize()
                     }
                 }
             }

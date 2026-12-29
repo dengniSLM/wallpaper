@@ -5,12 +5,51 @@ import QuickLookUI
 
 // MARK: - 系统原生 Quick Look 预览数据项（纯值快照，跨线程安全零 SwiftData 隔离冲突）
 
-public final class WallpaperQuickLookItem: NSObject, QLPreviewItem {
+public enum QuickLookPreviewSubject: Equatable {
+    case localWallpaper(WallpaperItem, anchorKey: String)
+    case localImageFile(url: URL, titleText: String, anchorKey: String)
+    case discoverCandidate(RecommendationCandidate, anchorKey: String)
+    case originalSearchMatch(OriginalSearchMatch, anchorKey: String)
+
+    public var anchorKey: String {
+        switch self {
+        case .localWallpaper(_, let key),
+             .localImageFile(_, _, let key),
+             .discoverCandidate(_, let key),
+             .originalSearchMatch(_, let key):
+            return key
+        }
+    }
+
+    /// 跨垫底预览与无损原图升级保持一致的逻辑主体标识
+    public var logicalIdentityKey: String {
+        switch self {
+        case .localWallpaper(let wp, _):
+            return "local_wp:\(wp.id.uuidString)"
+        case .localImageFile(let url, _, _):
+            return "local_file:\(url.standardizedFileURL.path)"
+        case .discoverCandidate(let candidate, _):
+            return "discover:\(candidate.uniqueKey)"
+        case .originalSearchMatch(let match, _):
+            return "orig_match:\(match.id)"
+        }
+    }
+
+    public static func == (lhs: QuickLookPreviewSubject, rhs: QuickLookPreviewSubject) -> Bool {
+        lhs.logicalIdentityKey == rhs.logicalIdentityKey && lhs.anchorKey == rhs.anchorKey
+    }
+}
+
+public final class WallpaperQuickLookItem: NSObject, QLPreviewItem, @unchecked Sendable {
+    public let anchorKey: String
+    public let logicalIdentityKey: String
     public let wallpaperId: UUID
     public let fileURL: URL
     public let titleText: String
 
-    public init(wallpaper: WallpaperItem) {
+    public init(wallpaper: WallpaperItem, anchorKey: String? = nil) {
+        self.anchorKey = anchorKey ?? wallpaper.id.uuidString
+        self.logicalIdentityKey = "local_wp:\(wallpaper.id.uuidString)"
         self.wallpaperId = wallpaper.id
         self.fileURL = wallpaper.fileURL
         if let author = wallpaper.authorName, !author.isEmpty {
@@ -21,12 +60,56 @@ public final class WallpaperQuickLookItem: NSObject, QLPreviewItem {
         super.init()
     }
 
+    public init(
+        anchorKey: String,
+        logicalIdentityKey: String,
+        wallpaperId: UUID = UUID(),
+        fileURL: URL,
+        titleText: String
+    ) {
+        self.anchorKey = anchorKey
+        self.logicalIdentityKey = logicalIdentityKey
+        self.wallpaperId = wallpaperId
+        self.fileURL = fileURL
+        self.titleText = titleText
+        super.init()
+    }
+
     public var previewItemURL: URL? { fileURL }
     public var previewItemTitle: String? { titleText }
 }
 
+/// 每个宿主窗口（含主窗口与图片类 `.sheet` 模态窗口）独立持有的响应者链桥接器，避免单一 NSResponder 跨窗口串链成环
+@MainActor
+private final class WindowQuickLookResponderBridge: NSResponder {
+    weak var owner: QuickLookPreviewCoordinator?
+
+    init(owner: QuickLookPreviewCoordinator) {
+        self.owner = owner
+        super.init()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func acceptsPreviewPanelControl(_ panel: QLPreviewPanel!) -> Bool {
+        owner?.acceptsPreviewPanelControl(panel) ?? false
+    }
+
+    override func beginPreviewPanelControl(_ panel: QLPreviewPanel!) {
+        owner?.beginPreviewPanelControl(panel)
+    }
+
+    override func endPreviewPanelControl(_ panel: QLPreviewPanel!) {
+        owner?.endPreviewPanelControl(panel)
+    }
+}
+
 // MARK: - macOS 原生系统级快速查看（Quick Look / 空格放大预览）协调器
 
+@Observable
 @MainActor
 public final class QuickLookPreviewCoordinator: NSResponder, QLPreviewPanelDataSource, QLPreviewPanelDelegate {
     public static let shared = QuickLookPreviewCoordinator()
@@ -41,20 +124,50 @@ public final class QuickLookPreviewCoordinator: NSResponder, QLPreviewPanelDataS
     /// 常见按键虚拟键码常量
     public enum KeyCode {
         public static let space: UInt16 = 49
+        public static let escape: UInt16 = 53
         public static let leftArrow: UInt16 = 123
         public static let rightArrow: UInt16 = 124
         public static let downArrow: UInt16 = 125
         public static let upArrow: UInt16 = 126
     }
 
-    public weak var coordinator: AppCoordinator?
+    /// 图片浏览/对比类 Sheet 弹窗注册的独立空格预览与方向键导航会话（按后进先出栈顶优先响应，支持嵌套二级 Sheet）
+    public struct SheetPreviewSession {
+        public let id: UUID
+        public let resolveSubject: @MainActor () -> QuickLookPreviewSubject?
+        public let stepSelection: @MainActor (Int) -> Bool
 
-    private let itemLock = NSLock()
-    private nonisolated(unsafe) var lockedPreviewItem: WallpaperQuickLookItem?
+        public init(
+            id: UUID = UUID(),
+            resolveSubject: @escaping @MainActor () -> QuickLookPreviewSubject?,
+            stepSelection: @escaping @MainActor (Int) -> Bool
+        ) {
+            self.id = id
+            self.resolveSubject = resolveSubject
+            self.stepSelection = stepSelection
+        }
+    }
 
-    private var localKeyMonitor: Any?
-    private weak var selectedCardAnchorView: NSView?
-    private var selectedCardAnchorId: UUID?
+    @ObservationIgnored public weak var coordinator: AppCoordinator?
+
+    /// 当前正在后台拉取无损原图的逻辑主体标识（供详情弹窗等 UI 按需显示轻量加载状态）
+    public private(set) var loadingRemoteOriginalIdentityKey: String? = nil
+
+    /// 可选的远程原图下载注入钩子（默认 nil 走真实生产下载与临时缓存管线；供离线单元测试确定性验证垫底秒开与原图热升级）
+    @ObservationIgnored public var customRemoteOriginalResolver: (@MainActor (QuickLookPreviewSubject) async throws -> (url: URL, isOriginal: Bool))? = nil
+
+    @ObservationIgnored private let itemLock = NSLock()
+    @ObservationIgnored private nonisolated(unsafe) var lockedPreviewItem: WallpaperQuickLookItem?
+
+    @ObservationIgnored private var localKeyMonitor: Any?
+    @ObservationIgnored private var anchorViewsByKey: [String: WeakNSViewBox] = [:]
+    @ObservationIgnored private var sheetSessionStack: [SheetPreviewSession] = []
+    @ObservationIgnored private var blockingModalSheetIds: Set<UUID> = []
+    @ObservationIgnored private var remoteOriginalLoadTask: Task<Void, Never>? = nil
+
+    private struct WeakNSViewBox {
+        weak var view: NSView?
+    }
 
     public override init() {
         super.init()
@@ -105,19 +218,43 @@ public final class QuickLookPreviewCoordinator: NSResponder, QLPreviewPanelDataS
         return false
     }
 
-    /// 判断指定窗口当前的键盘第一响应者是否停留在任意文本输入框内
+    /// 判断给定窗口或挂载其上的最顶层 Sheet 当前的键盘第一响应者是否停留在任意文本输入框内
     public static func isTextInputFocused(in window: NSWindow?) -> Bool {
-        isTextInputResponder(window?.firstResponder)
+        guard let window else { return false }
+        let topmost = topmostActiveWindow(from: window)
+        if isTextInputResponder(topmost.firstResponder) {
+            return true
+        }
+        if topmost !== window, isTextInputResponder(window.firstResponder) {
+            return true
+        }
+        return false
     }
 
-    /// 若当前焦点停留在文本输入框内则主动释放输入光标（用于用户在搜索后单击画廊卡片时无缝衔接空格预览）
+    /// 沿着 `attachedSheet` 链条解析给定宿主窗口上当前处于最顶层接收交互的活跃窗口
+    public static func topmostActiveWindow(from window: NSWindow) -> NSWindow {
+        var current = window
+        var visited = Set<ObjectIdentifier>()
+        while let sheet = current.attachedSheet, visited.insert(ObjectIdentifier(sheet)).inserted {
+            current = sheet
+        }
+        return current
+    }
+
+    /// 若当前焦点停留在文本输入框内则主动释放输入光标（用于用户在搜索后单击卡片时无缝衔接空格预览）
     public static func resignTextInputFocusIfNeeded(in window: NSWindow? = nil) {
-        let targetWindow = window ?? NSApp?.keyWindow
-        guard let targetWindow, isTextInputFocused(in: targetWindow) else { return }
-        targetWindow.makeFirstResponder(nil)
+        let baseWindow = window ?? NSApp?.keyWindow
+        guard let baseWindow else { return }
+        let targetWindow = topmostActiveWindow(from: baseWindow)
+        if isTextInputFocused(in: targetWindow) {
+            targetWindow.makeFirstResponder(nil)
+        }
+        if targetWindow !== baseWindow, isTextInputFocused(in: baseWindow) {
+            baseWindow.makeFirstResponder(nil)
+        }
     }
 
-    /// 判断给定窗口是否为合格的画廊主管理宿主窗口（排除状态栏 NSPanel 浮窗、无标题栏弹层与挂载了 Sheet 的窗口）
+    /// 判断给定窗口是否为合格的主管理宿主窗口（排除状态栏 NSPanel 浮窗、无标题栏弹层与挂载了非图片 Sheet 的窗口）
     public static func isEligibleGalleryHostWindow(_ window: NSWindow) -> Bool {
         if window is NSPanel { return false }
         if window.isSheet || window.sheetParent != nil { return false }
@@ -125,8 +262,120 @@ public final class QuickLookPreviewCoordinator: NSResponder, QLPreviewPanelDataS
         return window.styleMask.contains(.titled)
     }
 
+    /// 判断给定窗口是否为受支持的预览宿主窗口（主管理窗口，或当且仅当存在已注册的图片预览 Sheet 上下文时的对应 Sheet 窗口）
+    public func isEligiblePreviewWindow(_ window: NSWindow) -> Bool {
+        if window is NSPanel { return false }
+        if window.isSheet || window.sheetParent != nil || window.attachedSheet != nil {
+            guard hasActiveImageSheetContext else { return false }
+            let rootHost = rootHostWindow(from: window)
+            if rootHost is NSPanel { return false }
+            return rootHost.styleMask.contains(.titled)
+        }
+        return window.styleMask.contains(.titled)
+    }
+
+    private func rootHostWindow(from window: NSWindow) -> NSWindow {
+        var current = window
+        var visited = Set<ObjectIdentifier>()
+        while let parent = current.sheetParent, visited.insert(ObjectIdentifier(parent)).inserted {
+            current = parent
+        }
+        return current
+    }
+
+    // MARK: - 1B. 图片类 Sheet 会话栈与阻塞型输入子弹窗守卫
+
+    /// 注册一个支持空格原图预览与方向键切图的图片类 Sheet 会话（支持二级嵌套 Sheet 自动栈顶接管）
+    public func pushSheetPreviewSession(_ session: SheetPreviewSession) {
+        sheetSessionStack.removeAll { $0.id == session.id }
+        sheetSessionStack.append(session)
+    }
+
+    /// 卸载指定的图片类 Sheet 会话，并在需要时同步或收起预览面板
+    public func popSheetPreviewSession(id: UUID) {
+        let removed = sheetSessionStack.contains { $0.id == id }
+        sheetSessionStack.removeAll { $0.id == id }
+        if removed {
+            syncWithCoordinatorState()
+        }
+    }
+
+    /// 标记弹出了纯表单输入或非图片阻塞型子 Sheet（如「新建相册」输入弹窗），在此期间严格禁止拦截空格键
+    @discardableResult
+    public func pushBlockingModalSheet(id: UUID = UUID()) -> UUID {
+        blockingModalSheetIds.insert(id)
+        closePreviewPanelIfVisible()
+        return id
+    }
+
+    public func popBlockingModalSheet(id: UUID) {
+        blockingModalSheetIds.remove(id)
+    }
+
+    /// 当前是否处于已显式授权空格看图的图片类 Sheet 上下文中
+    public var hasActiveImageSheetContext: Bool {
+        guard blockingModalSheetIds.isEmpty else { return false }
+        if !sheetSessionStack.isEmpty {
+            return true
+        }
+        guard let coordinator else { return false }
+        return coordinator.inspectingDiscoverCandidate != nil
+            || coordinator.manualMergeSheetGroup != nil
+            || coordinator.searchingOriginalWallpaper != nil
+    }
+
+    /// 解析当前上下文（从最顶层活跃图片 Sheet 到主窗口各分区）对应的唯一有效预览目标
+    public func resolveActivePreviewSubject() -> QuickLookPreviewSubject? {
+        guard blockingModalSheetIds.isEmpty else { return nil }
+
+        // 1. 栈顶显式注册的图片类 Sheet 会话最高优先级（如二级放大对比弹窗、搜原图及并排对比弹窗、规则单图聚焦等）
+        if let topSession = sheetSessionStack.last {
+            return topSession.resolveSubject()
+        }
+
+        guard let coordinator else { return nil }
+
+        // 2. 协调器直接托管的一级图片类 Sheet 状态
+        if let candidate = coordinator.inspectingDiscoverCandidate {
+            return .discoverCandidate(candidate, anchorKey: "discover_sheet:\(candidate.uniqueKey)")
+        }
+
+        if let manualGroup = coordinator.manualMergeSheetGroup {
+            guard let wp = coordinator.activeDuplicatePreviewWallpaper(in: manualGroup) else {
+                return nil
+            }
+            return .localWallpaper(wp, anchorKey: "dup_manual:\(wp.id.uuidString)")
+        }
+
+        if let searchingWP = coordinator.searchingOriginalWallpaper {
+            return .localWallpaper(searchingWP, anchorKey: "orig_local:\(searchingWP.id.uuidString)")
+        }
+
+        // 3. 主窗口常规分区路由
+        if coordinator.isInGallerySection {
+            guard let wp = coordinator.activeGallerySelectedWallpaper else { return nil }
+            return .localWallpaper(wp, anchorKey: wp.id.uuidString)
+        }
+
+        switch coordinator.selectedSection {
+        case .discover:
+            return coordinator.activeDiscoverQuickLookSubject
+
+        case .duplicateMerger:
+            guard let wp = coordinator.activeDuplicatePreviewWallpaper() else { return nil }
+            return .localWallpaper(wp, anchorKey: "dup:\(wp.id.uuidString)")
+
+        case .webCollector:
+            guard let wp = coordinator.activeCollectorPreviewWallpaper else { return nil }
+            return .localWallpaper(wp, anchorKey: "collector:\(wp.id.uuidString)")
+
+        default:
+            return nil
+        }
+    }
+
     /// 检查目标原图文件是否安全就绪（利用 lstat 零 IO 识别 SF_DATALESS 云端占位文件）
-    public static func checkFileAvailability(at url: URL) -> PreviewFileAvailability {
+    public nonisolated static func checkFileAvailability(at url: URL) -> PreviewFileAvailability {
         var st = stat()
         guard lstat(url.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
             return .missing
@@ -151,33 +400,27 @@ public final class QuickLookPreviewCoordinator: NSResponder, QLPreviewPanelDataS
         let disallowedModifiers: NSEvent.ModifierFlags = [.command, .control, .option]
         guard modifierFlags.intersection(disallowedModifiers).isEmpty else { return false }
 
-        // 2. 避让任何系统模态窗口（如 NSOpenPanel / Alert）或挂载的 Sheet 弹窗，排除状态栏 MenuBarExtra 浮窗
+        // 2. 避让系统级模态窗口（如 NSOpenPanel / Alert）、二次确认框与阻塞型表单输入子 Sheet，排除状态栏 NSPanel 浮窗
         if NSApp?.modalWindow != nil { return false }
-        if let window, !Self.isEligibleGalleryHostWindow(window) {
+        guard blockingModalSheetIds.isEmpty else { return false }
+        guard let coordinator, coordinator.pendingMetadataMutation == nil else { return false }
+
+        if let window, !isEligiblePreviewWindow(window) {
             return false
         }
 
-        // 3. 必须处于画廊网格分区且无业务弹窗/二次确认框
-        guard let coordinator else { return false }
-        guard coordinator.isInGallerySection,
-              coordinator.searchingOriginalWallpaper == nil,
-              coordinator.manualMergeSheetGroup == nil,
-              coordinator.pendingMetadataMutation == nil else {
-            return false
-        }
-
-        // 4. 核心条件：焦点绝不能停留在任何文本输入框内
+        // 3. 核心红线：焦点绝不能停留在任何文本输入框（含挂载在窗口上的活跃 Sheet 内的输入框）
         guard !Self.isTextInputFocused(in: window) else { return false }
 
-        // 5. 若预览面板已打开则允许按空格关闭；否则必须在当前画廊可见列表中选中了某张壁纸
+        // 4. 若预览面板已打开则允许按空格关闭；否则当前上下文必须存在明确选中的可预览图片目标
         let panelOpen = panelVisibleOverride ?? isPreviewPanelVisible
         if panelOpen {
             return true
         }
-        return coordinator.activeGallerySelectedWallpaper != nil
+        return resolveActivePreviewSubject() != nil
     }
 
-    /// 校验在主管理窗口画廊中是否允许通过左右方向键切换相邻选中壁纸
+    /// 校验当前页面或图片对比弹窗中是否允许通过左右方向键切换相邻图片焦点
     public func canNavigateSelectionWithArrows(
         keyCode: UInt16,
         modifierFlags: NSEvent.ModifierFlags = [],
@@ -188,19 +431,15 @@ public final class QuickLookPreviewCoordinator: NSResponder, QLPreviewPanelDataS
         guard modifierFlags.intersection(disallowedModifiers).isEmpty else { return false }
 
         if NSApp?.modalWindow != nil { return false }
-        if let window, !Self.isEligibleGalleryHostWindow(window) {
-            return false
-        }
+        guard blockingModalSheetIds.isEmpty else { return false }
+        guard let coordinator, coordinator.pendingMetadataMutation == nil else { return false }
 
-        guard let coordinator,
-              coordinator.isInGallerySection,
-              coordinator.searchingOriginalWallpaper == nil,
-              coordinator.manualMergeSheetGroup == nil,
-              coordinator.pendingMetadataMutation == nil,
-              !Self.isTextInputFocused(in: window) else {
+        if let window, !isEligiblePreviewWindow(window) {
             return false
         }
-        return coordinator.activeGallerySelectedWallpaper != nil
+        guard !Self.isTextInputFocused(in: window) else { return false }
+
+        return resolveActivePreviewSubject() != nil
     }
 
     // MARK: - 2. 键盘监听挂载与预览唤起/收起/联动
@@ -213,8 +452,40 @@ public final class QuickLookPreviewCoordinator: NSResponder, QLPreviewPanelDataS
 
     /// 主窗口卸载时停止键盘监听并自动回收系统预览面板
     public func detach() {
+        cancelInFlightRemoteOriginalLoad()
         closePreviewPanelIfVisible()
         stopMonitoring()
+    }
+
+    private func cancelInFlightRemoteOriginalLoad() {
+        remoteOriginalLoadTask?.cancel()
+        remoteOriginalLoadTask = nil
+        loadingRemoteOriginalIdentityKey = nil
+    }
+
+    /// 将轻量响应者桥接器按需挂载到宿主窗口或活跃 Sheet 窗口上，确保 AppKit `QLPreviewPanel.updateController()` 正式授予控制权
+    private func installResponderBridgeIfNeeded(into window: NSWindow?) {
+        guard let base = window else { return }
+        let target = Self.topmostActiveWindow(from: base)
+        installSingleWindowBridge(into: target)
+        if target !== base {
+            installSingleWindowBridge(into: base)
+        }
+    }
+
+    private func installSingleWindowBridge(into window: NSWindow) {
+        guard !(window is NSPanel) else { return }
+        var cursor = window.nextResponder
+        var visited = Set<ObjectIdentifier>()
+        while let current = cursor, visited.insert(ObjectIdentifier(current)).inserted {
+            if let existing = current as? WindowQuickLookResponderBridge, existing.owner === self {
+                return
+            }
+            cursor = current.nextResponder
+        }
+        let bridge = WindowQuickLookResponderBridge(owner: self)
+        bridge.nextResponder = window.nextResponder
+        window.nextResponder = bridge
     }
 
     private func startMonitoringIfNeeded() {
@@ -233,14 +504,27 @@ public final class QuickLookPreviewCoordinator: NSResponder, QLPreviewPanelDataS
     }
 
     private func handleInterceptedKeyDown(_ event: NSEvent) -> NSEvent? {
-        // 若当前焦点已经在系统 Quick Look 面板上，直接放行由面板原生处理空格/Esc 缩回动画与 delegate 方向键转发
+        // 若当前焦点已经在系统 Quick Look 面板上，放行空格/Esc 触发原生缩回锚点动画，方向键由 panel delegate (及此处兜底) 接管
         if QLPreviewPanel.sharedPreviewPanelExists(),
            let panel = QLPreviewPanel.shared(),
            event.window === panel {
+            if panel.delegate !== self {
+                panel.dataSource = self
+                panel.delegate = self
+            }
             return event
         }
 
         let targetWindow = event.window ?? NSApp?.keyWindow ?? NSApp?.mainWindow
+
+        // 若 Quick Look 浮窗正处于打开可见态，但键盘焦点落在了下方的 Sheet 弹窗或主窗口上，按 Esc 优先收起 Quick Look 浮窗而非连带关闭下方 Sheet
+        if event.keyCode == KeyCode.escape,
+           !event.isARepeat,
+           isPreviewPanelVisible,
+           !Self.isTextInputFocused(in: targetWindow) {
+            closePreviewPanelIfVisible()
+            return nil
+        }
 
         // 空格键：唤起或收起系统原生放大预览（拦截返回 nil 消除 macOS 默认无响应按键警告音）
         if canTriggerSpacebarQuickLook(
@@ -249,11 +533,12 @@ public final class QuickLookPreviewCoordinator: NSResponder, QLPreviewPanelDataS
             isARepeat: event.isARepeat,
             in: targetWindow
         ) {
+            installResponderBridgeIfNeeded(into: targetWindow)
             toggleQuickLookPreview()
             return nil
         }
 
-        // 左右方向键：在画廊已选中图片且非输入框聚焦时丝滑切换上一张/下一张（若预览面板打开则同步刷新大图）
+        // 左右方向键：在当前页面或对比弹窗已聚焦图片且非输入框聚焦时丝滑切换上一张/下一张（若预览面板打开则同步刷新大图）
         if canNavigateSelectionWithArrows(
             keyCode: event.keyCode,
             modifierFlags: event.modifierFlags,
@@ -270,35 +555,315 @@ public final class QuickLookPreviewCoordinator: NSResponder, QLPreviewPanelDataS
     /// 切换系统 Quick Look 预览面板开关状态
     public func toggleQuickLookPreview() {
         if isPreviewPanelVisible {
+            cancelInFlightRemoteOriginalLoad()
             closePreviewPanelIfVisible()
             return
         }
-        guard let item = coordinator?.activeGallerySelectedWallpaper else { return }
-        presentQuickLook(for: item)
+        // 若正在后台拉取尚未弹窗的远程原图，再次按空格即取消拉取
+        if loadingRemoteOriginalIdentityKey != nil {
+            cancelInFlightRemoteOriginalLoad()
+            return
+        }
+        guard let subject = resolveActivePreviewSubject() else { return }
+        presentQuickLook(subject: subject)
     }
 
-    /// 指定壁纸立即唤起或刷新系统 Quick Look 放大预览
-    public func presentQuickLook(for wallpaper: WallpaperItem) {
-        switch Self.checkFileAvailability(at: wallpaper.fileURL) {
-        case .missing:
-            coordinator?.showToast("原图文件不存在或已被移动，无法预览")
+    /// 指定本地壁纸立即唤起或刷新系统 Quick Look 放大预览
+    public func presentQuickLook(for wallpaper: WallpaperItem, anchorKey: String? = nil) {
+        presentQuickLook(subject: .localWallpaper(wallpaper, anchorKey: anchorKey ?? wallpaper.id.uuidString))
+    }
+
+    /// 指定灵感推荐候选作品立即唤起或刷新系统 Quick Look 无损原图预览（零污染临时缓存 + 0ms 垫底秒开热升级）
+    public func presentQuickLook(for candidate: RecommendationCandidate, anchorKey: String? = nil) {
+        let resolvedAnchor = anchorKey ?? (
+            coordinator?.inspectingDiscoverCandidate?.uniqueKey == candidate.uniqueKey
+                ? "discover_sheet:\(candidate.uniqueKey)"
+                : "discover:\(candidate.uniqueKey)"
+        )
+        presentQuickLook(subject: .discoverCandidate(candidate, anchorKey: resolvedAnchor))
+    }
+
+    /// 指定全网搜原图远端命中项立即唤起或刷新系统 Quick Look 原图预览
+    public func presentQuickLook(for match: OriginalSearchMatch, anchorKey: String? = nil) {
+        presentQuickLook(subject: .originalSearchMatch(match, anchorKey: anchorKey ?? "orig_match:\(match.id)"))
+    }
+
+    /// 统一预览分发入口（兼容本地实体、外部临时图片与远程图站无损原图异步热升级）
+    public func presentQuickLook(subject: QuickLookPreviewSubject, openPanel: Bool = true) {
+        cancelInFlightRemoteOriginalLoad()
+        installResponderBridgeIfNeeded(into: NSApp?.keyWindow ?? NSApp?.mainWindow)
+
+        switch subject {
+        case .localWallpaper(let wallpaper, let anchorKey):
+            switch Self.checkFileAvailability(at: wallpaper.fileURL) {
+            case .missing:
+                if openPanel {
+                    coordinator?.showToast("原图文件不存在或已被移动，无法预览")
+                }
+                return
+            case .cloudDataless:
+                if openPanel {
+                    coordinator?.showToast("该壁纸为云盘仅在线文件，请先下载至本地后再预览")
+                }
+                return
+            case .ready:
+                break
+            }
+            let item = WallpaperQuickLookItem(wallpaper: wallpaper, anchorKey: anchorKey)
+            applyPreviewItemAndRefreshPanel(item, forceOrderFront: openPanel)
+
+        case .localImageFile(let url, let titleText, let anchorKey):
+            switch Self.checkFileAvailability(at: url) {
+            case .missing:
+                if openPanel {
+                    coordinator?.showToast("本地临时图片不存在或已被清理，无法预览")
+                }
+                return
+            case .cloudDataless:
+                if openPanel {
+                    coordinator?.showToast("该图片为云盘仅在线文件，请先下载至本地后再预览")
+                }
+                return
+            case .ready:
+                break
+            }
+            let item = WallpaperQuickLookItem(
+                anchorKey: anchorKey,
+                logicalIdentityKey: subject.logicalIdentityKey,
+                fileURL: url,
+                titleText: titleText
+            )
+            applyPreviewItemAndRefreshPanel(item, forceOrderFront: openPanel)
+
+        case .discoverCandidate(let candidate, let anchorKey):
+            presentDiscoverCandidateQuickLook(candidate, anchorKey: anchorKey, subject: subject, openPanel: openPanel)
+
+        case .originalSearchMatch(let match, let anchorKey):
+            presentOriginalSearchMatchQuickLook(match, anchorKey: anchorKey, subject: subject, openPanel: openPanel)
+        }
+    }
+
+    private static func makeCandidatePreviewTitle(_ candidate: RecommendationCandidate, suffix: String? = nil) -> String {
+        let base: String
+        if let author = candidate.authorName, !author.isEmpty {
+            base = "\(candidate.title) — @\(author) (\(candidate.formattedDimensions))"
+        } else {
+            base = "\(candidate.title) (\(candidate.formattedDimensions))"
+        }
+        if let suffix, !suffix.isEmpty {
+            return "\(base) · \(suffix)"
+        }
+        return base
+    }
+
+    private static func makeSearchMatchPreviewTitle(_ match: OriginalSearchMatch, suffix: String? = nil) -> String {
+        let dims = match.formattedDimensions ?? match.platform.displayName
+        let base: String
+        if let author = match.authorName, !author.isEmpty {
+            base = "\(match.title) — @\(author) (\(dims))"
+        } else {
+            base = "\(match.title) (\(dims))"
+        }
+        if let suffix, !suffix.isEmpty {
+            return "\(base) · \(suffix)"
+        }
+        return base
+    }
+
+    private func presentDiscoverCandidateQuickLook(
+        _ candidate: RecommendationCandidate,
+        anchorKey: String,
+        subject: QuickLookPreviewSubject,
+        openPanel: Bool
+    ) {
+        // 1. 已在本地可用图库中：0ms 直接打开本地无损原图！
+        if let existingWP = coordinator?.existingLibraryWallpaper(for: candidate),
+           Self.checkFileAvailability(at: existingWP.fileURL) == .ready {
+            let item = WallpaperQuickLookItem(wallpaper: existingWP, anchorKey: anchorKey)
+            applyPreviewItemAndRefreshPanel(item, forceOrderFront: openPanel)
             return
-        case .cloudDataless:
-            coordinator?.showToast("该壁纸为云盘仅在线文件，请先下载至本地后再预览")
-            return
-        case .ready:
-            break
         }
 
-        currentPreviewItem = WallpaperQuickLookItem(wallpaper: wallpaper)
+        // 2. 零污染临时缓存目录已存在无损真原图（如先前预览或桌面试映已缓存）：0ms 直接秒开！
+        if customRemoteOriginalResolver == nil,
+           let cachedOrig = AppCoordinator.existingCachedLosslessOriginalURL(for: candidate) {
+            let item = WallpaperQuickLookItem(
+                anchorKey: anchorKey,
+                logicalIdentityKey: subject.logicalIdentityKey,
+                fileURL: cachedOrig,
+                titleText: Self.makeCandidatePreviewTitle(candidate, suffix: "无损原图")
+            )
+            applyPreviewItemAndRefreshPanel(item, forceOrderFront: openPanel)
+            return
+        }
+
+        // 3. 尚未缓存无损原图：先用内存/磁盘已就绪的高清缩略图 0 延迟垫底秒开面板，后台并行拉取真原图并在完成后无感热升级！
+        let safeToken = candidate.uniqueKey
+            .replacingOccurrences(of: ":", with: "_")
+            .replacingOccurrences(of: "/", with: "_")
+        let stageDestination = StorageService.shared.trialPreviewCacheDirectory
+            .appendingPathComponent("ql_stage_\(safeToken).jpg")
+
+        if let stagedURL = ThumbnailCache.shared.exportFastStagedPreviewFileIfAvailable(
+            urls: [candidate.previewImageUrl, candidate.fallbackPreviewUrl, candidate.originalImageUrl],
+            destinationURL: stageDestination
+        ) {
+            let stagedItem = WallpaperQuickLookItem(
+                anchorKey: anchorKey,
+                logicalIdentityKey: subject.logicalIdentityKey,
+                fileURL: stagedURL,
+                titleText: Self.makeCandidatePreviewTitle(candidate, suffix: "正在加载无损原图...")
+            )
+            applyPreviewItemAndRefreshPanel(stagedItem, forceOrderFront: openPanel)
+        } else if openPanel {
+            coordinator?.showToast("正在拉取《\(candidate.title)》无损原图预览...")
+        }
+
+        startAsyncRemoteOriginalUpgrade(
+            for: subject,
+            openPanelWhenReady: openPanel,
+            titleBuilder: { isOriginal in
+                Self.makeCandidatePreviewTitle(candidate, suffix: isOriginal ? "无损原图" : "高清预览")
+            }
+        )
+    }
+
+    private func presentOriginalSearchMatchQuickLook(
+        _ match: OriginalSearchMatch,
+        anchorKey: String,
+        subject: QuickLookPreviewSubject,
+        openPanel: Bool
+    ) {
+        if customRemoteOriginalResolver == nil,
+           let cachedOrig = AppCoordinator.existingCachedLosslessOriginalURL(for: match) {
+            let item = WallpaperQuickLookItem(
+                anchorKey: anchorKey,
+                logicalIdentityKey: subject.logicalIdentityKey,
+                fileURL: cachedOrig,
+                titleText: Self.makeSearchMatchPreviewTitle(match, suffix: "候选源原图")
+            )
+            applyPreviewItemAndRefreshPanel(item, forceOrderFront: openPanel)
+            return
+        }
+
+        let safeHash = String(match.id.hashValue.magnitude)
+        let stageDestination = StorageService.shared.trialPreviewCacheDirectory
+            .appendingPathComponent("ql_match_stage_\(safeHash).jpg")
+
+        if let stagedURL = ThumbnailCache.shared.exportFastStagedPreviewFileIfAvailable(
+            urls: [match.previewImageUrl, match.hdImageUrl, match.fallbackPreviewUrl],
+            destinationURL: stageDestination
+        ) {
+            let stagedItem = WallpaperQuickLookItem(
+                anchorKey: anchorKey,
+                logicalIdentityKey: subject.logicalIdentityKey,
+                fileURL: stagedURL,
+                titleText: Self.makeSearchMatchPreviewTitle(match, suffix: "正在加载候选源原图...")
+            )
+            applyPreviewItemAndRefreshPanel(stagedItem, forceOrderFront: openPanel)
+        } else if openPanel {
+            coordinator?.showToast("正在拉取候选源《\(match.title)》原图预览...")
+        }
+
+        startAsyncRemoteOriginalUpgrade(
+            for: subject,
+            openPanelWhenReady: openPanel,
+            titleBuilder: { isOriginal in
+                Self.makeSearchMatchPreviewTitle(match, suffix: isOriginal ? "候选源原图" : "高清预览")
+            }
+        )
+    }
+
+    private func startAsyncRemoteOriginalUpgrade(
+        for subject: QuickLookPreviewSubject,
+        openPanelWhenReady: Bool,
+        titleBuilder: @escaping @MainActor (Bool) -> String
+    ) {
+        let targetIdentity = subject.logicalIdentityKey
+        let targetAnchor = subject.anchorKey
+        let authSnap = coordinator?.currentSiteAuthBundle ?? SiteAuthBundle()
+        let customResolver = customRemoteOriginalResolver
+        loadingRemoteOriginalIdentityKey = targetIdentity
+
+        remoteOriginalLoadTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.loadingRemoteOriginalIdentityKey == targetIdentity {
+                    self.loadingRemoteOriginalIdentityKey = nil
+                }
+            }
+
+            do {
+                let resolved: (url: URL, isOriginal: Bool)
+                if let customResolver {
+                    resolved = try await customResolver(subject)
+                } else {
+                    switch subject {
+                    case .discoverCandidate(let candidate, _):
+                        let res = try await AppCoordinator.resolveOrDownloadOriginalPreviewFile(for: candidate, auth: authSnap)
+                        resolved = (res.fileURL, res.isLosslessOriginal)
+                    case .originalSearchMatch(let match, _):
+                        let res = try await AppCoordinator.resolveOrDownloadOriginalPreviewFile(for: match, auth: authSnap)
+                        resolved = (res.fileURL, res.isLosslessOriginal)
+                    default:
+                        return
+                    }
+                }
+
+                guard !Task.isCancelled else { return }
+                guard Self.checkFileAvailability(at: resolved.url) == .ready else { return }
+
+                // 确保用户在此期间没有切走焦点或关掉预览面板
+                let activeNow = self.resolveActivePreviewSubject()
+                let stillFocusedOnSame = (activeNow?.logicalIdentityKey == targetIdentity)
+                    || (self.currentPreviewItem?.logicalIdentityKey == targetIdentity)
+                guard stillFocusedOnSame else { return }
+
+                let effectiveAnchor = activeNow?.logicalIdentityKey == targetIdentity
+                    ? (activeNow?.anchorKey ?? targetAnchor)
+                    : targetAnchor
+                let upgradedItem = WallpaperQuickLookItem(
+                    anchorKey: effectiveAnchor,
+                    logicalIdentityKey: targetIdentity,
+                    fileURL: resolved.url,
+                    titleText: titleBuilder(resolved.isOriginal)
+                )
+
+                if self.isPreviewPanelVisible {
+                    self.applyPreviewItemAndRefreshPanel(upgradedItem, forceOrderFront: false)
+                } else if openPanelWhenReady && self.currentPreviewItem == nil {
+                    self.applyPreviewItemAndRefreshPanel(upgradedItem, forceOrderFront: true)
+                } else {
+                    self.currentPreviewItem = upgradedItem
+                }
+            } catch {
+                guard !Task.isCancelled else { return }
+                if !self.isPreviewPanelVisible && openPanelWhenReady {
+                    self.coordinator?.showToast("原图预览拉取失败：\(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
+    private func applyPreviewItemAndRefreshPanel(_ item: WallpaperQuickLookItem, forceOrderFront: Bool) {
+        currentPreviewItem = item
+
+        if !forceOrderFront {
+            guard isPreviewPanelVisible, let panel = QLPreviewPanel.shared() else { return }
+            if panel.dataSource !== self { panel.dataSource = self }
+            if panel.delegate !== self { panel.delegate = self }
+            panel.reloadData()
+            panel.refreshCurrentPreviewItem()
+            return
+        }
 
         guard let panel = QLPreviewPanel.shared() else { return }
         panel.makeKeyAndOrderFront(nil)
         panel.updateController()
-        if panel.dataSource == nil {
+        if panel.dataSource !== self {
             panel.dataSource = self
         }
-        if panel.delegate == nil {
+        if panel.delegate !== self {
             panel.delegate = self
         }
         panel.reloadData()
@@ -307,6 +872,7 @@ public final class QuickLookPreviewCoordinator: NSResponder, QLPreviewPanelDataS
 
     /// 若系统预览面板处于可见状态则平滑收起关闭
     public func closePreviewPanelIfVisible() {
+        cancelInFlightRemoteOriginalLoad()
         guard QLPreviewPanel.sharedPreviewPanelExists(),
               let panel = QLPreviewPanel.shared(),
               panel.isVisible else {
@@ -315,68 +881,88 @@ public final class QuickLookPreviewCoordinator: NSResponder, QLPreviewPanelDataS
         panel.orderOut(nil)
     }
 
-    /// 当画廊选中壁纸、左侧导航分区或过滤结果发生变化时同步已打开的预览面板
+    /// 当选中图片、左侧导航分区、过滤结果或顶层 Sheet 上下文发生变化时同步已打开的预览面板
     public func syncWithCoordinatorState() {
         guard isPreviewPanelVisible else { return }
-        guard let coordinator,
-              coordinator.isInGallerySection,
-              let activeItem = coordinator.activeGallerySelectedWallpaper else {
+        guard let activeSubject = resolveActivePreviewSubject() else {
             closePreviewPanelIfVisible()
             return
         }
 
-        guard currentPreviewItem?.wallpaperId != activeItem.id else { return }
-        guard Self.checkFileAvailability(at: activeItem.fileURL) == .ready else {
-            closePreviewPanelIfVisible()
+        if currentPreviewItem?.logicalIdentityKey == activeSubject.logicalIdentityKey,
+           currentPreviewItem?.anchorKey == activeSubject.anchorKey {
             return
         }
 
-        currentPreviewItem = WallpaperQuickLookItem(wallpaper: activeItem)
-        if let panel = QLPreviewPanel.shared() {
-            if panel.dataSource == nil { panel.dataSource = self }
-            if panel.delegate == nil { panel.delegate = self }
-            panel.reloadData()
-            panel.refreshCurrentPreviewItem()
-        }
+        presentQuickLook(subject: activeSubject, openPanel: false)
     }
 
-    /// 按步长在当前画廊可见列表中切换选中壁纸，并在预览面板开启时即时刷新预览大图
+    /// 按步长在当前活跃上下文（顶层对比弹窗 / 推荐列表 / 合并列表 / 画廊网格）中切换选中图片，并在预览面板开启时即时刷新预览大图
     @discardableResult
     public func stepPreviewSelection(by step: Int) -> Bool {
-        guard let coordinator,
-              let nextWallpaper = coordinator.selectAdjacentWallpaperInGallery(step: step) else {
-            return false
-        }
-        if isPreviewPanelVisible {
-            if Self.checkFileAvailability(at: nextWallpaper.fileURL) == .ready {
-                currentPreviewItem = WallpaperQuickLookItem(wallpaper: nextWallpaper)
-                if let panel = QLPreviewPanel.shared() {
-                    panel.reloadData()
-                    panel.refreshCurrentPreviewItem()
+        guard step != 0, blockingModalSheetIds.isEmpty else { return false }
+
+        let didStep: Bool
+        if let topSession = sheetSessionStack.last {
+            didStep = topSession.stepSelection(step)
+        } else if let coordinator {
+            if coordinator.inspectingDiscoverCandidate != nil {
+                didStep = coordinator.stepDiscoverPreviewSelection(by: step)
+            } else if let manualGroup = coordinator.manualMergeSheetGroup {
+                didStep = coordinator.stepDuplicatePreviewFocus(by: step, in: manualGroup) != nil
+            } else if coordinator.searchingOriginalWallpaper != nil {
+                didStep = false
+            } else if coordinator.isInGallerySection {
+                didStep = coordinator.selectAdjacentWallpaperInGallery(step: step) != nil
+            } else {
+                switch coordinator.selectedSection {
+                case .discover:
+                    didStep = coordinator.stepDiscoverPreviewSelection(by: step)
+                case .duplicateMerger:
+                    didStep = coordinator.stepDuplicatePreviewFocus(by: step) != nil
+                case .webCollector:
+                    didStep = coordinator.stepCollectorPreviewSelection(by: step) != nil
+                default:
+                    didStep = false
                 }
             }
+        } else {
+            didStep = false
         }
-        return true
+
+        if didStep, isPreviewPanelVisible, let nextSubject = resolveActivePreviewSubject() {
+            presentQuickLook(subject: nextSubject, openPanel: false)
+        }
+        return didStep
     }
 
     // MARK: - 3. 选中卡片屏幕锚点注册（驱动原生从缩略图飞出与缩回缩放动画）
 
-    public func registerSelectedCardView(_ view: NSView, for wallpaperId: UUID) {
-        selectedCardAnchorView = view
-        selectedCardAnchorId = wallpaperId
+    public func registerSelectedCardView(_ view: NSView, for anchorKey: String) {
+        anchorViewsByKey[anchorKey] = WeakNSViewBox(view: view)
     }
 
-    public func unregisterSelectedCardView(_ view: NSView, for wallpaperId: UUID) {
-        if selectedCardAnchorView === view || selectedCardAnchorId == wallpaperId {
-            selectedCardAnchorView = nil
-            selectedCardAnchorId = nil
+    public func registerSelectedCardView(_ view: NSView, for wallpaperId: UUID) {
+        registerSelectedCardView(view, for: wallpaperId.uuidString)
+    }
+
+    public func unregisterSelectedCardView(_ view: NSView, for anchorKey: String) {
+        if let existing = anchorViewsByKey[anchorKey]?.view {
+            if existing === view {
+                anchorViewsByKey.removeValue(forKey: anchorKey)
+            }
+        } else {
+            anchorViewsByKey.removeValue(forKey: anchorKey)
         }
     }
 
+    public func unregisterSelectedCardView(_ view: NSView, for wallpaperId: UUID) {
+        unregisterSelectedCardView(view, for: wallpaperId.uuidString)
+    }
+
     private func computeSelectedCardScreenFrame() -> NSRect {
-        guard let anchorView = selectedCardAnchorView,
-              let anchorId = selectedCardAnchorId,
-              anchorId == currentPreviewItem?.wallpaperId,
+        guard let key = currentPreviewItem?.anchorKey,
+              let anchorView = anchorViewsByKey[key]?.view,
               let window = anchorView.window,
               window.isVisible,
               !anchorView.isHiddenOrHasHiddenAncestor else {
@@ -384,7 +970,7 @@ public final class QuickLookPreviewCoordinator: NSResponder, QLPreviewPanelDataS
         }
 
         var rectInWindow = anchorView.convert(anchorView.bounds, to: nil)
-        // 若卡片位于画廊滚动容器内，裁剪至可见视口；完全滚出视口外时返回 .zero 走系统默认居中缩放动画
+        // 若卡片位于滚动容器内，裁剪至可见视口；完全滚出视口外时返回 .zero 走系统默认居中缩放动画
         if let scrollView = anchorView.enclosingScrollView {
             let visibleClipInWindow = scrollView.contentView.convert(scrollView.contentView.bounds, to: nil)
             rectInWindow = rectInWindow.intersection(visibleClipInWindow)
@@ -399,8 +985,8 @@ public final class QuickLookPreviewCoordinator: NSResponder, QLPreviewPanelDataS
     // MARK: - 4. QLPreviewPanelController & DataSource & Delegate
 
     public override func acceptsPreviewPanelControl(_ panel: QLPreviewPanel!) -> Bool {
-        guard let coordinator else { return isPreviewPanelVisible }
-        return coordinator.isInGallerySection && (coordinator.activeGallerySelectedWallpaper != nil || isPreviewPanelVisible)
+        guard coordinator != nil else { return isPreviewPanelVisible }
+        return isPreviewPanelVisible || resolveActivePreviewSubject() != nil
     }
 
     public override func beginPreviewPanelControl(_ panel: QLPreviewPanel!) {
@@ -462,41 +1048,45 @@ public final class QuickLookPreviewCoordinator: NSResponder, QLPreviewPanelDataS
     }
 }
 
-// MARK: - 仅挂载于当前选中卡片上的零重绘屏幕坐标锚点探针
+// MARK: - 仅挂载于当前选中卡片/图片框上的零重绘屏幕坐标锚点探针
 
 public struct QuickLookSelectedCardAnchor: NSViewRepresentable {
-    public let wallpaperId: UUID
+    public let anchorKey: String
+
+    public init(anchorKey: String) {
+        self.anchorKey = anchorKey
+    }
 
     public init(wallpaperId: UUID) {
-        self.wallpaperId = wallpaperId
+        self.anchorKey = wallpaperId.uuidString
     }
 
     public func makeNSView(context: Context) -> AnchorProbeNSView {
         let view = AnchorProbeNSView()
-        view.wallpaperId = wallpaperId
+        view.anchorKey = anchorKey
         return view
     }
 
     public func updateNSView(_ nsView: AnchorProbeNSView, context: Context) {
-        if nsView.wallpaperId != wallpaperId {
-            if let oldId = nsView.wallpaperId {
-                QuickLookPreviewCoordinator.shared.unregisterSelectedCardView(nsView, for: oldId)
+        if nsView.anchorKey != anchorKey {
+            if let oldKey = nsView.anchorKey {
+                QuickLookPreviewCoordinator.shared.unregisterSelectedCardView(nsView, for: oldKey)
             }
-            nsView.wallpaperId = wallpaperId
+            nsView.anchorKey = anchorKey
         }
         if nsView.window != nil {
-            QuickLookPreviewCoordinator.shared.registerSelectedCardView(nsView, for: wallpaperId)
+            QuickLookPreviewCoordinator.shared.registerSelectedCardView(nsView, for: anchorKey)
         }
     }
 
     public static func dismantleNSView(_ nsView: AnchorProbeNSView, coordinator: ()) {
-        if let id = nsView.wallpaperId {
-            QuickLookPreviewCoordinator.shared.unregisterSelectedCardView(nsView, for: id)
+        if let key = nsView.anchorKey {
+            QuickLookPreviewCoordinator.shared.unregisterSelectedCardView(nsView, for: key)
         }
     }
 
     public final class AnchorProbeNSView: NSView {
-        var wallpaperId: UUID?
+        var anchorKey: String?
 
         public override var isOpaque: Bool { false }
 
@@ -506,11 +1096,11 @@ public struct QuickLookSelectedCardAnchor: NSViewRepresentable {
 
         public override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
-            guard let id = wallpaperId else { return }
+            guard let key = anchorKey else { return }
             if window != nil {
-                QuickLookPreviewCoordinator.shared.registerSelectedCardView(self, for: id)
+                QuickLookPreviewCoordinator.shared.registerSelectedCardView(self, for: key)
             } else {
-                QuickLookPreviewCoordinator.shared.unregisterSelectedCardView(self, for: id)
+                QuickLookPreviewCoordinator.shared.unregisterSelectedCardView(self, for: key)
             }
         }
     }

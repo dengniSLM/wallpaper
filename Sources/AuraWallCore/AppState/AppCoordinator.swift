@@ -202,6 +202,12 @@ public final class AppCoordinator {
     public private(set) var customMasterByGroupId: [String: UUID] = [:]
     /// 用户在某重复组内除主图外显式标记为「同样保留（合并时不淘汰）」的成员 ID 集合
     public private(set) var additionallyKeptByGroupId: [String: Set<UUID>] = [:]
+    /// 重复图片合并页面（或手动多选合并弹窗）内当前用于空格键 Quick Look 预览聚焦的壁纸 ID（方向键切图仅移动此焦点而不篡改保留主图）
+    public var focusedDuplicateWallpaperId: UUID? = nil
+    /// 重复图片合并页面方向键切换预览焦点时递增的视口跟随滚动信号
+    public internal(set) var duplicateKeyboardScrollToken: UInt64 = 0
+    /// 网页原图采集中心「采集与原图下载记录」中用户单击选中的已入库壁纸 ID（支持空格键快速预览刚入库原图）
+    public var selectedCollectorWallpaperId: UUID? = nil
     private var duplicateScanTask: Task<Void, Never>? = nil
     /// 题材与标签变更控件同步序列号（用于取消变更时强制回滚 NSPopUpButton 选中项）
     public private(set) var metadataMutationRevision: UInt64 = 0
@@ -677,9 +683,19 @@ public final class AppCoordinator {
     public internal(set) var discoverErrorMessage: String? = nil
     public internal(set) var collectingCandidateKeys: Set<String> = []
     public internal(set) var collectedWallpaperIdByCandidateKey: [String: UUID] = [:]
+    /// 灵感推荐工作台内当前聚焦的图片预览目标（支持推荐卡片网格、以图寻觅本地相似存量栏、当前灵感种子与投放台快选种子）
+    public enum DiscoverPreviewSelection: Equatable, Sendable {
+        case candidate(String)       // 推荐候选 uniqueKey
+        case localSimilar(UUID)      // 以图寻觅：顶部本地图库相似存量壁纸 ID
+        case currentSeed             // 以图寻觅：顶部当前灵感种子缩略图
+        case dropzoneQuickSeed(UUID) // 以图寻觅：投放台底部本地图库快选种子壁纸 ID
+    }
+
     public internal(set) var activeTrialSession: DesktopTrialSession? = nil
     public internal(set) var isPreparingTrialKey: String? = nil
     public var inspectingDiscoverCandidate: RecommendationCandidate? = nil
+    public var discoverPreviewSelection: DiscoverPreviewSelection? = nil
+    public internal(set) var discoverKeyboardScrollToken: UInt64 = 0
     @ObservationIgnored internal var discoverFetchTask: Task<Void, Never>? = nil
     @ObservationIgnored internal var discoverAutoRefreshTimer: Timer? = nil
     @ObservationIgnored internal var discoverWakeObserver: NSObjectProtocol? = nil
@@ -5761,6 +5777,7 @@ public final class AppCoordinator {
 
     /// 用户在重复组卡片上点击任意缩略图或右键菜单手动指定保留主图
     public func selectCustomMaster(_ wallpaperId: UUID, forGroup groupId: String) {
+        focusedDuplicateWallpaperId = wallpaperId
         customMasterByGroupId[groupId] = wallpaperId
         if var extra = additionallyKeptByGroupId[groupId] {
             extra.remove(wallpaperId)
@@ -5770,6 +5787,102 @@ public final class AppCoordinator {
                 additionallyKeptByGroupId[groupId] = extra
             }
         }
+    }
+
+    /// 按视觉展示顺序提取重复图片合并页面（或指定手动合并组）中所有存活壁纸实体序列
+    public func orderedDuplicatePreviewWallpapers(in groupOverride: DuplicateGroup? = nil) -> [WallpaperItem] {
+        let groups: [DuplicateGroup]
+        if let groupOverride {
+            groups = [groupOverride]
+        } else {
+            guard !isScanningDuplicates, !duplicateGroups.isEmpty else { return [] }
+            groups = duplicateGroups
+        }
+        let lookup = Dictionary(wallpapers.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var ordered: [WallpaperItem] = []
+        var seen = Set<UUID>()
+        for group in groups {
+            for member in group.members {
+                if let wp = lookup[member.wallpaperId], seen.insert(wp.id).inserted {
+                    ordered.append(wp)
+                }
+            }
+        }
+        return ordered
+    }
+
+    /// 获取重复图片合并页面（或手动合并弹窗）当前生效的空格键预览壁纸（优先取用户聚焦项，默认回退至首组生效主图）
+    public func activeDuplicatePreviewWallpaper(in groupOverride: DuplicateGroup? = nil) -> WallpaperItem? {
+        let ordered = orderedDuplicatePreviewWallpapers(in: groupOverride)
+        guard !ordered.isEmpty else { return nil }
+        if let focusedId = focusedDuplicateWallpaperId,
+           let matched = ordered.first(where: { $0.id == focusedId }) {
+            return matched
+        }
+        let targetGroup = groupOverride ?? duplicateGroups.first
+        if let targetGroup {
+            let masterId = effectiveMasterId(for: targetGroup)
+            if let masterWP = ordered.first(where: { $0.id == masterId }) {
+                return masterWP
+            }
+        }
+        return ordered.first
+    }
+
+    /// 在重复图片合并列表（或手动合并组）中按步长（-1 上一张 / +1 下一张）移动空格预览焦点（绝不篡改每组已选定的保留主图）
+    @discardableResult
+    public func stepDuplicatePreviewFocus(by step: Int, in groupOverride: DuplicateGroup? = nil) -> WallpaperItem? {
+        guard step != 0 else { return nil }
+        let ordered = orderedDuplicatePreviewWallpapers(in: groupOverride)
+        guard !ordered.isEmpty else { return nil }
+
+        let currentId = activeDuplicatePreviewWallpaper(in: groupOverride)?.id
+        let currentIdx = currentId.flatMap { id in ordered.firstIndex(where: { $0.id == id }) } ?? 0
+        let nextIdx = currentIdx + step
+        guard ordered.indices.contains(nextIdx) else { return nil }
+
+        let target = ordered[nextIdx]
+        focusedDuplicateWallpaperId = target.id
+        if groupOverride == nil {
+            duplicateKeyboardScrollToken &+= 1
+        }
+        return target
+    }
+
+    /// 网页原图采集中心「采集与原图下载记录」中所有关联了有效本地壁纸的列表（按队列展示顺序去重）
+    public var orderedCollectorResultWallpapers: [WallpaperItem] {
+        guard !downloadTasks.isEmpty else { return [] }
+        let lookup = Dictionary(wallpapers.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var list: [WallpaperItem] = []
+        var seen = Set<UUID>()
+        for task in downloadTasks {
+            if let wpId = task.resultingWallpaperId,
+               let wp = lookup[wpId],
+               !wp.isGlobalBlocked,
+               seen.insert(wp.id).inserted {
+                list.append(wp)
+            }
+        }
+        return list
+    }
+
+    /// 网页采集中心当前被用户显式点选用于空格预览的入库壁纸（未点选时为 nil，避免误触发）
+    public var activeCollectorPreviewWallpaper: WallpaperItem? {
+        guard let selectedId = selectedCollectorWallpaperId else { return nil }
+        return orderedCollectorResultWallpapers.first(where: { $0.id == selectedId })
+    }
+
+    /// 在网页采集中心已入库记录之间通过左右/上下方向键切换选中预览壁纸
+    @discardableResult
+    public func stepCollectorPreviewSelection(by step: Int) -> WallpaperItem? {
+        guard step != 0, let current = activeCollectorPreviewWallpaper else { return nil }
+        let list = orderedCollectorResultWallpapers
+        guard let idx = list.firstIndex(where: { $0.id == current.id }) else { return nil }
+        let targetIdx = idx + step
+        guard list.indices.contains(targetIdx) else { return nil }
+        let next = list[targetIdx]
+        selectedCollectorWallpaperId = next.id
+        return next
     }
 
     /// 切换组内某张副图的「同样保留（合并时不淘汰）」状态

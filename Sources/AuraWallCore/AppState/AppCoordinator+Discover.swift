@@ -1419,50 +1419,349 @@ extension AppCoordinator {
         showToast("已退出试映并恢复原桌面壁纸")
     }
 
-    private static func prepareTrialImageFile(
-        for candidate: RecommendationCandidate,
-        auth: SiteAuthBundle
-    ) async throws -> URL {
-        let safeKey = candidate.uniqueKey
+    private nonisolated static func safeCandidateCacheToken(for uniqueKey: String) -> String {
+        uniqueKey
             .replacingOccurrences(of: ":", with: "_")
             .replacingOccurrences(of: "/", with: "_")
-        let dir = StorageService.shared.trialPreviewCacheDirectory
+    }
 
-        // 若缓存目录已存在先前试映下载好的同源图片文件，直接秒复用
-        for ext in ["png", "jpg", "webp"] {
+    /// O(1) 检查零污染临时缓存目录中是否已经存在指定推荐候选的无损真原图文件（排除 `_prev` 降级预览图）
+    public nonisolated static func existingCachedLosslessOriginalURL(for candidate: RecommendationCandidate) -> URL? {
+        // 若 originalImageUrl 本身是本地有效文件（如离线测试环境），直接原位命中
+        if let directURL = URL(string: candidate.originalImageUrl), directURL.isFileURL,
+           QuickLookPreviewCoordinator.checkFileAvailability(at: directURL) == .ready {
+            return directURL
+        }
+        let safeKey = safeCandidateCacheToken(for: candidate.uniqueKey)
+        let dir = StorageService.shared.trialPreviewCacheDirectory
+        for ext in ["png", "jpg", "jpeg", "webp", "heic"] {
             let existing = dir.appendingPathComponent("trial_\(safeKey).\(ext)")
-            if FileManager.default.fileExists(atPath: existing.path) {
+            if QuickLookPreviewCoordinator.checkFileAvailability(at: existing) == .ready {
                 return existing
             }
         }
+        return nil
+    }
 
-        // 解析最佳下载直链（对 Pixiv 作品优先查询真原图直链，若未配 Cookie 降级回退使用 1200px 完整画幅预览图）
+    /// 查询或下载推荐候选的最佳原图文件至零污染临时缓存目录（与「桌面试映」和「空格 Quick Look 预览」共享同一缓存，避免重复消耗流量）
+    public static func resolveOrDownloadOriginalPreviewFile(
+        for candidate: RecommendationCandidate,
+        auth: SiteAuthBundle
+    ) async throws -> (fileURL: URL, isLosslessOriginal: Bool) {
+        if let cachedOriginal = existingCachedLosslessOriginalURL(for: candidate) {
+            return (cachedOriginal, true)
+        }
+
+        let safeKey = safeCandidateCacheToken(for: candidate.uniqueKey)
+        let dir = StorageService.shared.trialPreviewCacheDirectory
+
+        // 解析最佳下载直链（对 Pixiv 作品优先查询 img-original 真原图直链，若未配 Cookie 或受限则回退使用 1200px 完整画幅预览图）
         var resolvedCandidate = candidate
+        var usedFallbackPreviewLink = false
         if candidate.platform == .pixiv {
             if let pxMeta = try? await PlatformMetadataFetcher.shared.fetchPixivMetadata(
                 illustId: candidate.artworkId,
                 auth: auth
-            ), let orig = pxMeta.originalImageUrl {
+            ), let orig = pxMeta.originalImageUrl, !orig.isEmpty {
                 resolvedCandidate.originalImageUrl = orig
             } else {
                 resolvedCandidate.originalImageUrl = candidate.previewImageUrl
+                usedFallbackPreviewLink = true
             }
         }
 
         let payload = resolvedCandidate.toWebCollectPayload()
         do {
             let (data, ext) = try await LocalCollectorServer.downloadOriginalImageData(for: payload, auth: auth)
-            let dst = dir.appendingPathComponent("trial_\(safeKey).\(ext)")
+            let suffix = usedFallbackPreviewLink ? "_prev" : ""
+            let dst = dir.appendingPathComponent("trial_\(safeKey)\(suffix).\(ext)")
             try data.write(to: dst, options: .atomic)
-            return dst
+            return (dst, !usedFallbackPreviewLink)
         } catch {
-            // 若原图直链拉取受限（如未登录 Pixiv），回退拉取高清预览图供桌面试映
+            // 若原图直链拉取受限（如未登录 Pixiv），回退拉取高清预览图
+            for ext in ["jpg", "png", "webp"] {
+                let existingPrev = dir.appendingPathComponent("trial_\(safeKey)_prev.\(ext)")
+                if QuickLookPreviewCoordinator.checkFileAvailability(at: existingPrev) == .ready {
+                    return (existingPrev, false)
+                }
+            }
             var fallbackPayload = payload
             fallbackPayload.imageUrl = candidate.previewImageUrl
             let (data, ext) = try await LocalCollectorServer.downloadOriginalImageData(for: fallbackPayload, auth: auth)
             let dst = dir.appendingPathComponent("trial_\(safeKey)_prev.\(ext)")
             try data.write(to: dst, options: .atomic)
-            return dst
+            return (dst, false)
+        }
+    }
+
+    private nonisolated static func safeMatchCacheToken(for matchId: UUID) -> String {
+        let digest = SHA256.hash(data: Data(matchId.uuidString.utf8))
+        return digest.prefix(16).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// 检查零污染临时缓存目录中是否已存在「全网搜原图」某候选源的高清真原图文件
+    public nonisolated static func existingCachedLosslessOriginalURL(for match: OriginalSearchMatch) -> URL? {
+        if let hdStr = match.hdImageUrl,
+           let directURL = URL(string: hdStr), directURL.isFileURL,
+           QuickLookPreviewCoordinator.checkFileAvailability(at: directURL) == .ready {
+            return directURL
+        }
+        let token = safeMatchCacheToken(for: match.id)
+        let dir = StorageService.shared.trialPreviewCacheDirectory
+        for ext in ["png", "jpg", "jpeg", "webp", "heic"] {
+            let existing = dir.appendingPathComponent("ql_match_\(token).\(ext)")
+            if QuickLookPreviewCoordinator.checkFileAvailability(at: existing) == .ready {
+                return existing
+            }
+        }
+        return nil
+    }
+
+    /// 查询或下载「全网搜原图」远端命中候选源的高清原图至零污染临时缓存目录（供空格 Quick Look 像素级验真）
+    public static func resolveOrDownloadOriginalPreviewFile(
+        for match: OriginalSearchMatch,
+        auth: SiteAuthBundle
+    ) async throws -> (fileURL: URL, isLosslessOriginal: Bool) {
+        if let cached = existingCachedLosslessOriginalURL(for: match) {
+            return (cached, true)
+        }
+
+        let token = safeMatchCacheToken(for: match.id)
+        let dir = StorageService.shared.trialPreviewCacheDirectory
+
+        var targetHDURL = match.hdImageUrl?.trimmingCharacters(in: .whitespacesAndNewlines)
+        var isLossless = (targetHDURL != nil && !(targetHDURL?.isEmpty ?? true))
+
+        // 若来自 Pixiv 且尚未解析出 img-original 原图直链，尝试通过作品 ID 自动补齐真原图直链
+        if (targetHDURL == nil || targetHDURL?.contains("img-master") == true),
+           let pxId = (match.platform == .pixiv ? match.artworkId : nil) ?? PlatformMetadataFetcher.extractPixivIdFromSourceURL(match.sourcePageUrl),
+           pxId.allSatisfy(\.isNumber), !pxId.isEmpty,
+           let pxMeta = try? await PlatformMetadataFetcher.shared.fetchPixivMetadata(illustId: pxId, auth: auth),
+           let orig = pxMeta.originalImageUrl, !orig.isEmpty {
+            targetHDURL = orig
+            isLossless = true
+        }
+
+        let primaryDownloadURL = (targetHDURL?.isEmpty == false ? targetHDURL : nil)
+            ?? match.previewImageUrl
+            ?? match.fallbackPreviewUrl
+        guard let urlToFetch = primaryDownloadURL, !urlToFetch.isEmpty else {
+            throw URLError(.badURL)
+        }
+        if targetHDURL == nil || targetHDURL?.isEmpty == true {
+            isLossless = false
+        }
+
+        if let localURL = URL(string: urlToFetch), localURL.isFileURL,
+           QuickLookPreviewCoordinator.checkFileAvailability(at: localURL) == .ready {
+            return (localURL, isLossless)
+        }
+
+        let payload = WebCollectRequestPayload(
+            imageUrl: urlToFetch,
+            pageUrl: match.sourcePageUrl,
+            referer: match.referer,
+            title: match.title,
+            author: match.authorName,
+            authorId: match.authorId,
+            artworkId: match.artworkId,
+            platform: match.platform.rawValue,
+            tags: match.tags
+        )
+
+        do {
+            let (data, ext) = try await LocalCollectorServer.downloadOriginalImageData(for: payload, auth: auth)
+            let suffix = isLossless ? "" : "_prev"
+            let dst = dir.appendingPathComponent("ql_match_\(token)\(suffix).\(ext)")
+            try data.write(to: dst, options: .atomic)
+            return (dst, isLossless)
+        } catch {
+            if let fallbackURL = match.previewImageUrl ?? match.fallbackPreviewUrl,
+               fallbackURL != urlToFetch {
+                var fallbackPayload = payload
+                fallbackPayload.imageUrl = fallbackURL
+                let (data, ext) = try await LocalCollectorServer.downloadOriginalImageData(for: fallbackPayload, auth: auth)
+                let dst = dir.appendingPathComponent("ql_match_\(token)_prev.\(ext)")
+                try data.write(to: dst, options: .atomic)
+                return (dst, false)
+            }
+            throw error
+        }
+    }
+
+    private static func prepareTrialImageFile(
+        for candidate: RecommendationCandidate,
+        auth: SiteAuthBundle
+    ) async throws -> URL {
+        let resolved = try await resolveOrDownloadOriginalPreviewFile(for: candidate, auth: auth)
+        return resolved.fileURL
+    }
+
+    // MARK: - 灵感推荐工作台空格键原生 Quick Look 原图预览与方向键切图协调
+
+    /// 单击或交互选中某张推荐候选卡片作为当前空格预览焦点
+    public func selectDiscoverCandidateForPreview(_ candidate: RecommendationCandidate) {
+        discoverPreviewSelection = .candidate(candidate.uniqueKey)
+    }
+
+    ///「以图寻觅」未选种子时的投放台本地图库快选壁纸列表
+    public var quickPickDiscoverSeedWallpapers: [WallpaperItem] {
+        let active = wallpapers.filter { !$0.isGlobalBlocked }
+        let favs = active.filter(\.isFavorite)
+        let others = active.filter { !$0.isFavorite }
+        return Array((favs + others).prefix(8))
+    }
+
+    /// 解析当前灵感推荐上下文（含详情弹窗 `inspectingDiscoverCandidate` 或主工作台选中项）对应的统一 Quick Look 预览目标
+    public var activeDiscoverQuickLookSubject: QuickLookPreviewSubject? {
+        // 1. 若推荐高清详情弹窗正处于打开状态，优先预览该弹窗正在检视的作品
+        if let inspecting = inspectingDiscoverCandidate {
+            return .discoverCandidate(inspecting, anchorKey: "discover_sheet:\(inspecting.uniqueKey)")
+        }
+
+        guard selectedSection == .discover, let selection = discoverPreviewSelection else {
+            return nil
+        }
+
+        switch selection {
+        case .candidate(let key):
+            guard let hit = activeDiscoverCandidates.first(where: { $0.uniqueKey == key }) else {
+                return nil
+            }
+            return .discoverCandidate(hit, anchorKey: "discover:\(hit.uniqueKey)")
+
+        case .localSimilar(let wpId):
+            guard discoverFeedMode == .similarSeed,
+                  isShowingLocalSimilarStrip,
+                  let hit = localSimilarMatchesForCurrentSeed.first(where: { $0.item.id == wpId })?.item else {
+                return nil
+            }
+            return .localWallpaper(hit, anchorKey: "discover_local:\(hit.id.uuidString)")
+
+        case .currentSeed:
+            guard discoverFeedMode == .similarSeed,
+                  let seed = similarSeedDescriptor else {
+                return nil
+            }
+            return quickLookSubject(for: seed)
+
+        case .dropzoneQuickSeed(let wpId):
+            guard discoverFeedMode == .similarSeed,
+                  similarSeedDescriptor == nil,
+                  let hit = quickPickDiscoverSeedWallpapers.first(where: { $0.id == wpId }) else {
+                return nil
+            }
+            return .localWallpaper(hit, anchorKey: "discover_quickseed:\(hit.id.uuidString)")
+        }
+    }
+
+    /// 将任意来源的「以图寻觅」种子描述符转换为可预览的原图目标
+    public func quickLookSubject(for seed: SeedWallpaperDescriptor, anchorKeyOverride: String? = nil) -> QuickLookPreviewSubject? {
+        let anchor = anchorKeyOverride ?? "discover_seed:\(seed.seedKey)"
+        if case .libraryWallpaper(let wpId) = seed.originKind,
+           let wp = wallpapers.first(where: { $0.id == wpId }) {
+            return .localWallpaper(wp, anchorKey: anchor)
+        }
+        if let localURL = seed.localFileURL,
+           QuickLookPreviewCoordinator.checkFileAvailability(at: localURL) == .ready {
+            let titleText: String = {
+                if let author = seed.authorName, !author.isEmpty {
+                    return "\(seed.title) — @\(author)"
+                }
+                return seed.title
+            }()
+            return .localImageFile(url: localURL, titleText: titleText, anchorKey: anchor)
+        }
+        if let remotePrev = seed.remotePreviewURL, !remotePrev.isEmpty {
+            // 远程接力种子（来自推荐卡片或搜原图命中）：构造等效候选以走无损原图拉取与缓存管线
+            let resolvedArtworkId = seed.resolvedPixivId ?? seed.resolvedWallhavenId ?? seed.artworkId ?? seed.seedKey
+            let resolvedPlatform: WallpaperSourcePlatform = {
+                if seed.resolvedPixivId != nil { return .pixiv }
+                if seed.resolvedWallhavenId != nil { return .wallhaven }
+                return seed.platform == .local ? .web : seed.platform
+            }()
+            let fallbackPageURL: String = {
+                if let px = seed.resolvedPixivId { return "https://www.pixiv.net/artworks/\(px)" }
+                if let wh = seed.resolvedWallhavenId { return "https://wallhaven.cc/w/\(wh)" }
+                return seed.remoteRefererURL ?? remotePrev
+            }()
+            let synthetic = RecommendationCandidate(
+                uniqueKey: seed.seedKey,
+                platform: resolvedPlatform,
+                siteBadge: resolvedPlatform.displayName,
+                artworkId: resolvedArtworkId,
+                title: seed.title,
+                authorName: seed.authorName,
+                authorId: seed.authorId,
+                tags: seed.tags.map(\.name),
+                previewImageUrl: remotePrev,
+                fallbackPreviewUrl: seed.remoteFallbackPreviewURL,
+                originalImageUrl: remotePrev,
+                sourcePageUrl: fallbackPageURL,
+                refererUrl: seed.remoteRefererURL,
+                pixelWidth: 1920,
+                pixelHeight: 1080,
+                primaryHexHint: seed.primaryHex,
+                styleHint: seed.styleCategory,
+                reason: RecommendationReason(kind: .similarToSeed, badgeText: "灵感种子", detailText: "当前选定的灵感种子")
+            )
+            return .discoverCandidate(synthetic, anchorKey: anchor)
+        }
+        return nil
+    }
+
+    /// 在灵感推荐工作台（或推荐详情弹窗）中通过左右方向键切换相邻图片焦点
+    @discardableResult
+    public func stepDiscoverPreviewSelection(by step: Int) -> Bool {
+        guard step != 0 else { return false }
+
+        // 1. 若推荐高清详情弹窗处于打开状态，左右方向键直接翻看上一张/下一张推荐作品并同步更新网格焦点
+        if let currentInspecting = inspectingDiscoverCandidate {
+            let list = activeDiscoverCandidates
+            guard let curIdx = list.firstIndex(where: { $0.uniqueKey == currentInspecting.uniqueKey }) else {
+                return false
+            }
+            let targetIdx = curIdx + step
+            guard list.indices.contains(targetIdx) else { return false }
+            let nextCandidate = list[targetIdx]
+            inspectingDiscoverCandidate = nextCandidate
+            discoverPreviewSelection = .candidate(nextCandidate.uniqueKey)
+            discoverKeyboardScrollToken &+= 1
+            return true
+        }
+
+        guard selectedSection == .discover, let selection = discoverPreviewSelection else {
+            return false
+        }
+
+        switch selection {
+        case .candidate(let key):
+            let list = activeDiscoverCandidates
+            guard let curIdx = list.firstIndex(where: { $0.uniqueKey == key }) else { return false }
+            let targetIdx = curIdx + step
+            guard list.indices.contains(targetIdx) else { return false }
+            discoverPreviewSelection = .candidate(list[targetIdx].uniqueKey)
+            discoverKeyboardScrollToken &+= 1
+            return true
+
+        case .localSimilar(let wpId):
+            let matches = localSimilarMatchesForCurrentSeed
+            guard let curIdx = matches.firstIndex(where: { $0.item.id == wpId }) else { return false }
+            let targetIdx = curIdx + step
+            guard matches.indices.contains(targetIdx) else { return false }
+            discoverPreviewSelection = .localSimilar(matches[targetIdx].item.id)
+            return true
+
+        case .dropzoneQuickSeed(let wpId):
+            let seeds = quickPickDiscoverSeedWallpapers
+            guard let curIdx = seeds.firstIndex(where: { $0.id == wpId }) else { return false }
+            let targetIdx = curIdx + step
+            guard seeds.indices.contains(targetIdx) else { return false }
+            discoverPreviewSelection = .dropzoneQuickSeed(seeds[targetIdx].id)
+            return true
+
+        case .currentSeed:
+            return false
         }
     }
 

@@ -20,6 +20,8 @@ public struct OriginalSearchSheet: View {
     @State private var showApiKeyConfig: Bool
     @State private var comparingMatch: OriginalSearchMatch? = nil
     @State private var pendingAdoptMatch: OriginalSearchMatch? = nil
+    @State private var focusedSearchMatchId: UUID? = nil // nil 表示聚焦顶部当前本地图片，非 nil 表示聚焦指定远端匹配卡片
+    @State private var quickLookSessionId: UUID = UUID()
 
     public init(
         coordinator: AppCoordinator,
@@ -134,6 +136,42 @@ public struct OriginalSearchSheet: View {
         }
         .frame(width: 780, height: 700)
         .dismissSheetOnOutsideClick()
+        .onAppear {
+            registerOriginalSearchQuickLookSession()
+        }
+        .onDisappear {
+            QuickLookPreviewCoordinator.shared.popSheetPreviewSession(id: quickLookSessionId)
+        }
+        .onChange(of: focusedSearchMatchId) { _, _ in
+            QuickLookPreviewCoordinator.shared.syncWithCoordinatorState()
+        }
+    }
+
+    private func registerOriginalSearchQuickLookSession() {
+        let sid = quickLookSessionId
+        QuickLookPreviewCoordinator.shared.pushSheetPreviewSession(
+            QuickLookPreviewCoordinator.SheetPreviewSession(
+                id: sid,
+                resolveSubject: {
+                    if let matchId = focusedSearchMatchId,
+                       let match = matches.first(where: { $0.id == matchId }) {
+                        return .originalSearchMatch(match, anchorKey: "orig_match:\(match.id.uuidString)")
+                    }
+                    guard let wp = liveWallpaper else { return nil }
+                    return .localWallpaper(wp, anchorKey: "orig_local:\(wp.id.uuidString)")
+                },
+                stepSelection: { step in
+                    guard step != 0 else { return false }
+                    // 顺序：[nil (顶部本地待查原图)] + matches.map(\.id)
+                    let sequence: [UUID?] = [nil] + matches.map { Optional($0.id) }
+                    let curIdx = sequence.firstIndex(where: { $0 == focusedSearchMatchId }) ?? 0
+                    let nextIdx = curIdx + step
+                    guard sequence.indices.contains(nextIdx) else { return false }
+                    focusedSearchMatchId = sequence[nextIdx]
+                    return true
+                }
+            )
+        )
     }
 
     // MARK: - 1. 顶部标题栏
@@ -192,6 +230,7 @@ public struct OriginalSearchSheet: View {
         let metaAdoptionUndo = coordinator.latestMetadataAdoptionUndo(for: activeWallpaper.id)
 
         return VStack(alignment: .leading, spacing: 10) {
+            let isLocalFocused = (focusedSearchMatchId == nil)
             HStack(spacing: 14) {
                 Color.clear
                     .frame(width: 104, height: 68)
@@ -204,11 +243,33 @@ public struct OriginalSearchSheet: View {
                             contentMode: .fill
                         )
                     }
+                    .background {
+                        if isLocalFocused {
+                            QuickLookSelectedCardAnchor(anchorKey: "orig_local:\(activeWallpaper.id.uuidString)")
+                        }
+                    }
                     .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                     .overlay(
                         RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .strokeBorder(Color.primary.opacity(0.12), lineWidth: 1)
+                            .strokeBorder(
+                                isLocalFocused ? Color.accentColor : Color.primary.opacity(0.12),
+                                lineWidth: isLocalFocused ? 1.8 : 1
+                            )
                     )
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
+                        focusedSearchMatchId = nil
+                    }
+                    .onTapGesture(count: 2) {
+                        QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
+                        focusedSearchMatchId = nil
+                        QuickLookPreviewCoordinator.shared.presentQuickLook(
+                            for: activeWallpaper,
+                            anchorKey: "orig_local:\(activeWallpaper.id.uuidString)"
+                        )
+                    }
+                    .help("单击聚焦后按空格键（或直接双击）预览当前本地原图")
 
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 8) {
@@ -990,6 +1051,22 @@ public struct OriginalSearchSheet: View {
                     .controlSize(.small)
                     .fixedSize()
 
+                    Button {
+                        QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
+                        focusedSearchMatchId = match.id
+                        QuickLookPreviewCoordinator.shared.presentQuickLook(
+                            for: match,
+                            anchorKey: "orig_match:\(match.id.uuidString)"
+                        )
+                    } label: {
+                        Label("原图速览 (空格)", systemImage: "arrow.up.left.and.arrow.down.right")
+                            .font(.system(size: 11))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .fixedSize()
+                    .help("零污染拉取该候选源原图并用系统 Quick Look 100% 放大查验细节")
+
                     if let pageURL = URL(string: match.sourcePageUrl) {
                         Button {
                             NSWorkspace.shared.open(pageURL)
@@ -1019,7 +1096,26 @@ public struct OriginalSearchSheet: View {
             }
         }
         .padding(13)
-        .glassCard(cornerRadius: 12, isHighlighted: isTopRecommended || isUpgrade)
+        .background {
+            if focusedSearchMatchId == match.id {
+                QuickLookSelectedCardAnchor(anchorKey: "orig_match:\(match.id.uuidString)")
+            }
+        }
+        .glassCard(cornerRadius: 12, isHighlighted: focusedSearchMatchId == match.id || isTopRecommended || isUpgrade)
+        .overlay {
+            if focusedSearchMatchId == match.id {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(Color.accentColor.opacity(0.88), lineWidth: 1.8)
+                    .allowsHitTesting(false)
+            }
+        }
+        .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .onTapGesture {
+            QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
+            withAnimation(AuraWallAnimation.pillMicro) {
+                focusedSearchMatchId = match.id
+            }
+        }
     }
 
     private func metricComparisonChipView(_ chip: QualityMetricChip) -> some View {
@@ -1288,6 +1384,8 @@ private struct OriginalMatchComparisonSheet: View {
     let match: OriginalSearchMatch
     @State private var zoomOption: ZoomScaleOption = .fit
     @State private var showAdoptConfirmation: Bool = false
+    @State private var isRightMatchFocused: Bool = true
+    @State private var compareQuickLookSessionId: UUID = UUID()
 
     var body: some View {
         let assessment = match.assessQuality(against: localQuality)
@@ -1318,6 +1416,26 @@ private struct OriginalMatchComparisonSheet: View {
                     .padding(.vertical, 3)
                     .background(Capsule().fill(isUpgrade ? Color.green.opacity(0.17) : Color.secondary.opacity(0.13)))
                     .foregroundStyle(isUpgrade ? .green : .secondary)
+
+                Button {
+                    QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
+                    if isRightMatchFocused {
+                        QuickLookPreviewCoordinator.shared.presentQuickLook(
+                            for: match,
+                            anchorKey: "orig_cmp_match:\(match.id.uuidString)"
+                        )
+                    } else {
+                        QuickLookPreviewCoordinator.shared.presentQuickLook(
+                            for: wallpaper,
+                            anchorKey: "orig_cmp_local:\(wallpaper.id.uuidString)"
+                        )
+                    }
+                } label: {
+                    Label("预览原图 (空格)", systemImage: "eye")
+                        .font(.system(size: 11.5))
+                }
+                .controlSize(.small)
+                .help("按空格键预览当前高亮侧原图，按 ← / → 在本地图与候选源原图之间一键秒切")
 
                 Button("关闭") { dismiss() }
                     .keyboardShortcut(.cancelAction)
@@ -1372,8 +1490,33 @@ private struct OriginalMatchComparisonSheet: View {
                             }
                         }
                     }
+                    .background {
+                        if !isRightMatchFocused {
+                            QuickLookSelectedCardAnchor(anchorKey: "orig_cmp_local:\(wallpaper.id.uuidString)")
+                        }
+                    }
                     .background(RoundedRectangle(cornerRadius: 10).fill(Color.black.opacity(0.18)))
                     .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(
+                                !isRightMatchFocused ? Color.accentColor.opacity(0.88) : Color.primary.opacity(0.12),
+                                lineWidth: !isRightMatchFocused ? 1.8 : 1.0
+                            )
+                    )
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
+                        isRightMatchFocused = false
+                    }
+                    .onTapGesture(count: 2) {
+                        QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
+                        isRightMatchFocused = false
+                        QuickLookPreviewCoordinator.shared.presentQuickLook(
+                            for: wallpaper,
+                            anchorKey: "orig_cmp_local:\(wallpaper.id.uuidString)"
+                        )
+                    }
                 }
 
                 // 右栏：搜出的远端来源图
@@ -1421,8 +1564,33 @@ private struct OriginalMatchComparisonSheet: View {
                             }
                         }
                     }
+                    .background {
+                        if isRightMatchFocused {
+                            QuickLookSelectedCardAnchor(anchorKey: "orig_cmp_match:\(match.id.uuidString)")
+                        }
+                    }
                     .background(RoundedRectangle(cornerRadius: 10).fill(Color.black.opacity(0.18)))
                     .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(
+                                isRightMatchFocused ? Color.accentColor.opacity(0.88) : Color.primary.opacity(0.12),
+                                lineWidth: isRightMatchFocused ? 1.8 : 1.0
+                            )
+                    )
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
+                        isRightMatchFocused = true
+                    }
+                    .onTapGesture(count: 2) {
+                        QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
+                        isRightMatchFocused = true
+                        QuickLookPreviewCoordinator.shared.presentQuickLook(
+                            for: match,
+                            anchorKey: "orig_cmp_match:\(match.id.uuidString)"
+                        )
+                    }
                 }
             }
             .padding(16)
@@ -1484,6 +1652,34 @@ private struct OriginalMatchComparisonSheet: View {
         }
         .frame(width: 860, height: 560)
         .dismissSheetOnOutsideClick()
+        .onAppear {
+            let sid = compareQuickLookSessionId
+            QuickLookPreviewCoordinator.shared.pushSheetPreviewSession(
+                QuickLookPreviewCoordinator.SheetPreviewSession(
+                    id: sid,
+                    resolveSubject: {
+                        if isRightMatchFocused {
+                            return .originalSearchMatch(match, anchorKey: "orig_cmp_match:\(match.id.uuidString)")
+                        } else {
+                            return .localWallpaper(wallpaper, anchorKey: "orig_cmp_local:\(wallpaper.id.uuidString)")
+                        }
+                    },
+                    stepSelection: { step in
+                        guard step != 0 else { return false }
+                        let targetRight = (step > 0)
+                        guard isRightMatchFocused != targetRight else { return false }
+                        isRightMatchFocused = targetRight
+                        return true
+                    }
+                )
+            )
+        }
+        .onDisappear {
+            QuickLookPreviewCoordinator.shared.popSheetPreviewSession(id: compareQuickLookSessionId)
+        }
+        .onChange(of: isRightMatchFocused) { _, _ in
+            QuickLookPreviewCoordinator.shared.syncWithCoordinatorState()
+        }
         .alert("确认采纳该来源的命名与标签？", isPresented: $showAdoptConfirmation) {
             Button("确认采纳") {
                 coordinator.adoptSearchMatchMetadata(match, for: wallpaper)
