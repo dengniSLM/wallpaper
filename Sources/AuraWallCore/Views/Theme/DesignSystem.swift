@@ -1069,38 +1069,38 @@ public enum AuraWallBrandGraphics {
             ctx.setShouldAntialias(true)
 
             let black = CGColor(gray: 0.0, alpha: 1.0)
-            // 1. 灵境桌面视窗外框（左下主体圆角框）
-            let winRect = CGRect(x: 1.6, y: 2.2, width: 13.4, height: 10.6)
-            let winPath = RoundedRectangle(cornerRadius: 3.1, style: .continuous).path(in: winRect).cgPath
+            // 1. 灵境桌面视窗外框（主框几何中心对齐 18×18pt 画布垂直中轴线 y = 9.0pt，与家族状态栏光学网格统一）
+            let winRect = CGRect(x: 1.7, y: 2.8, width: 13.6, height: 12.4)
+            let winPath = RoundedRectangle(cornerRadius: 3.2, style: .continuous).path(in: winRect).cgPath
 
             ctx.addPath(winPath)
             ctx.setStrokeColor(black)
             ctx.setLineWidth(1.55)
             ctx.strokePath()
 
-            // 2. 视窗内灵动极光波浪弧线
+            // 2. 视窗内灵动极光波浪弧线（随主视窗外框同步居中舒展）
             let wave = CGMutablePath()
-            wave.move(to: CGPoint(x: winRect.minX + 1.8, y: winRect.minY + 2.9))
+            wave.move(to: CGPoint(x: winRect.minX + 2.0, y: winRect.minY + 3.8))
             wave.addCurve(
-                to: CGPoint(x: winRect.maxX - 2.3, y: winRect.minY + 5.0),
-                control1: CGPoint(x: winRect.minX + 4.8, y: winRect.minY + 6.4),
-                control2: CGPoint(x: winRect.minX + 8.2, y: winRect.minY + 2.3)
+                to: CGPoint(x: winRect.maxX - 2.2, y: winRect.minY + 6.2),
+                control1: CGPoint(x: winRect.minX + 5.0, y: winRect.minY + 7.8),
+                control2: CGPoint(x: winRect.minX + 8.6, y: winRect.minY + 3.1)
             )
             ctx.addPath(wave)
             ctx.setStrokeColor(black)
-            ctx.setLineWidth(1.35)
+            ctx.setLineWidth(1.4)
             ctx.setLineCap(.round)
             ctx.strokePath()
 
-            // 3. 右上角破框四角星芒（使用等距圆角描边 .clear 擦除平滑呼吸间隙，杜绝尖刺分叉断口）
-            let starCenter = CGPoint(x: 14.3, y: 12.7)
-            let star = fourPointStarPath(center: starCenter, armX: 3.1, armY: 3.55, waist: 0.68)
+            // 3. 右上角破框四角星芒（与 DiskLens 统一规格，使用等距圆角描边 .clear 擦除平滑呼吸间隙）
+            let starCenter = CGPoint(x: 14.7, y: 14.4)
+            let star = fourPointStarPath(center: starCenter, armX: 2.65, armY: 2.95, waist: 0.64)
             ctx.saveGState()
             ctx.setBlendMode(.clear)
             ctx.addPath(star)
             ctx.fillPath()
             ctx.addPath(star)
-            ctx.setLineWidth(2.4)
+            ctx.setLineWidth(2.2)
             ctx.setLineJoin(.round)
             ctx.setLineCap(.round)
             ctx.strokePath()
