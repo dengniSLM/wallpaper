@@ -323,6 +323,15 @@ public enum AuraWallAnimation {
 
     /// 悬停与按压瞬态微反馈曲线
     public static let hoverQuick = Animation.easeOut(duration: 0.14)
+
+    /// 壁纸删除阶段一：卡片原位向内微缩、柔和雾化与灵境消融遮罩曲线
+    public static let cardDissolveOut = Animation.spring(response: 0.22, dampingFraction: 0.86)
+
+    /// 壁纸删除阶段二：卡片移除后相邻网格卡片流体弹性滑移补位曲线
+    public static let cardDeletionReflow = Animation.spring(response: 0.38, dampingFraction: 0.84)
+
+    /// 壁纸撤回恢复：网格平滑让位与原卡片灵境重聚归位曲线
+    public static let cardRestoreSpring = Animation.spring(response: 0.42, dampingFraction: 0.80)
 }
 
 /// 胶囊筛选按钮细腻按压微回弹样式（仅作用于视觉渲染变换矩阵，不影响流式布局测量）
@@ -963,44 +972,162 @@ public struct BreathingTintPlaceholderView: View {
     }
 }
 
-// MARK: - 全局悬浮轻提示 Toast 胶囊（支持可选内联撤回/操作按钮、单击关闭与紧凑低遮挡布局）
+// MARK: - 全局悬浮轻提示 Toast 胶囊（灵境毛玻璃材质、微缩封面叠卡预览、悬停暂停消失与内联撤回操作）
+
+private struct ToastWallpaperMiniThumbView: View {
+    let fileURL: URL
+    let fileHash: String
+    let primaryHex: String
+    let badgeSymbol: String
+    let badgeTintHex: String
+    let extraCount: Int
+
+    @State private var asyncLoadedImage: NSImage? = nil
+    @State private var asyncLoadedHash: String = ""
+
+    var body: some View {
+        let memCached = (asyncLoadedHash == fileHash ? asyncLoadedImage : nil)
+            ?? ThumbnailCache.shared.cachedInMemory(fileHash: fileHash, tier: .grid)
+        let badgeColor = Color(hex: badgeTintHex)
+        let baseColor = Color(hex: primaryHex)
+
+        ZStack(alignment: .bottomTrailing) {
+            // 批量删除多张壁纸时在底层叠放错位微缩卡片层，营造精致叠卡立体感
+            if extraCount > 0 {
+                RoundedRectangle(cornerRadius: 6.5, style: .continuous)
+                    .fill(baseColor.opacity(0.46))
+                    .frame(width: 25, height: 25)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6.5, style: .continuous)
+                            .strokeBorder(Color.white.opacity(0.28), lineWidth: 0.8)
+                    )
+                    .offset(x: 3, y: -2.5)
+            }
+
+            Color.clear
+                .frame(width: 26, height: 26)
+                .background(baseColor.opacity(0.36))
+                .overlay {
+                    if let img = memCached {
+                        Image(nsImage: img)
+                            .resizable()
+                            .interpolation(.medium)
+                            .scaledToFill()
+                    } else {
+                        LinearGradient(
+                            colors: [baseColor.opacity(0.85), baseColor.opacity(0.45)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    }
+                }
+                .clipped()
+                .clipShape(RoundedRectangle(cornerRadius: 6.5, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6.5, style: .continuous)
+                        .strokeBorder(Color.white.opacity(0.26), lineWidth: 0.8)
+                )
+
+            // 右下角语义操作微标（如珊瑚红废纸篓 / 靛蓝引用移除 / 琥珀屏蔽）
+            ZStack {
+                Circle()
+                    .fill(badgeColor)
+                    .frame(width: 13.5, height: 13.5)
+                    .overlay(
+                        Circle()
+                            .strokeBorder(AuraWallSurfaceColors.elevatedCardBackground, lineWidth: 1.3)
+                    )
+                Image(systemName: badgeSymbol)
+                    .font(.system(size: 6.8, weight: .bold))
+                    .foregroundStyle(.white)
+            }
+            .offset(x: 3, y: 2.5)
+        }
+        .frame(width: extraCount > 0 ? 31 : 28, height: 28)
+        .task(id: fileHash) {
+            if ThumbnailCache.shared.cachedInMemory(fileHash: fileHash, tier: .grid) != nil {
+                return
+            }
+            if let img = await ThumbnailCache.shared.thumbnail(for: fileURL, fileHash: fileHash, tier: .grid) {
+                asyncLoadedHash = fileHash
+                asyncLoadedImage = img
+            }
+        }
+    }
+}
 
 public struct ToastBannerView: View {
+    @Environment(\.colorScheme) private var colorScheme
+
     public let message: String
+    public var leadingVisual: ToastLeadingVisual = .sparkle
     public var actionTitle: String? = nil
     public var actionIcon: String? = "arrow.uturn.backward"
     public var onAction: (() -> Void)? = nil
     public var onDismiss: (() -> Void)? = nil
+    public var onHoverChanged: ((Bool) -> Void)? = nil
 
     @State private var isHovering = false
     @State private var isHoveringAction = false
 
     public init(
         message: String,
+        leadingVisual: ToastLeadingVisual = .sparkle,
         actionTitle: String? = nil,
         actionIcon: String? = "arrow.uturn.backward",
         onAction: (() -> Void)? = nil,
-        onDismiss: (() -> Void)? = nil
+        onDismiss: (() -> Void)? = nil,
+        onHoverChanged: ((Bool) -> Void)? = nil
     ) {
         self.message = message
+        self.leadingVisual = leadingVisual
         self.actionTitle = actionTitle
         self.actionIcon = actionIcon
         self.onAction = onAction
         self.onDismiss = onDismiss
+        self.onHoverChanged = onHoverChanged
+    }
+
+    @ViewBuilder
+    private var leadingVisualContent: some View {
+        switch leadingVisual {
+        case .sparkle:
+            Image(systemName: "sparkles")
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(Color.accentColor)
+        case .symbol(let name, let tintHex):
+            Image(systemName: name)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(Color(hex: tintHex))
+        case .wallpaperPreview(let fileURL, let fileHash, let primaryHex, let badgeSymbol, let badgeTintHex, let extraCount):
+            ToastWallpaperMiniThumbView(
+                fileURL: fileURL,
+                fileHash: fileHash,
+                primaryHex: primaryHex,
+                badgeSymbol: badgeSymbol,
+                badgeTintHex: badgeTintHex,
+                extraCount: extraCount
+            )
+        }
+    }
+
+    private var hasPreviewThumb: Bool {
+        if case .wallpaperPreview = leadingVisual { return true }
+        return false
     }
 
     public var body: some View {
         let hasAction = (actionTitle != nil && onAction != nil)
 
-        HStack(spacing: 8) {
-            HStack(spacing: 7) {
-                Image(systemName: "sparkles")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(Color.accentColor)
+        HStack(spacing: 10) {
+            HStack(spacing: hasPreviewThumb ? 9 : 7) {
+                leadingVisualContent
+
                 Text(message)
-                    .font(.system(size: 12, weight: .medium))
+                    .font(.system(size: 12.5, weight: .medium))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
+                    .truncationMode(.middle)
             }
             .contentShape(Rectangle())
             .onTapGesture {
@@ -1011,25 +1138,30 @@ public struct ToastBannerView: View {
                 Button {
                     onAction()
                 } label: {
-                    HStack(spacing: 3.5) {
+                    HStack(spacing: 4) {
                         if let actionIcon, !actionIcon.isEmpty {
                             Image(systemName: actionIcon)
                                 .font(.system(size: 10, weight: .bold))
                         }
                         Text(actionTitle)
-                            .font(.system(size: 11, weight: .bold))
+                            .font(.system(size: 11.5, weight: .bold))
                     }
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 3.5)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 4.5)
                     .background(
                         Capsule()
-                            .fill(Color.accentColor.opacity(isHoveringAction ? 0.88 : 1.0))
+                            .fill(Color.accentColor.opacity(isHoveringAction ? 0.86 : 1.0))
+                            .overlay(
+                                Capsule()
+                                    .strokeBorder(Color.white.opacity(0.24), lineWidth: 0.7)
+                            )
                     )
                     .foregroundStyle(.white)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(PressablePillButtonStyle())
                 .fixedSize()
                 .onHover { isHoveringAction = $0 }
+                .help("撤回本次操作 (⌘Z)")
             }
 
             if let onDismiss {
@@ -1040,25 +1172,43 @@ public struct ToastBannerView: View {
                         .font(.system(size: 9.5, weight: .bold))
                         .foregroundStyle(isHovering ? .primary : .tertiary)
                         .padding(.leading, hasAction ? 1 : 2)
-                        .padding(.vertical, 2)
+                        .padding(.vertical, 3)
                 }
                 .buttonStyle(.plain)
                 .help("关闭提示")
             }
         }
-        .padding(.horizontal, 13)
-        .padding(.vertical, hasAction ? 6.5 : 7.5)
+        .padding(.leading, hasPreviewThumb ? 9 : 14)
+        .padding(.trailing, 13)
+        .padding(.vertical, hasPreviewThumb ? 6 : (hasAction ? 6.5 : 7.5))
         .background(
-            Capsule()
-                .fill(AuraWallSurfaceColors.elevatedCardBackground)
-                .shadow(color: .black.opacity(isHovering ? 0.20 : 0.14), radius: 8, x: 0, y: 3)
+            ZStack {
+                Capsule()
+                    .fill(.ultraThinMaterial)
+                Capsule()
+                    .fill(AuraWallSurfaceColors.elevatedCardBackground.opacity(colorScheme == .dark ? 0.82 : 0.88))
+            }
+            .shadow(color: .black.opacity(isHovering ? 0.24 : 0.16), radius: isHovering ? 14 : 10, x: 0, y: 4)
         )
         .overlay(
             Capsule()
-                .strokeBorder(Color.primary.opacity(isHovering ? 0.20 : 0.11), lineWidth: 1)
+                .strokeBorder(
+                    LinearGradient(
+                        colors: [
+                            Color.primary.opacity(isHovering ? 0.24 : 0.16),
+                            Color.primary.opacity(isHovering ? 0.14 : 0.08)
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    ),
+                    lineWidth: 1
+                )
         )
         .padding(.horizontal, 32)
-        .onHover { isHovering = $0 }
+        .onHover { hovering in
+            isHovering = hovering
+            onHoverChanged?(hovering)
+        }
         .help(!hasAction && onDismiss != nil ? "点击立即关闭提示" : "")
     }
 }

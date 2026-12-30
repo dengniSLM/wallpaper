@@ -114,6 +114,7 @@ public struct OriginalSearchSheet: View {
                     if let message = coordinator.toastMessage {
                         ToastBannerView(
                             message: message,
+                            leadingVisual: coordinator.toastLeadingVisual,
                             actionTitle: coordinator.toastAction?.title,
                             actionIcon: coordinator.toastAction?.iconName,
                             onAction: coordinator.toastAction != nil ? {
@@ -121,10 +122,22 @@ public struct OriginalSearchSheet: View {
                             } : nil,
                             onDismiss: {
                                 coordinator.dismissToast()
+                            },
+                            onHoverChanged: { hovering in
+                                coordinator.setToastHovered(hovering)
                             }
                         )
                         .padding(.bottom, 14)
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                        .transition(
+                            .asymmetric(
+                                insertion: .move(edge: .bottom)
+                                    .combined(with: .scale(scale: 0.92, anchor: .bottom))
+                                    .combined(with: .opacity),
+                                removal: .move(edge: .bottom)
+                                    .combined(with: .scale(scale: 0.95, anchor: .bottom))
+                                    .combined(with: .opacity)
+                            )
+                        )
                     }
                 }
                 .sheet(item: $comparingMatch) { selectedMatch in

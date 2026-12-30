@@ -26,6 +26,255 @@ public struct ToastAction: Identifiable {
     }
 }
 
+/// 全局悬浮轻提示前导视觉样式（默认星光、语义 SF Symbol 或带圆角微缩封面与角标的壁纸预览徽章）
+public enum ToastLeadingVisual: Equatable, Sendable {
+    case sparkle
+    case symbol(name: String, tintHex: String)
+    case wallpaperPreview(
+        fileURL: URL,
+        fileHash: String,
+        primaryHex: String,
+        badgeSymbol: String,
+        badgeTintHex: String,
+        extraCount: Int
+    )
+}
+
+/// 壁纸卡片执行删除退场时的灵境消融视觉语义模式
+public enum DeletingWallpaperVisualMode: String, Equatable, Sendable {
+    case moveToTrash
+    case removeReference
+}
+
+/// 被删壁纸原本在固定相册中的归属位置快照
+public struct DeletedWallpaperAlbumPlacement: Equatable, Sendable {
+    public let albumId: UUID
+    public let index: Int
+
+    public init(albumId: UUID, index: Int) {
+        self.albumId = albumId
+        self.index = index
+    }
+}
+
+/// 单张被删壁纸的全量持久化属性与关联引用无损回滚快照
+public struct DeletedWallpaperEntrySnapshot: Equatable, Sendable {
+    public let id: UUID
+    public let title: String
+    public let originalFilePath: String
+    public let trashedFileURL: URL?
+    public let wasExternalIgnoredOnly: Bool
+    public let fileHash: String
+    public let contentHash: String?
+    public let fileSizeBytes: Int64
+    public let storageTypeRaw: String
+
+    public let pixelWidth: Int
+    public let pixelHeight: Int
+    public let aspectCategoryRaw: String
+    public let resolutionTierRaw: String
+
+    public let primaryHex: String
+    public let paletteHexList: [String]
+    public let standardColorRaw: String
+    public let brightnessRaw: String
+    public let warmthRaw: String
+
+    public let styleCategoryRaw: String
+    public let tags: [WallpaperTagEntry]
+
+    public let isFavorite: Bool
+    public let isGlobalBlocked: Bool
+    public let isAnalyzed: Bool
+    public let contentRatingRaw: String?
+    public let isRatingManuallyOverridden: Bool?
+    public let focalPointX: Double?
+    public let focalPointY: Double?
+    public let isFocalPointManuallyOverridden: Bool?
+
+    public let sourcePlatformRaw: String
+    public let sourcePageUrl: String?
+    public let originalImageUrl: String?
+    public let originalTitle: String?
+    public let authorName: String?
+    public let authorId: String?
+    public let artworkId: String?
+    public let metadataFetched: Bool?
+
+    public let sourceFolderId: UUID?
+    public let createdAt: Date
+    public let lastUsedAt: Date?
+
+    public let albumPlacements: [DeletedWallpaperAlbumPlacement]
+    public let targetedRuleIds: [UUID]
+    public let excludedInRuleIds: [UUID]
+
+    @MainActor
+    public static func capture(
+        from item: WallpaperItem,
+        trashedFileURL: URL?,
+        wasExternalIgnoredOnly: Bool,
+        albums: [AlbumItem],
+        rules: [ScheduleRuleItem]
+    ) -> DeletedWallpaperEntrySnapshot {
+        var placements: [DeletedWallpaperAlbumPlacement] = []
+        for album in albums {
+            if let idx = album.wallpaperIds.firstIndex(of: item.id) {
+                placements.append(DeletedWallpaperAlbumPlacement(albumId: album.id, index: idx))
+            }
+        }
+        let targetedRules = rules.filter { $0.targetWallpaperId == item.id }.map(\.id)
+        let excludedRules = rules.filter { $0.excludedWallpaperIds.contains(item.id) }.map(\.id)
+
+        return DeletedWallpaperEntrySnapshot(
+            id: item.id,
+            title: item.title,
+            originalFilePath: item.filePath,
+            trashedFileURL: trashedFileURL,
+            wasExternalIgnoredOnly: wasExternalIgnoredOnly,
+            fileHash: item.fileHash,
+            contentHash: item.contentHash,
+            fileSizeBytes: item.fileSizeBytes,
+            storageTypeRaw: item.storageTypeRaw,
+            pixelWidth: item.pixelWidth,
+            pixelHeight: item.pixelHeight,
+            aspectCategoryRaw: item.aspectCategoryRaw,
+            resolutionTierRaw: item.resolutionTierRaw,
+            primaryHex: item.primaryHex,
+            paletteHexList: item.paletteHexList,
+            standardColorRaw: item.standardColorRaw,
+            brightnessRaw: item.brightnessRaw,
+            warmthRaw: item.warmthRaw,
+            styleCategoryRaw: item.styleCategoryRaw,
+            tags: item.tags,
+            isFavorite: item.isFavorite,
+            isGlobalBlocked: item.isGlobalBlocked,
+            isAnalyzed: item.isAnalyzed,
+            contentRatingRaw: item.contentRatingRaw,
+            isRatingManuallyOverridden: item.isRatingManuallyOverridden,
+            focalPointX: item.focalPointX,
+            focalPointY: item.focalPointY,
+            isFocalPointManuallyOverridden: item.isFocalPointManuallyOverridden,
+            sourcePlatformRaw: item.sourcePlatformRaw,
+            sourcePageUrl: item.sourcePageUrl,
+            originalImageUrl: item.originalImageUrl,
+            originalTitle: item.originalTitle,
+            authorName: item.authorName,
+            authorId: item.authorId,
+            artworkId: item.artworkId,
+            metadataFetched: item.metadataFetched,
+            sourceFolderId: item.sourceFolderId,
+            createdAt: item.createdAt,
+            lastUsedAt: item.lastUsedAt,
+            albumPlacements: placements,
+            targetedRuleIds: targetedRules,
+            excludedInRuleIds: excludedRules
+        )
+    }
+
+    public var displayTitle: String {
+        if let orig = originalTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !orig.isEmpty {
+            let stripped = orig
+                .replacingOccurrences(of: "-", with: "")
+                .replacingOccurrences(of: "_", with: "")
+                .trimmingCharacters(in: .whitespaces)
+            if stripped.isEmpty, let author = authorName, !author.isEmpty {
+                return "\(orig) (\(author))"
+            }
+            return orig
+        }
+        return title
+    }
+
+    public func makeRestoredWallpaperItem(
+        resolvedFilePath: String,
+        resolvedFileHash: String,
+        resolvedFileSizeBytes: Int64
+    ) -> WallpaperItem {
+        let restored = WallpaperItem(
+            id: id,
+            title: URL(fileURLWithPath: resolvedFilePath).deletingPathExtension().lastPathComponent.isEmpty
+                ? title
+                : (resolvedFilePath == originalFilePath ? title : URL(fileURLWithPath: resolvedFilePath).deletingPathExtension().lastPathComponent),
+            filePath: resolvedFilePath,
+            fileHash: resolvedFileHash,
+            contentHash: contentHash,
+            fileSizeBytes: resolvedFileSizeBytes,
+            storageType: WallpaperStorageType(rawValue: storageTypeRaw) ?? .managed,
+            pixelWidth: pixelWidth,
+            pixelHeight: pixelHeight,
+            primaryHex: primaryHex,
+            paletteHexList: paletteHexList,
+            standardColor: StandardColorCategory(rawValue: standardColorRaw) ?? .gray,
+            brightness: BrightnessLevel(rawValue: brightnessRaw) ?? .neutral,
+            warmth: WarmthLevel(rawValue: warmthRaw) ?? .neutral,
+            styleCategory: WallpaperStyleCategory(rawValue: styleCategoryRaw) ?? .other,
+            tags: tags,
+            isFavorite: isFavorite,
+            isGlobalBlocked: isGlobalBlocked,
+            isAnalyzed: isAnalyzed,
+            contentRating: contentRatingRaw.flatMap { WallpaperContentRating(rawValue: $0) },
+            isRatingManuallyOverridden: isRatingManuallyOverridden ?? false,
+            focalPointX: focalPointX,
+            focalPointY: focalPointY,
+            isFocalPointManuallyOverridden: isFocalPointManuallyOverridden ?? false,
+            sourcePlatform: WallpaperSourcePlatform(rawValue: sourcePlatformRaw) ?? .local,
+            sourcePageUrl: sourcePageUrl,
+            originalImageUrl: originalImageUrl,
+            originalTitle: originalTitle,
+            authorName: authorName,
+            authorId: authorId,
+            artworkId: artworkId,
+            metadataFetched: metadataFetched ?? false,
+            sourceFolderId: sourceFolderId,
+            createdAt: createdAt
+        )
+        restored.aspectCategoryRaw = aspectCategoryRaw
+        restored.resolutionTierRaw = resolutionTierRaw
+        restored.contentRatingRaw = contentRatingRaw
+        restored.isRatingManuallyOverridden = isRatingManuallyOverridden
+        restored.focalPointX = focalPointX
+        restored.focalPointY = focalPointY
+        restored.isFocalPointManuallyOverridden = isFocalPointManuallyOverridden
+        restored.metadataFetched = metadataFetched
+        restored.lastUsedAt = lastUsedAt
+        restored.rebuildSearchableText()
+        return restored
+    }
+}
+
+/// 单次壁纸删除（单张或批量、移入废纸篓或仅移除引用）的完整撤回事务批次
+public struct WallpaperDeletionUndoBatch: Identifiable, Equatable, Sendable {
+    public let id: UUID
+    public let entries: [DeletedWallpaperEntrySnapshot]
+    public let moveFilesToTrash: Bool
+    public let previousSelectedWallpaperId: UUID?
+    public let previousSelectedSection: AppCoordinator.SidebarSection
+    public let affectedDuplicateGroups: [DuplicateGroup]
+    public let previousManualMergeSheetGroup: DuplicateGroup?
+    public let createdAt: Date
+
+    public init(
+        id: UUID = UUID(),
+        entries: [DeletedWallpaperEntrySnapshot],
+        moveFilesToTrash: Bool,
+        previousSelectedWallpaperId: UUID?,
+        previousSelectedSection: AppCoordinator.SidebarSection,
+        affectedDuplicateGroups: [DuplicateGroup] = [],
+        previousManualMergeSheetGroup: DuplicateGroup? = nil,
+        createdAt: Date = Date()
+    ) {
+        self.id = id
+        self.entries = entries
+        self.moveFilesToTrash = moveFilesToTrash
+        self.previousSelectedWallpaperId = previousSelectedWallpaperId
+        self.previousSelectedSection = previousSelectedSection
+        self.affectedDuplicateGroups = affectedDuplicateGroups
+        self.previousManualMergeSheetGroup = previousManualMergeSheetGroup
+        self.createdAt = createdAt
+    }
+}
+
 /// 「全网搜原图」仅采纳原始命名与标签前的内存轻量回滚快照
 public struct MetadataAdoptionUndoSnapshot: Equatable, Sendable {
     public let wallpaperId: UUID
@@ -75,7 +324,7 @@ public final class AppCoordinator {
     public private(set) var rules: [ScheduleRuleItem] = []
 
     // MARK: - 画廊筛选与导航状态
-    public enum SidebarSection: Hashable {
+    public enum SidebarSection: Hashable, Sendable {
         case discover
         case allWallpapers
         case favorites
@@ -679,7 +928,20 @@ public final class AppCoordinator {
     public private(set) var detectedClipboardURL: URL? = nil
     public private(set) var toastMessage: String? = nil
     public private(set) var toastAction: ToastAction? = nil
+    public private(set) var toastLeadingVisual: ToastLeadingVisual = .sparkle
+    public private(set) var isToastHovered: Bool = false
+    public private(set) var deletingWallpaperModes: [UUID: DeletingWallpaperVisualMode] = [:]
+    public private(set) var recentlyRestoredWallpaperIds: Set<UUID> = []
+    public private(set) var galleryLayoutAnimationRevision: UInt64 = 0
+    public private(set) var wallpaperDeletionUndoStack: [WallpaperDeletionUndoBatch] = []
     @ObservationIgnored internal private(set) var lastTrashedItemURLs: [URL] = []
+    @ObservationIgnored private var restoredHighlightClearTasks: [UUID: Task<Void, Never>] = [:]
+    @ObservationIgnored private var inFlightAnimatedDeletionTasks: [UUID: Task<Void, Never>] = [:]
+
+    /// 当前是否存在可一键撤回的最近删除壁纸记录
+    public var canUndoWallpaperDeletion: Bool {
+        !wallpaperDeletionUndoStack.isEmpty
+    }
 
     /// 单推荐模式的固定 20 张自动向前补齐分页与未审大容量储备池会话（翻回已审页 0ms 秒切、不足 20 张自动向前递补与懒审）
     public struct DiscoverFeedPaginationSession: Sendable {
@@ -2665,17 +2927,584 @@ public final class AppCoordinator {
     }
 
     public func toggleGlobalBlock(_ item: WallpaperItem) {
+        let targetId = item.id
+        let previousBlocked = item.isGlobalBlocked
+        let previousSelectedId = selectedWallpaperId
+        let nextFallbackId = !previousBlocked
+            ? computeAdjacentFallbackSelectionBeforeRemoval(removingIds: [targetId])
+            : nil
+
         item.isGlobalBlocked.toggle()
+        let nowBlocked = item.isGlobalBlocked
+        if nowBlocked && selectedWallpaperId == targetId {
+            selectedWallpaperId = nextFallbackId
+        }
+        galleryLayoutAnimationRevision &+= 1
         saveStore()
         memorizeWallpaperMetadata(item)
-        if item.isGlobalBlocked && activeDesktopWallpaperIds.contains(item.id) {
+        QuickLookPreviewCoordinator.shared.syncWithCoordinatorState()
+
+        if nowBlocked && activeDesktopWallpaperIds.contains(targetId) {
             switchNextWallpaper(reason: "当前壁纸被移入屏蔽列表")
+        }
+
+        let shortName = Self.conciseToastTitle(for: item.displayTitle)
+        let msg = nowBlocked ? "已将《\(shortName)》移入屏蔽列表" : "已将《\(shortName)》恢复至正常图库"
+        showToast(
+            msg,
+            leadingVisual: .wallpaperPreview(
+                fileURL: item.fileURL,
+                fileHash: item.fileHash,
+                primaryHex: item.primaryHex,
+                badgeSymbol: nowBlocked ? "eye.slash.fill" : "eye.fill",
+                badgeTintHex: nowBlocked ? "#F59E0B" : "#10B981",
+                extraCount: 0
+            ),
+            action: ToastAction(title: "撤回") { [weak self] in
+                guard let self = self,
+                      let target = self.wallpapers.first(where: { $0.id == targetId }) else { return }
+                withAnimation(AuraWallAnimation.cardRestoreSpring) {
+                    target.isGlobalBlocked = previousBlocked
+                    self.galleryLayoutAnimationRevision &+= 1
+                    self.saveStore()
+                    self.memorizeWallpaperMetadata(target)
+                    if previousBlocked == false {
+                        self.selectedWallpaperId = previousSelectedId ?? targetId
+                        self.markWallpapersRecentlyRestored([targetId])
+                    }
+                }
+                QuickLookPreviewCoordinator.shared.syncWithCoordinatorState()
+                self.showToast(
+                    previousBlocked ? "已撤回恢复，重新移入屏蔽列表" : "已撤回屏蔽，恢复《\(shortName)》",
+                    leadingVisual: .symbol(name: "arrow.uturn.backward.circle.fill", tintHex: "#10B981")
+                )
+            }
+        )
+    }
+
+    /// 供测试或离屏视觉快照定格卡片灵境消融退场态
+    internal func setDeletingVisualModeForTesting(_ mode: DeletingWallpaperVisualMode?, for wallpaperId: UUID) {
+        if let mode {
+            deletingWallpaperModes[wallpaperId] = mode
         } else {
-            showToast(item.isGlobalBlocked ? "已移入屏蔽图库" : "已恢复至正常图库")
+            deletingWallpaperModes.removeValue(forKey: wallpaperId)
         }
     }
 
-    /// 删除单张壁纸（支持托管图库与外部监听目录图片统一移入 macOS 废纸篓；外部目录亦支持 `moveFileToTrash: false` 仅移除图库引用并防重扫复活）
+    /// 预检单张壁纸移入废纸篓是否可直接启动灵境退场动画（避免云盘仅在线占位文件或只读锁定目录先播消融动画后报错）
+    private func canProceedWithAnimatedTrashPreflight(for item: WallpaperItem) -> Bool {
+        guard item.storageType == .external else { return true }
+        let path = item.fileURL.path
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: path) else { return true }
+        var st = stat()
+        if lstat(path, &st) == 0 && (st.st_flags & 0x40000000) != 0 {
+            return false
+        }
+        let parentPath = item.fileURL.deletingLastPathComponent().path
+        if !fm.isWritableFile(atPath: parentPath) {
+            return false
+        }
+        return true
+    }
+
+    /// 在删除当前选中的画廊壁纸前，计算紧邻的下一张（末尾则取前一张）可见壁纸用于平滑焦点接力
+    private func computeAdjacentFallbackSelectionBeforeRemoval(removingIds: Set<UUID>) -> UUID? {
+        guard let currentSelectedId = selectedWallpaperId,
+              removingIds.contains(currentSelectedId) else {
+            return selectedWallpaperId
+        }
+        let visible = filteredWallpapers
+        guard let currentIndex = visible.firstIndex(where: { $0.id == currentSelectedId }) else {
+            return nil
+        }
+        if currentIndex + 1 < visible.count {
+            for idx in (currentIndex + 1)..<visible.count where !removingIds.contains(visible[idx].id) {
+                return visible[idx].id
+            }
+        }
+        if currentIndex > 0 {
+            for idx in stride(from: currentIndex - 1, through: 0, by: -1) where !removingIds.contains(visible[idx].id) {
+                return visible[idx].id
+            }
+        }
+        return nil
+    }
+
+    private static func conciseToastTitle(for rawTitle: String, maxLength: Int = 20) -> String {
+        let trimmed = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "未命名壁纸" }
+        if trimmed.count <= maxLength {
+            return trimmed
+        }
+        return String(trimmed.prefix(maxLength)) + "…"
+    }
+
+    /// 推入最近删除撤回批次（最多保留最近 10 批；被挤出栈的旧批次自动在后台释放孤立缩略图与特征缓存）
+    private func pushWallpaperDeletionUndoBatch(_ batch: WallpaperDeletionUndoBatch) {
+        guard !batch.entries.isEmpty else { return }
+        wallpaperDeletionUndoStack.append(batch)
+        let maxStackDepth = 10
+        if wallpaperDeletionUndoStack.count > maxStackDepth {
+            let overflowCount = wallpaperDeletionUndoStack.count - maxStackDepth
+            let evictedBatches = Array(wallpaperDeletionUndoStack.prefix(overflowCount))
+            wallpaperDeletionUndoStack.removeFirst(overflowCount)
+            let activeHashes = Set(wallpapers.map(\.fileHash))
+            let remainingUndoHashes = Set(wallpaperDeletionUndoStack.flatMap { $0.entries.map(\.fileHash) })
+            let hashesToClean = Set(evictedBatches.flatMap { $0.entries.map(\.fileHash) })
+                .subtracting(activeHashes)
+                .subtracting(remainingUndoHashes)
+            if !hashesToClean.isEmpty {
+                Task {
+                    for h in hashesToClean {
+                        await ThumbnailCache.shared.invalidateCache(for: h)
+                        await OriginalImageSearcher.shared.invalidateCache(forKey: h)
+                        await DuplicateDetectionService.shared.invalidateCachedSignature(for: h)
+                    }
+                }
+            }
+        }
+    }
+
+    /// 点亮刚刚撤回恢复的壁纸卡片灵境流光高光描边，并在 0.95 秒后柔和消退
+    private func markWallpapersRecentlyRestored(_ restoredIds: Set<UUID>) {
+        guard !restoredIds.isEmpty else { return }
+        recentlyRestoredWallpaperIds.formUnion(restoredIds)
+        for id in restoredIds {
+            restoredHighlightClearTasks[id]?.cancel()
+            restoredHighlightClearTasks[id] = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 950_000_000)
+                guard !Task.isCancelled, let self = self else { return }
+                withAnimation(.easeOut(duration: 0.32)) {
+                    _ = self.recentlyRestoredWallpaperIds.remove(id)
+                }
+                self.restoredHighlightClearTasks.removeValue(forKey: id)
+            }
+        }
+    }
+
+    /// 面向 UI 交互的单张壁纸灵境消融删除入口（先执行卡片向内微缩雾化消融，再触发网格弹性滑移补位与撤回浮窗）
+    public func deleteWallpaperAnimated(_ item: WallpaperItem, moveFileToTrash: Bool = true) {
+        let targetId = item.id
+        guard deletingWallpaperModes[targetId] == nil else { return }
+
+        if moveFileToTrash && !canProceedWithAnimatedTrashPreflight(for: item) {
+            _ = deleteWallpaper(item, moveFileToTrash: true)
+            return
+        }
+
+        let visualMode: DeletingWallpaperVisualMode = moveFileToTrash ? .moveToTrash : .removeReference
+        withAnimation(AuraWallAnimation.cardDissolveOut) {
+            deletingWallpaperModes[targetId] = visualMode
+        }
+
+        let taskKey = UUID()
+        inFlightAnimatedDeletionTasks[taskKey] = Task { @MainActor [weak self] in
+            defer { self?.inFlightAnimatedDeletionTasks.removeValue(forKey: taskKey) }
+            try? await Task.sleep(nanoseconds: 185_000_000)
+            guard !Task.isCancelled, let self = self else { return }
+            guard let liveItem = self.wallpapers.first(where: { $0.id == targetId }) else {
+                self.deletingWallpaperModes.removeValue(forKey: targetId)
+                return
+            }
+            var deletionSucceeded = false
+            withAnimation(AuraWallAnimation.cardDeletionReflow) {
+                self.deletingWallpaperModes.removeValue(forKey: targetId)
+                deletionSucceeded = self.deleteWallpaper(liveItem, moveFileToTrash: moveFileToTrash)
+            }
+            if !deletionSucceeded {
+                withAnimation(AuraWallAnimation.pillMicro) {
+                    _ = self.deletingWallpaperModes.removeValue(forKey: targetId)
+                }
+            }
+        }
+    }
+
+    /// 面向 UI 交互的外部目录壁纸仅移除引用灵境动画入口
+    public func removeExternalWallpaperReferenceAnimated(_ item: WallpaperItem) {
+        deleteWallpaperAnimated(item, moveFileToTrash: false)
+    }
+
+    /// 面向 UI 交互的多选批量壁纸灵境消融删除入口
+    public func deleteWallpapersAnimated(_ items: [WallpaperItem], moveFilesToTrash: Bool = true) {
+        let candidates = items.filter { deletingWallpaperModes[$0.id] == nil }
+        guard !candidates.isEmpty else { return }
+        if candidates.count == 1, let single = candidates.first {
+            deleteWallpaperAnimated(single, moveFileToTrash: moveFilesToTrash)
+            return
+        }
+
+        let visualMode: DeletingWallpaperVisualMode = moveFilesToTrash ? .moveToTrash : .removeReference
+        let targetIds = Set(candidates.map(\.id))
+        withAnimation(AuraWallAnimation.cardDissolveOut) {
+            for id in targetIds {
+                deletingWallpaperModes[id] = visualMode
+            }
+        }
+
+        let taskKey = UUID()
+        inFlightAnimatedDeletionTasks[taskKey] = Task { @MainActor [weak self] in
+            defer { self?.inFlightAnimatedDeletionTasks.removeValue(forKey: taskKey) }
+            try? await Task.sleep(nanoseconds: 185_000_000)
+            guard !Task.isCancelled, let self = self else { return }
+            let liveTargets = self.wallpapers.filter { targetIds.contains($0.id) }
+            withAnimation(AuraWallAnimation.cardDeletionReflow) {
+                for id in targetIds {
+                    self.deletingWallpaperModes.removeValue(forKey: id)
+                }
+                if !liveTargets.isEmpty {
+                    _ = self.deleteWallpapers(liveTargets, moveFilesToTrash: moveFilesToTrash)
+                }
+            }
+        }
+    }
+
+    /// 面向查重对比界面单张壁纸的灵境消融直接删除入口
+    public func trashSingleWallpaperFromDuplicateViewAnimated(
+        _ item: WallpaperItem,
+        forceMoveToTrash: Bool? = nil
+    ) {
+        let shouldMoveExternalToTrash = forceMoveToTrash ?? (duplicateDisposalPolicy == .moveToTrash)
+        if item.storageType == .external && shouldMoveExternalToTrash && forceMoveToTrash == true {
+            deleteWallpaperAnimated(item, moveFileToTrash: true)
+            return
+        }
+        let targetId = item.id
+        guard deletingWallpaperModes[targetId] == nil else { return }
+
+        let visualMode: DeletingWallpaperVisualMode = (item.storageType == .managed || shouldMoveExternalToTrash)
+            ? .moveToTrash
+            : .removeReference
+        withAnimation(AuraWallAnimation.cardDissolveOut) {
+            deletingWallpaperModes[targetId] = visualMode
+        }
+
+        let taskKey = UUID()
+        inFlightAnimatedDeletionTasks[taskKey] = Task { @MainActor [weak self] in
+            defer { self?.inFlightAnimatedDeletionTasks.removeValue(forKey: taskKey) }
+            try? await Task.sleep(nanoseconds: 185_000_000)
+            guard !Task.isCancelled, let self = self else { return }
+            guard let liveItem = self.wallpapers.first(where: { $0.id == targetId }) else {
+                self.deletingWallpaperModes.removeValue(forKey: targetId)
+                return
+            }
+            withAnimation(AuraWallAnimation.cardDeletionReflow) {
+                self.deletingWallpaperModes.removeValue(forKey: targetId)
+                self.trashSingleWallpaperFromDuplicateView(liveItem, forceMoveToTrash: forceMoveToTrash)
+            }
+        }
+    }
+
+    /// 撤回指定（或最近一次）壁纸删除批次，将废纸篓原文件原子放回原路径并 100% 还原全部属性、固定相册下标、规则关联与选中焦点
+    @discardableResult
+    public func undoWallpaperDeletion(batchId: UUID? = nil) -> Int {
+        let targetIndex: Int? = {
+            if let batchId {
+                return wallpaperDeletionUndoStack.lastIndex(where: { $0.id == batchId })
+            }
+            return wallpaperDeletionUndoStack.indices.last
+        }()
+        guard let idx = targetIndex else { return 0 }
+        let batch = wallpaperDeletionUndoStack.remove(at: idx)
+        let fm = FileManager.default
+
+        struct RestoredPayload {
+            let entry: DeletedWallpaperEntrySnapshot
+            let resolvedPath: String
+            let resolvedHash: String
+            let resolvedSize: Int64
+        }
+
+        var payloads: [RestoredPayload] = []
+        var missingInTrashCount = 0
+        var updatedIgnored = mergedIgnoredExternalRecords
+
+        for entry in batch.entries {
+            let originalURL = URL(fileURLWithPath: entry.originalFilePath)
+            let originalStdPath = originalURL.standardizedFileURL.path
+            let storageType = WallpaperStorageType(rawValue: entry.storageTypeRaw) ?? .managed
+
+            if entry.wasExternalIgnoredOnly {
+                updatedIgnored.remove(originalStdPath)
+                updatedIgnored.remove(entry.fileHash)
+                if let ch = entry.contentHash {
+                    updatedIgnored.remove(ch)
+                }
+                if fm.fileExists(atPath: originalURL.path) {
+                    let actualInfo = StorageService.shared.computeExternalReferenceFingerprint(for: originalURL)
+                    payloads.append(
+                        RestoredPayload(
+                            entry: entry,
+                            resolvedPath: originalURL.path,
+                            resolvedHash: actualInfo?.fingerprint ?? entry.fileHash,
+                            resolvedSize: actualInfo?.fileSize ?? entry.fileSizeBytes
+                        )
+                    )
+                } else if entry.originalFilePath.hasPrefix("/tmp/") || isInMemoryOnly {
+                    // 内存测试/快照虚拟外部引用项支持无物理文件直接还原图库引用
+                    payloads.append(
+                        RestoredPayload(
+                            entry: entry,
+                            resolvedPath: entry.originalFilePath,
+                            resolvedHash: entry.fileHash,
+                            resolvedSize: entry.fileSizeBytes
+                        )
+                    )
+                } else {
+                    missingInTrashCount += 1
+                }
+                continue
+            }
+
+            if batch.moveFilesToTrash {
+                if let trashedURL = entry.trashedFileURL, fm.fileExists(atPath: trashedURL.path) {
+                    let parentDir = originalURL.deletingLastPathComponent()
+                    if !fm.fileExists(atPath: parentDir.path) {
+                        try? fm.createDirectory(at: parentDir, withIntermediateDirectories: true)
+                    }
+                    var destinationURL = originalURL
+                    if fm.fileExists(atPath: destinationURL.path) {
+                        let ext = originalURL.pathExtension
+                        let stem = ext.isEmpty
+                            ? originalURL.lastPathComponent
+                            : originalURL.deletingPathExtension().lastPathComponent
+                        for suffixIdx in 1...64 {
+                            let tag = suffixIdx == 1 ? "恢复" : "恢复-\(suffixIdx)"
+                            let candidateName = ext.isEmpty ? "\(stem) (\(tag))" : "\(stem) (\(tag)).\(ext)"
+                            let candidateURL = parentDir.appendingPathComponent(candidateName, isDirectory: false)
+                            if !fm.fileExists(atPath: candidateURL.path) {
+                                destinationURL = candidateURL
+                                break
+                            }
+                        }
+                    }
+
+                    do {
+                        try fm.moveItem(at: trashedURL, to: destinationURL)
+                        lastTrashedItemURLs.removeAll { $0.standardizedFileURL == trashedURL.standardizedFileURL }
+                        let finalPath = destinationURL.path
+                        let finalHash: String
+                        let finalSize: Int64
+                        if storageType == .external, finalPath != entry.originalFilePath,
+                           let extFp = StorageService.shared.computeExternalReferenceFingerprint(for: destinationURL) {
+                            finalHash = extFp.fingerprint
+                            finalSize = extFp.fileSize
+                        } else {
+                            let attrs = try? fm.attributesOfItem(atPath: finalPath)
+                            finalHash = entry.fileHash
+                            finalSize = (attrs?[.size] as? Int64) ?? entry.fileSizeBytes
+                        }
+                        payloads.append(
+                            RestoredPayload(
+                                entry: entry,
+                                resolvedPath: finalPath,
+                                resolvedHash: finalHash,
+                                resolvedSize: finalSize
+                            )
+                        )
+                    } catch {
+                        missingInTrashCount += 1
+                    }
+                } else if fm.fileExists(atPath: originalURL.path) {
+                    // 用户已先行从访达废纸篓手动「放回原处」
+                    payloads.append(
+                        RestoredPayload(
+                            entry: entry,
+                            resolvedPath: originalURL.path,
+                            resolvedHash: entry.fileHash,
+                            resolvedSize: entry.fileSizeBytes
+                        )
+                    )
+                } else if entry.trashedFileURL == nil && (entry.originalFilePath.hasPrefix("/tmp/") || isInMemoryOnly) {
+                    payloads.append(
+                        RestoredPayload(
+                            entry: entry,
+                            resolvedPath: entry.originalFilePath,
+                            resolvedHash: entry.fileHash,
+                            resolvedSize: entry.fileSizeBytes
+                        )
+                    )
+                } else {
+                    missingInTrashCount += 1
+                }
+            } else {
+                payloads.append(
+                    RestoredPayload(
+                        entry: entry,
+                        resolvedPath: entry.originalFilePath,
+                        resolvedHash: entry.fileHash,
+                        resolvedSize: entry.fileSizeBytes
+                    )
+                )
+            }
+        }
+
+        if updatedIgnored != mergedIgnoredExternalRecords {
+            mergedIgnoredExternalRecords = updatedIgnored
+        }
+
+        guard !payloads.isEmpty else {
+            showToast(
+                "废纸篓中的原文件已被清理，无法撤回恢复",
+                leadingVisual: .symbol(name: "exclamationmark.triangle.fill", tintHex: "#F59E0B")
+            )
+            return 0
+        }
+
+        var restoredIds = Set<UUID>()
+        var affectedFolderIds = Set<UUID>()
+        var restoredTitles: [String] = []
+
+        withAnimation(AuraWallAnimation.cardRestoreSpring) {
+            let existingById = Dictionary(wallpapers.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            let existingByHash = Dictionary(wallpapers.map { ($0.fileHash, $0) }, uniquingKeysWith: { first, _ in first })
+            let existingByPath = Dictionary(
+                wallpapers.map { (URL(fileURLWithPath: $0.filePath).standardizedFileURL.path, $0) },
+                uniquingKeysWith: { first, _ in first }
+            )
+
+            for payload in payloads {
+                let entry = payload.entry
+                let stdPath = URL(fileURLWithPath: payload.resolvedPath).standardizedFileURL.path
+                let targetItem: WallpaperItem
+                if let already = existingById[entry.id] ?? existingByHash[payload.resolvedHash] ?? existingByPath[stdPath] {
+                    targetItem = already
+                } else {
+                    let created = entry.makeRestoredWallpaperItem(
+                        resolvedFilePath: payload.resolvedPath,
+                        resolvedFileHash: payload.resolvedHash,
+                        resolvedFileSizeBytes: payload.resolvedSize
+                    )
+                    modelContext.insert(created)
+                    targetItem = created
+                }
+
+                restoredIds.insert(targetItem.id)
+                restoredTitles.append(targetItem.displayTitle)
+                if let fid = targetItem.sourceFolderId {
+                    affectedFolderIds.insert(fid)
+                }
+
+                // 恢复固定相册原下标归属
+                for placement in entry.albumPlacements {
+                    if let album = albums.first(where: { $0.id == placement.albumId }),
+                       !album.wallpaperIds.contains(targetItem.id) {
+                        var list = album.wallpaperIds
+                        let insertIndex = min(max(0, placement.index), list.count)
+                        list.insert(targetItem.id, at: insertIndex)
+                        album.wallpaperIds = list
+                    }
+                }
+
+                // 恢复调度规则绑定与排除项
+                for ruleId in entry.targetedRuleIds {
+                    if let rule = rules.first(where: { $0.id == ruleId }), rule.targetWallpaperId == nil {
+                        rule.targetWallpaperId = targetItem.id
+                    }
+                }
+                for ruleId in entry.excludedInRuleIds {
+                    if let rule = rules.first(where: { $0.id == ruleId }),
+                       !rule.excludedWallpaperIds.contains(targetItem.id) {
+                        rule.excludedWallpaperIds.append(targetItem.id)
+                    }
+                }
+            }
+
+            galleryLayoutAnimationRevision &+= 1
+            saveStore()
+
+            // 同步更新外部监听目录 indexedCount
+            if !affectedFolderIds.isEmpty {
+                var folderChanged = false
+                for fid in affectedFolderIds {
+                    if let folder = watchedFolders.first(where: { $0.id == fid }) {
+                        let count = wallpapers.filter { $0.sourceFolderId == fid }.count
+                        if folder.indexedCount != count {
+                            folder.indexedCount = count
+                            folderChanged = true
+                        }
+                    }
+                }
+                if folderChanged {
+                    try? modelContext.save()
+                }
+            }
+
+            // 若删除子目录最后一张壁纸时自动退回了父监听目录，撤回后平滑回到原子目录视图
+            if case .folderSubgroup(let prevFolderId, _) = batch.previousSelectedSection,
+               watchedFolders.contains(where: { $0.id == prevFolderId }),
+               selectedSection == .folder(prevFolderId) {
+                selectedSection = batch.previousSelectedSection
+            }
+
+            // 恢复查重对比组与手动对比弹窗（若其余成员均仍在库中）
+            let currentWallpaperIds = Set(wallpapers.map(\.id))
+            if !batch.affectedDuplicateGroups.isEmpty {
+                var updatedGroups = duplicateGroups
+                for snapGroup in batch.affectedDuplicateGroups {
+                    let validMembers = snapGroup.members.filter { currentWallpaperIds.contains($0.wallpaperId) }
+                    guard validMembers.count >= 2 else { continue }
+                    let restoredGroup = DuplicateGroup(
+                        id: snapGroup.id,
+                        matchKind: snapGroup.matchKind,
+                        similarityPercent: snapGroup.similarityPercent,
+                        members: validMembers,
+                        recommendedMasterId: currentWallpaperIds.contains(snapGroup.recommendedMasterId)
+                            ? snapGroup.recommendedMasterId
+                            : validMembers[0].wallpaperId
+                    )
+                    if let existingIdx = updatedGroups.firstIndex(where: { $0.id == snapGroup.id }) {
+                        updatedGroups[existingIdx] = restoredGroup
+                    } else {
+                        updatedGroups.insert(restoredGroup, at: 0)
+                    }
+                }
+                duplicateGroups = updatedGroups
+            }
+            if let prevManual = batch.previousManualMergeSheetGroup {
+                let validMembers = prevManual.members.filter { currentWallpaperIds.contains($0.wallpaperId) }
+                if validMembers.count >= 2 {
+                    manualMergeSheetGroup = DuplicateGroup(
+                        id: prevManual.id,
+                        matchKind: prevManual.matchKind,
+                        similarityPercent: prevManual.similarityPercent,
+                        members: validMembers,
+                        recommendedMasterId: currentWallpaperIds.contains(prevManual.recommendedMasterId)
+                            ? prevManual.recommendedMasterId
+                            : validMembers[0].wallpaperId
+                    )
+                }
+            }
+
+            if let prevSel = batch.previousSelectedWallpaperId, restoredIds.contains(prevSel) {
+                selectedWallpaperId = prevSel
+            } else if let firstRestored = payloads.first?.entry.id, restoredIds.contains(firstRestored) {
+                selectedWallpaperId = firstRestored
+            }
+
+            markWallpapersRecentlyRestored(restoredIds)
+        }
+
+        QuickLookPreviewCoordinator.shared.syncWithCoordinatorState()
+
+        let restoredCount = restoredIds.count
+        let partialNote = missingInTrashCount > 0 ? "（另有 \(missingInTrashCount) 张废纸篓文件已清理）" : ""
+        if restoredCount == 1, let firstTitle = restoredTitles.first {
+            let shortName = Self.conciseToastTitle(for: firstTitle)
+            showToast(
+                "已撤回删除，恢复《\(shortName)》\(partialNote)",
+                leadingVisual: .symbol(name: "arrow.uturn.backward.circle.fill", tintHex: "#10B981")
+            )
+        } else {
+            showToast(
+                "已撤回删除，恢复 \(restoredCount) 张壁纸\(partialNote)",
+                leadingVisual: .symbol(name: "arrow.uturn.backward.circle.fill", tintHex: "#10B981")
+            )
+        }
+        return restoredCount
+    }
+
+    /// 删除单张壁纸（支持托管图库与外部监听目录图片统一移入 macOS 废纸篓；外部目录亦支持 `moveFileToTrash: false` 仅移除图库引用并防重扫复活，同时自动入栈支持一键无损撤回）
     @discardableResult
     public func deleteWallpaper(_ item: WallpaperItem, moveFileToTrash: Bool = true) -> Bool {
         let storageType = item.storageType
@@ -2683,6 +3512,7 @@ public final class AppCoordinator {
         let stdPath = fileURL.standardizedFileURL.path
         let fileSize = max(0, item.fileSizeBytes)
         var reclaimedBytes: Int64 = 0
+        var resolvedTrashedURL: URL? = nil
 
         if moveFileToTrash {
             if FileManager.default.fileExists(atPath: fileURL.path) {
@@ -2690,6 +3520,7 @@ public final class AppCoordinator {
                 case .managed:
                     if let trashedURL = try? StorageService.shared.moveItemToTrash(fileURL) {
                         lastTrashedItemURLs = [trashedURL]
+                        resolvedTrashedURL = trashedURL
                         reclaimedBytes = fileSize
                     } else if (try? FileManager.default.removeItem(at: fileURL)) != nil {
                         lastTrashedItemURLs = []
@@ -2699,9 +3530,13 @@ public final class AppCoordinator {
                     do {
                         let trashedURL = try StorageService.shared.moveItemToTrash(fileURL)
                         lastTrashedItemURLs = [trashedURL]
+                        resolvedTrashedURL = trashedURL
                         reclaimedBytes = fileSize
                     } catch {
-                        showToast("无法将外部目录原文件移至废纸篓：\(error.localizedDescription)")
+                        showToast(
+                            "无法将外部目录原文件移至废纸篓：\(error.localizedDescription)",
+                            leadingVisual: .symbol(name: "exclamationmark.triangle.fill", tintHex: "#EF4444")
+                        )
                         return false
                     }
                 }
@@ -2712,10 +3547,37 @@ public final class AppCoordinator {
 
         let deletedId = item.id
         let deletedHash = item.fileHash
+        let primaryHex = item.primaryHex
+        let rawDisplayTitle = item.displayTitle
         let affectedFolderId = item.sourceFolderId
         let wasActiveOnDesktop = activeDesktopWallpaperIds.contains(deletedId)
+        let wasExternalIgnoredOnly = (!moveFileToTrash && storageType == .external)
+        let previousSelectedId = selectedWallpaperId
+        let previousSection = selectedSection
+        let fallbackSelectionId = computeAdjacentFallbackSelectionBeforeRemoval(removingIds: [deletedId])
+        let affectedDupGroups = duplicateGroups.filter { grp in
+            grp.members.contains(where: { $0.wallpaperId == deletedId })
+        }
+        let previousManualGroup = manualMergeSheetGroup
 
-        if !moveFileToTrash && storageType == .external {
+        let entrySnapshot = DeletedWallpaperEntrySnapshot.capture(
+            from: item,
+            trashedFileURL: resolvedTrashedURL,
+            wasExternalIgnoredOnly: wasExternalIgnoredOnly,
+            albums: albums,
+            rules: rules
+        )
+        let undoBatch = WallpaperDeletionUndoBatch(
+            entries: [entrySnapshot],
+            moveFilesToTrash: moveFileToTrash,
+            previousSelectedWallpaperId: previousSelectedId,
+            previousSelectedSection: previousSection,
+            affectedDuplicateGroups: affectedDupGroups,
+            previousManualMergeSheetGroup: previousManualGroup
+        )
+        pushWallpaperDeletionUndoBatch(undoBatch)
+
+        if wasExternalIgnoredOnly {
             var updatedIgnored = mergedIgnoredExternalRecords
             updatedIgnored.insert(stdPath)
             updatedIgnored.insert(deletedHash)
@@ -2724,14 +3586,19 @@ public final class AppCoordinator {
             }
         }
 
+        deletingWallpaperModes.removeValue(forKey: deletedId)
         cleanupReferencesForDeletedWallpapers([deletedId])
+        if selectedWallpaperId == nil, let fallbackSelectionId {
+            selectedWallpaperId = fallbackSelectionId
+        }
         modelContext.delete(item)
+        galleryLayoutAnimationRevision &+= 1
         saveStore()
         refreshAffectedWatchedFoldersAfterDeletion(affectedFolderIds: affectedFolderId.map { [$0] } ?? [])
         QuickLookPreviewCoordinator.shared.syncWithCoordinatorState()
 
+        // 保留 ThumbnailCache 内存/磁盘缩略图至撤回栈淘汰后再释放，确保点击「撤回」瞬间 0ms 直出高清缩略图不闪烁
         Task {
-            await ThumbnailCache.shared.invalidateCache(for: deletedHash)
             await OriginalImageSearcher.shared.invalidateCache(forKey: deletedHash)
             await DuplicateDetectionService.shared.invalidateCachedSignature(for: deletedHash)
         }
@@ -2740,17 +3607,47 @@ public final class AppCoordinator {
             switchNextWallpaper(reason: "当前桌面壁纸已被删除")
         }
 
+        let shortTitle = Self.conciseToastTitle(for: rawDisplayTitle)
+        let batchId = undoBatch.id
+        let previewVisual = ToastLeadingVisual.wallpaperPreview(
+            fileURL: resolvedTrashedURL ?? fileURL,
+            fileHash: deletedHash,
+            primaryHex: primaryHex,
+            badgeSymbol: moveFileToTrash ? "trash.fill" : "minus.circle.fill",
+            badgeTintHex: moveFileToTrash ? "#EF4444" : "#6366F1",
+            extraCount: 0
+        )
+        let undoAction = ToastAction(title: "撤回") { [weak self] in
+            self?.undoWallpaperDeletion(batchId: batchId)
+        }
+
         if moveFileToTrash {
             if reclaimedBytes > 0 {
                 let sizeText = ByteCountFormatter.string(fromByteCount: reclaimedBytes, countStyle: .file)
-                showToast("已删除壁纸并移至废纸篓（释放 \(sizeText)）")
+                showToast(
+                    "已将《\(shortTitle)》移至废纸篓 · \(sizeText)",
+                    leadingVisual: previewVisual,
+                    action: undoAction
+                )
             } else {
-                showToast("已删除壁纸")
+                showToast(
+                    "已将《\(shortTitle)》移至废纸篓",
+                    leadingVisual: previewVisual,
+                    action: undoAction
+                )
             }
         } else if storageType == .external {
-            showToast("已从图库移除此引用（原文件保留在磁盘）")
+            showToast(
+                "已从图库移除《\(shortTitle)》引用（原文件已保留）",
+                leadingVisual: previewVisual,
+                action: undoAction
+            )
         } else {
-            showToast("已删除壁纸")
+            showToast(
+                "已删除《\(shortTitle)》",
+                leadingVisual: previewVisual,
+                action: undoAction
+            )
         }
         return true
     }
@@ -2766,7 +3663,7 @@ public final class AppCoordinator {
         _ = deleteWallpaper(item, moveFileToTrash: false)
     }
 
-    /// 批量删除多张壁纸（支持托管壁纸与外部目录原文件一并移入 macOS 废纸篓，或仅批量移除外部目录引用）
+    /// 批量删除多张壁纸（支持托管壁纸与外部目录原文件一并移入 macOS 废纸篓，或仅批量移除外部目录引用，同时入栈支持一键无损批量撤回）
     @discardableResult
     public func deleteWallpapers(_ items: [WallpaperItem], moveFilesToTrash: Bool = true) -> Int {
         guard !items.isEmpty else { return 0 }
@@ -2775,6 +3672,7 @@ public final class AppCoordinator {
         }
 
         var succeededItems: [WallpaperItem] = []
+        var trashedURLByItemId: [UUID: URL] = [:]
         var failedTrashCount = 0
         var reclaimedBytes: Int64 = 0
         var updatedIgnored = mergedIgnoredExternalRecords
@@ -2791,6 +3689,7 @@ public final class AppCoordinator {
                     case .managed:
                         if let trashedURL = try? StorageService.shared.moveItemToTrash(fileURL) {
                             batchTrashedURLs.append(trashedURL)
+                            trashedURLByItemId[item.id] = trashedURL
                             reclaimedBytes += fileSize
                         } else if (try? FileManager.default.removeItem(at: fileURL)) != nil {
                             reclaimedBytes += fileSize
@@ -2799,6 +3698,7 @@ public final class AppCoordinator {
                         do {
                             let trashedURL = try StorageService.shared.moveItemToTrash(fileURL)
                             batchTrashedURLs.append(trashedURL)
+                            trashedURLByItemId[item.id] = trashedURL
                             reclaimedBytes += fileSize
                         } catch {
                             failedTrashCount += 1
@@ -2819,7 +3719,10 @@ public final class AppCoordinator {
 
         guard !succeededItems.isEmpty else {
             if failedTrashCount > 0 {
-                showToast("所选 \(failedTrashCount) 张外部目录图片无法移至废纸篓，请检查目录写入权限")
+                showToast(
+                    "所选 \(failedTrashCount) 张外部目录图片无法移至废纸篓，请检查目录写入权限",
+                    leadingVisual: .symbol(name: "exclamationmark.triangle.fill", tintHex: "#EF4444")
+                )
             }
             return 0
         }
@@ -2833,18 +3736,55 @@ public final class AppCoordinator {
         let deletedHashes = succeededItems.map(\.fileHash)
         let affectedFolderIds = Set(succeededItems.compactMap(\.sourceFolderId))
         let wasActiveOnDesktop = !activeDesktopWallpaperIds.isDisjoint(with: deletedIds)
+        let previousSelectedId = selectedWallpaperId
+        let previousSection = selectedSection
+        let fallbackSelectionId = computeAdjacentFallbackSelectionBeforeRemoval(removingIds: deletedIds)
+        let affectedDupGroups = duplicateGroups.filter { grp in
+            grp.members.contains(where: { deletedIds.contains($0.wallpaperId) })
+        }
+        let previousManualGroup = manualMergeSheetGroup
 
+        let leadItem = succeededItems[0]
+        let leadFileURL = trashedURLByItemId[leadItem.id] ?? leadItem.fileURL
+        let leadFileHash = leadItem.fileHash
+        let leadPrimaryHex = leadItem.primaryHex
+
+        let entrySnapshots = succeededItems.map { victim in
+            DeletedWallpaperEntrySnapshot.capture(
+                from: victim,
+                trashedFileURL: trashedURLByItemId[victim.id],
+                wasExternalIgnoredOnly: (!moveFilesToTrash && victim.storageType == .external),
+                albums: albums,
+                rules: rules
+            )
+        }
+        let undoBatch = WallpaperDeletionUndoBatch(
+            entries: entrySnapshots,
+            moveFilesToTrash: moveFilesToTrash,
+            previousSelectedWallpaperId: previousSelectedId,
+            previousSelectedSection: previousSection,
+            affectedDuplicateGroups: affectedDupGroups,
+            previousManualMergeSheetGroup: previousManualGroup
+        )
+        pushWallpaperDeletionUndoBatch(undoBatch)
+
+        for id in deletedIds {
+            deletingWallpaperModes.removeValue(forKey: id)
+        }
         cleanupReferencesForDeletedWallpapers(deletedIds)
+        if selectedWallpaperId == nil, let fallbackSelectionId {
+            selectedWallpaperId = fallbackSelectionId
+        }
         for victim in succeededItems {
             modelContext.delete(victim)
         }
+        galleryLayoutAnimationRevision &+= 1
         saveStore()
         refreshAffectedWatchedFoldersAfterDeletion(affectedFolderIds: affectedFolderIds)
         QuickLookPreviewCoordinator.shared.syncWithCoordinatorState()
 
         Task {
             for h in deletedHashes {
-                await ThumbnailCache.shared.invalidateCache(for: h)
                 await OriginalImageSearcher.shared.invalidateCache(forKey: h)
                 await DuplicateDetectionService.shared.invalidateCachedSignature(for: h)
             }
@@ -2855,17 +3795,42 @@ public final class AppCoordinator {
         }
 
         let count = succeededItems.count
+        let batchId = undoBatch.id
+        let previewVisual = ToastLeadingVisual.wallpaperPreview(
+            fileURL: leadFileURL,
+            fileHash: leadFileHash,
+            primaryHex: leadPrimaryHex,
+            badgeSymbol: moveFilesToTrash ? "trash.fill" : "minus.circle.fill",
+            badgeTintHex: moveFilesToTrash ? "#EF4444" : "#6366F1",
+            extraCount: max(0, count - 1)
+        )
+        let undoAction = ToastAction(title: "撤回") { [weak self] in
+            self?.undoWallpaperDeletion(batchId: batchId)
+        }
+
         if moveFilesToTrash {
             let sizeSuffix: String = reclaimedBytes > 0
-                ? "（释放 \(ByteCountFormatter.string(fromByteCount: reclaimedBytes, countStyle: .file))）"
+                ? " · \(ByteCountFormatter.string(fromByteCount: reclaimedBytes, countStyle: .file))"
                 : ""
             if failedTrashCount > 0 {
-                showToast("已删除 \(count) 张壁纸并移至废纸篓\(sizeSuffix)，另有 \(failedTrashCount) 张权限受限未删除")
+                showToast(
+                    "已将 \(count) 张壁纸移至废纸篓\(sizeSuffix)（\(failedTrashCount) 张权限受限跳过）",
+                    leadingVisual: previewVisual,
+                    action: undoAction
+                )
             } else {
-                showToast("已删除 \(count) 张壁纸并移至废纸篓\(sizeSuffix)")
+                showToast(
+                    "已将 \(count) 张壁纸移至废纸篓\(sizeSuffix)",
+                    leadingVisual: previewVisual,
+                    action: undoAction
+                )
             }
         } else {
-            showToast("已从图库移除 \(count) 张壁纸引用（外部原文件已保留）")
+            showToast(
+                "已从图库移除 \(count) 张壁纸引用（原文件已保留）",
+                leadingVisual: previewVisual,
+                action: undoAction
+            )
         }
         return count
     }
@@ -7823,7 +8788,7 @@ public final class AppCoordinator {
         return outcome
     }
 
-    /// 在重复合并界面直接删除单张壁纸（不将其标签/收藏属性合并至其他图片；支持显式指定强制移入废纸篓或仅隐藏外部引用）
+    /// 在重复合并界面直接删除单张壁纸（不将其标签/收藏属性合并至其他图片；支持显式指定强制移入废纸篓或仅隐藏外部引用，并支持一键撤回还原）
     public func trashSingleWallpaperFromDuplicateView(
         _ item: WallpaperItem,
         forceMoveToTrash: Bool? = nil
@@ -7838,34 +8803,43 @@ public final class AppCoordinator {
         preserveMetadataBeforeRemoval([item])
         let deletedId = item.id
         let deletedHash = item.fileHash
+        let primaryHex = item.primaryHex
+        let rawDisplayTitle = item.displayTitle
+        let origFileURL = item.fileURL
         let affectedFolderId = item.sourceFolderId
-        let stdPath = item.fileURL.standardizedFileURL.path
+        let stdPath = origFileURL.standardizedFileURL.path
         var reclaimedBytes: Int64 = 0
+        var resolvedTrashedURL: URL? = nil
+        var wasExternalIgnoredOnly = false
         var updatedIgnoredExternal = mergedIgnoredExternalRecords
 
         switch item.storageType {
         case .managed:
-            if FileManager.default.fileExists(atPath: item.fileURL.path) {
-                if let trashedURL = try? StorageService.shared.moveItemToTrash(item.fileURL) {
+            if FileManager.default.fileExists(atPath: origFileURL.path) {
+                if let trashedURL = try? StorageService.shared.moveItemToTrash(origFileURL) {
                     lastTrashedItemURLs = [trashedURL]
+                    resolvedTrashedURL = trashedURL
                     reclaimedBytes = max(0, item.fileSizeBytes)
-                } else if (try? FileManager.default.removeItem(at: item.fileURL)) != nil {
+                } else if (try? FileManager.default.removeItem(at: origFileURL)) != nil {
                     reclaimedBytes = max(0, item.fileSizeBytes)
                 }
             }
         case .external:
             if shouldMoveExternalToTrash &&
-               FileManager.default.fileExists(atPath: item.fileURL.path) {
-                if let trashedURL = try? StorageService.shared.moveItemToTrash(item.fileURL) {
+               FileManager.default.fileExists(atPath: origFileURL.path) {
+                if let trashedURL = try? StorageService.shared.moveItemToTrash(origFileURL) {
                     lastTrashedItemURLs = [trashedURL]
+                    resolvedTrashedURL = trashedURL
                     reclaimedBytes = max(0, item.fileSizeBytes)
                 } else {
                     updatedIgnoredExternal.insert(stdPath)
                     updatedIgnoredExternal.insert(deletedHash)
+                    wasExternalIgnoredOnly = true
                 }
             } else {
                 updatedIgnoredExternal.insert(stdPath)
                 updatedIgnoredExternal.insert(deletedHash)
+                wasExternalIgnoredOnly = true
             }
         }
 
@@ -7873,23 +8847,67 @@ public final class AppCoordinator {
             mergedIgnoredExternalRecords = updatedIgnoredExternal
         }
 
+        let affectedDupGroups = duplicateGroups.filter { grp in
+            grp.members.contains(where: { $0.wallpaperId == deletedId })
+        }
+        let entrySnapshot = DeletedWallpaperEntrySnapshot.capture(
+            from: item,
+            trashedFileURL: resolvedTrashedURL,
+            wasExternalIgnoredOnly: wasExternalIgnoredOnly,
+            albums: albums,
+            rules: rules
+        )
+        let movedToTrashEffective = !wasExternalIgnoredOnly && (item.storageType == .managed || resolvedTrashedURL != nil)
+        let undoBatch = WallpaperDeletionUndoBatch(
+            entries: [entrySnapshot],
+            moveFilesToTrash: movedToTrashEffective,
+            previousSelectedWallpaperId: selectedWallpaperId,
+            previousSelectedSection: selectedSection,
+            affectedDuplicateGroups: affectedDupGroups,
+            previousManualMergeSheetGroup: manualMergeSheetGroup
+        )
+        pushWallpaperDeletionUndoBatch(undoBatch)
+
+        deletingWallpaperModes.removeValue(forKey: deletedId)
         cleanupReferencesForDeletedWallpapers([deletedId])
         modelContext.delete(item)
+        galleryLayoutAnimationRevision &+= 1
         saveStore()
         refreshAffectedWatchedFoldersAfterDeletion(affectedFolderIds: affectedFolderId.map { [$0] } ?? [])
         QuickLookPreviewCoordinator.shared.syncWithCoordinatorState()
 
         Task {
-            await ThumbnailCache.shared.invalidateCache(for: deletedHash)
             await OriginalImageSearcher.shared.invalidateCache(forKey: deletedHash)
             await DuplicateDetectionService.shared.invalidateCachedSignature(for: deletedHash)
         }
 
+        let shortTitle = Self.conciseToastTitle(for: rawDisplayTitle)
+        let batchId = undoBatch.id
+        let previewVisual = ToastLeadingVisual.wallpaperPreview(
+            fileURL: resolvedTrashedURL ?? origFileURL,
+            fileHash: deletedHash,
+            primaryHex: primaryHex,
+            badgeSymbol: movedToTrashEffective ? "trash.fill" : "minus.circle.fill",
+            badgeTintHex: movedToTrashEffective ? "#EF4444" : "#6366F1",
+            extraCount: 0
+        )
+        let undoAction = ToastAction(title: "撤回") { [weak self] in
+            self?.undoWallpaperDeletion(batchId: batchId)
+        }
+
         if reclaimedBytes > 0 {
             let sizeText = ByteCountFormatter.string(fromByteCount: reclaimedBytes, countStyle: .file)
-            showToast("已删除该壁纸并移入废纸篓（释放 \(sizeText)）")
+            showToast(
+                "已将《\(shortTitle)》移至废纸篓 · \(sizeText)",
+                leadingVisual: previewVisual,
+                action: undoAction
+            )
         } else {
-            showToast("已从图库移除该壁纸引用")
+            showToast(
+                "已从图库移除《\(shortTitle)》引用",
+                leadingVisual: previewVisual,
+                action: undoAction
+            )
         }
     }
 
@@ -8291,9 +9309,11 @@ public final class AppCoordinator {
     public func dismissToast() {
         toastDismissTask?.cancel()
         toastDismissTask = nil
-        withAnimation(.easeOut(duration: 0.15)) {
+        isToastHovered = false
+        withAnimation(.easeOut(duration: 0.16)) {
             toastMessage = nil
             toastAction = nil
+            toastLeadingVisual = .sparkle
         }
     }
 
@@ -8303,34 +9323,58 @@ public final class AppCoordinator {
         pending?.handler()
     }
 
+    /// 鼠标移入或移出全局轻提示浮窗时动态暂停/恢复自动消失倒计时（防止用户移动光标准备点击「撤回」时浮窗突然消失）
+    public func setToastHovered(_ hovering: Bool) {
+        guard isToastHovered != hovering else { return }
+        isToastHovered = hovering
+        if hovering {
+            toastDismissTask?.cancel()
+            toastDismissTask = nil
+        } else if toastMessage != nil {
+            let graceSeconds: TimeInterval = (toastAction != nil) ? 2.60 : 1.05
+            scheduleToastAutoDismiss(after: graceSeconds)
+        }
+    }
+
+    private func scheduleToastAutoDismiss(after seconds: TimeInterval) {
+        toastDismissTask?.cancel()
+        let sleepNs = UInt64(max(0.4, seconds) * 1_000_000_000)
+        toastDismissTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: sleepNs)
+            guard !Task.isCancelled, let self = self else { return }
+            if self.isToastHovered { return }
+            withAnimation(.easeOut(duration: 0.20)) {
+                self.toastMessage = nil
+                self.toastAction = nil
+                self.toastLeadingVisual = .sparkle
+            }
+        }
+    }
+
     public func showToast(
         _ message: String,
         duration: TimeInterval? = nil,
+        leadingVisual: ToastLeadingVisual = .sparkle,
         action: ToastAction? = nil
     ) {
         toastDismissTask?.cancel()
-        withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) {
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
             toastMessage = message
+            toastLeadingVisual = leadingVisual
             toastAction = action
         }
         let resolvedSeconds: TimeInterval = {
             if let duration { return max(0.4, duration) }
-            if action != nil { return 5.50 }
+            if action != nil { return 6.00 }
             let isWarningOrError = message.contains("失败")
                 || message.contains("错误")
                 || message.contains("无法")
                 || message.contains("不可用")
                 || message.contains("不存在")
-            return isWarningOrError ? 2.20 : 1.35
+            return isWarningOrError ? 2.30 : 1.45
         }()
-        let sleepNs = UInt64(resolvedSeconds * 1_000_000_000)
-        toastDismissTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: sleepNs)
-            guard !Task.isCancelled else { return }
-            withAnimation(.easeOut(duration: 0.18)) {
-                self?.toastMessage = nil
-                self?.toastAction = nil
-            }
+        if !isToastHovered {
+            scheduleToastAutoDismiss(after: resolvedSeconds)
         }
     }
 

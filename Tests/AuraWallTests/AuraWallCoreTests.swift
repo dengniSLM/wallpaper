@@ -2165,6 +2165,92 @@ final class AuraWallCoreTests: XCTestCase {
             filename: "21g_toolbar_capsules_dark.png"
         )
         coord.appAppearanceMode = .system
+
+        // 22. 壁纸删除带微缩封面预览的撤回浮窗（浅色单张 / 深色批量叠卡 / 撤回归位流光高光环）快照
+        coord.selectedSection = .allWallpapers
+        coord.galleryFilter = SmartFilterCriteria()
+        if let firstWP = coord.wallpapers.first {
+            let tempSnapSingle = WallpaperItem(
+                title: "星穹铁道·流萤夏夜花火",
+                filePath: "/tmp/aurawall_snap_undo_single.png",
+                fileHash: firstWP.fileHash,
+                fileSizeBytes: 6_815_744,
+                storageType: .external,
+                pixelWidth: firstWP.pixelWidth,
+                pixelHeight: firstWP.pixelHeight,
+                primaryHex: firstWP.primaryHex,
+                paletteHexList: firstWP.paletteHexList,
+                standardColor: firstWP.standardColor,
+                brightness: firstWP.brightnessLevel,
+                warmth: firstWP.warmthLevel,
+                styleCategory: .anime,
+                isFavorite: true,
+                isAnalyzed: true,
+                sourcePlatform: .pixiv,
+                originalTitle: "蛍と夏夜の星花火",
+                authorName: "BIGxixi"
+            )
+            coord.modelContext.insert(tempSnapSingle)
+            coord.saveStore()
+            coord.selectedWallpaperId = tempSnapSingle.id
+            _ = coord.deleteWallpaper(tempSnapSingle, moveFileToTrash: false)
+            // 同时模拟移入废纸篓微标样式验证最小窗口宽度 1200x700 下零截断
+            let undoId = coord.wallpaperDeletionUndoStack.last?.id
+            coord.showToast(
+                "已将《蛍と夏夜の星花火》移至废纸篓 · 6.5 MB",
+                leadingVisual: .wallpaperPreview(
+                    fileURL: firstWP.fileURL,
+                    fileHash: firstWP.fileHash,
+                    primaryHex: firstWP.primaryHex,
+                    badgeSymbol: "trash.fill",
+                    badgeTintHex: "#EF4444",
+                    extraCount: 0
+                ),
+                action: ToastAction(title: "撤回") { [weak coord] in
+                    _ = coord?.undoWallpaperDeletion(batchId: undoId)
+                }
+            )
+            try snapshotView(
+                MainWindowView(coordinator: coord),
+                width: 1200,
+                height: 700,
+                filename: "22a_delete_undo_toast_light_1200x700.png"
+            )
+
+            // 撤回恢复后卡片归位流光高光环 + 翠绿恢复提示快照
+            _ = coord.undoWallpaperDeletion(batchId: undoId)
+            try snapshotView(
+                MainWindowView(coordinator: coord),
+                width: 1200,
+                height: 700,
+                filename: "22b_restored_card_glow_light_1200x700.png"
+            )
+
+            // 深色模式下批量叠卡删除撤回浮窗快照
+            coord.appAppearanceMode = .dark
+            coord.showToast(
+                "已将 3 张壁纸移至废纸篓 · 18.4 MB",
+                leadingVisual: .wallpaperPreview(
+                    fileURL: firstWP.fileURL,
+                    fileHash: firstWP.fileHash,
+                    primaryHex: firstWP.primaryHex,
+                    badgeSymbol: "trash.fill",
+                    badgeTintHex: "#EF4444",
+                    extraCount: 2
+                ),
+                action: ToastAction(title: "撤回") {}
+            )
+            try snapshotDarkView(
+                MainWindowView(coordinator: coord),
+                width: 1200,
+                height: 700,
+                filename: "22c_batch_delete_undo_toast_dark_1200x700.png"
+            )
+            coord.appAppearanceMode = .system
+            coord.deleteWallpaper(tempSnapSingle, moveFileToTrash: false)
+            coord.resetMergedIgnoredExternalRecords()
+            coord.dismissToast()
+        }
     }
 
     // MARK: - 视觉分类重构、零子串碰撞、二次元主体分流与角色汉化专项测试
@@ -7742,6 +7828,254 @@ final class AuraWallCoreTests: XCTestCase {
             coord.multiSelectedWallpaperIds.contains(upperItem.id),
             "按住 ⌘ 快速第二次单击应立即移出多选，不应误走双击分支"
         )
+    }
+
+    // MARK: - 壁纸灵境消融删除动画、全量无损撤回浮窗、悬停暂停计时与 ⌘Z 快捷键测试
+
+    @MainActor
+    func testAnimatedWallpaperDeletionUndoToastAndShortcutRestoration() async throws {
+        // 0. 校验删除动画与撤回浮窗涉及的全部 SF Symbols 图标真实有效
+        for symbolName in [
+            "trash",
+            "trash.fill",
+            "minus.circle",
+            "minus.circle.fill",
+            "arrow.uturn.backward",
+            "arrow.uturn.backward.circle.fill",
+            "exclamationmark.triangle.fill",
+            "eye.slash.fill",
+            "eye.fill"
+        ] {
+            XCTAssertNotNil(
+                NSImage(systemSymbolName: symbolName, accessibilityDescription: nil),
+                "SF Symbol '\(symbolName)' 必须有效非空"
+            )
+        }
+
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory.appendingPathComponent("AuraWall_DeleteUndoTest_\(UUID().uuidString)", isDirectory: true)
+        let subDir = tempRoot.appendingPathComponent("StarRailSub", isDirectory: true)
+        try fm.createDirectory(at: subDir, withIntermediateDirectories: true)
+
+        var cleanupsInTrash: [URL] = []
+        defer {
+            for trashed in cleanupsInTrash where fm.fileExists(atPath: trashed.path) {
+                try? fm.removeItem(at: trashed)
+            }
+            try? fm.removeItem(at: tempRoot)
+        }
+
+        func writeUniquePNG(to url: URL, r: UInt8, g: UInt8, b: UInt8) throws {
+            let width = 32
+            let height = 20
+            var pixels = [UInt8](repeating: 255, count: width * height * 4)
+            for idx in 0..<(width * height) {
+                pixels[idx * 4 + 0] = r &+ UInt8(idx % 17)
+                pixels[idx * 4 + 1] = g &+ UInt8((idx / 3) % 19)
+                pixels[idx * 4 + 2] = b &+ UInt8((idx / 7) % 23)
+                pixels[idx * 4 + 3] = 255
+            }
+            let data = Data(pixels)
+            let provider = CGDataProvider(data: data as CFData)!
+            let cgImg = CGImage(
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bitsPerPixel: 32,
+                bytesPerRow: width * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                provider: provider,
+                decode: nil,
+                shouldInterpolate: false,
+                intent: .defaultIntent
+            )!
+            let rep = NSBitmapImageRep(cgImage: cgImg)
+            let png = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+            try png.write(to: url)
+        }
+
+        let fileA = subDir.appendingPathComponent("120001_p0.png")
+        let fileB = tempRoot.appendingPathComponent("120002_p0.png")
+        let fileC = tempRoot.appendingPathComponent("120003_p0.png")
+        try writeUniquePNG(to: fileA, r: 50, g: 130, b: 225)
+        try writeUniquePNG(to: fileB, r: 205, g: 75, b: 135)
+        try writeUniquePNG(to: fileC, r: 65, g: 185, b: 145)
+
+        let isolatedMeta = MetadataCenterService.makeInMemoryForTesting()
+        let coord = AppCoordinator(inMemoryOnly: true, customMetadataCenter: isolatedMeta)
+
+        coord.addWatchedFolder(url: tempRoot)
+        let folder = try XCTUnwrap(coord.watchedFolders.first)
+        for _ in 0..<60 {
+            if coord.wallpapers.count == 3 { break }
+            try await Task.sleep(nanoseconds: 40_000_000)
+        }
+        XCTAssertEqual(coord.wallpapers.count, 3)
+
+        let itemA = try XCTUnwrap(coord.wallpapers.first(where: { $0.fileURL.lastPathComponent == "120001_p0.png" }))
+        let itemB = try XCTUnwrap(coord.wallpapers.first(where: { $0.fileURL.lastPathComponent == "120002_p0.png" }))
+        let itemC = try XCTUnwrap(coord.wallpapers.first(where: { $0.fileURL.lastPathComponent == "120003_p0.png" }))
+        let originalIdA = itemA.id
+
+        // 给 itemA 注入完整自定义状态：收藏、手动标签、原站命名、手动定焦、R-18 锁定、固定相册特定下标 (index 1)、调度规则绑定
+        coord.toggleFavorite(itemA)
+        coord.addManualTag("花火特辑", to: itemA)
+        itemA.originalTitle = "夏夜流萤幻境"
+        itemA.authorName = "BIGxixi"
+        itemA.setManualFocalPoint(x: 0.32, y: 0.24)
+        coord.setManualContentRating(.safe, for: itemA)
+
+        let album = AlbumItem(name: "心选珍藏集", wallpaperIds: [itemB.id, itemA.id, itemC.id])
+        coord.modelContext.insert(album)
+        let rule = ScheduleRuleItem(
+            name: "专属夜间规则",
+            priority: 10,
+            targetWallpaperId: itemA.id,
+            excludedWallpaperIds: [itemB.id]
+        )
+        coord.modelContext.insert(rule)
+        coord.saveStore()
+
+        // 切入子目录并选中 itemA
+        coord.selectedSection = .folderSubgroup(folder.id, "StarRailSub")
+        coord.selectedWallpaperId = originalIdA
+
+        // 1. 触发带灵境消融动画的「删除原文件并移至废纸篓」
+        coord.deleteWallpaperAnimated(itemA, moveFileToTrash: true)
+        XCTAssertEqual(
+            coord.deletingWallpaperModes[originalIdA],
+            .moveToTrash,
+            "点击删除瞬间卡片应先进入灵境微缩消融退场态而非一帧生硬瞬移"
+        )
+
+        // 等待 185ms 消融退场动画收束并进入网格补位删除阶段
+        for _ in 0..<30 {
+            if coord.wallpapers.count == 2 { break }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        cleanupsInTrash.append(contentsOf: coord.lastTrashedItemURLs)
+
+        XCTAssertNil(coord.deletingWallpaperModes[originalIdA], "删除提交后消融瞬态标记应自动清除")
+        XCTAssertEqual(coord.wallpapers.count, 2)
+        XCTAssertFalse(fm.fileExists(atPath: fileA.path), "原路径图片文件应已被移入废纸篓")
+        XCTAssertEqual(folder.indexedCount, 2)
+        XCTAssertEqual(coord.selectedSection, .folder(folder.id), "子目录删空后应平滑回退父监听目录")
+        XCTAssertEqual(coord.toastAction?.title, "撤回", "底部浮窗应提供一键撤回动作")
+        if case .wallpaperPreview(_, let previewHash, _, let badgeSym, _, let extra) = coord.toastLeadingVisual {
+            XCTAssertEqual(previewHash, itemA.fileHash)
+            XCTAssertEqual(badgeSym, "trash.fill")
+            XCTAssertEqual(extra, 0)
+        } else {
+            XCTFail("删除壁纸后的浮窗应展示带微缩封面与废纸篓角标的前导预览")
+        }
+
+        // 2. 验证鼠标悬停浮窗暂停消失倒计时
+        coord.setToastHovered(true)
+        XCTAssertTrue(coord.isToastHovered)
+        coord.setToastHovered(false)
+        XCTAssertFalse(coord.isToastHovered)
+        XCTAssertNotNil(coord.toastAction)
+
+        // 3. 点击浮窗「撤回」按钮：验证磁盘文件原子移回原路径、UUID 与全部元数据及相册原下标 (index 1) 100% 零损恢复
+        coord.triggerToastAction()
+        XCTAssertTrue(fm.fileExists(atPath: fileA.path), "点击撤回后图片原文件应从废纸篓无损放回原子目录路径")
+        XCTAssertEqual(coord.wallpapers.count, 3)
+        XCTAssertEqual(folder.indexedCount, 3)
+        XCTAssertEqual(coord.selectedSection, .folderSubgroup(folder.id, "StarRailSub"), "撤回后应自动回到删除前的子目录视图")
+        XCTAssertEqual(coord.selectedWallpaperId, originalIdA, "撤回后应自动重新聚焦选中刚恢复的壁纸")
+        XCTAssertTrue(coord.recentlyRestoredWallpaperIds.contains(originalIdA), "刚撤回归位的卡片应点亮灵境流光高光环")
+
+        let restoredA = try XCTUnwrap(coord.wallpapers.first(where: { $0.id == originalIdA }))
+        XCTAssertTrue(restoredA.isFavorite)
+        XCTAssertEqual(restoredA.originalTitle, "夏夜流萤幻境")
+        XCTAssertEqual(restoredA.authorName, "BIGxixi")
+        XCTAssertTrue(restoredA.tags.contains(where: { $0.name == "花火特辑" && $0.source == .manual }))
+        XCTAssertTrue(restoredA.isFocalPointLockedByUser)
+        XCTAssertEqual(restoredA.focalPointX ?? 0, 0.32, accuracy: 0.001)
+        XCTAssertEqual(restoredA.focalPointY ?? 0, 0.24, accuracy: 0.001)
+        XCTAssertTrue(restoredA.isContentRatingLockedByUser)
+
+        let liveAlbum = try XCTUnwrap(coord.albums.first(where: { $0.id == album.id }))
+        XCTAssertEqual(liveAlbum.wallpaperIds, [itemB.id, originalIdA, itemC.id], "撤回后壁纸在固定相册中的原本排列下标必须分毫不差恢复")
+        let liveRule = try XCTUnwrap(coord.rules.first(where: { $0.id == rule.id }))
+        XCTAssertEqual(liveRule.targetWallpaperId, originalIdA, "撤回后调度规则绑定的目标壁纸 ID 应完整恢复")
+
+        // 4. 验证「从图库移除此引用（保留原文件）」动画与撤回
+        coord.selectedSection = .allWallpapers
+        coord.selectedWallpaperId = itemB.id
+        coord.removeExternalWallpaperReferenceAnimated(itemB)
+        XCTAssertEqual(coord.deletingWallpaperModes[itemB.id], .removeReference)
+        for _ in 0..<30 {
+            if coord.wallpapers.count == 2 { break }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertTrue(fm.fileExists(atPath: fileB.path), "仅移除引用时原文件保留在磁盘")
+        XCTAssertFalse(coord.mergedIgnoredExternalRecords.isEmpty)
+        XCTAssertNotNil(coord.selectedWallpaperId, "删除当前选中卡片后焦点应平滑接力到相邻卡片而非突兀置空")
+        XCTAssertEqual(coord.toastAction?.title, "撤回")
+
+        coord.triggerToastAction()
+        XCTAssertEqual(coord.wallpapers.count, 3)
+        XCTAssertTrue(coord.mergedIgnoredExternalRecords.isEmpty, "撤回移除引用后应同步清除外部目录忽略标记")
+        XCTAssertEqual(coord.selectedWallpaperId, itemB.id)
+
+        // 5. 验证批量删除叠卡撤回浮窗与 ⌘Z 快捷键判定及一键批量还原
+        QuickLookPreviewCoordinator.shared.attach(to: coord)
+        defer { QuickLookPreviewCoordinator.shared.detach() }
+
+        let targetBC = coord.wallpapers.filter { $0.id == itemB.id || $0.id == itemC.id }
+        XCTAssertEqual(targetBC.count, 2)
+        let deletedBatchCount = coord.deleteWallpapers(targetBC, moveFilesToTrash: true)
+        cleanupsInTrash.append(contentsOf: coord.lastTrashedItemURLs)
+        XCTAssertEqual(deletedBatchCount, 2)
+        XCTAssertEqual(coord.wallpapers.count, 1)
+        XCTAssertFalse(fm.fileExists(atPath: fileB.path))
+        XCTAssertFalse(fm.fileExists(atPath: fileC.path))
+
+        if case .wallpaperPreview(_, _, _, _, _, let extraCount) = coord.toastLeadingVisual {
+            XCTAssertEqual(extraCount, 1, "批量删除 2 张壁纸时浮窗前导封面应标记 extraCount=1 渲染叠卡层")
+        } else {
+            XCTFail("批量删除浮窗应为叠卡预览形态")
+        }
+
+        XCTAssertTrue(
+            QuickLookPreviewCoordinator.shared.canTriggerUndoShortcut(
+                keyCode: QuickLookPreviewCoordinator.KeyCode.z,
+                modifierFlags: [.command],
+                charactersIgnoringModifiers: "z",
+                isARepeat: false,
+                in: nil
+            ),
+            "非输入框焦点按下 ⌘Z 应允许触发撤回"
+        )
+        XCTAssertFalse(
+            QuickLookPreviewCoordinator.shared.canTriggerUndoShortcut(
+                keyCode: QuickLookPreviewCoordinator.KeyCode.z,
+                modifierFlags: [.command, .shift],
+                charactersIgnoringModifiers: "z",
+                isARepeat: false,
+                in: nil
+            ),
+            "⌘⇧Z (重做组合键) 不得误触发撤回"
+        )
+
+        // 即使浮窗已被用户主动关掉，调用 undoWallpaperDeletion()（对应 ⌘Z 兜底）仍能从撤回栈无损批量恢复全部 2 张壁纸
+        coord.dismissToast()
+        XCTAssertTrue(coord.canUndoWallpaperDeletion)
+        let batchRestored = coord.undoWallpaperDeletion()
+        XCTAssertEqual(batchRestored, 2)
+        XCTAssertEqual(coord.wallpapers.count, 3)
+        XCTAssertTrue(fm.fileExists(atPath: fileB.path))
+        XCTAssertTrue(fm.fileExists(atPath: fileC.path))
+
+        // 6. 验证「移入屏蔽列表」同样提供一键撤回浮窗
+        let liveC = try XCTUnwrap(coord.wallpapers.first(where: { $0.id == itemC.id }))
+        coord.toggleGlobalBlock(liveC)
+        XCTAssertTrue(liveC.isGlobalBlocked)
+        XCTAssertEqual(coord.toastAction?.title, "撤回")
+        coord.triggerToastAction()
+        XCTAssertFalse(liveC.isGlobalBlocked, "点击撤回应立即将误屏蔽的壁纸恢复至正常图库")
     }
 }
 

@@ -1032,6 +1032,10 @@ struct DuplicateGroupCardView: View {
                 onDismissHostSheetsForNavigation: onDismissHostSheetsForNavigation
             )
         }
+        .opacity(coordinator.deletingWallpaperModes[wallpaper.id] != nil ? 0.08 : 1.0)
+        .scaleEffect(coordinator.deletingWallpaperModes[wallpaper.id] != nil ? 0.86 : 1.0)
+        .blur(radius: coordinator.deletingWallpaperModes[wallpaper.id] != nil ? 3.5 : 0)
+        .allowsHitTesting(coordinator.deletingWallpaperModes[wallpaper.id] == nil)
     }
 
     private func specChip(text: String, tint: Color, highlighted: Bool) -> some View {
@@ -1217,28 +1221,22 @@ private struct DuplicateMemberActionMenuContent: View {
 
         Divider()
 
-        // 5. 直接物理删除或仅移除引用（不向主图合并标签与收藏）
+        // 5. 直接物理删除或仅移除引用（不向主图合并标签与收藏，带灵境消融退场动画与撤回支持）
         if wallpaper.storageType == .external {
             Button {
-                withAnimation(AuraWallAnimation.galleryFilter) {
-                    coordinator.trashSingleWallpaperFromDuplicateView(wallpaper, forceMoveToTrash: false)
-                }
+                coordinator.trashSingleWallpaperFromDuplicateViewAnimated(wallpaper, forceMoveToTrash: false)
             } label: {
                 Label("仅移除此图引用（保留原文件，不合并属性）", systemImage: "minus.circle")
             }
 
             Button(role: .destructive) {
-                withAnimation(AuraWallAnimation.galleryFilter) {
-                    coordinator.trashSingleWallpaperFromDuplicateView(wallpaper, forceMoveToTrash: true)
-                }
+                coordinator.trashSingleWallpaperFromDuplicateViewAnimated(wallpaper, forceMoveToTrash: true)
             } label: {
                 Label("直接删除原文件并移至废纸篓（不合并属性）", systemImage: "trash")
             }
         } else {
             Button(role: .destructive) {
-                withAnimation(AuraWallAnimation.galleryFilter) {
-                    coordinator.trashSingleWallpaperFromDuplicateView(wallpaper, forceMoveToTrash: true)
-                }
+                coordinator.trashSingleWallpaperFromDuplicateViewAnimated(wallpaper, forceMoveToTrash: true)
             } label: {
                 Label("直接删除此图并移至废纸篓（不合并属性）", systemImage: "trash")
             }
@@ -1391,6 +1389,36 @@ public struct ManualDuplicateMergeSheet: View {
             }
             .padding(14)
             .background(AuraWallSurfaceColors.toolbarBackground)
+        }
+        .overlay(alignment: .bottom) {
+            if let message = coordinator.toastMessage {
+                ToastBannerView(
+                    message: message,
+                    leadingVisual: coordinator.toastLeadingVisual,
+                    actionTitle: coordinator.toastAction?.title,
+                    actionIcon: coordinator.toastAction?.iconName,
+                    onAction: coordinator.toastAction != nil ? {
+                        coordinator.triggerToastAction()
+                    } : nil,
+                    onDismiss: {
+                        coordinator.dismissToast()
+                    },
+                    onHoverChanged: { hovering in
+                        coordinator.setToastHovered(hovering)
+                    }
+                )
+                .padding(.bottom, 58)
+                .transition(
+                    .asymmetric(
+                        insertion: .move(edge: .bottom)
+                            .combined(with: .scale(scale: 0.92, anchor: .bottom))
+                            .combined(with: .opacity),
+                        removal: .move(edge: .bottom)
+                            .combined(with: .scale(scale: 0.95, anchor: .bottom))
+                            .combined(with: .opacity)
+                    )
+                )
+            }
         }
         .frame(width: 880, height: 570)
         .dismissSheetOnOutsideClick()
