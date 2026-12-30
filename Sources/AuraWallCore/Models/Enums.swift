@@ -594,6 +594,59 @@ public enum AppAppearanceMode: String, Codable, CaseIterable, Identifiable, Send
     }
 }
 
+/// 品牌 Logo 矢量渲染底层色系调色板（几何样式 100% 一致，仅切换深/浅光学色盘）
+public enum BrandLogoPalette: String, Codable, CaseIterable, Identifiable, Sendable, Hashable {
+    case dark = "dark"
+    case light = "light"
+
+    public var id: String { rawValue }
+}
+
+/// AuraWall 应用品牌徽标与 macOS Dock 图标配色偏好
+public enum AppLogoStyle: String, Codable, CaseIterable, Identifiable, Sendable {
+    case dark = "dark"
+    case light = "light"
+    case followAppearance = "followAppearance"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .dark: return "深邃极光"
+        case .light: return "晴空冰晶"
+        case .followAppearance: return "跟随外观"
+        }
+    }
+
+    public var subtitle: String {
+        switch self {
+        case .dark: return "经典黑曜午夜深色系"
+        case .light: return "清透珠光晨曦浅色系"
+        case .followAppearance: return "随浅色/深色界面自动切换"
+        }
+    }
+
+    public var iconName: String {
+        switch self {
+        case .dark: return "moon.stars.fill"
+        case .light: return "sun.max.fill"
+        case .followAppearance: return "circle.lefthalf.filled"
+        }
+    }
+
+    /// 根据当前界面是否处于深色模式解析最终应渲染的品牌 Logo 调色板
+    public func resolvedPalette(isDarkInterface: Bool) -> BrandLogoPalette {
+        switch self {
+        case .dark:
+            return .dark
+        case .light:
+            return .light
+        case .followAppearance:
+            return isDarkInterface ? .dark : .light
+        }
+    }
+}
+
 /// 系统外观深浅色状态
 public enum SystemAppearanceMode: String, Codable, CaseIterable, Identifiable, Sendable {
     case light = "light"

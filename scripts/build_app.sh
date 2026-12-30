@@ -8,8 +8,8 @@ APP_NAME="AuraWall"
 BUNDLE_ID="com.aurawall.macos"
 OUT_APP="$ROOT_DIR/build/${APP_NAME}.app"
 
-echo "==> [1/4] 生成高清应用图标与浏览器插件图标..."
-if [ ! -f "$ROOT_DIR/assets/AppIcon.icns" ] || [ "$ROOT_DIR/scripts/generate_icons.swift" -nt "$ROOT_DIR/assets/AppIcon.icns" ]; then
+echo "==> [1/4] 生成高清深/浅色双套应用图标与浏览器插件图标..."
+if [ ! -f "$ROOT_DIR/assets/AppIcon.icns" ] || [ ! -f "$ROOT_DIR/assets/AppIconLight.icns" ] || [ "$ROOT_DIR/scripts/generate_icons.swift" -nt "$ROOT_DIR/assets/AppIcon.icns" ] || [ "$ROOT_DIR/scripts/generate_icons.swift" -nt "$ROOT_DIR/assets/AppIconLight.icns" ]; then
     swift "$ROOT_DIR/scripts/generate_icons.swift"
 fi
 
@@ -32,6 +32,10 @@ chmod +x "$OUT_APP/Contents/MacOS/${APP_NAME}"
 
 if [ -f "$ROOT_DIR/assets/AppIcon.icns" ]; then
     cp "$ROOT_DIR/assets/AppIcon.icns" "$OUT_APP/Contents/Resources/AppIcon.icns"
+fi
+
+if [ -f "$ROOT_DIR/assets/AppIconLight.icns" ]; then
+    cp "$ROOT_DIR/assets/AppIconLight.icns" "$OUT_APP/Contents/Resources/AppIconLight.icns"
 fi
 
 if [ -d "$ROOT_DIR/extension" ]; then

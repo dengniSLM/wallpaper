@@ -1099,9 +1099,12 @@ final class AuraWallCoreTests: XCTestCase {
         coord.downloadTasks = []
         coord.selectedCollectorWallpaperId = nil
 
-        // 5. 应用设置中心 — Tab 1: 通用与调度（含新增「隐私与内容分级」卡片） & Tab 2: AI 视觉与角色模型
+        // 5. 应用设置中心 — Tab 1: 通用与调度（含新增「隐私与内容分级」卡片与「浅色系品牌 Logo」切换预览） & Tab 2: AI 视觉与角色模型
         coord.openSettings(tab: .general)
         try snapshotView(MainWindowView(coordinator: coord), width: 1240, height: 980, filename: "05_settings.png")
+        coord.appLogoStyle = .light
+        try snapshotView(MainWindowView(coordinator: coord), width: 1200, height: 980, filename: "05_settings_light_logo_compact.png")
+        coord.appLogoStyle = .dark
 
         // 5.0b 多桌面空间（Spaces）独立壁纸模式 UI 快照验证（1200 最小宽度设置页 + 轮播弹出面板 + 画廊检视器）
         if let firstSc = coord.environment.screens.first {
@@ -7185,6 +7188,69 @@ final class AuraWallCoreTests: XCTestCase {
             XCTAssertLessThan(canvasLuma, toolbarLuma)
             XCTAssertLessThan(toolbarLuma, cardLuma)
         }
+    }
+
+    @MainActor
+    func testBrandLogoLightAndDarkPaletteGeometryParityAndSettingsSwitch() {
+        let coord = AppCoordinator(inMemoryOnly: true)
+        XCTAssertEqual(coord.appLogoStyle, .dark)
+        XCTAssertEqual(AppLogoStyle.dark.resolvedPalette(isDarkInterface: false), .dark)
+        XCTAssertEqual(AppLogoStyle.light.resolvedPalette(isDarkInterface: true), .light)
+        XCTAssertEqual(AppLogoStyle.followAppearance.resolvedPalette(isDarkInterface: false), .light)
+        XCTAssertEqual(AppLogoStyle.followAppearance.resolvedPalette(isDarkInterface: true), .dark)
+
+        coord.appLogoStyle = .light
+        XCTAssertEqual(coord.appLogoStyle.displayName, "晴空冰晶")
+
+        // 验证深/浅色两套品牌 Logo 几何轮廓 Alpha 掩码一致，且浅色系整体像素平均明度显著高于深色系
+        guard let darkCG = AuraWallBrandGraphics.renderLiquidGlassCGImage(pixelSize: 128, palette: .dark, mode: .compactBadge),
+              let lightCG = AuraWallBrandGraphics.renderLiquidGlassCGImage(pixelSize: 128, palette: .light, mode: .compactBadge) else {
+            XCTFail("未能生成深/浅色品牌 Logo CGImage")
+            return
+        }
+        XCTAssertEqual(darkCG.width, 128)
+        XCTAssertEqual(lightCG.width, 128)
+
+        func measureLumaAndOpaqueCount(_ cg: CGImage) -> (avgLuma: Double, opaqueCount: Int) {
+            let w = cg.width
+            let h = cg.height
+            var buf = [UInt8](repeating: 0, count: w * h * 4)
+            let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+            guard let ctx = CGContext(
+                data: &buf,
+                width: w,
+                height: h,
+                bitsPerComponent: 8,
+                bytesPerRow: w * 4,
+                space: cs,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else { return (0, 0) }
+            ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+
+            var lumaSum: Double = 0
+            var opaque = 0
+            var nonZeroMask = 0
+            for i in stride(from: 0, to: buf.count, by: 4) {
+                let a = Int(buf[i + 3])
+                if a > 0 {
+                    nonZeroMask += 1
+                }
+                if a > 200 {
+                    opaque += 1
+                    let r = Double(buf[i]) / 255.0
+                    let g = Double(buf[i + 1]) / 255.0
+                    let b = Double(buf[i + 2]) / 255.0
+                    lumaSum += 0.2126 * r + 0.7152 * g + 0.0722 * b
+                }
+            }
+            return (opaque > 0 ? lumaSum / Double(opaque) : 0, nonZeroMask)
+        }
+
+        let darkMetrics = measureLumaAndOpaqueCount(darkCG)
+        let lightMetrics = measureLumaAndOpaqueCount(lightCG)
+
+        XCTAssertEqual(darkMetrics.opaqueCount, lightMetrics.opaqueCount, "深/浅色品牌 Logo 几何超椭圆有效区域掩码像素数必须 100% 一致")
+        XCTAssertGreaterThan(lightMetrics.avgLuma, darkMetrics.avgLuma + 0.30, "浅色系品牌 Logo 平均明度应显著高于深色系")
     }
 }
 
