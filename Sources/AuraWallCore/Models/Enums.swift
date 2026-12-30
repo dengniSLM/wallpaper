@@ -577,6 +577,7 @@ public enum AppAppearanceMode: String, Codable, CaseIterable, Identifiable, Send
         }
     }
 
+    /// 对应的可选 SwiftUI `ColorScheme`（注意：macOS 宿主窗口与菜单栏面板应统一通过 AppKit `NSApp.appearance` / `NSWindow.appearance` 驱动，避免 SwiftUI `.preferredColorScheme(nil)` 从深/浅色退回跟随系统时的状态残留）
     public var preferredColorScheme: ColorScheme? {
         switch self {
         case .system: return nil
