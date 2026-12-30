@@ -217,6 +217,7 @@ public final class QuickLookPreviewCoordinator: NSResponder, QLPreviewPanelDataS
 
     /// 常见按键虚拟键码常量
     public enum KeyCode {
+        public static let z: UInt16 = 6
         public static let space: UInt16 = 49
         public static let escape: UInt16 = 53
         public static let leftArrow: UInt16 = 123
@@ -670,6 +671,31 @@ public final class QuickLookPreviewCoordinator: NSResponder, QLPreviewPanelDataS
             coordinator.isEditingInspectorFocalPoint
     }
 
+    /// 校验当前按键与窗口焦点是否满足「在非文本输入框状态下按 ⌘Z 快捷撤回最近一次删除/浮窗动作」条件
+    public func canTriggerUndoShortcut(
+        keyCode: UInt16 = KeyCode.z,
+        modifierFlags: NSEvent.ModifierFlags,
+        charactersIgnoringModifiers: String? = "z",
+        isARepeat: Bool = false,
+        in window: NSWindow?
+    ) -> Bool {
+        guard !isARepeat else { return false }
+        let isZKey = (keyCode == KeyCode.z) || (charactersIgnoringModifiers?.lowercased() == "z")
+        guard isZKey else { return false }
+
+        let relevantModifiers = modifierFlags.intersection([.command, .shift, .option, .control])
+        guard relevantModifiers == [.command] else { return false }
+
+        if NSApp?.modalWindow != nil { return false }
+        guard blockingModalSheetIds.isEmpty else { return false }
+        guard let coordinator, coordinator.pendingMetadataMutation == nil else { return false }
+
+        // 任何文本输入框聚焦时严格放行给系统 NSTextView 原生编辑撤销
+        guard !Self.isTextInputFocused(in: window) else { return false }
+
+        return coordinator.toastAction != nil || coordinator.canUndoWallpaperDeletion
+    }
+
     // MARK: - 2. 键盘监听挂载与预览唤起/收起/联动
 
     /// 绑定全局协调器并启动主窗口局部键盘监听
@@ -786,6 +812,22 @@ public final class QuickLookPreviewCoordinator: NSResponder, QLPreviewPanelDataS
             in: targetWindow
         ), let direction = ArrowNavigationDirection(keyCode: event.keyCode) {
             _ = navigatePreviewSelection(direction: direction)
+            return nil
+        }
+
+        // ⌘Z 快捷键：非输入框聚焦时，一键触发底部撤回浮窗或还原最近一次删除的壁纸
+        if canTriggerUndoShortcut(
+            keyCode: event.keyCode,
+            modifierFlags: event.modifierFlags,
+            charactersIgnoringModifiers: event.charactersIgnoringModifiers,
+            isARepeat: event.isARepeat,
+            in: targetWindow
+        ), let coordinator {
+            if coordinator.toastAction != nil {
+                coordinator.triggerToastAction()
+            } else if coordinator.canUndoWallpaperDeletion {
+                _ = coordinator.undoWallpaperDeletion()
+            }
             return nil
         }
 

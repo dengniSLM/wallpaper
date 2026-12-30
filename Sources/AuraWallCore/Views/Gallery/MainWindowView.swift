@@ -125,11 +125,12 @@ public struct MainWindowView: View {
             }
         }
         .overlay(alignment: .bottom) {
-            // 底部全局轻提示胶囊（支持内联撤回等快捷操作与单击关闭；当画廊底部存在多选合并浮栏时自动上移避让）
+            // 底部全局轻提示胶囊（支持微缩封面预览、悬停暂停消失、内联撤回操作与单击关闭；当画廊底部存在多选合并浮栏时自动上移避让）
             if let message = coordinator.toastMessage {
                 let hasBottomSelectionBar = isGalleryMode && coordinator.multiSelectedWallpaperIds.count >= 2
                 ToastBannerView(
                     message: message,
+                    leadingVisual: coordinator.toastLeadingVisual,
                     actionTitle: coordinator.toastAction?.title,
                     actionIcon: coordinator.toastAction?.iconName,
                     onAction: coordinator.toastAction != nil ? {
@@ -137,11 +138,23 @@ public struct MainWindowView: View {
                     } : nil,
                     onDismiss: {
                         coordinator.dismissToast()
+                    },
+                    onHoverChanged: { hovering in
+                        coordinator.setToastHovered(hovering)
                     }
                 )
                 .padding(.bottom, hasBottomSelectionBar ? 68 : 18)
                 .animation(AuraWallAnimation.pillMicro, value: hasBottomSelectionBar)
-                .transition(.move(edge: .bottom).combined(with: .opacity))
+                .transition(
+                    .asymmetric(
+                        insertion: .move(edge: .bottom)
+                            .combined(with: .scale(scale: 0.92, anchor: .bottom))
+                            .combined(with: .opacity),
+                        removal: .move(edge: .bottom)
+                            .combined(with: .scale(scale: 0.95, anchor: .bottom))
+                            .combined(with: .opacity)
+                    )
+                )
             }
         }
         .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in

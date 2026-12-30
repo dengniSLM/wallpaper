@@ -80,6 +80,8 @@ public struct WallpaperGridView: View {
                         let selectedId = coordinator.selectedWallpaperId
                         let multiSelectedIds = coordinator.multiSelectedWallpaperIds
                         let activeDesktopIds = coordinator.activeDesktopWallpaperIds
+                        let deletingModes = coordinator.deletingWallpaperModes
+                        let restoredIds = coordinator.recentlyRestoredWallpaperIds
                         let columns = [
                             GridItem(.adaptive(minimum: effectiveMinW, maximum: effectiveMinW * 1.48), spacing: 16)
                         ]
@@ -92,6 +94,8 @@ public struct WallpaperGridView: View {
                                     isSelected: selectedId == item.id,
                                     isMultiSelected: multiSelectedIds.contains(item.id),
                                     isActiveOnDesktop: activeDesktopIds.contains(item.id),
+                                    deletingMode: deletingModes[item.id],
+                                    isRecentlyRestored: restoredIds.contains(item.id),
                                     coordinator: coordinator,
                                     transitionTracker: transitionTracker,
                                     onRequestBatchDelete: {
@@ -102,8 +106,8 @@ public struct WallpaperGridView: View {
                                 .id(item.id)
                                 .transition(
                                     .asymmetric(
-                                        insertion: .identity,
-                                        removal: .opacity.combined(with: .scale(scale: 0.93))
+                                        insertion: .opacity.combined(with: .scale(scale: 0.88)),
+                                        removal: .opacity.combined(with: .scale(scale: 0.86))
                                     )
                                 )
                             }
@@ -117,6 +121,7 @@ public struct WallpaperGridView: View {
                         .padding(.top, 18)
                         .padding(.bottom, multiSelectedIds.count >= 2 ? 76 : 18)
                         .animation(AuraWallAnimation.galleryFilter, value: queryToken)
+                        .animation(AuraWallAnimation.cardDeletionReflow, value: coordinator.galleryLayoutAnimationRevision)
                     }
                     .onChange(of: coordinator.keyboardScrollTargetToken) { _, _ in
                         if let targetId = coordinator.selectedWallpaperId {
@@ -144,15 +149,11 @@ public struct WallpaperGridView: View {
         ) {
             let targets = multiSelectedWallpapers
             Button("删除并移至废纸篓", role: .destructive) {
-                withAnimation(AuraWallAnimation.galleryFilter) {
-                    _ = coordinator.deleteWallpapers(targets, moveFilesToTrash: true)
-                }
+                coordinator.deleteWallpapersAnimated(targets, moveFilesToTrash: true)
             }
             if !targets.isEmpty && targets.allSatisfy({ $0.storageType == .external }) {
                 Button("仅从图库移除引用（保留原文件）") {
-                    withAnimation(AuraWallAnimation.galleryFilter) {
-                        _ = coordinator.deleteWallpapers(targets, moveFilesToTrash: false)
-                    }
+                    coordinator.deleteWallpapersAnimated(targets, moveFilesToTrash: false)
                 }
             }
             Button("取消", role: .cancel) {}
@@ -329,6 +330,8 @@ struct WallpaperCardView: View, Equatable {
     let isSelected: Bool
     var isMultiSelected: Bool
     let isActiveOnDesktop: Bool
+    var deletingMode: DeletingWallpaperVisualMode?
+    var isRecentlyRestored: Bool
     let coordinator: AppCoordinator
     var forceHoverState: Bool
     var transitionTracker: GalleryFilterTransitionTracker?
@@ -346,6 +349,8 @@ struct WallpaperCardView: View, Equatable {
         isSelected: Bool,
         isMultiSelected: Bool = false,
         isActiveOnDesktop: Bool,
+        deletingMode: DeletingWallpaperVisualMode? = nil,
+        isRecentlyRestored: Bool = false,
         coordinator: AppCoordinator,
         forceHoverState: Bool = false,
         transitionTracker: GalleryFilterTransitionTracker? = nil,
@@ -357,6 +362,8 @@ struct WallpaperCardView: View, Equatable {
         self.isSelected = isSelected
         self.isMultiSelected = isMultiSelected
         self.isActiveOnDesktop = isActiveOnDesktop
+        self.deletingMode = deletingMode
+        self.isRecentlyRestored = isRecentlyRestored
         self.coordinator = coordinator
         self.forceHoverState = forceHoverState
         self.transitionTracker = transitionTracker
@@ -370,6 +377,8 @@ struct WallpaperCardView: View, Equatable {
         lhs.isSelected == rhs.isSelected &&
         lhs.isMultiSelected == rhs.isMultiSelected &&
         lhs.isActiveOnDesktop == rhs.isActiveOnDesktop &&
+        lhs.deletingMode == rhs.deletingMode &&
+        lhs.isRecentlyRestored == rhs.isRecentlyRestored &&
         lhs.cardAspectRatio == rhs.cardAspectRatio &&
         lhs.cardMinWidth == rhs.cardMinWidth &&
         lhs.forceHoverState == rhs.forceHoverState &&
@@ -392,7 +401,49 @@ struct WallpaperCardView: View, Equatable {
     }
 
     private var effectiveHovering: Bool {
-        isHovering || forceHoverState
+        (isHovering || forceHoverState) && deletingMode == nil
+    }
+
+    private var isDeleting: Bool {
+        deletingMode != nil
+    }
+
+    @ViewBuilder
+    private func cardDissolveOverlay(for mode: DeletingWallpaperVisualMode) -> some View {
+        let tintColor: Color = (mode == .moveToTrash)
+            ? Color(hex: "#EF4444")
+            : Color(hex: "#6366F1")
+        let iconName: String = (mode == .moveToTrash) ? "trash.fill" : "minus.circle.fill"
+
+        ZStack {
+            LinearGradient(
+                colors: [
+                    tintColor.opacity(0.24),
+                    Color.black.opacity(0.32)
+                ],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+
+            ZStack {
+                Circle()
+                    .fill(.ultraThinMaterial)
+                    .frame(width: 40, height: 40)
+                    .overlay(
+                        Circle()
+                            .fill(tintColor.opacity(0.82))
+                    )
+                    .overlay(
+                        Circle()
+                            .strokeBorder(Color.white.opacity(0.34), lineWidth: 1)
+                    )
+                Image(systemName: iconName)
+                    .font(.system(size: 15, weight: .bold))
+                    .foregroundStyle(.white)
+            }
+            .shadow(color: tintColor.opacity(0.36), radius: 10, x: 0, y: 3)
+        }
+        .transition(.opacity)
     }
 
     private func handleImageAreaSingleClick() {
@@ -421,74 +472,113 @@ struct WallpaperCardView: View, Equatable {
         coordinator.applyWallpaperManually(item)
     }
 
+    private var cardBorderColor: Color {
+        if let deletingMode {
+            return deletingMode == .moveToTrash
+                ? Color(hex: "#EF4444").opacity(0.65)
+                : Color(hex: "#6366F1").opacity(0.65)
+        }
+        if isRecentlyRestored || isSelected || isMultiSelected {
+            return Color.accentColor
+        }
+        if isActiveOnDesktop {
+            return Color.green.opacity(0.75)
+        }
+        return effectiveHovering ? Color.primary.opacity(0.22) : Color.primary.opacity(0.09)
+    }
+
+    private var cardBorderLineWidth: CGFloat {
+        if isDeleting || isRecentlyRestored || isSelected || isMultiSelected {
+            return 2.5
+        }
+        return isActiveOnDesktop ? 1.8 : 1.0
+    }
+
+    private var cardPreviewBox: some View {
+        let shape = RoundedRectangle(cornerRadius: 11, style: .continuous)
+        let clippedThumb = Color.clear
+            .aspectRatio(cardAspectRatio, contentMode: .fit)
+            .overlay {
+                AsyncThumbnailView(
+                    fileURL: item.fileURL,
+                    fileHash: item.fileHash,
+                    primaryHex: item.primaryHex,
+                    tier: .grid,
+                    contentMode: .fill,
+                    focalPoint: item.resolvedFocalPoint
+                )
+                .scaleEffect(isDeleting ? 0.94 : (effectiveHovering ? 1.035 : 1.0))
+                .saturation(isDeleting ? 0.35 : 1.0)
+                .blur(radius: isDeleting ? 4.5 : 0)
+                .allowsHitTesting(false)
+            }
+            .overlay {
+                if let deletingMode {
+                    cardDissolveOverlay(for: deletingMode)
+                        .allowsHitTesting(false)
+                } else {
+                    cardBadgeAndHoverOverlay
+                }
+            }
+            .clipped()
+            .clipShape(shape)
+            .contentShape(shape)
+
+        return clippedThumb
+            .background {
+                if isSelected {
+                    QuickLookSelectedCardAnchor(wallpaperId: item.id)
+                }
+            }
+            .nativeCardClick(
+                identifier: "gallery.card.\(item.id.uuidString)",
+                onSingleClick: {
+                    handleImageAreaSingleClick()
+                },
+                onDoubleClick: {
+                    handleImageAreaDoubleClick()
+                }
+            )
+            .overlay(
+                shape
+                    .strokeBorder(cardBorderColor, lineWidth: cardBorderLineWidth)
+                    .allowsHitTesting(false)
+            )
+            .shadow(
+                color: isRecentlyRestored ? Color.accentColor.opacity(0.38) : .clear,
+                radius: isRecentlyRestored ? 10 : 0,
+                x: 0,
+                y: 2
+            )
+            .onHover { hovering in
+                hoverDebounceTask?.cancel()
+                if hovering {
+                    // 65ms 悬停驻留防抖：快速滚轮滑动掠过鼠标指针时零毛玻璃重建与零缩放抖动，停稳瞬间丝滑浮现
+                    hoverDebounceTask = Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 65_000_000)
+                        guard !Task.isCancelled else { return }
+                        withAnimation(.easeOut(duration: 0.15)) {
+                            isHovering = true
+                        }
+                    }
+                } else {
+                    hoverDebounceTask = nil
+                    if isHovering {
+                        withAnimation(.easeOut(duration: 0.12)) {
+                            isHovering = false
+                        }
+                    }
+                }
+            }
+            .contextMenu {
+                cardContextMenu
+            }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             // 确定性比例预览画幅框：视觉绘制与点击/悬停/右键热区均严格框在裁剪后的可见图片区域内，杜绝竖图或超宽图隐藏溢出区越界遮挡相邻卡片
-            Color.clear
-                .aspectRatio(cardAspectRatio, contentMode: .fit)
-                .overlay {
-                    AsyncThumbnailView(
-                        fileURL: item.fileURL,
-                        fileHash: item.fileHash,
-                        primaryHex: item.primaryHex,
-                        tier: .grid,
-                        contentMode: .fill,
-                        focalPoint: item.resolvedFocalPoint
-                    )
-                    .scaleEffect(effectiveHovering ? 1.035 : 1.0)
-                    .allowsHitTesting(false)
-                }
-                .overlay {
-                    cardBadgeAndHoverOverlay
-                }
-                .clipped()
-                .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
-                .contentShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
-                .background {
-                    if isSelected {
-                        QuickLookSelectedCardAnchor(wallpaperId: item.id)
-                    }
-                }
-                .nativeCardClick(
-                    identifier: "gallery.card.\(item.id.uuidString)",
-                    onSingleClick: {
-                        handleImageAreaSingleClick()
-                    },
-                    onDoubleClick: {
-                        handleImageAreaDoubleClick()
-                    }
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 11, style: .continuous)
-                        .strokeBorder(
-                            (isSelected || isMultiSelected) ? Color.accentColor : (isActiveOnDesktop ? Color.green.opacity(0.75) : (effectiveHovering ? Color.primary.opacity(0.22) : Color.primary.opacity(0.09))),
-                            lineWidth: (isSelected || isMultiSelected) ? 2.5 : (isActiveOnDesktop ? 1.8 : 1)
-                        )
-                        .allowsHitTesting(false)
-                )
-                .onHover { hovering in
-                    hoverDebounceTask?.cancel()
-                    if hovering {
-                        // 65ms 悬停驻留防抖：快速滚轮滑动掠过鼠标指针时零毛玻璃重建与零缩放抖动，停稳瞬间丝滑浮现
-                        hoverDebounceTask = Task { @MainActor in
-                            try? await Task.sleep(nanoseconds: 65_000_000)
-                            guard !Task.isCancelled else { return }
-                            withAnimation(.easeOut(duration: 0.15)) {
-                                isHovering = true
-                            }
-                        }
-                    } else {
-                        hoverDebounceTask = nil
-                        if isHovering {
-                            withAnimation(.easeOut(duration: 0.12)) {
-                                isHovering = false
-                            }
-                        }
-                    }
-                }
-                .contextMenu {
-                    cardContextMenu
-                }
+            cardPreviewBox
 
             // 卡片底部标题（优先展示原站原始命名）与画师/题材分类（零 GeometryReader，窄卡自动收起残缺画师名以保障标题可读性）
             HStack(spacing: 6) {
@@ -519,9 +609,10 @@ struct WallpaperCardView: View, Equatable {
             }
             .padding(.horizontal, 2)
         }
-        .opacity(hasEntered ? 1.0 : 0.0)
-        .scaleEffect(hasEntered ? 1.0 : 0.94)
-        .offset(y: hasEntered ? 0 : 6)
+        .opacity(isDeleting ? 0.06 : (hasEntered ? 1.0 : 0.0))
+        .scaleEffect(isDeleting ? 0.85 : (hasEntered ? 1.0 : 0.94))
+        .offset(y: isDeleting ? 7 : (hasEntered ? 0 : 6))
+        .allowsHitTesting(!isDeleting)
         .onAppear {
             if !hasEntered {
                 if transitionTracker?.shouldAnimateNewCardMount() == true {
@@ -978,26 +1069,28 @@ struct WallpaperCardView: View, Equatable {
         }
 
         Button {
-            coordinator.toggleGlobalBlock(item)
+            withAnimation(AuraWallAnimation.cardDeletionReflow) {
+                coordinator.toggleGlobalBlock(item)
+            }
         } label: {
             Label(item.isGlobalBlocked ? "从屏蔽列表恢复" : "移入屏蔽列表", systemImage: "eye.slash")
         }
 
         if item.storageType == .external {
             Button {
-                coordinator.removeExternalWallpaperReference(item)
+                coordinator.removeExternalWallpaperReferenceAnimated(item)
             } label: {
                 Label("从图库移除此引用（保留原文件）", systemImage: "minus.circle")
             }
 
             Button(role: .destructive) {
-                coordinator.deleteWallpaper(item, moveFileToTrash: true)
+                coordinator.deleteWallpaperAnimated(item, moveFileToTrash: true)
             } label: {
                 Label("删除原文件并移至废纸篓", systemImage: "trash")
             }
         } else {
             Button(role: .destructive) {
-                coordinator.deleteWallpaper(item, moveFileToTrash: true)
+                coordinator.deleteWallpaperAnimated(item, moveFileToTrash: true)
             } label: {
                 Label("删除壁纸并移至废纸篓", systemImage: "trash")
             }
