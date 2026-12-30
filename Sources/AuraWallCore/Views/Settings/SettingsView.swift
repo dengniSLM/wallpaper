@@ -204,6 +204,25 @@ public struct SettingsView: View {
 
             Divider().opacity(0.45)
 
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text("应用品牌图标（Logo）配色")
+                        .font(.system(size: 13))
+                    Spacer()
+                    Text("保持灵境玻璃视窗构图不变，同步更换应用内徽标与程序坞图标")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                }
+
+                HStack(spacing: 10) {
+                    ForEach(AppLogoStyle.allCases) { style in
+                        logoStyleOptionCard(style)
+                    }
+                }
+            }
+
+            Divider().opacity(0.45)
+
             Toggle("登录 macOS 时自动启动并驻留顶部菜单栏", isOn: Binding(
                 get: { launchAtLogin },
                 set: { val in
@@ -226,6 +245,75 @@ public struct SettingsView: View {
         }
         .padding(16)
         .glassCard(cornerRadius: 14)
+    }
+
+    @ViewBuilder
+    private func logoStyleOptionCard(_ style: AppLogoStyle) -> some View {
+        let isSelected = (coordinator.appLogoStyle == style)
+        Button {
+            withAnimation(AuraWallAnimation.pillMicro) {
+                coordinator.appLogoStyle = style
+            }
+        } label: {
+            HStack(spacing: 10) {
+                Group {
+                    switch style {
+                    case .dark:
+                        AuraWallLogoView(size: 36, paletteOverride: .dark)
+                    case .light:
+                        AuraWallLogoView(size: 36, paletteOverride: .light)
+                    case .followAppearance:
+                        ZStack {
+                            AuraWallLogoView(size: 25, paletteOverride: .dark)
+                                .offset(x: -5, y: -4)
+                            AuraWallLogoView(size: 26, paletteOverride: .light)
+                                .offset(x: 5, y: 4)
+                                .shadow(color: .black.opacity(0.16), radius: 2, x: -1, y: 1)
+                        }
+                        .frame(width: 36, height: 36)
+                    }
+                }
+                .shadow(color: .black.opacity(0.12), radius: 2.5, x: 0, y: 1)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 5) {
+                        Text(style.displayName)
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(isSelected ? Color.accentColor : Color.primary)
+                            .lineLimit(1)
+                        Image(systemName: style.iconName)
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(isSelected ? Color.accentColor : .secondary)
+                    }
+                    Text(style.subtitle)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 4)
+
+                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(isSelected ? Color.accentColor : Color.secondary.opacity(0.42))
+            }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 9)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .fill(isSelected ? Color.accentColor.opacity(0.11) : Color.primary.opacity(0.035))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .strokeBorder(
+                        isSelected ? Color.accentColor.opacity(0.72) : Color.primary.opacity(0.09),
+                        lineWidth: isSelected ? 1.4 : 1
+                    )
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(PressablePillButtonStyle())
     }
 
     private var defaultScheduleAndFallbackSection: some View {

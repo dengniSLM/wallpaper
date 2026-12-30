@@ -146,6 +146,7 @@ struct AuraWallMainApp: App {
                 }
             )
             .preferredColorScheme(coordinator.appAppearanceMode.preferredColorScheme)
+            .environment(\.appLogoStyle, coordinator.appLogoStyle)
         } label: {
             Image(nsImage: AuraWallBrandGraphics.menuBarTemplateImage())
                 .accessibilityLabel("AuraWall")

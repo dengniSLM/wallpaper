@@ -47,6 +47,7 @@ public struct MainWindowView: View {
                 .frame(width: 0, height: 0)
         )
         .preferredColorScheme(coordinator.appAppearanceMode.preferredColorScheme)
+        .environment(\.appLogoStyle, coordinator.appLogoStyle)
         .toolbar {
             ToolbarItem(placement: .navigation) {
                 Button {
@@ -146,6 +147,12 @@ public struct MainWindowView: View {
         }
         .onAppear {
             QuickLookPreviewCoordinator.shared.attach(to: coordinator)
+            coordinator.applyAppLogoToRuntime()
+        }
+        .onChange(of: colorScheme) { _, _ in
+            if coordinator.appLogoStyle == .followAppearance {
+                coordinator.applyAppLogoToRuntime()
+            }
         }
         .onDisappear {
             QuickLookPreviewCoordinator.shared.detach()

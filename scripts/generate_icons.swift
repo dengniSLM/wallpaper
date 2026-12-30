@@ -13,6 +13,13 @@ enum IconCanvasMode {
     case compactBadge
 }
 
+enum IconColorPalette: String {
+    /// 经典黑曜午夜深色系
+    case dark
+    /// 晴空冰晶晨曦浅色系
+    case light
+}
+
 /// 生成 Apple 原生连续曲率超椭圆 (Continuous Curvature Squircle) CGPath
 func continuousSquirclePath(in rect: CGRect, cornerRadius: CGFloat) -> CGPath {
     RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
@@ -60,7 +67,8 @@ func strokePathWithLinearGradient(
     ctx.restoreGState()
 }
 
-func renderIcon(size: Int, mode: IconCanvasMode = .macOSApp) -> Data? {
+func renderIcon(size: Int, mode: IconCanvasMode = .macOSApp, palette: IconColorPalette = .dark) -> Data? {
+    let isLight = (palette == .light)
     let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
     guard let ctx = CGContext(
         data: nil,
@@ -102,10 +110,16 @@ func renderIcon(size: Int, mode: IconCanvasMode = .macOSApp) -> Data? {
         ctx.setShadow(
             offset: CGSize(width: 0, height: -s * 0.018),
             blur: s * 0.036,
-            color: CGColor(srgbRed: 0.02, green: 0.03, blue: 0.10, alpha: 0.50)
+            color: isLight
+                ? CGColor(srgbRed: 0.16, green: 0.25, blue: 0.48, alpha: 0.26)
+                : CGColor(srgbRed: 0.02, green: 0.03, blue: 0.10, alpha: 0.50)
         )
         ctx.addPath(bgPath)
-        ctx.setFillColor(CGColor(srgbRed: 0.04, green: 0.06, blue: 0.16, alpha: 1.0))
+        ctx.setFillColor(
+            isLight
+                ? CGColor(srgbRed: 0.90, green: 0.94, blue: 0.99, alpha: 1.0)
+                : CGColor(srgbRed: 0.04, green: 0.06, blue: 0.16, alpha: 1.0)
+        )
         ctx.fillPath()
         ctx.restoreGState()
     }
@@ -115,8 +129,12 @@ func renderIcon(size: Int, mode: IconCanvasMode = .macOSApp) -> Data? {
     ctx.addPath(bgPath)
     ctx.clip()
 
-    // 3. 深邃黑曜午夜底板主渐变
-    let baseColors = [
+    // 3. 底板主渐变（深色黑曜午夜 vs 浅色珠光晴空冰雾）
+    let baseColors: [CGColor] = isLight ? [
+        CGColor(srgbRed: 0.955, green: 0.978, blue: 1.000, alpha: 1.0),
+        CGColor(srgbRed: 0.875, green: 0.928, blue: 0.995, alpha: 1.0),
+        CGColor(srgbRed: 0.835, green: 0.872, blue: 0.972, alpha: 1.0)
+    ] : [
         CGColor(srgbRed: 0.065, green: 0.095, blue: 0.235, alpha: 1.0),
         CGColor(srgbRed: 0.042, green: 0.058, blue: 0.155, alpha: 1.0),
         CGColor(srgbRed: 0.024, green: 0.030, blue: 0.085, alpha: 1.0)
@@ -130,11 +148,16 @@ func renderIcon(size: Int, mode: IconCanvasMode = .macOSApp) -> Data? {
         )
     }
 
-    // 4. 背板深处三色环境呼吸极光（滤色叠加营造液态深邃空间）
+    // 4. 背板深处环境呼吸极光
     ctx.saveGState()
-    ctx.setBlendMode(.screen)
+    ctx.setBlendMode(isLight ? .normal : .screen)
 
-    let ambientOrbs: [(center: CGPoint, radius: CGFloat, r: CGFloat, g: CGFloat, b: CGFloat, alpha: CGFloat)] = [
+    let ambientOrbs: [(center: CGPoint, radius: CGFloat, r: CGFloat, g: CGFloat, b: CGFloat, alpha: CGFloat)] = isLight ? [
+        (CGPoint(x: rect.minX + w * 0.20, y: rect.maxY - h * 0.18), w * 0.65, 0.26, 0.80, 0.96, 0.34),
+        (CGPoint(x: rect.maxX - w * 0.16, y: rect.maxY - h * 0.22), w * 0.70, 0.64, 0.50, 0.98, 0.30),
+        (CGPoint(x: rect.maxX - w * 0.20, y: rect.minY + h * 0.16), w * 0.62, 0.98, 0.56, 0.74, 0.32),
+        (CGPoint(x: rect.minX + w * 0.24, y: rect.minY + h * 0.18), w * 0.55, 0.36, 0.64, 0.98, 0.28)
+    ] : [
         // 左上冰川青灵光
         (CGPoint(x: rect.minX + w * 0.20, y: rect.maxY - h * 0.18), w * 0.65, 0.05, 0.74, 0.88, 0.44),
         // 右上霓虹紫罗兰光晕
@@ -177,7 +200,11 @@ func renderIcon(size: Int, mode: IconCanvasMode = .macOSApp) -> Data? {
                 width: w * sr * 2,
                 height: h * sr * 2
             )
-            ctx.setFillColor(CGColor(srgbRed: 0.92, green: 0.97, blue: 1.0, alpha: sa))
+            ctx.setFillColor(
+                isLight
+                    ? CGColor(srgbRed: 0.36, green: 0.54, blue: 0.86, alpha: sa * 0.85)
+                    : CGColor(srgbRed: 0.92, green: 0.97, blue: 1.0, alpha: sa)
+            )
             ctx.fillEllipse(in: dotRect)
         }
     }
@@ -198,15 +225,21 @@ func renderIcon(size: Int, mode: IconCanvasMode = .macOSApp) -> Data? {
         let backRadius = backW * 0.165
         let backPath = continuousSquirclePath(in: backLocalRect, cornerRadius: backRadius)
 
-        // 后层卡片深邃投影
+        // 后层卡片投影
         ctx.saveGState()
         ctx.setShadow(
             offset: CGSize(width: 0, height: -w * 0.018),
             blur: w * 0.038,
-            color: CGColor(srgbRed: 0.01, green: 0.02, blue: 0.08, alpha: 0.52)
+            color: isLight
+                ? CGColor(srgbRed: 0.18, green: 0.28, blue: 0.54, alpha: 0.20)
+                : CGColor(srgbRed: 0.01, green: 0.02, blue: 0.08, alpha: 0.52)
         )
         ctx.addPath(backPath)
-        ctx.setFillColor(CGColor(srgbRed: 0.15, green: 0.16, blue: 0.36, alpha: 0.48))
+        ctx.setFillColor(
+            isLight
+                ? CGColor(srgbRed: 0.95, green: 0.97, blue: 1.0, alpha: 0.72)
+                : CGColor(srgbRed: 0.15, green: 0.16, blue: 0.36, alpha: 0.48)
+        )
         ctx.fillPath()
         ctx.restoreGState()
 
@@ -214,7 +247,11 @@ func renderIcon(size: Int, mode: IconCanvasMode = .macOSApp) -> Data? {
         ctx.saveGState()
         ctx.addPath(backPath)
         ctx.clip()
-        let backGlassColors = [
+        let backGlassColors: [CGColor] = isLight ? [
+            CGColor(srgbRed: 0.48, green: 0.80, blue: 1.00, alpha: 0.52),
+            CGColor(srgbRed: 0.74, green: 0.56, blue: 0.98, alpha: 0.50),
+            CGColor(srgbRed: 0.99, green: 0.60, blue: 0.72, alpha: 0.58)
+        ] : [
             CGColor(srgbRed: 0.36, green: 0.72, blue: 0.98, alpha: 0.36),
             CGColor(srgbRed: 0.64, green: 0.36, blue: 0.96, alpha: 0.38),
             CGColor(srgbRed: 0.98, green: 0.48, blue: 0.58, alpha: 0.48)
@@ -229,11 +266,15 @@ func renderIcon(size: Int, mode: IconCanvasMode = .macOSApp) -> Data? {
         }
 
         // 后层卡片右上角暖琥珀金流光点染
-        let warmGlowColors = [
+        let warmGlowColors = (isLight ? [
+            CGColor(srgbRed: 1.0, green: 0.84, blue: 0.46, alpha: 0.62),
+            CGColor(srgbRed: 0.99, green: 0.58, blue: 0.74, alpha: 0.28),
+            CGColor(srgbRed: 0.72, green: 0.52, blue: 0.96, alpha: 0.0)
+        ] : [
             CGColor(srgbRed: 1.0, green: 0.78, blue: 0.36, alpha: 0.62),
             CGColor(srgbRed: 0.98, green: 0.42, blue: 0.64, alpha: 0.25),
             CGColor(srgbRed: 0.62, green: 0.28, blue: 0.88, alpha: 0.0)
-        ] as CFArray
+        ]) as CFArray
         if let warmRad = CGGradient(colorsSpace: colorSpace, colors: warmGlowColors, locations: [0.0, 0.52, 1.0]) {
             let glowPt = CGPoint(x: backLocalRect.maxX - backW * 0.20, y: backLocalRect.maxY - backH * 0.24)
             ctx.drawRadialGradient(
@@ -250,7 +291,11 @@ func renderIcon(size: Int, mode: IconCanvasMode = .macOSApp) -> Data? {
             ctx,
             path: backPath,
             lineWidth: max(1.0, w * (isMicro ? 0.018 : 0.0115)),
-            colors: [
+            colors: isLight ? [
+                CGColor(srgbRed: 1.00, green: 1.00, blue: 1.00, alpha: 0.94),
+                CGColor(srgbRed: 0.84, green: 0.74, blue: 1.00, alpha: 0.70),
+                CGColor(srgbRed: 1.00, green: 0.78, blue: 0.72, alpha: 0.65)
+            ] : [
                 CGColor(srgbRed: 0.90, green: 0.97, blue: 1.0, alpha: 0.72),
                 CGColor(srgbRed: 0.82, green: 0.64, blue: 1.0, alpha: 0.46),
                 CGColor(srgbRed: 1.0, green: 0.72, blue: 0.62, alpha: 0.36)
@@ -275,15 +320,21 @@ func renderIcon(size: Int, mode: IconCanvasMode = .macOSApp) -> Data? {
     let winRadius = winW * 0.152
     let winPath = continuousSquirclePath(in: winRect, cornerRadius: winRadius)
 
-    // 6.1 主视窗深邃立体悬浮阴影（与后层玻璃卡拉开强烈 3D 景深）
+    // 6.1 主视窗立体悬浮阴影（与后层玻璃卡拉开强烈 3D 景深）
     ctx.saveGState()
     ctx.setShadow(
         offset: CGSize(width: w * 0.006, height: -w * 0.030),
         blur: w * 0.058,
-        color: CGColor(srgbRed: 0.01, green: 0.015, blue: 0.06, alpha: 0.76)
+        color: isLight
+            ? CGColor(srgbRed: 0.12, green: 0.22, blue: 0.46, alpha: 0.32)
+            : CGColor(srgbRed: 0.01, green: 0.015, blue: 0.06, alpha: 0.76)
     )
     ctx.addPath(winPath)
-    ctx.setFillColor(CGColor(srgbRed: 0.08, green: 0.12, blue: 0.26, alpha: 0.96))
+    ctx.setFillColor(
+        isLight
+            ? CGColor(srgbRed: 0.94, green: 0.97, blue: 1.00, alpha: 0.97)
+            : CGColor(srgbRed: 0.08, green: 0.12, blue: 0.26, alpha: 0.96)
+    )
     ctx.fillPath()
     ctx.restoreGState()
 
@@ -292,7 +343,11 @@ func renderIcon(size: Int, mode: IconCanvasMode = .macOSApp) -> Data? {
     ctx.addPath(winPath)
     ctx.clip()
 
-    let frostColors = [
+    let frostColors: [CGColor] = isLight ? [
+        CGColor(srgbRed: 1.00, green: 1.00, blue: 1.00, alpha: 0.88),
+        CGColor(srgbRed: 0.82, green: 0.90, blue: 0.99, alpha: 0.65),
+        CGColor(srgbRed: 0.91, green: 0.85, blue: 0.99, alpha: 0.72)
+    ] : [
         CGColor(srgbRed: 0.78, green: 0.92, blue: 1.0, alpha: 0.36),
         CGColor(srgbRed: 0.34, green: 0.46, blue: 0.80, alpha: 0.22),
         CGColor(srgbRed: 0.62, green: 0.44, blue: 0.88, alpha: 0.30)
@@ -315,12 +370,16 @@ func renderIcon(size: Int, mode: IconCanvasMode = .macOSApp) -> Data? {
         let dotR = winW * 0.0115
         let dotStartX = winRect.minX + winRadius * 0.68
         let dotGap = winW * 0.035
-        let dotAlphas: [CGFloat] = [0.82, 0.58, 0.38]
+        let dotAlphas: [CGFloat] = isLight ? [0.76, 0.54, 0.36] : [0.82, 0.58, 0.38]
 
         for i in 0..<3 {
             let cx = dotStartX + CGFloat(i) * dotGap
             let dRect = CGRect(x: cx - dotR, y: dotY - dotR, width: dotR * 2, height: dotR * 2)
-            ctx.setFillColor(CGColor(srgbRed: 0.95, green: 0.98, blue: 1.0, alpha: dotAlphas[i]))
+            ctx.setFillColor(
+                isLight
+                    ? CGColor(srgbRed: 0.30, green: 0.45, blue: 0.72, alpha: dotAlphas[i])
+                    : CGColor(srgbRed: 0.95, green: 0.98, blue: 1.0, alpha: dotAlphas[i])
+            )
             ctx.fillEllipse(in: dRect)
         }
     }
@@ -342,8 +401,12 @@ func renderIcon(size: Int, mode: IconCanvasMode = .macOSApp) -> Data? {
     let aw = artRect.width
     let ah = artRect.height
 
-    // (a) 画心深邃星夜至拂晓天际底色
-    let skyColors = [
+    // (a) 画心天空底色（深色星夜拂晓 vs 浅色晴空晨霞）
+    let skyColors: [CGColor] = isLight ? [
+        CGColor(srgbRed: 0.38, green: 0.68, blue: 0.97, alpha: 1.0),
+        CGColor(srgbRed: 0.60, green: 0.78, blue: 0.99, alpha: 1.0),
+        CGColor(srgbRed: 0.85, green: 0.73, blue: 0.96, alpha: 1.0)
+    ] : [
         CGColor(srgbRed: 0.035, green: 0.060, blue: 0.19, alpha: 1.0),
         CGColor(srgbRed: 0.09, green: 0.14, blue: 0.39, alpha: 1.0),
         CGColor(srgbRed: 0.24, green: 0.14, blue: 0.44, alpha: 1.0)
@@ -360,11 +423,15 @@ func renderIcon(size: Int, mode: IconCanvasMode = .macOSApp) -> Data? {
     // (b) 地平线晨曦暖金玫粉光晕（冷暖交融增强通透感）
     do {
         let dawnCenter = CGPoint(x: artRect.minX + aw * 0.68, y: artRect.minY + ah * 0.28)
-        let dawnColors = [
+        let dawnColors = (isLight ? [
+            CGColor(srgbRed: 1.00, green: 0.90, blue: 0.58, alpha: 0.92),
+            CGColor(srgbRed: 0.99, green: 0.58, blue: 0.76, alpha: 0.55),
+            CGColor(srgbRed: 0.76, green: 0.56, blue: 0.94, alpha: 0.0)
+        ] : [
             CGColor(srgbRed: 1.0, green: 0.82, blue: 0.44, alpha: 0.86),
             CGColor(srgbRed: 0.96, green: 0.40, blue: 0.66, alpha: 0.50),
             CGColor(srgbRed: 0.46, green: 0.20, blue: 0.70, alpha: 0.0)
-        ] as CFArray
+        ]) as CFArray
         if let dawnRad = CGGradient(colorsSpace: colorSpace, colors: dawnColors, locations: [0.0, 0.42, 1.0]) {
             ctx.drawRadialGradient(
                 dawnRad,
@@ -377,7 +444,7 @@ func renderIcon(size: Int, mode: IconCanvasMode = .macOSApp) -> Data? {
 
     // (c) 多层丝绸极光帷幕流带（灵动 S 波浪升腾汇聚向右上星芒，无生硬实线白边）
     ctx.saveGState()
-    ctx.setBlendMode(.screen)
+    ctx.setBlendMode(isLight ? .normal : .screen)
 
     // 第一道后景幻紫洋红极光纱幕
     do {
@@ -399,7 +466,11 @@ func renderIcon(size: Int, mode: IconCanvasMode = .macOSApp) -> Data? {
         ctx.saveGState()
         ctx.addPath(p)
         ctx.clip()
-        let ribbon2Colors = [
+        let ribbon2Colors: [CGColor] = isLight ? [
+            CGColor(srgbRed: 0.95, green: 0.48, blue: 0.80, alpha: 0.55),
+            CGColor(srgbRed: 0.68, green: 0.48, blue: 0.98, alpha: 0.45),
+            CGColor(srgbRed: 0.44, green: 0.64, blue: 0.98, alpha: 0.0)
+        ] : [
             CGColor(srgbRed: 0.96, green: 0.34, blue: 0.74, alpha: 0.66),
             CGColor(srgbRed: 0.64, green: 0.32, blue: 0.98, alpha: 0.52),
             CGColor(srgbRed: 0.32, green: 0.38, blue: 0.96, alpha: 0.0)
@@ -415,7 +486,7 @@ func renderIcon(size: Int, mode: IconCanvasMode = .macOSApp) -> Data? {
         ctx.restoreGState()
     }
 
-    // 第二道主极光丝绸帷幕（翡翠极光青 → 冰川亮蓝 → 霓虹紫罗兰，大落差优雅波峰）
+    // 第二道主极光丝绸帷幕
     do {
         let startB = CGPoint(x: artRect.minX - aw * 0.06, y: artRect.minY + ah * 0.18)
         let endB = CGPoint(x: artRect.maxX + aw * 0.06, y: artRect.minY + ah * 0.76)
@@ -436,7 +507,11 @@ func renderIcon(size: Int, mode: IconCanvasMode = .macOSApp) -> Data? {
         ctx.saveGState()
         ctx.addPath(curtain)
         ctx.clip()
-        let ribbon1Colors = [
+        let ribbon1Colors: [CGColor] = isLight ? [
+            CGColor(srgbRed: 0.16, green: 0.90, blue: 0.84, alpha: 0.76),
+            CGColor(srgbRed: 0.30, green: 0.76, blue: 1.00, alpha: 0.56),
+            CGColor(srgbRed: 0.58, green: 0.62, blue: 1.00, alpha: 0.0)
+        ] : [
             CGColor(srgbRed: 0.18, green: 0.96, blue: 0.82, alpha: 0.90),
             CGColor(srgbRed: 0.16, green: 0.74, blue: 0.99, alpha: 0.62),
             CGColor(srgbRed: 0.48, green: 0.36, blue: 0.98, alpha: 0.0)
@@ -451,7 +526,7 @@ func renderIcon(size: Int, mode: IconCanvasMode = .macOSApp) -> Data? {
         }
         ctx.restoreGState()
 
-        // 第三道极光核心柔光窄带（下缘明亮、向上纵向羽化为零，消除分界线，呈现真实极光丝绒感）
+        // 第三道极光核心柔光窄带
         let coreBand = CGMutablePath()
         coreBand.move(to: startB)
         coreBand.addCurve(to: endB, control1: c1B, control2: c2B)
@@ -466,7 +541,11 @@ func renderIcon(size: Int, mode: IconCanvasMode = .macOSApp) -> Data? {
         ctx.saveGState()
         ctx.addPath(coreBand)
         ctx.clip()
-        let coreColors = [
+        let coreColors: [CGColor] = isLight ? [
+            CGColor(srgbRed: 0.90, green: 1.00, blue: 0.98, alpha: 0.82),
+            CGColor(srgbRed: 0.80, green: 0.95, blue: 1.00, alpha: 0.38),
+            CGColor(srgbRed: 0.84, green: 0.80, blue: 1.00, alpha: 0.0)
+        ] : [
             CGColor(srgbRed: 0.56, green: 1.0, blue: 0.92, alpha: 0.78),
             CGColor(srgbRed: 0.58, green: 0.90, blue: 1.0, alpha: 0.32),
             CGColor(srgbRed: 0.72, green: 0.65, blue: 1.0, alpha: 0.0)
@@ -497,11 +576,15 @@ func renderIcon(size: Int, mode: IconCanvasMode = .macOSApp) -> Data? {
         farHill.closeSubpath()
 
         ctx.addPath(farHill)
-        ctx.setFillColor(CGColor(srgbRed: 0.10, green: 0.16, blue: 0.36, alpha: 0.80))
+        ctx.setFillColor(
+            isLight
+                ? CGColor(srgbRed: 0.44, green: 0.60, blue: 0.88, alpha: 0.85)
+                : CGColor(srgbRed: 0.10, green: 0.16, blue: 0.36, alpha: 0.80)
+        )
         ctx.fillPath()
     }
 
-    // 近景黑曜山脊 + 极光冰青轮廓光
+    // 近景山脊 + 极光冰青轮廓光
     do {
         let nearRidgeTop = CGMutablePath()
         nearRidgeTop.move(to: CGPoint(x: artRect.minX, y: artRect.minY + ah * 0.25))
@@ -518,14 +601,22 @@ func renderIcon(size: Int, mode: IconCanvasMode = .macOSApp) -> Data? {
         nearHill.closeSubpath()
 
         ctx.addPath(nearHill)
-        ctx.setFillColor(CGColor(srgbRed: 0.032, green: 0.048, blue: 0.138, alpha: 0.96))
+        ctx.setFillColor(
+            isLight
+                ? CGColor(srgbRed: 0.24, green: 0.38, blue: 0.70, alpha: 0.95)
+                : CGColor(srgbRed: 0.032, green: 0.048, blue: 0.138, alpha: 0.96)
+        )
         ctx.fillPath()
 
         strokePathWithLinearGradient(
             ctx,
             path: nearRidgeTop,
             lineWidth: max(0.8, aw * 0.011),
-            colors: [
+            colors: isLight ? [
+                CGColor(srgbRed: 0.82, green: 0.99, blue: 1.00, alpha: 0.86),
+                CGColor(srgbRed: 0.82, green: 0.88, blue: 1.00, alpha: 0.58),
+                CGColor(srgbRed: 1.00, green: 0.86, blue: 0.74, alpha: 0.68)
+            ] : [
                 CGColor(srgbRed: 0.36, green: 0.96, blue: 0.94, alpha: 0.58),
                 CGColor(srgbRed: 0.56, green: 0.68, blue: 1.0, alpha: 0.32),
                 CGColor(srgbRed: 0.98, green: 0.68, blue: 0.52, alpha: 0.36)
@@ -539,17 +630,21 @@ func renderIcon(size: Int, mode: IconCanvasMode = .macOSApp) -> Data? {
 
     ctx.restoreGState() // 结束 artPath 画心裁剪
 
-    // 画心内嵌玻璃微边框（塑造镶嵌在玻璃面板中的精密槽位质感）
+    // 画心内嵌玻璃微边框
     ctx.addPath(artPath)
-    ctx.setStrokeColor(CGColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.18))
+    ctx.setStrokeColor(
+        isLight
+            ? CGColor(srgbRed: 0.42, green: 0.58, blue: 0.86, alpha: 0.24)
+            : CGColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.18)
+    )
     ctx.setLineWidth(max(0.8, w * 0.0055))
     ctx.strokePath()
 
     // 6.5 视窗表面柔和 Liquid Glass 镜面掠光 (Soft Specular Glass Sheen)
     do {
         let sheenColors = [
-            CGColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.19),
-            CGColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.05),
+            CGColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: isLight ? 0.38 : 0.19),
+            CGColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: isLight ? 0.10 : 0.05),
             CGColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.0)
         ]
         if let sheenGrad = CGGradient(colorsSpace: colorSpace, colors: sheenColors as CFArray, locations: [0.0, 0.42, 1.0]) {
@@ -569,7 +664,12 @@ func renderIcon(size: Int, mode: IconCanvasMode = .macOSApp) -> Data? {
         ctx,
         path: winPath,
         lineWidth: max(1.1, w * (isMicro ? 0.024 : 0.015)),
-        colors: [
+        colors: isLight ? [
+            CGColor(srgbRed: 1.00, green: 1.00, blue: 1.00, alpha: 0.98),
+            CGColor(srgbRed: 0.62, green: 0.86, blue: 1.00, alpha: 0.82),
+            CGColor(srgbRed: 0.60, green: 0.68, blue: 0.96, alpha: 0.52),
+            CGColor(srgbRed: 0.98, green: 0.76, blue: 0.90, alpha: 0.75)
+        ] : [
             CGColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.94),
             CGColor(srgbRed: 0.58, green: 0.94, blue: 1.0, alpha: 0.62),
             CGColor(srgbRed: 0.48, green: 0.54, blue: 0.96, alpha: 0.28),
@@ -593,12 +693,16 @@ func renderIcon(size: Int, mode: IconCanvasMode = .macOSApp) -> Data? {
 
         // 星芒多层弥散光晕
         ctx.saveGState()
-        ctx.setBlendMode(.screen)
-        let haloColors = [
+        ctx.setBlendMode(isLight ? .normal : .screen)
+        let haloColors = (isLight ? [
+            CGColor(srgbRed: 1.00, green: 1.00, blue: 1.00, alpha: 0.75),
+            CGColor(srgbRed: 0.36, green: 0.82, blue: 1.00, alpha: 0.32),
+            CGColor(srgbRed: 0.62, green: 0.52, blue: 1.00, alpha: 0.0)
+        ] : [
             CGColor(srgbRed: 0.90, green: 0.99, blue: 1.0, alpha: 0.85),
             CGColor(srgbRed: 0.38, green: 0.88, blue: 1.0, alpha: 0.34),
             CGColor(srgbRed: 0.62, green: 0.46, blue: 1.0, alpha: 0.0)
-        ] as CFArray
+        ]) as CFArray
         if let haloRad = CGGradient(colorsSpace: colorSpace, colors: haloColors, locations: [0.0, 0.42, 1.0]) {
             ctx.drawRadialGradient(
                 haloRad,
@@ -615,7 +719,9 @@ func renderIcon(size: Int, mode: IconCanvasMode = .macOSApp) -> Data? {
         ctx.setShadow(
             offset: CGSize(width: 0, height: -w * 0.009),
             blur: w * 0.024,
-            color: CGColor(srgbRed: 0.03, green: 0.09, blue: 0.28, alpha: 0.62)
+            color: isLight
+                ? CGColor(srgbRed: 0.14, green: 0.32, blue: 0.68, alpha: 0.44)
+                : CGColor(srgbRed: 0.03, green: 0.09, blue: 0.28, alpha: 0.62)
         )
         ctx.addPath(starPath)
         ctx.setFillColor(CGColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 1.0))
@@ -652,20 +758,37 @@ func renderIcon(size: Int, mode: IconCanvasMode = .macOSApp) -> Data? {
                 armY: armY * 0.34,
                 waist: waist * 0.36
             )
+            ctx.saveGState()
+            if isLight {
+                ctx.setShadow(
+                    offset: CGSize(width: 0, height: -w * 0.005),
+                    blur: w * 0.014,
+                    color: CGColor(srgbRed: 0.14, green: 0.32, blue: 0.68, alpha: 0.36)
+                )
+            }
             ctx.addPath(subPath)
-            ctx.setFillColor(CGColor(srgbRed: 0.88, green: 0.99, blue: 1.0, alpha: 0.92))
+            ctx.setFillColor(
+                isLight
+                    ? CGColor(srgbRed: 0.96, green: 0.99, blue: 1.0, alpha: 0.96)
+                    : CGColor(srgbRed: 0.88, green: 0.99, blue: 1.0, alpha: 0.92)
+            )
             ctx.fillPath()
+            ctx.restoreGState()
         }
     }
 
     ctx.restoreGState() // 结束主超椭圆背板裁剪
 
-    // 8. 背板外缘顶部金属玻璃高光倒角（Apple 图标经典 45° 顶光内沿）
+    // 8. 背板外缘顶部金属玻璃高光倒角
     strokePathWithLinearGradient(
         ctx,
         path: bgPath,
         lineWidth: max(1.0, w * (isMicro ? 0.022 : 0.013)),
-        colors: [
+        colors: isLight ? [
+            CGColor(srgbRed: 0.66, green: 0.80, blue: 0.96, alpha: 0.62),
+            CGColor(srgbRed: 0.56, green: 0.72, blue: 0.95, alpha: 0.50),
+            CGColor(srgbRed: 0.74, green: 0.62, blue: 0.92, alpha: 0.58)
+        ] : [
             CGColor(srgbRed: 0.88, green: 0.96, blue: 1.0, alpha: 0.52),
             CGColor(srgbRed: 0.45, green: 0.62, blue: 0.98, alpha: 0.20),
             CGColor(srgbRed: 0.72, green: 0.42, blue: 0.88, alpha: 0.28)
@@ -693,11 +816,8 @@ for sz in [16, 32, 48, 128] {
     }
 }
 
-// 2. 生成 macOS AppIcon.iconset 并打包 .icns + README 官方高清展示图 AppLogo.png
+// 2. 生成深色系（默认）与浅色系两套 macOS .icns 应用图标及官方高清展示图
 let resDir = root.appendingPathComponent("assets", isDirectory: true)
-let iconsetDir = resDir.appendingPathComponent("AppIcon.iconset", isDirectory: true)
-try? fm.removeItem(at: iconsetDir)
-try fm.createDirectory(at: iconsetDir, withIntermediateDirectories: true)
 
 let iconSpecs: [(String, Int)] = [
     ("icon_16x16.png", 16),
@@ -712,21 +832,30 @@ let iconSpecs: [(String, Int)] = [
     ("icon_512x512@2x.png", 1024)
 ]
 
-for (name, px) in iconSpecs {
-    if let png = renderIcon(size: px, mode: .macOSApp) {
-        try png.write(to: iconsetDir.appendingPathComponent(name))
+func buildIconAssets(palette: IconColorPalette, icnsName: String, logoName: String) throws {
+    let iconsetDir = resDir.appendingPathComponent("\(icnsName).iconset", isDirectory: true)
+    try? fm.removeItem(at: iconsetDir)
+    try fm.createDirectory(at: iconsetDir, withIntermediateDirectories: true)
+
+    for (name, px) in iconSpecs {
+        if let png = renderIcon(size: px, mode: .macOSApp, palette: palette) {
+            try png.write(to: iconsetDir.appendingPathComponent(name))
+        }
     }
+
+    if let readmeLogo = renderIcon(size: 512, mode: .macOSApp, palette: palette) {
+        try readmeLogo.write(to: resDir.appendingPathComponent(logoName))
+    }
+
+    let icnsOutput = resDir.appendingPathComponent("\(icnsName).icns")
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: "/usr/bin/iconutil")
+    proc.arguments = ["-c", "icns", iconsetDir.path, "-o", icnsOutput.path]
+    try proc.run()
+    proc.waitUntilExit()
+    try? fm.removeItem(at: iconsetDir)
 }
 
-if let readmeLogo = renderIcon(size: 512, mode: .macOSApp) {
-    try readmeLogo.write(to: resDir.appendingPathComponent("AppLogo.png"))
-}
-
-let icnsOutput = resDir.appendingPathComponent("AppIcon.icns")
-let proc = Process()
-proc.executableURL = URL(fileURLWithPath: "/usr/bin/iconutil")
-proc.arguments = ["-c", "icns", iconsetDir.path, "-o", icnsOutput.path]
-try proc.run()
-proc.waitUntilExit()
-try? fm.removeItem(at: iconsetDir)
-print("Successfully generated Liquid Glass AppIcon.icns, AppLogo.png, and extension icons.")
+try buildIconAssets(palette: .dark, icnsName: "AppIcon", logoName: "AppLogo.png")
+try buildIconAssets(palette: .light, icnsName: "AppIconLight", logoName: "AppLogoLight.png")
+print("Successfully generated Liquid Glass dark & light AppIcon(.icns), AppLogo(.png), and extension icons.")

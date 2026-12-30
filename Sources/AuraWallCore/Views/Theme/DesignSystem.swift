@@ -1040,20 +1040,57 @@ public struct ToastBannerView: View {
 
 @MainActor
 public enum AuraWallBrandGraphics {
-    private static var logoCache: [Int: NSImage] = [:]
+    public enum CanvasMode: String, Sendable {
+        /// macOS 标准应用图标网格（遵循 Apple HIG ~80.5% 连续超椭圆主体占比 + 立体悬浮底阴影）
+        case macOSApp
+        /// 界面内嵌紧凑徽标（满幅高占比，确保侧边栏与弹窗小尺寸依然锐利饱满）
+        case compactBadge
+    }
+
+    private static var logoCache: [String: NSImage] = [:]
+    private static var appIconCache: [BrandLogoPalette: NSImage] = [:]
     private static var cachedMenuBarIcon: NSImage?
 
-    /// 获取指定逻辑尺寸的 Retina (@2x) 灵境玻璃视窗品牌彩色徽标（内存缓存零重复渲染开销）
-    public static func brandLogoImage(pointSize: CGFloat) -> NSImage {
+    /// 获取指定逻辑尺寸与色系调色板的 Retina (@2x) 灵境玻璃视窗品牌彩色徽标（内存缓存零重复渲染开销）
+    public static func brandLogoImage(pointSize: CGFloat, palette: BrandLogoPalette = .dark) -> NSImage {
         let px = max(32, Int(round(pointSize * 2.0)))
-        if let cached = logoCache[px] {
+        let cacheKey = "badge_\(palette.rawValue)_\(px)"
+        if let cached = logoCache[cacheKey] {
             return cached
         }
-        guard let cgImg = renderLiquidGlassCGImage(pixelSize: px) else {
+        guard let cgImg = renderLiquidGlassCGImage(pixelSize: px, palette: palette, mode: .compactBadge) else {
             return NSImage(systemSymbolName: "sparkles.rectangle.stack.fill", accessibilityDescription: "AuraWall") ?? NSImage()
         }
         let img = NSImage(cgImage: cgImg, size: NSSize(width: pointSize, height: pointSize))
-        logoCache[px] = img
+        logoCache[cacheKey] = img
+        return img
+    }
+
+    /// 获取符合 Apple HIG 留白与立体悬浮阴影的 macOS 程序坞（Dock）应用图标（优先读取内置 .icns，回退同源矢量高清渲染）
+    public static func appIconImage(palette: BrandLogoPalette, pointSize: CGFloat = 512) -> NSImage {
+        if pointSize == 512, let cached = appIconCache[palette] {
+            return cached
+        }
+        let resourceName = (palette == .light) ? "AppIconLight" : "AppIcon"
+        if pointSize == 512,
+           let icnsURL = Bundle.main.url(forResource: resourceName, withExtension: "icns"),
+           let bundled = NSImage(contentsOf: icnsURL) {
+            appIconCache[palette] = bundled
+            return bundled
+        }
+        let px = max(64, Int(round(pointSize * 2.0)))
+        let cacheKey = "app_\(palette.rawValue)_\(px)"
+        if let cached = logoCache[cacheKey] {
+            return cached
+        }
+        guard let cgImg = renderLiquidGlassCGImage(pixelSize: px, palette: palette, mode: .macOSApp) else {
+            return brandLogoImage(pointSize: pointSize, palette: palette)
+        }
+        let img = NSImage(cgImage: cgImg, size: NSSize(width: pointSize, height: pointSize))
+        logoCache[cacheKey] = img
+        if pointSize == 512 {
+            appIconCache[palette] = img
+        }
         return img
     }
 
@@ -1153,7 +1190,12 @@ public enum AuraWallBrandGraphics {
         ctx.restoreGState()
     }
 
-    private static func renderLiquidGlassCGImage(pixelSize: Int) -> CGImage? {
+    public static func renderLiquidGlassCGImage(
+        pixelSize: Int,
+        palette: BrandLogoPalette = .dark,
+        mode: CanvasMode = .compactBadge
+    ) -> CGImage? {
+        let isLight = (palette == .light)
         guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
               let ctx = CGContext(
                   data: nil,
@@ -1171,18 +1213,49 @@ public enum AuraWallBrandGraphics {
 
         let s = CGFloat(pixelSize)
         let isMicro = (pixelSize <= 48)
-        let pad = max(1.0, round(s * 0.03))
-        let rect = CGRect(x: pad, y: pad, width: s - pad * 2, height: s - pad * 2)
+        let rect: CGRect
+        switch mode {
+        case .macOSApp:
+            let pad = s * 0.09765625
+            let yBias = s * 0.008
+            rect = CGRect(x: pad, y: pad + yBias, width: s - pad * 2, height: s - pad * 2)
+        case .compactBadge:
+            let pad = max(1.0, round(s * 0.03))
+            rect = CGRect(x: pad, y: pad, width: s - pad * 2, height: s - pad * 2)
+        }
         let w = rect.width
         let h = rect.height
         let bgPath = RoundedRectangle(cornerRadius: w * 0.228, style: .continuous).path(in: rect).cgPath
+
+        if mode == .macOSApp && pixelSize >= 32 {
+            ctx.saveGState()
+            ctx.setShadow(
+                offset: CGSize(width: 0, height: -s * 0.018),
+                blur: s * 0.036,
+                color: isLight
+                    ? CGColor(srgbRed: 0.16, green: 0.25, blue: 0.48, alpha: 0.26)
+                    : CGColor(srgbRed: 0.02, green: 0.03, blue: 0.10, alpha: 0.50)
+            )
+            ctx.addPath(bgPath)
+            ctx.setFillColor(
+                isLight
+                    ? CGColor(srgbRed: 0.90, green: 0.94, blue: 0.99, alpha: 1.0)
+                    : CGColor(srgbRed: 0.04, green: 0.06, blue: 0.16, alpha: 1.0)
+            )
+            ctx.fillPath()
+            ctx.restoreGState()
+        }
 
         ctx.saveGState()
         ctx.addPath(bgPath)
         ctx.clip()
 
-        // 1. 黑曜午夜基底 + 环境呼吸极光
-        let baseColors = [
+        // 1. 底板主渐变（深色黑曜午夜 vs 浅色珠光晴空冰雾） + 环境呼吸极光
+        let baseColors: [CGColor] = isLight ? [
+            CGColor(srgbRed: 0.955, green: 0.978, blue: 1.000, alpha: 1.0),
+            CGColor(srgbRed: 0.875, green: 0.928, blue: 0.995, alpha: 1.0),
+            CGColor(srgbRed: 0.835, green: 0.872, blue: 0.972, alpha: 1.0)
+        ] : [
             CGColor(srgbRed: 0.065, green: 0.095, blue: 0.235, alpha: 1.0),
             CGColor(srgbRed: 0.042, green: 0.058, blue: 0.155, alpha: 1.0),
             CGColor(srgbRed: 0.024, green: 0.030, blue: 0.085, alpha: 1.0)
@@ -1192,16 +1265,22 @@ public enum AuraWallBrandGraphics {
         }
 
         ctx.saveGState()
-        ctx.setBlendMode(.screen)
-        let orbs: [(CGPoint, CGFloat, CGFloat, CGFloat, CGFloat, CGFloat)] = [
+        ctx.setBlendMode(isLight ? .normal : .screen)
+        let orbs: [(CGPoint, CGFloat, CGFloat, CGFloat, CGFloat, CGFloat)] = isLight ? [
+            (CGPoint(x: rect.minX + w * 0.20, y: rect.maxY - h * 0.18), w * 0.65, 0.26, 0.80, 0.96, 0.34),
+            (CGPoint(x: rect.maxX - w * 0.16, y: rect.maxY - h * 0.22), w * 0.70, 0.64, 0.50, 0.98, 0.30),
+            (CGPoint(x: rect.maxX - w * 0.20, y: rect.minY + h * 0.16), w * 0.62, 0.98, 0.56, 0.74, 0.32),
+            (CGPoint(x: rect.minX + w * 0.24, y: rect.minY + h * 0.18), w * 0.55, 0.36, 0.64, 0.98, 0.28)
+        ] : [
             (CGPoint(x: rect.minX + w * 0.20, y: rect.maxY - h * 0.18), w * 0.65, 0.05, 0.74, 0.88, 0.44),
             (CGPoint(x: rect.maxX - w * 0.16, y: rect.maxY - h * 0.22), w * 0.70, 0.52, 0.24, 0.96, 0.50),
-            (CGPoint(x: rect.maxX - w * 0.20, y: rect.minY + h * 0.16), w * 0.62, 0.95, 0.34, 0.58, 0.38)
+            (CGPoint(x: rect.maxX - w * 0.20, y: rect.minY + h * 0.16), w * 0.62, 0.95, 0.34, 0.58, 0.38),
+            (CGPoint(x: rect.minX + w * 0.24, y: rect.minY + h * 0.18), w * 0.55, 0.14, 0.38, 0.94, 0.34)
         ]
         for (center, rad, r, g, b, a) in orbs {
             let cs = [
                 CGColor(srgbRed: r, green: g, blue: b, alpha: a),
-                CGColor(srgbRed: r, green: g, blue: b, alpha: a * 0.35),
+                CGColor(srgbRed: r, green: g, blue: b, alpha: a * 0.36),
                 CGColor(srgbRed: r, green: g, blue: b, alpha: 0.0)
             ] as CFArray
             if let rg = CGGradient(colorsSpace: colorSpace, colors: cs, locations: [0.0, 0.48, 1.0]) {
@@ -1209,6 +1288,24 @@ public enum AuraWallBrandGraphics {
             }
         }
         ctx.restoreGState()
+
+        if pixelSize >= 128 {
+            let tinyStars: [(CGFloat, CGFloat, CGFloat, CGFloat)] = [
+                (0.18, 0.84, 0.0045, 0.42),
+                (0.28, 0.88, 0.0032, 0.28),
+                (0.84, 0.26, 0.0040, 0.34),
+                (0.15, 0.28, 0.0035, 0.26)
+            ]
+            for (sx, sy, sr, sa) in tinyStars {
+                let dotRect = CGRect(x: rect.minX + w * sx - w * sr, y: rect.minY + h * sy - h * sr, width: w * sr * 2, height: h * sr * 2)
+                ctx.setFillColor(
+                    isLight
+                        ? CGColor(srgbRed: 0.36, green: 0.54, blue: 0.86, alpha: sa * 0.85)
+                        : CGColor(srgbRed: 0.92, green: 0.97, blue: 1.0, alpha: sa)
+                )
+                ctx.fillEllipse(in: dotRect)
+            }
+        }
 
         // 2. 后景倾斜水晶玻璃卡
         ctx.saveGState()
@@ -1220,9 +1317,30 @@ public enum AuraWallBrandGraphics {
         let backPath = RoundedRectangle(cornerRadius: backW * 0.165, style: .continuous).path(in: backRect).cgPath
 
         ctx.saveGState()
+        ctx.setShadow(
+            offset: CGSize(width: 0, height: -w * 0.018),
+            blur: w * 0.038,
+            color: isLight
+                ? CGColor(srgbRed: 0.18, green: 0.28, blue: 0.54, alpha: 0.20)
+                : CGColor(srgbRed: 0.01, green: 0.02, blue: 0.08, alpha: 0.52)
+        )
+        ctx.addPath(backPath)
+        ctx.setFillColor(
+            isLight
+                ? CGColor(srgbRed: 0.95, green: 0.97, blue: 1.0, alpha: 0.72)
+                : CGColor(srgbRed: 0.15, green: 0.16, blue: 0.36, alpha: 0.48)
+        )
+        ctx.fillPath()
+        ctx.restoreGState()
+
+        ctx.saveGState()
         ctx.addPath(backPath)
         ctx.clip()
-        let backColors = [
+        let backColors: [CGColor] = isLight ? [
+            CGColor(srgbRed: 0.48, green: 0.80, blue: 1.00, alpha: 0.52),
+            CGColor(srgbRed: 0.74, green: 0.56, blue: 0.98, alpha: 0.50),
+            CGColor(srgbRed: 0.99, green: 0.60, blue: 0.72, alpha: 0.58)
+        ] : [
             CGColor(srgbRed: 0.36, green: 0.72, blue: 0.98, alpha: 0.38),
             CGColor(srgbRed: 0.64, green: 0.36, blue: 0.96, alpha: 0.40),
             CGColor(srgbRed: 0.98, green: 0.48, blue: 0.58, alpha: 0.50)
@@ -1230,11 +1348,28 @@ public enum AuraWallBrandGraphics {
         if let bg = CGGradient(colorsSpace: colorSpace, colors: backColors as CFArray, locations: [0.0, 0.48, 1.0]) {
             ctx.drawLinearGradient(bg, start: CGPoint(x: backRect.minX, y: backRect.maxY), end: CGPoint(x: backRect.maxX, y: backRect.minY), options: [])
         }
+        let warmGlowColors: [CGColor] = isLight ? [
+            CGColor(srgbRed: 1.0, green: 0.84, blue: 0.46, alpha: 0.62),
+            CGColor(srgbRed: 0.99, green: 0.58, blue: 0.74, alpha: 0.28),
+            CGColor(srgbRed: 0.72, green: 0.52, blue: 0.96, alpha: 0.0)
+        ] : [
+            CGColor(srgbRed: 1.0, green: 0.78, blue: 0.36, alpha: 0.62),
+            CGColor(srgbRed: 0.98, green: 0.42, blue: 0.64, alpha: 0.25),
+            CGColor(srgbRed: 0.62, green: 0.28, blue: 0.88, alpha: 0.0)
+        ]
+        if let warmRad = CGGradient(colorsSpace: colorSpace, colors: warmGlowColors as CFArray, locations: [0.0, 0.52, 1.0]) {
+            let glowPt = CGPoint(x: backRect.maxX - backW * 0.20, y: backRect.maxY - backH * 0.24)
+            ctx.drawRadialGradient(warmRad, startCenter: glowPt, startRadius: 0, endCenter: glowPt, endRadius: backW * 0.56, options: [])
+        }
         ctx.restoreGState()
 
         strokeLinearGradient(
             ctx, path: backPath, lineWidth: max(1.0, w * 0.013),
-            colors: [
+            colors: isLight ? [
+                CGColor(srgbRed: 1.00, green: 1.00, blue: 1.00, alpha: 0.94),
+                CGColor(srgbRed: 0.84, green: 0.74, blue: 1.00, alpha: 0.70),
+                CGColor(srgbRed: 1.00, green: 0.78, blue: 0.72, alpha: 0.65)
+            ] : [
                 CGColor(srgbRed: 0.90, green: 0.97, blue: 1.0, alpha: 0.72),
                 CGColor(srgbRed: 0.82, green: 0.64, blue: 1.0, alpha: 0.46),
                 CGColor(srgbRed: 1.0, green: 0.72, blue: 0.62, alpha: 0.36)
@@ -1254,9 +1389,19 @@ public enum AuraWallBrandGraphics {
         let winPath = RoundedRectangle(cornerRadius: winRadius, style: .continuous).path(in: winRect).cgPath
 
         ctx.saveGState()
-        ctx.setShadow(offset: CGSize(width: 0, height: -w * 0.028), blur: w * 0.055, color: CGColor(srgbRed: 0.01, green: 0.015, blue: 0.06, alpha: 0.75))
+        ctx.setShadow(
+            offset: CGSize(width: 0, height: -w * 0.028),
+            blur: w * 0.055,
+            color: isLight
+                ? CGColor(srgbRed: 0.12, green: 0.22, blue: 0.46, alpha: 0.32)
+                : CGColor(srgbRed: 0.01, green: 0.015, blue: 0.06, alpha: 0.75)
+        )
         ctx.addPath(winPath)
-        ctx.setFillColor(CGColor(srgbRed: 0.08, green: 0.12, blue: 0.26, alpha: 0.96))
+        ctx.setFillColor(
+            isLight
+                ? CGColor(srgbRed: 0.94, green: 0.97, blue: 1.00, alpha: 0.97)
+                : CGColor(srgbRed: 0.08, green: 0.12, blue: 0.26, alpha: 0.96)
+        )
         ctx.fillPath()
         ctx.restoreGState()
 
@@ -1264,7 +1409,11 @@ public enum AuraWallBrandGraphics {
         ctx.addPath(winPath)
         ctx.clip()
 
-        let frostColors = [
+        let frostColors: [CGColor] = isLight ? [
+            CGColor(srgbRed: 1.00, green: 1.00, blue: 1.00, alpha: 0.88),
+            CGColor(srgbRed: 0.82, green: 0.90, blue: 0.99, alpha: 0.65),
+            CGColor(srgbRed: 0.91, green: 0.85, blue: 0.99, alpha: 0.72)
+        ] : [
             CGColor(srgbRed: 0.78, green: 0.92, blue: 1.0, alpha: 0.36),
             CGColor(srgbRed: 0.34, green: 0.46, blue: 0.80, alpha: 0.22),
             CGColor(srgbRed: 0.62, green: 0.44, blue: 0.88, alpha: 0.30)
@@ -1280,9 +1429,14 @@ public enum AuraWallBrandGraphics {
             let dotY = winRect.maxY - topBezel * 0.50
             let dotR = winW * 0.012
             let dotStartX = winRect.minX + winRadius * 0.68
+            let dotAlphas: [CGFloat] = isLight ? [0.76, 0.54, 0.36] : [0.82, 0.58, 0.38]
             for i in 0..<3 {
                 let cx = dotStartX + CGFloat(i) * (winW * 0.035)
-                ctx.setFillColor(CGColor(srgbRed: 0.95, green: 0.98, blue: 1.0, alpha: [0.82, 0.58, 0.38][i]))
+                ctx.setFillColor(
+                    isLight
+                        ? CGColor(srgbRed: 0.30, green: 0.45, blue: 0.72, alpha: dotAlphas[i])
+                        : CGColor(srgbRed: 0.95, green: 0.98, blue: 1.0, alpha: dotAlphas[i])
+                )
                 ctx.fillEllipse(in: CGRect(x: cx - dotR, y: dotY - dotR, width: dotR * 2, height: dotR * 2))
             }
         }
@@ -1297,7 +1451,11 @@ public enum AuraWallBrandGraphics {
         let aw = artRect.width
         let ah = artRect.height
 
-        let skyColors = [
+        let skyColors: [CGColor] = isLight ? [
+            CGColor(srgbRed: 0.38, green: 0.68, blue: 0.97, alpha: 1.0),
+            CGColor(srgbRed: 0.60, green: 0.78, blue: 0.99, alpha: 1.0),
+            CGColor(srgbRed: 0.85, green: 0.73, blue: 0.96, alpha: 1.0)
+        ] : [
             CGColor(srgbRed: 0.035, green: 0.060, blue: 0.19, alpha: 1.0),
             CGColor(srgbRed: 0.09, green: 0.14, blue: 0.39, alpha: 1.0),
             CGColor(srgbRed: 0.24, green: 0.14, blue: 0.44, alpha: 1.0)
@@ -1307,18 +1465,57 @@ public enum AuraWallBrandGraphics {
         }
 
         let dawnCenter = CGPoint(x: artRect.minX + aw * 0.68, y: artRect.minY + ah * 0.28)
-        let dawnColors = [
+        let dawnColors: [CGColor] = isLight ? [
+            CGColor(srgbRed: 1.00, green: 0.90, blue: 0.58, alpha: 0.92),
+            CGColor(srgbRed: 0.99, green: 0.58, blue: 0.76, alpha: 0.55),
+            CGColor(srgbRed: 0.76, green: 0.56, blue: 0.94, alpha: 0.0)
+        ] : [
             CGColor(srgbRed: 1.0, green: 0.82, blue: 0.44, alpha: 0.86),
             CGColor(srgbRed: 0.96, green: 0.40, blue: 0.66, alpha: 0.50),
             CGColor(srgbRed: 0.46, green: 0.20, blue: 0.70, alpha: 0.0)
-        ] as CFArray
-        if let dr = CGGradient(colorsSpace: colorSpace, colors: dawnColors, locations: [0.0, 0.42, 1.0]) {
+        ]
+        if let dr = CGGradient(colorsSpace: colorSpace, colors: dawnColors as CFArray, locations: [0.0, 0.42, 1.0]) {
             ctx.drawRadialGradient(dr, startCenter: dawnCenter, startRadius: 0, endCenter: dawnCenter, endRadius: aw * 0.56, options: [])
         }
 
-        // 极光流带
+        // 多层丝绸极光帷幕流带（几何路径 100% 一致）
         ctx.saveGState()
-        ctx.setBlendMode(.screen)
+        ctx.setBlendMode(isLight ? .normal : .screen)
+
+        do {
+            let p2 = CGMutablePath()
+            p2.move(to: CGPoint(x: artRect.minX - aw * 0.08, y: artRect.minY + ah * 0.30))
+            p2.addCurve(
+                to: CGPoint(x: artRect.maxX + aw * 0.08, y: artRect.minY + ah * 0.82),
+                control1: CGPoint(x: artRect.minX + aw * 0.28, y: artRect.minY + ah * 0.96),
+                control2: CGPoint(x: artRect.minX + aw * 0.66, y: artRect.minY + ah * 0.30)
+            )
+            p2.addLine(to: CGPoint(x: artRect.maxX + aw * 0.08, y: artRect.maxY + ah * 0.08))
+            p2.addCurve(
+                to: CGPoint(x: artRect.minX - aw * 0.08, y: artRect.minY + ah * 0.72),
+                control1: CGPoint(x: artRect.minX + aw * 0.58, y: artRect.minY + ah * 0.74),
+                control2: CGPoint(x: artRect.minX + aw * 0.24, y: artRect.maxY + ah * 0.16)
+            )
+            p2.closeSubpath()
+
+            ctx.saveGState()
+            ctx.addPath(p2)
+            ctx.clip()
+            let ribbon2Colors: [CGColor] = isLight ? [
+                CGColor(srgbRed: 0.95, green: 0.48, blue: 0.80, alpha: 0.55),
+                CGColor(srgbRed: 0.68, green: 0.48, blue: 0.98, alpha: 0.45),
+                CGColor(srgbRed: 0.44, green: 0.64, blue: 0.98, alpha: 0.0)
+            ] : [
+                CGColor(srgbRed: 0.96, green: 0.34, blue: 0.74, alpha: 0.66),
+                CGColor(srgbRed: 0.64, green: 0.32, blue: 0.98, alpha: 0.52),
+                CGColor(srgbRed: 0.32, green: 0.38, blue: 0.96, alpha: 0.0)
+            ]
+            if let g2 = CGGradient(colorsSpace: colorSpace, colors: ribbon2Colors as CFArray, locations: [0.0, 0.52, 1.0]) {
+                ctx.drawLinearGradient(g2, start: CGPoint(x: artRect.midX + aw * 0.08, y: artRect.minY + ah * 0.30), end: CGPoint(x: artRect.midX - aw * 0.12, y: artRect.maxY), options: [])
+            }
+            ctx.restoreGState()
+        }
+
         let startB = CGPoint(x: artRect.minX - aw * 0.06, y: artRect.minY + ah * 0.18)
         let endB = CGPoint(x: artRect.maxX + aw * 0.06, y: artRect.minY + ah * 0.76)
         let c1B = CGPoint(x: artRect.minX + aw * 0.26, y: artRect.minY + ah * 0.84)
@@ -1338,7 +1535,11 @@ public enum AuraWallBrandGraphics {
         ctx.saveGState()
         ctx.addPath(curtain)
         ctx.clip()
-        let rColors = [
+        let rColors: [CGColor] = isLight ? [
+            CGColor(srgbRed: 0.16, green: 0.90, blue: 0.84, alpha: 0.76),
+            CGColor(srgbRed: 0.30, green: 0.76, blue: 1.00, alpha: 0.56),
+            CGColor(srgbRed: 0.58, green: 0.62, blue: 1.00, alpha: 0.0)
+        ] : [
             CGColor(srgbRed: 0.18, green: 0.96, blue: 0.82, alpha: 0.92),
             CGColor(srgbRed: 0.22, green: 0.72, blue: 0.99, alpha: 0.66),
             CGColor(srgbRed: 0.62, green: 0.36, blue: 0.98, alpha: 0.0)
@@ -1347,52 +1548,200 @@ public enum AuraWallBrandGraphics {
             ctx.drawLinearGradient(rg, start: CGPoint(x: artRect.midX, y: artRect.minY + ah * 0.24), end: CGPoint(x: artRect.midX, y: artRect.maxY), options: [])
         }
         ctx.restoreGState()
+
+        let coreBand = CGMutablePath()
+        coreBand.move(to: startB)
+        coreBand.addCurve(to: endB, control1: c1B, control2: c2B)
+        coreBand.addLine(to: CGPoint(x: endB.x, y: endB.y + ah * 0.16))
+        coreBand.addCurve(
+            to: CGPoint(x: startB.x, y: startB.y + ah * 0.15),
+            control1: CGPoint(x: c2B.x - aw * 0.02, y: c2B.y + ah * 0.18),
+            control2: CGPoint(x: c1B.x - aw * 0.02, y: c1B.y + ah * 0.17)
+        )
+        coreBand.closeSubpath()
+
+        ctx.saveGState()
+        ctx.addPath(coreBand)
+        ctx.clip()
+        let coreColors: [CGColor] = isLight ? [
+            CGColor(srgbRed: 0.90, green: 1.00, blue: 0.98, alpha: 0.82),
+            CGColor(srgbRed: 0.80, green: 0.95, blue: 1.00, alpha: 0.38),
+            CGColor(srgbRed: 0.84, green: 0.80, blue: 1.00, alpha: 0.0)
+        ] : [
+            CGColor(srgbRed: 0.56, green: 1.0, blue: 0.92, alpha: 0.78),
+            CGColor(srgbRed: 0.58, green: 0.90, blue: 1.0, alpha: 0.32),
+            CGColor(srgbRed: 0.72, green: 0.65, blue: 1.0, alpha: 0.0)
+        ]
+        if let coreGrad = CGGradient(colorsSpace: colorSpace, colors: coreColors as CFArray, locations: [0.0, 0.48, 1.0]) {
+            ctx.drawLinearGradient(coreGrad, start: CGPoint(x: artRect.midX, y: artRect.minY + ah * 0.24), end: CGPoint(x: artRect.midX - aw * 0.06, y: artRect.minY + ah * 0.74), options: [])
+        }
+        ctx.restoreGState()
         ctx.restoreGState()
 
-        // 近景山脊
-        let nearHill = CGMutablePath()
-        nearHill.move(to: CGPoint(x: artRect.minX, y: artRect.minY + ah * 0.25))
-        nearHill.addCurve(
+        // 远近双层山峦地平线
+        let farHill = CGMutablePath()
+        farHill.move(to: CGPoint(x: artRect.minX, y: artRect.minY))
+        farHill.addLine(to: CGPoint(x: artRect.minX, y: artRect.minY + ah * 0.20))
+        farHill.addCurve(
+            to: CGPoint(x: artRect.maxX, y: artRect.minY + ah * 0.30),
+            control1: CGPoint(x: artRect.minX + aw * 0.36, y: artRect.minY + ah * 0.12),
+            control2: CGPoint(x: artRect.minX + aw * 0.68, y: artRect.minY + ah * 0.40)
+        )
+        farHill.addLine(to: CGPoint(x: artRect.maxX, y: artRect.minY))
+        farHill.closeSubpath()
+        ctx.addPath(farHill)
+        ctx.setFillColor(
+            isLight
+                ? CGColor(srgbRed: 0.44, green: 0.60, blue: 0.88, alpha: 0.85)
+                : CGColor(srgbRed: 0.10, green: 0.16, blue: 0.36, alpha: 0.80)
+        )
+        ctx.fillPath()
+
+        let nearRidgeTop = CGMutablePath()
+        nearRidgeTop.move(to: CGPoint(x: artRect.minX, y: artRect.minY + ah * 0.25))
+        nearRidgeTop.addCurve(
             to: CGPoint(x: artRect.maxX, y: artRect.minY + ah * 0.15),
             control1: CGPoint(x: artRect.minX + aw * 0.32, y: artRect.minY + ah * 0.34),
             control2: CGPoint(x: artRect.minX + aw * 0.66, y: artRect.minY + ah * 0.11)
         )
+        let nearHill = CGMutablePath()
+        nearHill.addPath(nearRidgeTop)
         nearHill.addLine(to: CGPoint(x: artRect.maxX, y: artRect.minY))
         nearHill.addLine(to: CGPoint(x: artRect.minX, y: artRect.minY))
         nearHill.closeSubpath()
         ctx.addPath(nearHill)
-        ctx.setFillColor(CGColor(srgbRed: 0.032, green: 0.048, blue: 0.138, alpha: 0.96))
+        ctx.setFillColor(
+            isLight
+                ? CGColor(srgbRed: 0.24, green: 0.38, blue: 0.70, alpha: 0.95)
+                : CGColor(srgbRed: 0.032, green: 0.048, blue: 0.138, alpha: 0.96)
+        )
         ctx.fillPath()
 
+        strokeLinearGradient(
+            ctx, path: nearRidgeTop, lineWidth: max(0.8, aw * 0.011),
+            colors: isLight ? [
+                CGColor(srgbRed: 0.82, green: 0.99, blue: 1.00, alpha: 0.86),
+                CGColor(srgbRed: 0.82, green: 0.88, blue: 1.00, alpha: 0.58),
+                CGColor(srgbRed: 1.00, green: 0.86, blue: 0.74, alpha: 0.68)
+            ] : [
+                CGColor(srgbRed: 0.36, green: 0.96, blue: 0.94, alpha: 0.58),
+                CGColor(srgbRed: 0.56, green: 0.68, blue: 1.0, alpha: 0.32),
+                CGColor(srgbRed: 0.98, green: 0.68, blue: 0.52, alpha: 0.36)
+            ],
+            locations: [0.0, 0.55, 1.0],
+            start: CGPoint(x: artRect.minX, y: artRect.minY),
+            end: CGPoint(x: artRect.maxX, y: artRect.minY),
+            colorSpace: colorSpace
+        )
+
         ctx.restoreGState() // artPath
+
+        ctx.addPath(artPath)
+        ctx.setStrokeColor(
+            isLight
+                ? CGColor(srgbRed: 0.42, green: 0.58, blue: 0.86, alpha: 0.24)
+                : CGColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.18)
+        )
+        ctx.setLineWidth(max(0.8, w * 0.0055))
+        ctx.strokePath()
+
+        // 视窗表面柔和镜面掠光
+        let sheenColors = [
+            CGColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: isLight ? 0.38 : 0.19),
+            CGColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: isLight ? 0.10 : 0.05),
+            CGColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.0)
+        ]
+        if let sheenGrad = CGGradient(colorsSpace: colorSpace, colors: sheenColors as CFArray, locations: [0.0, 0.42, 1.0]) {
+            ctx.drawLinearGradient(sheenGrad, start: CGPoint(x: winRect.minX, y: winRect.maxY), end: CGPoint(x: winRect.minX + winW * 0.58, y: winRect.minY + winH * 0.25), options: [])
+        }
+
         ctx.restoreGState() // winPath
 
         strokeLinearGradient(
             ctx, path: winPath, lineWidth: max(1.0, w * 0.017),
-            colors: [
+            colors: isLight ? [
+                CGColor(srgbRed: 1.00, green: 1.00, blue: 1.00, alpha: 0.98),
+                CGColor(srgbRed: 0.62, green: 0.86, blue: 1.00, alpha: 0.82),
+                CGColor(srgbRed: 0.60, green: 0.68, blue: 0.96, alpha: 0.52),
+                CGColor(srgbRed: 0.98, green: 0.76, blue: 0.90, alpha: 0.75)
+            ] : [
                 CGColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.94),
                 CGColor(srgbRed: 0.58, green: 0.94, blue: 1.0, alpha: 0.62),
+                CGColor(srgbRed: 0.48, green: 0.54, blue: 0.96, alpha: 0.28),
                 CGColor(srgbRed: 0.98, green: 0.70, blue: 0.88, alpha: 0.52)
             ],
-            locations: [0.0, 0.5, 1.0],
+            locations: [0.0, 0.35, 0.70, 1.0],
             start: CGPoint(x: winRect.minX, y: winRect.maxY),
             end: CGPoint(x: winRect.maxX, y: winRect.minY),
             colorSpace: colorSpace
         )
 
-        // 4. 破框灵境星芒
+        // 4. 破框灵境星芒与伴生小星芒
         let starCenter = CGPoint(x: winRect.maxX - winW * 0.10, y: winRect.maxY - winH * 0.12)
-        let armX = w * 0.105
-        let starPath = fourPointStarPath(center: starCenter, armX: armX, armY: armX * 1.18, waist: armX * 0.16)
+        let armX = w * 0.102
+        let armY = armX * 1.18
+        let waist = armX * 0.155
+
+        ctx.saveGState()
+        ctx.setBlendMode(isLight ? .normal : .screen)
+        let haloColors: [CGColor] = isLight ? [
+            CGColor(srgbRed: 1.00, green: 1.00, blue: 1.00, alpha: 0.75),
+            CGColor(srgbRed: 0.36, green: 0.82, blue: 1.00, alpha: 0.32),
+            CGColor(srgbRed: 0.62, green: 0.52, blue: 1.00, alpha: 0.0)
+        ] : [
+            CGColor(srgbRed: 0.90, green: 0.99, blue: 1.0, alpha: 0.85),
+            CGColor(srgbRed: 0.38, green: 0.88, blue: 1.0, alpha: 0.34),
+            CGColor(srgbRed: 0.62, green: 0.46, blue: 1.0, alpha: 0.0)
+        ]
+        if let haloRad = CGGradient(colorsSpace: colorSpace, colors: haloColors as CFArray, locations: [0.0, 0.42, 1.0]) {
+            ctx.drawRadialGradient(haloRad, startCenter: starCenter, startRadius: 0, endCenter: starCenter, endRadius: armY * 1.95, options: [])
+        }
+        ctx.restoreGState()
+
+        let starPath = fourPointStarPath(center: starCenter, armX: armX, armY: armY, waist: waist)
+        ctx.saveGState()
+        ctx.setShadow(
+            offset: CGSize(width: 0, height: -w * 0.009),
+            blur: w * 0.024,
+            color: isLight
+                ? CGColor(srgbRed: 0.14, green: 0.32, blue: 0.68, alpha: 0.44)
+                : CGColor(srgbRed: 0.03, green: 0.09, blue: 0.28, alpha: 0.62)
+        )
         ctx.addPath(starPath)
         ctx.setFillColor(CGColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 1.0))
         ctx.fillPath()
+        ctx.restoreGState()
+
+        if !isMicro {
+            let subCenter = CGPoint(x: starCenter.x - armX * 1.15, y: starCenter.y - armY * 0.58)
+            let subPath = fourPointStarPath(center: subCenter, armX: armX * 0.34, armY: armY * 0.34, waist: waist * 0.36)
+            ctx.saveGState()
+            if isLight {
+                ctx.setShadow(
+                    offset: CGSize(width: 0, height: -w * 0.005),
+                    blur: w * 0.014,
+                    color: CGColor(srgbRed: 0.14, green: 0.32, blue: 0.68, alpha: 0.36)
+                )
+            }
+            ctx.addPath(subPath)
+            ctx.setFillColor(
+                isLight
+                    ? CGColor(srgbRed: 0.96, green: 0.99, blue: 1.0, alpha: 0.96)
+                    : CGColor(srgbRed: 0.88, green: 0.99, blue: 1.0, alpha: 0.92)
+            )
+            ctx.fillPath()
+            ctx.restoreGState()
+        }
 
         ctx.restoreGState() // bgPath
 
         strokeLinearGradient(
             ctx, path: bgPath, lineWidth: max(1.0, w * 0.016),
-            colors: [
+            colors: isLight ? [
+                CGColor(srgbRed: 0.66, green: 0.80, blue: 0.96, alpha: 0.62),
+                CGColor(srgbRed: 0.56, green: 0.72, blue: 0.95, alpha: 0.50),
+                CGColor(srgbRed: 0.74, green: 0.62, blue: 0.92, alpha: 0.58)
+            ] : [
                 CGColor(srgbRed: 0.88, green: 0.96, blue: 1.0, alpha: 0.52),
                 CGColor(srgbRed: 0.45, green: 0.62, blue: 0.98, alpha: 0.22),
                 CGColor(srgbRed: 0.72, green: 0.42, blue: 0.88, alpha: 0.30)
@@ -1407,15 +1756,37 @@ public enum AuraWallBrandGraphics {
     }
 }
 
-public struct AuraWallLogoView: View {
-    public var size: CGFloat = 24
+private struct AppLogoStyleEnvironmentKey: EnvironmentKey {
+    static let defaultValue: AppLogoStyle = .dark
+}
 
-    public init(size: CGFloat = 24) {
+public extension EnvironmentValues {
+    var appLogoStyle: AppLogoStyle {
+        get { self[AppLogoStyleEnvironmentKey.self] }
+        set { self[AppLogoStyleEnvironmentKey.self] = newValue }
+    }
+}
+
+public struct AuraWallLogoView: View {
+    @Environment(\.appLogoStyle) private var appLogoStyle
+    @Environment(\.colorScheme) private var colorScheme
+    public var size: CGFloat = 24
+    public var paletteOverride: BrandLogoPalette? = nil
+
+    public init(size: CGFloat = 24, paletteOverride: BrandLogoPalette? = nil) {
         self.size = size
+        self.paletteOverride = paletteOverride
+    }
+
+    private var effectivePalette: BrandLogoPalette {
+        if let paletteOverride {
+            return paletteOverride
+        }
+        return appLogoStyle.resolvedPalette(isDarkInterface: colorScheme == .dark)
     }
 
     public var body: some View {
-        Image(nsImage: AuraWallBrandGraphics.brandLogoImage(pointSize: size))
+        Image(nsImage: AuraWallBrandGraphics.brandLogoImage(pointSize: size, palette: effectivePalette))
             .resizable()
             .interpolation(.high)
             .frame(width: size, height: size)

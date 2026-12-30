@@ -193,6 +193,15 @@ public final class AppCoordinator {
             }
         }
     }
+    /// 应用品牌徽标与 macOS Dock 图标配色模式（深邃极光 / 晴空冰晶 / 跟随外观）
+    public var appLogoStyle: AppLogoStyle = .dark {
+        didSet {
+            savePreference(appLogoStyle.rawValue, forKey: "AuraWall.AppLogoStyle")
+            if !isLoadingPreferences && !isInMemoryOnly {
+                applyAppLogoToRuntime()
+            }
+        }
+    }
     /// 左侧边栏「智能题材」分组展开状态（支持一键折叠降噪）
     public var isSidebarStylesExpanded: Bool = true {
         didSet { savePreference(isSidebarStylesExpanded, forKey: "AuraWall.SidebarStylesExpanded") }
@@ -571,6 +580,27 @@ public final class AppCoordinator {
                 win.backgroundColor = AuraWallSurfaceColors.nsCanvasBackground
             }
         }
+        applyAppLogoToRuntime()
+    }
+
+    /// 将当前用户选择的品牌 Logo 配色实时同步到 macOS 程序坞（Dock）与应用切换器图标（纯内存 API 零破坏代码签名与 TCC）
+    public func applyAppLogoToRuntime() {
+        guard !isInMemoryOnly else { return }
+        let isDarkInterface: Bool = {
+            switch appAppearanceMode {
+            case .dark:
+                return true
+            case .light:
+                return false
+            case .system:
+                if let match = NSApp?.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) {
+                    return match == .darkAqua
+                }
+                return ContextMonitor.detectSystemAppearance() == .dark
+            }
+        }()
+        let targetPalette = appLogoStyle.resolvedPalette(isDarkInterface: isDarkInterface)
+        NSApp?.applicationIconImage = AuraWallBrandGraphics.appIconImage(palette: targetPalette)
     }
 
     public var pixivCookie: String = "" {
@@ -1050,6 +1080,10 @@ public final class AppCoordinator {
         if let rawAppearance = defaults.string(forKey: "AuraWall.AppAppearanceMode"),
            let parsedAppearance = AppAppearanceMode(rawValue: rawAppearance) {
             appAppearanceMode = parsedAppearance
+        }
+        if let rawLogoStyle = defaults.string(forKey: "AuraWall.AppLogoStyle"),
+           let parsedLogoStyle = AppLogoStyle(rawValue: rawLogoStyle) {
+            appLogoStyle = parsedLogoStyle
         }
         if defaults.object(forKey: "AuraWall.FallbackFollowAppearance") != nil {
             fallbackFollowAppearance = defaults.bool(forKey: "AuraWall.FallbackFollowAppearance")
