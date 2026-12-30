@@ -3201,6 +3201,8 @@ public struct RemoteDiscoverThumbnailView: View {
                 )
             }
         }
+        .clipped()
+        .contentShape(Rectangle())
         .task(id: taskKey) {
             if ThumbnailCache.shared.cachedRemotePreview(url: primaryURL, maxPixel: maxPixel) != nil {
                 return
