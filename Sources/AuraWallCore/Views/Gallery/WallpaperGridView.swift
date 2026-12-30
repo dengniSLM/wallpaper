@@ -106,28 +106,6 @@ public struct WallpaperGridView: View {
                                         removal: .opacity.combined(with: .scale(scale: 0.93))
                                     )
                                 )
-                                .onTapGesture {
-                                    // 单击卡片时若此前焦点停留在搜索框或检视器输入框，自动释放光标以便紧接着按空格直接预览
-                                    QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
-                                    let isCommandDown = NSEvent.modifierFlags.contains(.command)
-                                    withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) {
-                                        if isCommandDown {
-                                            coordinator.toggleMultiSelectWallpaper(item)
-                                        } else {
-                                            if !coordinator.multiSelectedWallpaperIds.isEmpty {
-                                                coordinator.clearMultiSelection()
-                                            }
-                                            coordinator.selectedWallpaperId = item.id
-                                        }
-                                        if !coordinator.isShowingInspector {
-                                            coordinator.isShowingInspector = true
-                                        }
-                                    }
-                                }
-                                .onTapGesture(count: 2) {
-                                    QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
-                                    coordinator.applyWallpaperManually(item)
-                                }
                             }
                         }
                         .background {
@@ -417,9 +395,35 @@ struct WallpaperCardView: View, Equatable {
         isHovering || forceHoverState
     }
 
+    private func handleImageAreaSingleClick() {
+        // 单击图片时若此前焦点停留在搜索框或检视器输入框，自动释放光标以便紧接着按空格直接预览
+        QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
+        let isCommandDown = NativeCardClickCoordinator.shared.activeEventModifierFlags
+            .union(NSEvent.modifierFlags)
+            .contains(.command)
+        withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) {
+            if isCommandDown {
+                coordinator.toggleMultiSelectWallpaper(item)
+            } else {
+                if !coordinator.multiSelectedWallpaperIds.isEmpty {
+                    coordinator.clearMultiSelection()
+                }
+                coordinator.selectedWallpaperId = item.id
+            }
+            if !coordinator.isShowingInspector {
+                coordinator.isShowingInspector = true
+            }
+        }
+    }
+
+    private func handleImageAreaDoubleClick() {
+        QuickLookPreviewCoordinator.resignTextInputFocusIfNeeded()
+        coordinator.applyWallpaperManually(item)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            // 确定性比例预览画幅框（使用 Color.clear + overlay + clipped 替代 GeometryReader，严格防极端比例溢出且省去二次布局测量）
+            // 确定性比例预览画幅框：视觉绘制与点击/悬停/右键热区均严格框在裁剪后的可见图片区域内，杜绝竖图或超宽图隐藏溢出区越界遮挡相邻卡片
             Color.clear
                 .aspectRatio(cardAspectRatio, contentMode: .fit)
                 .overlay {
@@ -432,24 +436,59 @@ struct WallpaperCardView: View, Equatable {
                         focalPoint: item.resolvedFocalPoint
                     )
                     .scaleEffect(effectiveHovering ? 1.035 : 1.0)
+                    .allowsHitTesting(false)
                 }
                 .overlay {
                     cardBadgeAndHoverOverlay
                 }
                 .clipped()
                 .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                .contentShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
                 .background {
                     if isSelected {
                         QuickLookSelectedCardAnchor(wallpaperId: item.id)
                     }
                 }
+                .nativeCardClick(
+                    identifier: "gallery.card.\(item.id.uuidString)",
+                    onSingleClick: {
+                        handleImageAreaSingleClick()
+                    },
+                    onDoubleClick: {
+                        handleImageAreaDoubleClick()
+                    }
+                )
                 .overlay(
                     RoundedRectangle(cornerRadius: 11, style: .continuous)
                         .strokeBorder(
                             (isSelected || isMultiSelected) ? Color.accentColor : (isActiveOnDesktop ? Color.green.opacity(0.75) : (effectiveHovering ? Color.primary.opacity(0.22) : Color.primary.opacity(0.09))),
                             lineWidth: (isSelected || isMultiSelected) ? 2.5 : (isActiveOnDesktop ? 1.8 : 1)
                         )
+                        .allowsHitTesting(false)
                 )
+                .onHover { hovering in
+                    hoverDebounceTask?.cancel()
+                    if hovering {
+                        // 65ms 悬停驻留防抖：快速滚轮滑动掠过鼠标指针时零毛玻璃重建与零缩放抖动，停稳瞬间丝滑浮现
+                        hoverDebounceTask = Task { @MainActor in
+                            try? await Task.sleep(nanoseconds: 65_000_000)
+                            guard !Task.isCancelled else { return }
+                            withAnimation(.easeOut(duration: 0.15)) {
+                                isHovering = true
+                            }
+                        }
+                    } else {
+                        hoverDebounceTask = nil
+                        if isHovering {
+                            withAnimation(.easeOut(duration: 0.12)) {
+                                isHovering = false
+                            }
+                        }
+                    }
+                }
+                .contextMenu {
+                    cardContextMenu
+                }
 
             // 卡片底部标题（优先展示原站原始命名）与画师/题材分类（零 GeometryReader，窄卡自动收起残缺画师名以保障标题可读性）
             HStack(spacing: 6) {
@@ -494,35 +533,12 @@ struct WallpaperCardView: View, Equatable {
                 }
             }
         }
-        .onHover { hovering in
-            hoverDebounceTask?.cancel()
-            if hovering {
-                // 65ms 悬停驻留防抖：快速滚轮滑动掠过鼠标指针时零毛玻璃重建与零缩放抖动，停稳瞬间丝滑浮现
-                hoverDebounceTask = Task { @MainActor in
-                    try? await Task.sleep(nanoseconds: 65_000_000)
-                    guard !Task.isCancelled else { return }
-                    withAnimation(.easeOut(duration: 0.15)) {
-                        isHovering = true
-                    }
-                }
-            } else {
-                hoverDebounceTask = nil
-                if isHovering {
-                    withAnimation(.easeOut(duration: 0.12)) {
-                        isHovering = false
-                    }
-                }
-            }
-        }
         .onDisappear {
             hoverDebounceTask?.cancel()
             hoverDebounceTask = nil
             if isHovering {
                 isHovering = false
             }
-        }
-        .contextMenu {
-            cardContextMenu
         }
     }
 

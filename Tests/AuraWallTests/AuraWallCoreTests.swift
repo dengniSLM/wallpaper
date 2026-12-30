@@ -7516,5 +7516,232 @@ final class AuraWallCoreTests: XCTestCase {
         XCTAssertEqual(testPB.string(forType: .string), "145692546_p0.png")
         XCTAssertEqual(coord.toastMessage, "已复制原文件名「145692546_p0.png」")
     }
+
+    @MainActor
+    func testGalleryPortraitBottomFocalCardDoesNotInterceptUpperCardOrOutsideImageBounds() throws {
+        _ = NSApplication.shared
+        let coord = AppCoordinator(inMemoryOnly: true)
+        coord.sortOrder = .newest
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("aurawall_portrait_hit_test_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        func writeSolidPNG(width: Int, height: Int, color: NSColor, to url: URL) throws {
+            guard let rep = NSBitmapImageRep(
+                bitmapDataPlanes: nil,
+                pixelsWide: width,
+                pixelsHigh: height,
+                bitsPerSample: 8,
+                samplesPerPixel: 4,
+                hasAlpha: true,
+                isPlanar: false,
+                colorSpaceName: .deviceRGB,
+                bytesPerRow: 0,
+                bitsPerPixel: 0
+            ) else {
+                XCTFail("无法创建测试位图")
+                return
+            }
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+            color.setFill()
+            NSRect(x: 0, y: 0, width: width, height: height).fill()
+            NSGraphicsContext.restoreGraphicsState()
+            let data = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+            try data.write(to: url)
+        }
+
+        let landscapeURL = tempDir.appendingPathComponent("landscape_upper.png")
+        let portraitURL = tempDir.appendingPathComponent("portrait_bottom_focal.png")
+        // 生成真实 16:9 横图与 2280:3508 同比例高竖图，确保 ThumbnailCache 命中真实比例图像并进入 FocalPointFillLayout
+        try writeSolidPNG(width: 640, height: 360, color: .systemBlue, to: landscapeURL)
+        try writeSolidPNG(width: 456, height: 702, color: .systemPink, to: portraitURL)
+
+        let baseDate = Date()
+        var insertedItems: [WallpaperItem] = []
+        for idx in 0..<6 {
+            let isTargetPortrait = (idx == 4) // 3 列网格中 idx == 4 恰好位于 idx == 1 正下方
+            let hash = "hit_test_hash_\(UUID().uuidString)_\(idx)"
+            let url = isTargetPortrait ? portraitURL : landscapeURL
+
+            let item = WallpaperItem(
+                title: isTargetPortrait ? "Wallhaven_2yqq8x" : "Wallhaven_card_\(idx)",
+                filePath: url.path,
+                fileHash: hash,
+                fileSizeBytes: 240_000,
+                storageType: .managed,
+                pixelWidth: isTargetPortrait ? 2280 : 3840,
+                pixelHeight: isTargetPortrait ? 3508 : 2160,
+                focalPointX: isTargetPortrait ? 0.80 : 0.50,
+                focalPointY: isTargetPortrait ? 0.86 : 0.50,
+                isFocalPointManuallyOverridden: isTargetPortrait,
+                sourcePlatform: .wallhaven,
+                authorName: isTargetPortrait ? "evyla" : "Bishoujo",
+                artworkId: isTargetPortrait ? "2yqq8x" : "6l71mq_\(idx)",
+                metadataFetched: true,
+                createdAt: baseDate.addingTimeInterval(TimeInterval(-idx * 10))
+            )
+            coord.modelContext.insert(item)
+            insertedItems.append(item)
+        }
+        try coord.modelContext.save()
+        coord.reloadAllDataFromStore()
+
+        let upperItem = insertedItems[1]
+        let lowerPortraitItem = insertedItems[4]
+        // 初始选中下方竖图，模拟用户截图中下方竖图已高亮的状态
+        coord.selectedWallpaperId = lowerPortraitItem.id
+
+        // 宽度 840pt 下（左右内边距 18*2=36，可用宽度 804pt，默认 effectiveMinW=240 + spacing 16）确定性排成 3 列
+        let hosting = NSHostingView(
+            rootView: WallpaperGridView(
+                coordinator: coord,
+                onRequestImportFiles: {},
+                onRequestBindFolder: {}
+            )
+            .frame(width: 840, height: 640)
+        )
+        hosting.frame = NSRect(x: 0, y: 0, width: 840, height: 640)
+        let win = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 840, height: 640),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        win.isReleasedWhenClosed = false
+        win.contentView = hosting
+        win.makeKeyAndOrderFront(nil)
+        defer {
+            win.orderOut(nil)
+            win.close()
+        }
+
+        hosting.layoutSubtreeIfNeeded()
+        hosting.displayIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.35))
+        hosting.layoutSubtreeIfNeeded()
+        hosting.displayIfNeeded()
+
+        for item in insertedItems {
+            XCTAssertNotNil(
+                ThumbnailCache.shared.cachedInMemory(fileHash: item.fileHash, tier: .grid),
+                "AsyncThumbnailView 应已完成缩略图解码并进入 FocalPointFillLayout 布局"
+            )
+        }
+
+        func findProbeRect(identifier: String, in view: NSView) -> NSRect? {
+            if let probe = view as? NativeCardClickProbeNSView,
+               probe.identifier?.rawValue == identifier {
+                let vis = probe.visibleRect.intersection(probe.bounds)
+                guard !vis.isNull, vis.width > 2, vis.height > 2 else { return nil }
+                return probe.convert(vis, to: nil)
+            }
+            for sub in view.subviews {
+                if let hit = findProbeRect(identifier: identifier, in: sub) {
+                    return hit
+                }
+            }
+            return nil
+        }
+
+        var eventSeq = 900
+        func sendClick(at pt: NSPoint, modifiers: NSEvent.ModifierFlags = [], clickCount: Int = 1) {
+            eventSeq += 1
+            let ts = ProcessInfo.processInfo.systemUptime
+            if let down = NSEvent.mouseEvent(
+                with: .leftMouseDown,
+                location: pt,
+                modifierFlags: modifiers,
+                timestamp: ts,
+                windowNumber: win.windowNumber,
+                context: nil,
+                eventNumber: eventSeq,
+                clickCount: clickCount,
+                pressure: 1.0
+            ) {
+                NativeCardClickCoordinator.shared.processMouseEvent(down)
+            }
+            if let up = NSEvent.mouseEvent(
+                with: .leftMouseUp,
+                location: pt,
+                modifierFlags: modifiers,
+                timestamp: ts + 0.012,
+                windowNumber: win.windowNumber,
+                context: nil,
+                eventNumber: eventSeq,
+                clickCount: clickCount,
+                pressure: 0.0
+            ) {
+                NativeCardClickCoordinator.shared.processMouseEvent(up)
+            }
+        }
+
+        let upperRect = try XCTUnwrap(
+            findProbeRect(identifier: "gallery.card.\(upperItem.id.uuidString)", in: hosting),
+            "应定位到第 1 行中间卡片的图片框点击探针"
+        )
+        let lowerRect = try XCTUnwrap(
+            findProbeRect(identifier: "gallery.card.\(lowerPortraitItem.id.uuidString)", in: hosting),
+            "应定位到第 2 行中间底部定焦竖图的图片框点击探针"
+        )
+
+        // 1. 验证两张卡片确实处于同一列上下紧邻关系，且探针几何矩形严格框在 16:10 图片框内（互不重叠，不包含标题行与隐藏溢出图）
+        XCTAssertLessThan(abs(upperRect.midX - lowerRect.midX), 2.0, "上下两张卡片应处于同一列")
+        XCTAssertGreaterThan(upperRect.minY, lowerRect.maxY, "AppKit 坐标系下第 1 行图片底边必须高于第 2 行图片顶边")
+        XCTAssertFalse(upperRect.intersects(lowerRect), "下方竖图的可点击热区绝不可向上溢出覆盖上方卡片")
+        let measuredAspect = lowerRect.width / max(1.0, lowerRect.height)
+        XCTAssertEqual(
+            measuredAspect,
+            coord.galleryCardAspectRatio,
+            accuracy: 0.04,
+            "可点击热区宽高比必须严格等于可见图片框比例，不得包含底部标题文字或竖图溢出部分"
+        )
+
+        // 2. 点击正上方卡片的下半部（最易被下方竖图负偏移隐藏区域遮挡的位置），必须精准选中上方卡片！
+        let upperLowerHalfPt = NSPoint(x: upperRect.midX, y: upperRect.minY + 14)
+        sendClick(at: upperLowerHalfPt)
+        XCTAssertEqual(
+            coord.selectedWallpaperId,
+            upperItem.id,
+            "点击正上方卡片图片区域时必须由上方卡片响应，绝不可被下方底部定焦竖图拦截"
+        )
+
+        // 3. 点击下方竖图图片框外的底部标题文字区域及行间空白区域，不应误触发卡片点击（可点击区域严格框在图片区域上）
+        let lowerTitleAreaPt = NSPoint(x: lowerRect.midX, y: lowerRect.minY - 12)
+        sendClick(at: lowerTitleAreaPt)
+        XCTAssertEqual(
+            coord.selectedWallpaperId,
+            upperItem.id,
+            "点击图片框外部的标题文本区不应触发图片选中"
+        )
+
+        let gapBetweenRowsPt = NSPoint(x: lowerRect.midX, y: (upperRect.minY + lowerRect.maxY) * 0.5)
+        sendClick(at: gapBetweenRowsPt)
+        XCTAssertEqual(
+            coord.selectedWallpaperId,
+            upperItem.id,
+            "点击上下两行之间的空白区域不应误触任何卡片"
+        )
+
+        // 4. 点击下方竖图自身的可见图片区域中心，依然能正常选中下方竖图
+        RunLoop.main.run(until: Date().addingTimeInterval(0.58))
+        sendClick(at: NSPoint(x: lowerRect.midX, y: lowerRect.midY))
+        XCTAssertEqual(coord.selectedWallpaperId, lowerPortraitItem.id)
+
+        // 5. ⌘+单击图片区域正常触发多选切换，且快速连按两次 ⌘+单击表现为「选中 -> 取消选中」而不误触双击
+        let upperCenterPt = NSPoint(x: upperRect.midX, y: upperRect.midY)
+        sendClick(at: upperCenterPt, modifiers: [.command], clickCount: 1)
+        XCTAssertTrue(coord.multiSelectedWallpaperIds.contains(lowerPortraitItem.id))
+        XCTAssertTrue(coord.multiSelectedWallpaperIds.contains(upperItem.id))
+
+        RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+        sendClick(at: upperCenterPt, modifiers: [.command], clickCount: 2)
+        XCTAssertFalse(
+            coord.multiSelectedWallpaperIds.contains(upperItem.id),
+            "按住 ⌘ 快速第二次单击应立即移出多选，不应误走双击分支"
+        )
+    }
 }
 

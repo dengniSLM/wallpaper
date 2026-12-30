@@ -948,8 +948,11 @@ public struct OriginalSearchSheet: View {
                                 referer: match.referer,
                                 maxPixel: 480
                             )
+                            .allowsHitTesting(false)
                         }
+                        .clipped()
                         .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
                         .background {
                             if focusedSearchMatchId == match.id {
                                 QuickLookSelectedCardAnchor(
@@ -1608,6 +1611,8 @@ public struct RemoteMatchPreviewView: View {
                 .foregroundStyle(.secondary.opacity(0.7))
             }
         }
+        .clipped()
+        .contentShape(Rectangle())
         .task(id: "\(effectiveURL ?? "none")_\(maxPixel)") {
             guard let urlStr = effectiveURL, !urlStr.isEmpty else { return }
             if ThumbnailCache.shared.cachedRemotePreview(url: urlStr, maxPixel: maxPixel) != nil {

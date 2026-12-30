@@ -249,6 +249,7 @@ public struct WallpaperInspectorView: View {
                         )
                         .padding(previewScaling == .fitWithDominantColor ? 10 : (previewScaling == .center ? 22 : 0))
                         .frame(width: geo.size.width, height: geo.size.height)
+                        .allowsHitTesting(false)
                     }
                 }
                 .overlay(alignment: .topLeading) {
@@ -378,6 +379,7 @@ public struct WallpaperInspectorView: View {
             .animation(.spring(response: 0.3, dampingFraction: 0.85), value: item.aspectCategory)
             .animation(.spring(response: 0.28, dampingFraction: 0.84), value: isEditingFocalPoint)
             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .strokeBorder(

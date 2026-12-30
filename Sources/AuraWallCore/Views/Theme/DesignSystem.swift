@@ -169,6 +169,8 @@ public struct AsyncThumbnailView: View {
                 )
             }
         }
+        .clipped()
+        .contentShape(Rectangle())
         .task(id: currentKey) {
             if ThumbnailCache.shared.cachedInMemory(fileHash: fileHash, tier: tier) != nil {
                 if loadedImage != nil && loadedCacheKey != currentKey {
@@ -2057,6 +2059,10 @@ public final class NativeCardClickCoordinator {
     private weak var activeDownProbe: NativeCardClickProbeNSView?
     private var activeDownLocation: NSPoint = .zero
     private var activeDownClickCount: Int = 0
+    private var activeDownModifierFlags: NSEvent.ModifierFlags = []
+
+    /// 当前正在分发的原生卡片点击事件所携带的修饰键（兼容真实键鼠按下/抬起修饰键合并及离线合成 NSEvent 单元测试）
+    public private(set) var activeEventModifierFlags: NSEvent.ModifierFlags = []
 
     private weak var lastClickedProbe: NativeCardClickProbeNSView?
     private var lastClickUpTimestamp: TimeInterval = -100
@@ -2146,10 +2152,13 @@ public final class NativeCardClickCoordinator {
             activeDownProbe = probe
             activeDownLocation = pt
             activeDownClickCount = event.clickCount
+            activeDownModifierFlags = event.modifierFlags
 
         case .leftMouseUp:
             guard let downProbe = activeDownProbe else { return }
+            let downModifiers = activeDownModifierFlags
             activeDownProbe = nil
+            activeDownModifierFlags = []
 
             // 按下与松开之间的位移超过阈值视为拖拽或取消点击
             guard hypot(pt.x - activeDownLocation.x, pt.y - activeDownLocation.y) <= 14.0 else {
@@ -2164,13 +2173,21 @@ public final class NativeCardClickCoordinator {
                 return
             }
 
+            let combinedModifiers = downModifiers.union(event.modifierFlags)
+            let isCommandToggle = combinedModifiers.contains(.command)
             let systemDoubleInterval = max(NSEvent.doubleClickInterval, 0.52)
-            let isHardwareDouble = (event.clickCount >= 2 || activeDownClickCount >= 2) && !lastClickWasOnChildControl
-            let isTimingDouble = (lastClickedProbe === upProbe)
+            let isHardwareDouble = !isCommandToggle
+                && (event.clickCount >= 2 || activeDownClickCount >= 2)
+                && !lastClickWasOnChildControl
+            let isTimingDouble = !isCommandToggle
+                && (lastClickedProbe === upProbe)
                 && !lastClickWasOnChildControl
                 && (event.timestamp - lastClickUpTimestamp) >= 0
                 && (event.timestamp - lastClickUpTimestamp) <= systemDoubleInterval
                 && hypot(pt.x - lastClickUpLocation.x, pt.y - lastClickUpLocation.y) <= 18.0
+
+            activeEventModifierFlags = combinedModifiers
+            defer { activeEventModifierFlags = [] }
 
             if let doubleAction = upProbe.onDoubleClick, (isHardwareDouble || isTimingDouble) {
                 lastClickedProbe = nil
@@ -2179,8 +2196,8 @@ public final class NativeCardClickCoordinator {
                 upProbe.onSingleClick?()
                 doubleAction()
             } else {
-                lastClickedProbe = upProbe
-                lastClickUpTimestamp = event.timestamp
+                lastClickedProbe = isCommandToggle ? nil : upProbe
+                lastClickUpTimestamp = isCommandToggle ? -100 : event.timestamp
                 lastClickUpLocation = pt
                 lastClickWasOnChildControl = false
                 upProbe.onSingleClick?()
