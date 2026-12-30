@@ -33,6 +33,14 @@ public struct MenuBarPopoverView: View {
         }
         .padding(14)
         .frame(width: 356)
+        .background(
+            HighRefreshWindowConfigurator(
+                appearanceMode: coordinator.appAppearanceMode,
+                isRuntimeManaged: !coordinator.isInMemoryOnly,
+                syncCanvasBackground: false
+            )
+            .frame(width: 0, height: 0)
+        )
         .onAppear {
             coordinator.refreshClipboardDetection()
         }

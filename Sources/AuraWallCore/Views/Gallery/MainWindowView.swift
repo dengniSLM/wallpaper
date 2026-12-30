@@ -43,10 +43,12 @@ public struct MainWindowView: View {
         }
         .background(AuraWallSurfaceColors.canvasBackground)
         .background(
-            HighRefreshWindowConfigurator(appearanceMode: coordinator.appAppearanceMode)
-                .frame(width: 0, height: 0)
+            HighRefreshWindowConfigurator(
+                appearanceMode: coordinator.appAppearanceMode,
+                isRuntimeManaged: !coordinator.isInMemoryOnly
+            )
+            .frame(width: 0, height: 0)
         )
-        .preferredColorScheme(coordinator.appAppearanceMode.preferredColorScheme)
         .environment(\.appLogoStyle, coordinator.appLogoStyle)
         .toolbar {
             ToolbarItem(placement: .navigation) {

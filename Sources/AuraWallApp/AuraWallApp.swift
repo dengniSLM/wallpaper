@@ -145,7 +145,6 @@ struct AuraWallMainApp: App {
                     bringMainWindowToFront()
                 }
             )
-            .preferredColorScheme(coordinator.appAppearanceMode.preferredColorScheme)
             .environment(\.appLogoStyle, coordinator.appLogoStyle)
         } label: {
             Image(nsImage: AuraWallBrandGraphics.menuBarTemplateImage())

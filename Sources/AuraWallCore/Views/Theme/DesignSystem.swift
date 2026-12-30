@@ -236,29 +236,43 @@ public enum AuraWallSurfaceColors {
     public static var elevatedCardBackground: Color { Color(nsColor: nsElevatedCardBackground) }
 }
 
-/// 宿主窗口 120Hz/144Hz 高刷拖拽合成与界面外观主题同步器（同步原生窗口不透明底色及深浅色 NSAppearance）
+/// 宿主窗口 120Hz/144Hz 高刷拖拽合成与界面外观主题同步器（直接通过 AppKit `NSWindow.appearance` 驱动 SwiftUI `colorScheme`，彻底规避 macOS `.preferredColorScheme(nil)` 退回跟随系统时的视图树状态残留）
 public struct HighRefreshWindowConfigurator: NSViewRepresentable {
     public var appearanceMode: AppAppearanceMode
+    public var isRuntimeManaged: Bool
+    public var syncCanvasBackground: Bool
 
-    public init(appearanceMode: AppAppearanceMode = .system) {
+    public init(
+        appearanceMode: AppAppearanceMode = .system,
+        isRuntimeManaged: Bool = true,
+        syncCanvasBackground: Bool = true
+    ) {
         self.appearanceMode = appearanceMode
+        self.isRuntimeManaged = isRuntimeManaged
+        self.syncCanvasBackground = syncCanvasBackground
     }
 
     public func makeNSView(context: Context) -> NSView {
         let view = WindowTuningProbeView()
         view.appearanceMode = appearanceMode
+        view.isRuntimeManaged = isRuntimeManaged
+        view.syncCanvasBackground = syncCanvasBackground
         return view
     }
 
     public func updateNSView(_ nsView: NSView, context: Context) {
         if let probe = nsView as? WindowTuningProbeView {
             probe.appearanceMode = appearanceMode
+            probe.isRuntimeManaged = isRuntimeManaged
+            probe.syncCanvasBackground = syncCanvasBackground
             probe.applyWindowOptimizations()
         }
     }
 
     private final class WindowTuningProbeView: NSView {
         var appearanceMode: AppAppearanceMode = .system
+        var isRuntimeManaged: Bool = true
+        var syncCanvasBackground: Bool = true
         private var didOverrideWindowAppearance: Bool = false
 
         override func viewDidMoveToWindow() {
@@ -268,19 +282,30 @@ public struct HighRefreshWindowConfigurator: NSViewRepresentable {
 
         func applyWindowOptimizations() {
             guard let window = self.window else { return }
+            var appearanceChanged = false
             if let explicitAppearance = appearanceMode.resolvedNSAppearance {
                 if window.appearance?.name != explicitAppearance.name {
                     window.appearance = explicitAppearance
+                    appearanceChanged = true
                 }
                 didOverrideWindowAppearance = true
-            } else if didOverrideWindowAppearance {
-                window.appearance = nil
+            } else if isRuntimeManaged || didOverrideWindowAppearance {
+                if window.appearance != nil {
+                    window.appearance = nil
+                    appearanceChanged = true
+                }
                 didOverrideWindowAppearance = false
             }
-            if window.backgroundColor != AuraWallSurfaceColors.nsCanvasBackground {
-                window.backgroundColor = AuraWallSurfaceColors.nsCanvasBackground
+
+            if syncCanvasBackground {
+                if window.backgroundColor != AuraWallSurfaceColors.nsCanvasBackground {
+                    window.backgroundColor = AuraWallSurfaceColors.nsCanvasBackground
+                }
+                window.contentView?.layerContentsRedrawPolicy = .onSetNeedsDisplay
             }
-            window.contentView?.layerContentsRedrawPolicy = .onSetNeedsDisplay
+            if appearanceChanged {
+                window.contentView?.needsDisplay = true
+            }
         }
     }
 }

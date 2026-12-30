@@ -570,15 +570,16 @@ public final class AppCoordinator {
         let targetAppearance = appAppearanceMode.resolvedNSAppearance
         NSApp?.appearance = targetAppearance
         for win in NSApp?.windows ?? [] {
-            guard win.level == .normal || win.level == .modalPanel || win.level == .popUpMenu || win.sheetParent != nil else {
+            guard win.level.rawValue >= NSWindow.Level.normal.rawValue || win.sheetParent != nil else {
                 continue
             }
             if win.appearance?.name != targetAppearance?.name {
                 win.appearance = targetAppearance
             }
-            if win.canBecomeMain && win.sheetParent == nil {
+            if win.canBecomeMain && win.sheetParent == nil && win.level == .normal {
                 win.backgroundColor = AuraWallSurfaceColors.nsCanvasBackground
             }
+            win.contentView?.needsDisplay = true
         }
         applyAppLogoToRuntime()
     }
@@ -3414,6 +3415,7 @@ public final class AppCoordinator {
         WallpaperApplier.shared.transitionStyle = transitionStyle
         contextMonitor.onEnvironmentChanged = { [weak self] _, reason in
             guard let self = self else { return }
+            self.applyAppLogoToRuntime()
             self.evaluateAndApplyRules(reason: reason, forceSwitch: false)
         }
         contextMonitor.onActiveSpaceChanged = { [weak self] in

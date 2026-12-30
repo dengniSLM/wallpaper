@@ -7252,5 +7252,113 @@ final class AuraWallCoreTests: XCTestCase {
         XCTAssertEqual(darkMetrics.opaqueCount, lightMetrics.opaqueCount, "深/浅色品牌 Logo 几何超椭圆有效区域掩码像素数必须 100% 一致")
         XCTAssertGreaterThan(lightMetrics.avgLuma, darkMetrics.avgLuma + 0.30, "浅色系品牌 Logo 平均明度应显著高于深色系")
     }
+
+    @MainActor
+    func testAppearanceSwitchFromDarkOrLightBackToSystemImmediateSync() {
+        _ = NSApplication.shared
+        let prevAppAppearance = NSApp?.appearance
+        defer { NSApp?.appearance = prevAppAppearance }
+
+        let coord = AppCoordinator(inMemoryOnly: true)
+        coord.openSettings(tab: .general)
+
+        var observedMainScheme: ColorScheme?
+        var observedToolbarScheme: ColorScheme?
+
+        struct AppearanceSyncHarness: View {
+            @Environment(\.colorScheme) private var mainScheme
+            var coordinator: AppCoordinator
+            var onMainScheme: (ColorScheme) -> Void
+            var onToolbarScheme: (ColorScheme) -> Void
+
+            var body: some View {
+                let _ = onMainScheme(mainScheme)
+                MainWindowView(coordinator: coordinator)
+                    .overlay(alignment: .topTrailing) {
+                        ToolbarProbe(coordinator: coordinator, onToolbarScheme: onToolbarScheme)
+                            .frame(width: 1, height: 1)
+                            .opacity(0.01)
+                    }
+            }
+
+            struct ToolbarProbe: View {
+                @Environment(\.colorScheme) private var toolbarScheme
+                var coordinator: AppCoordinator
+                var onToolbarScheme: (ColorScheme) -> Void
+
+                var body: some View {
+                    let _ = onToolbarScheme(toolbarScheme)
+                    ToolbarAppearanceCapsuleView(coordinator: coordinator)
+                }
+            }
+        }
+
+        let hostingController = NSHostingController(
+            rootView: AppearanceSyncHarness(
+                coordinator: coord,
+                onMainScheme: { observedMainScheme = $0 },
+                onToolbarScheme: { observedToolbarScheme = $0 }
+            )
+        )
+        let win = NSWindow(contentViewController: hostingController)
+        win.setContentSize(NSSize(width: 1200, height: 700))
+        win.isReleasedWhenClosed = false
+        defer { win.close() }
+
+        func pumpAndSampleCanvasBrightness() -> CGFloat {
+            hostingController.view.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+            hostingController.view.layoutSubtreeIfNeeded()
+            guard let rep = hostingController.view.bitmapImageRepForCachingDisplay(in: hostingController.view.bounds) else {
+                return -1
+            }
+            hostingController.view.cacheDisplay(in: hostingController.view.bounds, to: rep)
+            return rep.colorAt(x: 320, y: 20)?.usingColorSpace(.sRGB)?.brightnessComponent ?? -1
+        }
+
+        // 场景 A：宿主环境为浅色时，执行「跟随系统 -> 深色外观 -> 跟随系统」（无需窗口失焦/截图即可立即恢复浅色）
+        NSApp?.appearance = NSAppearance(named: .aqua)
+        win.appearance = nil
+        coord.appAppearanceMode = .system
+        let initialLightLuma = pumpAndSampleCanvasBrightness()
+        XCTAssertEqual(observedMainScheme, .light)
+        XCTAssertEqual(observedToolbarScheme, .light)
+        XCTAssertGreaterThan(initialLightLuma, 0.85)
+
+        coord.appAppearanceMode = .dark
+        let forcedDarkLuma = pumpAndSampleCanvasBrightness()
+        XCTAssertEqual(observedMainScheme, .dark)
+        XCTAssertEqual(observedToolbarScheme, .dark)
+        XCTAssertEqual(win.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]), .darkAqua)
+        XCTAssertLessThan(forcedDarkLuma, 0.25)
+
+        coord.appAppearanceMode = .system
+        let recoveredLightLuma = pumpAndSampleCanvasBrightness()
+        XCTAssertEqual(observedMainScheme, .light, "从深色外观切回跟随系统（浅色宿主）时，SwiftUI 视图树不得滞留在 .dark")
+        XCTAssertEqual(observedToolbarScheme, .light, "工具栏胶囊应同步立即恢复 .light")
+        XCTAssertNil(win.appearance)
+        XCTAssertEqual(win.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]), .aqua)
+        XCTAssertGreaterThan(recoveredLightLuma, 0.85, "主画布渲染像素应立即切回浅色表面色阶")
+
+        // 场景 B：对称验证宿主环境为深色时，执行「跟随系统 -> 浅色外观 -> 跟随系统」立即恢复深色
+        NSApp?.appearance = NSAppearance(named: .darkAqua)
+        win.appearance = nil
+        let initialDarkLuma = pumpAndSampleCanvasBrightness()
+        XCTAssertEqual(observedMainScheme, .dark)
+        XCTAssertLessThan(initialDarkLuma, 0.25)
+
+        coord.appAppearanceMode = .light
+        let forcedLightLuma = pumpAndSampleCanvasBrightness()
+        XCTAssertEqual(observedMainScheme, .light)
+        XCTAssertGreaterThan(forcedLightLuma, 0.85)
+
+        coord.appAppearanceMode = .system
+        let recoveredDarkLuma = pumpAndSampleCanvasBrightness()
+        XCTAssertEqual(observedMainScheme, .dark, "从浅色外观切回跟随系统（深色宿主）时，SwiftUI 视图树不得滞留在 .light")
+        XCTAssertEqual(observedToolbarScheme, .dark)
+        XCTAssertNil(win.appearance)
+        XCTAssertEqual(win.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]), .darkAqua)
+        XCTAssertLessThan(recoveredDarkLuma, 0.25)
+    }
 }
 
