@@ -753,7 +753,7 @@ public actor AnimeQualityAndStyleService {
             progress: 0.01,
             downloadedMB: 0,
             totalMB: totalMB,
-            stageText: "正在准备二次元抠脸专审、CaFormer 七档美学与 Kaloscope 纯画风引擎..."
+            stageText: "正在准备面部细节审查、CaFormer 七档美学与 Kaloscope 画风引擎..."
         ))
 
         do {

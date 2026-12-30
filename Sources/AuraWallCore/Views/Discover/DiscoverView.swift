@@ -1303,7 +1303,7 @@ public struct DiscoverView: View {
                     }
                     .buttonStyle(.plain)
                     .disabled(!coordinator.canGoNextDiscoverPage)
-                    .help("点击从储备池抠脸精审第 \(verifiedCount + 1) 页")
+                    .help("点击从储备池精审第 \(verifiedCount + 1) 页候选壁纸")
                 }
 
                 if coordinator.canGoNextDiscoverPage || coordinator.isAuditingNextDiscoverPage {
@@ -2129,7 +2129,7 @@ public struct DiscoverView: View {
             let targetPage = coordinator.verifiedDiscoverPageCount + 1
             return (
                 title: "正在从储备池精审第 \(targetPage) 页候选壁纸…",
-                subtitle: "已隐藏上一页内容 · 正在执行端侧抠脸画功质检、人体比例筛查与跨页视觉去重",
+                subtitle: "已隐藏上一页内容 · 正在执行端侧面部细节与画功质检、人体比例筛查及跨页视觉去重",
                 stages: ["零请求免风控", "画功质检", "视觉去重"]
             )
         }
@@ -3749,7 +3749,7 @@ private struct DiscoverSchedulePopoverView: View {
                 .controlSize(.mini)
             }
 
-            Text("每天固定时刻在后台自动生成 1 期每日特辑（保留 30 天，当天锁定）并串行同步更新 1 批猜你喜欢（保留 7 天）；若合盖睡眠则唤醒后自动幂等补跑。")
+            Text("每天固定时刻在后台自动生成 1 期每日特辑（保留 30 天，当天锁定）并串行同步更新 1 批猜你喜欢（保留 7 天）；若合盖睡眠则唤醒后自动补齐更新。")
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

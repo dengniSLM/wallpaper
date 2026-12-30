@@ -206,10 +206,10 @@ public struct SettingsView: View {
 
             VStack(alignment: .leading, spacing: 10) {
                 HStack(alignment: .firstTextBaseline) {
-                    Text("应用品牌图标（Logo）配色")
+                    Text("应用图标")
                         .font(.system(size: 13))
                     Spacer()
-                    Text("保持灵境玻璃视窗构图不变，同步更换应用内徽标与程序坞图标")
+                    Text("同步更换应用内图标与程序坞图标")
                         .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
                 }
@@ -407,7 +407,7 @@ public struct SettingsView: View {
                 Text(
                     coordinator.isIndependentSpaceWallpaperMode
                     ? "多桌面独立模式下，各桌面空间拥有专属原生桌面层并在切换空间时自动更新调度中心缩略图；请保持系统墙纸设置中关闭「在所有空间中显示」。"
-                    : "原生桌面层永驻桌面图标下方零闪烁托底，并在后台防抖通知系统同步锁屏与空间缩略图。建议在系统墙纸设置中开启「在所有空间中显示」以停用系统残留的旧文件夹轮播。"
+                    : "原生桌面层常驻桌面图标下方无闪烁切换，并在后台平滑同步系统锁屏与空间缩略图。建议在系统墙纸设置中开启「在所有空间中显示」以停用系统残留的旧文件夹轮播。"
                 )
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
@@ -686,14 +686,14 @@ public struct SettingsView: View {
                 .controlSize(.small)
             }
 
-            Text("每天固定时刻后台自动生成 1 期「每日特辑」（保留 30 天，当天锁定）并串行同步更新 1 批「猜你喜欢」（保留 7 天）；「以图寻觅」与「全网搜原图」结果持久化保留 1 天。若设定时刻 Mac 处于合盖睡眠，唤醒后自动幂等补跑。")
+            Text("每天固定时刻后台自动生成 1 期「每日特辑」（保留 30 天，当天锁定）并串行同步更新 1 批「猜你喜欢」（保留 7 天）；「以图寻觅」与「全网搜原图」结果持久化保留 1 天。若设定时刻 Mac 处于合盖睡眠，唤醒后自动补齐更新。")
                 .font(.system(size: 11.5))
                 .foregroundStyle(.secondary)
 
             Toggle("启用每日定时后台自动生成「每日特辑」并同步更新「猜你喜欢」", isOn: $coordinator.discoverAutoRefreshEnabled)
                 .font(.system(size: 13))
 
-            Toggle("后台生成推荐时同步预缓存预览缩略图（打开页面 0 毫秒直接出图）", isOn: $coordinator.discoverPrewarmThumbnails)
+            Toggle("后台生成推荐时同步预缓存预览缩略图（打开页面即刻呈现）", isOn: $coordinator.discoverPrewarmThumbnails)
                 .font(.system(size: 13))
 
             Divider().opacity(0.45)
@@ -803,7 +803,7 @@ public struct SettingsView: View {
         return VStack(alignment: .leading, spacing: 15) {
             // 1. 顶部当前生效引擎与档位调度栏
             HStack(alignment: .center, spacing: 12) {
-                Label("本地离线 AI 视觉、游戏/番剧 IP 与角色识别引擎", systemImage: "sparkles")
+                Label("本地 AI 视觉与 2.7 万角色识别引擎", systemImage: "sparkles")
                     .font(.system(size: 14.5, weight: .bold))
 
                 Text("当前生效：\(coordinator.activeRunningAIModelName)")
@@ -830,7 +830,7 @@ public struct SettingsView: View {
                 }
             }
 
-            // 2. 旗舰全能档卡片：Camie-Tagger-v2（主推，含《碧蓝航线》等海量手游/番剧作品与角色）
+            // 2. 旗舰全能档卡片：Camie-Tagger-v2（全量动漫/游戏作品与角色精细打标）
             VStack(alignment: .leading, spacing: 11) {
                 HStack(alignment: .center, spacing: 11) {
                     ZStack {
@@ -854,7 +854,7 @@ public struct SettingsView: View {
                                 .foregroundStyle(.white)
                             aiModelStatusBadge(camieStatus, isPreferred: isCamieSelected)
                         }
-                        Text("70,527 维次世代词表：覆盖 26,968 个角色与 5,364 部游戏/番剧作品 IP（仅《碧蓝航线》即含 682 个舰娘与换装形态，同时完整覆盖明日方舟、蔚蓝档案、原神、星穹铁道、NIKKE、FGO 等）。")
+                        Text("识别范围最广、精度最高：内置 70,527 维标签词表，支持识别 26,968 个动漫/游戏角色（覆盖量约为轻量版的 10 倍）及 5,364 部所属作品名称，同时提取完整画面题材与细节标签。")
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                     }
@@ -862,10 +862,10 @@ public struct SettingsView: View {
                 }
 
                 FlowTagLayout(spacing: 6) {
-                    aiSpecPill(icon: "person.fill", text: "26,968 角色（较 WD-v3 提升 9.8 倍）", tint: .pink)
-                    aiSpecPill(icon: "sparkles.tv.fill", text: "5,364 部游戏/番剧作品 IP 独立识别", tint: .teal)
-                    aiSpecPill(icon: "memorychip", text: "空闲常驻内存：0 MB（15s 自动卸载）", tint: .green)
-                    aiSpecPill(icon: "checkmark.shield.fill", text: "SHA-256 校验 · 双源镜像自动容灾", tint: .indigo)
+                    aiSpecPill(icon: "person.fill", text: "26,968 角色（较轻量版提升 9.8 倍）", tint: .pink)
+                    aiSpecPill(icon: "sparkles.tv.fill", text: "5,364 部动漫/游戏作品独立识别", tint: .teal)
+                    aiSpecPill(icon: "memorychip", text: "空闲常驻内存：0 MB（15s 自动释放）", tint: .green)
+                    aiSpecPill(icon: "checkmark.shield.fill", text: "离线本地运行 · SHA-256 校验", tint: .indigo)
                 }
 
                 modelActionRow(
@@ -907,7 +907,7 @@ public struct SettingsView: View {
                                 .font(.system(size: 13, weight: .semibold))
                             aiModelStatusBadge(wdStatus, isPreferred: isWDSelected)
                         }
-                        Text("273 MB 原生 CoreML 模型（Batch=8 GPU 加速），支持 2,751 个经典热门角色与 8,106 维场景特征，适合磁盘空间紧凑时选用。")
+                        Text("体积仅 273 MB（约为旗舰版的 1/3），原生 CoreML 推理轻快：支持识别 2,751 个常见热门角色与 8,106 维画面特征，适合磁盘空间紧凑或仅需常规打标时选用。")
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                     }
@@ -935,7 +935,7 @@ public struct SettingsView: View {
                     .strokeBorder(isWDSelected ? Color.indigo.opacity(0.30) : Color.primary.opacity(0.07), lineWidth: 1)
             )
 
-            // 4. 灵感推荐专属：二次元抠脸神态专审 + CaFormer-S36 七档美学 + Kaloscope 3.0 纯画风/名家引擎
+            // 4. 灵感推荐专属：面部细节与画功审查 + Kaloscope 3.0 画风匹配引擎
             VStack(alignment: .leading, spacing: 9) {
                 HStack(alignment: .center, spacing: 11) {
                     ZStack {
@@ -949,11 +949,11 @@ public struct SettingsView: View {
 
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: 7) {
-                            Text("推荐专属 · 二次元抠脸神态专审 & Kaloscope 3.0 纯画风引擎")
+                            Text("推荐专属 · 画质细节筛查 & Kaloscope 3.0 画风引擎")
                                 .font(.system(size: 13, weight: .semibold))
                             aiModelStatusBadge(coordinator.aestheticStyleStatus, isPreferred: coordinator.aestheticStyleStatus.isReady)
                         }
-                        Text("融合二次元人脸检测 1.35x 头肩抠图放大专审、CaFormer-S36 七档画功评估与 Kaloscope 3.0 纯画风/4.4万名家流派推演：全模式拦截五官崩坏、稚嫩草稿与畸形比例，直连同流派大师水准。")
+                        Text("专为「灵感推荐」把关画质与匹配画风：支持人物面部 1.35x 放大细节审查、7 档画功评估与 4.4 万名画师流派 / 256 维画风匹配，自动拦截五官崩坏、粗糙草稿与畸形比例，精准推荐同画风佳作。")
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                     }
@@ -961,15 +961,15 @@ public struct SettingsView: View {
                 }
 
                 FlowTagLayout(spacing: 6) {
-                    aiSpecPill(icon: "face.smiling", text: "1.35x 二次元抠脸放大专审 · 拒绝面部崩坏", tint: .teal)
-                    aiSpecPill(icon: "swatchpalette.fill", text: "Kaloscope 4.4万画师流派推演 + 256维纯画风", tint: .orange)
+                    aiSpecPill(icon: "face.smiling", text: "1.35x 面部细节审查 · 拦截五官崩坏", tint: .teal)
+                    aiSpecPill(icon: "swatchpalette.fill", text: "4.4 万画师流派推演 · 256 维画风匹配", tint: .orange)
                     aiSpecPill(icon: "memorychip", text: "空闲常驻内存：0 MB（15s 自动释放）", tint: .green)
                 }
 
                 modelActionRow(
                     status: coordinator.aestheticStyleStatus,
                     isPreferred: true,
-                    downloadTitle: "下载抠脸专审与纯画风引擎套件 (~316 MB)",
+                    downloadTitle: "下载推荐画质与画风引擎 (~316 MB)",
                     tintColor: .teal,
                     onDownload: { coordinator.startAestheticStyleModelDownload() },
                     onCancel: { coordinator.cancelAestheticStyleModelDownload() },
@@ -1182,7 +1182,7 @@ public struct SettingsView: View {
                     .disabled(totalCount == 0)
 
                     if !coordinator.camieTaggerStatus.isReady && !coordinator.camieTaggerStatus.isDownloading {
-                        Text("提示：先下载上方 Camie-Tagger-v2 旗舰引擎，可一步识别《碧蓝航线》等 5,364 部作品 IP 与 2.7 万角色。")
+                        Text("提示：先下载上方 Camie-Tagger-v2 旗舰引擎，可解锁 26,968 个动漫/游戏角色与 5,364 部作品识别能力。")
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                     }
@@ -1638,7 +1638,7 @@ public struct SettingsView: View {
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("外部实时监听壁纸文件夹（FSEvents 零空间占用原位引用）")
+                        Text("外部实时监听壁纸文件夹（零额外空间占用 · 原位引用）")
                             .font(.system(size: 12, weight: .medium))
                         Text("文件夹内新增或删除图片时自动增量同步至图库，不复制文件且智能跳过仅在线云盘占位项。")
                             .font(.system(size: 11))
@@ -2540,7 +2540,7 @@ public struct SettingsView: View {
                             .font(.system(size: 12, weight: .medium))
                             .foregroundStyle(Color.accentColor)
                     } else {
-                        Text("已缓存 \(cachedThumbCount) 张极速降采样小图与全网搜原图历史记录（启动与新图入库后自动静默补齐，严禁直接解码 4K/8K 原图）。")
+                        Text("已缓存 \(cachedThumbCount) 张高清预览缩略图与搜原图历史记录（启动与新图入库后自动在后台生成，避免浏览时重复加载原图）。")
                             .font(.system(size: 11.5))
                             .foregroundStyle(.secondary)
                     }

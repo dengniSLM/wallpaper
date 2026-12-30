@@ -931,7 +931,7 @@ extension AppCoordinator {
                 self.syncActiveSessionToPersistence(for: mode)
                 let tip = (mode == .dailyDigest)
                     ? "今日特辑储备池已全部质检完毕"
-                    : "当前储备池剩余候选均未通过抠脸画功质检，可点击「换一批」拉取全新作品池"
+                    : "当前储备池剩余候选均未通过画质与面部细节筛查，可点击「换一批」拉取全新作品池"
                 self.showToast(tip)
                 return
             }
