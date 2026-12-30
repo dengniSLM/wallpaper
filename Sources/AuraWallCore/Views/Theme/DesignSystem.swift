@@ -2026,12 +2026,14 @@ public extension View {
     /// - 单击在松开瞬间 0ms 响应（消除 SwiftUI 双手势并存时的 ~355ms 等待粘滞），双击同时采信系统 `NSEvent.clickCount` 与 `doubleClickInterval` 时间窗双保险，完美兼容触控板「三指拖移 + 轻点来点按」。
     func nativeCardClick(
         isEnabled: Bool = true,
+        identifier: String? = nil,
         onSingleClick: (() -> Void)? = nil,
         onDoubleClick: (() -> Void)? = nil
     ) -> some View {
         background {
             NativeCardClickProbeRepresentable(
                 isEnabled: isEnabled,
+                probeIdentifier: identifier,
                 onSingleClick: onSingleClick,
                 onDoubleClick: onDoubleClick
             )
@@ -2202,8 +2204,8 @@ public final class NativeCardClickCoordinator {
                   !probe.isHiddenOrHasHiddenAncestor else {
                 continue
             }
-            let vis = probe.visibleRect
-            guard vis.width > 2, vis.height > 2 else { continue }
+            let vis = probe.visibleRect.intersection(probe.bounds)
+            guard !vis.isNull, vis.width > 2, vis.height > 2 else { continue }
             let visInWin = probe.convert(vis, to: nil)
             guard visInWin.contains(pointInWindow) else { continue }
 
@@ -2302,11 +2304,13 @@ public final class NativeCardClickProbeNSView: NSView {
 
 private struct NativeCardClickProbeRepresentable: NSViewRepresentable {
     let isEnabled: Bool
+    let probeIdentifier: String?
     let onSingleClick: (() -> Void)?
     let onDoubleClick: (() -> Void)?
 
     func makeNSView(context: Context) -> NativeCardClickProbeNSView {
         let view = NativeCardClickProbeNSView()
+        view.identifier = probeIdentifier.map { NSUserInterfaceItemIdentifier($0) }
         view.isClickEnabled = isEnabled
         view.onSingleClick = onSingleClick
         view.onDoubleClick = onDoubleClick
@@ -2314,12 +2318,25 @@ private struct NativeCardClickProbeRepresentable: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: NativeCardClickProbeNSView, context: Context) {
+        nsView.identifier = probeIdentifier.map { NSUserInterfaceItemIdentifier($0) }
         nsView.isClickEnabled = isEnabled
         nsView.onSingleClick = onSingleClick
         nsView.onDoubleClick = onDoubleClick
         if nsView.window != nil {
             NativeCardClickCoordinator.shared.register(nsView)
         }
+    }
+
+    func sizeThatFits(
+        _ proposal: ProposedViewSize,
+        nsView: NativeCardClickProbeNSView,
+        context: Context
+    ) -> CGSize? {
+        guard let width = proposal.width, let height = proposal.height,
+              width.isFinite, height.isFinite else {
+            return .zero
+        }
+        return CGSize(width: max(0, width), height: max(0, height))
     }
 
     static func dismantleNSView(_ nsView: NativeCardClickProbeNSView, coordinator: ()) {

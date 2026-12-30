@@ -9,11 +9,13 @@ public struct WallpaperInspectorView: View {
     private let forceHoverFocalButtonForPreview: Bool
     private let forceHoverFinderButtonForPreview: Bool
     private let forceHoverContentRatingForPreview: Bool
+    private let pasteboard: NSPasteboard
     @State private var previewScaling: WallpaperScalingMode = .fill
     @State private var newTagInput: String = ""
     @State private var isHoveringFocalButton: Bool = false
     @State private var isHoveringFinderButton: Bool = false
     @State private var isHoveringContentRatingRow: Bool = false
+    @State private var isHoveringOriginalTitleRow: Bool = false
     @State private var isHoveringAuthorLink: Bool = false
     @State private var isHoveringArtworkLink: Bool = false
 
@@ -37,12 +39,14 @@ public struct WallpaperInspectorView: View {
         coordinator: AppCoordinator,
         forceHoverFocalButtonForPreview: Bool = false,
         forceHoverFinderButtonForPreview: Bool = false,
-        forceHoverContentRatingForPreview: Bool = false
+        forceHoverContentRatingForPreview: Bool = false,
+        pasteboard: NSPasteboard = .general
     ) {
         self.coordinator = coordinator
         self.forceHoverFocalButtonForPreview = forceHoverFocalButtonForPreview
         self.forceHoverFinderButtonForPreview = forceHoverFinderButtonForPreview
         self.forceHoverContentRatingForPreview = forceHoverContentRatingForPreview
+        self.pasteboard = pasteboard
     }
 
     public var body: some View {
@@ -91,6 +95,9 @@ public struct WallpaperInspectorView: View {
             if isHoveringContentRatingRow {
                 isHoveringContentRatingRow = false
             }
+            if isHoveringOriginalTitleRow {
+                isHoveringOriginalTitleRow = false
+            }
             if isHoveringAuthorLink {
                 isHoveringAuthorLink = false
             }
@@ -102,6 +109,7 @@ public struct WallpaperInspectorView: View {
             isHoveringFocalButton = false
             isHoveringFinderButton = false
             isHoveringContentRatingRow = false
+            isHoveringOriginalTitleRow = false
             isHoveringAuthorLink = false
             isHoveringArtworkLink = false
             if coordinator.isEditingInspectorFocalPoint {
@@ -520,9 +528,7 @@ public struct WallpaperInspectorView: View {
                                 }
                             }
                             Button {
-                                NSPasteboard.general.clearContents()
-                                NSPasteboard.general.setString(author, forType: .string)
-                                coordinator.showToast("已复制画师名「\(author)」")
+                                copyToClipboard(author, toast: "已复制画师名「\(author)」")
                             } label: {
                                 Label("复制画师名称", systemImage: "doc.on.doc")
                             }
@@ -534,6 +540,21 @@ public struct WallpaperInspectorView: View {
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                             .truncationMode(.middle)
+                            .contentShape(Rectangle())
+                            .nativeCardClick(
+                                identifier: "inspector.localFileName",
+                                onDoubleClick: {
+                                    copyToClipboard(item.localFileName, toast: "已复制原文件名「\(item.localFileName)」")
+                                }
+                            )
+                            .help("双击复制原文件名「\(item.localFileName)」")
+                            .contextMenu {
+                                Button {
+                                    copyToClipboard(item.localFileName, toast: "已复制原文件名「\(item.localFileName)」")
+                                } label: {
+                                    Label("复制原文件名", systemImage: "doc.on.doc")
+                                }
+                            }
                     }
                 }
             }
@@ -706,9 +727,7 @@ public struct WallpaperInspectorView: View {
             HStack(spacing: 5) {
                 ForEach(Array(item.paletteHexList.prefix(4).enumerated()), id: \.offset) { _, hex in
                     Button {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(hex, forType: .string)
-                        coordinator.showToast("已复制色号 \(hex)")
+                        copyToClipboard(hex, toast: "已复制色号 \(hex)")
                     } label: {
                         VStack(spacing: 3) {
                             RoundedRectangle(cornerRadius: 6, style: .continuous)
@@ -838,7 +857,35 @@ public struct WallpaperInspectorView: View {
                 Divider().opacity(0.5)
                 specRow(key: "采集来源", value: item.sourcePlatform.displayName)
                 if let origTitle = item.originalTitle, !origTitle.isEmpty {
-                    specRow(key: "原始命名", value: origTitle)
+                    HStack(spacing: 8) {
+                        Text("原始命名")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                            .fixedSize()
+                        Spacer(minLength: 4)
+                        Text(origTitle)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(isHoveringOriginalTitleRow ? Color.accentColor : Color.primary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .multilineTextAlignment(.trailing)
+                    }
+                    .contentShape(Rectangle())
+                    .onHover { isHoveringOriginalTitleRow = $0 }
+                    .nativeCardClick(
+                        identifier: "inspector.spec.originalTitle",
+                        onDoubleClick: {
+                            copyToClipboard(origTitle, toast: "已复制原始命名「\(origTitle)」")
+                        }
+                    )
+                    .help("双击复制原始命名「\(origTitle)」")
+                    .contextMenu {
+                        Button {
+                            copyToClipboard(origTitle, toast: "已复制原始命名「\(origTitle)」")
+                        } label: {
+                            Label("复制原始命名", systemImage: "doc.on.doc")
+                        }
+                    }
                 }
                 let canJumpAuthor = coordinator.canOpenAuthorWorks(for: item)
                 let cleanAuthorName = item.authorName?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -876,9 +923,7 @@ public struct WallpaperInspectorView: View {
                                 }
                                 if let author = cleanAuthorName, !author.isEmpty {
                                     Button {
-                                        NSPasteboard.general.clearContents()
-                                        NSPasteboard.general.setString(author, forType: .string)
-                                        coordinator.showToast("已复制画师名「\(author)」")
+                                        copyToClipboard(author, toast: "已复制画师名「\(author)」")
                                     } label: {
                                         Label("复制画师名称", systemImage: "doc.on.doc")
                                     }
@@ -887,8 +932,25 @@ public struct WallpaperInspectorView: View {
                         } else {
                             Text(displayAuthor)
                                 .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(isHoveringAuthorLink ? Color.accentColor : Color.primary)
                                 .lineLimit(1)
                                 .truncationMode(.middle)
+                                .contentShape(Rectangle())
+                                .onHover { isHoveringAuthorLink = $0 }
+                                .nativeCardClick(
+                                    identifier: "inspector.spec.authorPlain",
+                                    onDoubleClick: {
+                                        copyToClipboard(displayAuthor, toast: "已复制画师名「\(displayAuthor)」")
+                                    }
+                                )
+                                .help("双击复制画师名「\(displayAuthor)」")
+                                .contextMenu {
+                                    Button {
+                                        copyToClipboard(displayAuthor, toast: "已复制画师名「\(displayAuthor)」")
+                                    } label: {
+                                        Label("复制画师名称", systemImage: "doc.on.doc")
+                                    }
+                                }
                         }
                     }
                 }
@@ -924,16 +986,12 @@ public struct WallpaperInspectorView: View {
                                     Label("在浏览器打开原网页", systemImage: "arrow.up.right.square")
                                 }
                                 Button {
-                                    NSPasteboard.general.clearContents()
-                                    NSPasteboard.general.setString(artId, forType: .string)
-                                    coordinator.showToast("已复制作品 ID「\(artId)」")
+                                    copyToClipboard(artId, toast: "已复制作品 ID「\(artId)」")
                                 } label: {
                                     Label("复制作品 ID", systemImage: "doc.on.doc")
                                 }
                                 Button {
-                                    NSPasteboard.general.clearContents()
-                                    NSPasteboard.general.setString(pageURL.absoluteString, forType: .string)
-                                    coordinator.showToast("已复制原网页链接")
+                                    copyToClipboard(pageURL.absoluteString, toast: "已复制原网页链接")
                                 } label: {
                                     Label("复制原网页链接", systemImage: "link")
                                 }
@@ -941,8 +999,25 @@ public struct WallpaperInspectorView: View {
                         } else {
                             Text(artId)
                                 .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(isHoveringArtworkLink ? Color.accentColor : Color.primary)
                                 .lineLimit(1)
                                 .truncationMode(.middle)
+                                .contentShape(Rectangle())
+                                .onHover { isHoveringArtworkLink = $0 }
+                                .nativeCardClick(
+                                    identifier: "inspector.spec.artworkIdPlain",
+                                    onDoubleClick: {
+                                        copyToClipboard(artId, toast: "已复制作品 ID「\(artId)」")
+                                    }
+                                )
+                                .help("双击复制作品 ID「\(artId)」")
+                                .contextMenu {
+                                    Button {
+                                        copyToClipboard(artId, toast: "已复制作品 ID「\(artId)」")
+                                    } label: {
+                                        Label("复制作品 ID", systemImage: "doc.on.doc")
+                                    }
+                                }
                         }
                     }
                 } else if let pageURL = resolvedPageURL {
@@ -1131,9 +1206,7 @@ public struct WallpaperInspectorView: View {
                                 }
                             },
                             onCopy: {
-                                NSPasteboard.general.clearContents()
-                                NSPasteboard.general.setString(entry.name, forType: .string)
-                                coordinator.showToast("已复制标签「\(entry.name)」")
+                                copyToClipboard(entry.name, toast: "已复制标签「\(entry.name)」")
                             },
                             onRemove: {
                                 coordinator.requestRemoveTag(entry, from: item)
@@ -1206,6 +1279,12 @@ public struct WallpaperInspectorView: View {
         case .folder: return .orange
         case .manual: return .accentColor
         }
+    }
+
+    private func copyToClipboard(_ text: String, toast: String) {
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
+        coordinator.showToast(toast)
     }
 
     private func specRow(key: String, value: String) -> some View {
