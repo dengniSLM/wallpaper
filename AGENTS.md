@@ -75,7 +75,8 @@ AURAWALL_SNAPSHOT_DIR="/tmp/aurawall_snapshots" swift test --filter testRenderUI
 node --check extension/background.js && node --check extension/content.js && node --check extension/popup.js && python3 -m json.tool extension/manifest.json > /dev/null
 (cd server && go test -race ./...)
 
-# 4. 编译 Release 全量优化版并打包签名为 build/AuraWall.app
+# 4. 编译 Release 全量优化版、自动匹配持久化证书签名并同步更新 /Applications/AuraWall.app（传 INSTALL_TO_APPLICATIONS=0 可仅打包至 build/）
+#    首次在本机开发建议先运行一次 ./scripts/setup_local_cert.sh 创建家族共享持久化签名证书，避免重编译后 macOS TCC 掉权限
 ./scripts/build_app.sh
 
 # 5. 热重启正式应用并验证本地采集服务健康状态

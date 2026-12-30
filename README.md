@@ -90,11 +90,14 @@ flowchart TD
 
 ### 1. 一键编译打包并运行原生 `.app`
 ```bash
-# 编译 Release 全量优化版并签名生成 build/AuraWall.app
+# （可选，首次执行一次）生成家族共享本机持久化代码签名证书，避免重编译后位置/文件夹等 TCC 权限失效
+./scripts/setup_local_cert.sh
+
+# 编译 Release 全量优化版、自动签名并同步部署至 /Applications/AuraWall.app（传 INSTALL_TO_APPLICATIONS=0 可仅生成 build/AuraWall.app）
 ./scripts/build_app.sh
 
 # 启动应用
-open build/AuraWall.app
+open /Applications/AuraWall.app
 ```
 
 ### 2. 命令行开发与运行自动化测试
@@ -148,7 +151,7 @@ docker compose -f deploy/docker-compose.yml up -d --build
 ├── deploy/                            # Docker Compose 一键编排与 .env.example 配置模板
 ├── extension/                         # Chromium Manifest V3 网页无损原图采集插件
 ├── assets/                            # 高清 Retina 应用图标 (AppIcon.icns) 与展示徽标 (AppLogo.png)
-├── scripts/                           # 一键 Release 打包签名脚本与矢量图标生成脚本
+├── scripts/                           # 一键 Release 打包部署、本机持久化证书初始化与矢量图标生成脚本
 └── docs/                              # 需求方案设计与功能验收文档
 ```
 

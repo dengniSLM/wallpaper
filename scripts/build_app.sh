@@ -79,7 +79,105 @@ cat << EOF > "$OUT_APP/Contents/Info.plist"
 </plist>
 EOF
 
-echo "==> [4/4] 执行 Ad-hoc 本地代码签名..."
-codesign --force --deep --identifier "${BUNDLE_ID}" --sign - "$OUT_APP"
+INSTALL_TO_APPLICATIONS="${INSTALL_TO_APPLICATIONS:-1}"
+APPLICATIONS_APP="${APPLICATIONS_APP:-/Applications/${APP_NAME}.app}"
+
+resolve_codesign_identity() {
+    if [ -n "${CODESIGN_IDENTITY:-}" ]; then
+        printf '%s\n' "${CODESIGN_IDENTITY}"
+        return 0
+    fi
+
+    local identities
+    identities="$(security find-identity -v -p codesigning 2>/dev/null || true)"
+    if [ -z "$identities" ]; then
+        printf '%s\n' "-"
+        return 0
+    fi
+
+    local candidate sha1
+    for candidate in "Aura Family Local Signer" "AuraWall Local Signer" "DiskLens Local Signer"; do
+        sha1="$(printf '%s\n' "$identities" | grep -F "\"${candidate}\"" | grep -oE '[0-9A-Fa-f]{40}' | head -n 1 || true)"
+        if [ -n "$sha1" ]; then
+            printf '%s\n' "$sha1"
+            return 0
+        fi
+    done
+
+    for candidate in "Apple Development" "Developer ID Application"; do
+        sha1="$(printf '%s\n' "$identities" | grep -F "\"${candidate}" | grep -oE '[0-9A-Fa-f]{40}' | head -n 1 || true)"
+        if [ -n "$sha1" ]; then
+            printf '%s\n' "$sha1"
+            return 0
+        fi
+    done
+
+    sha1="$(printf '%s\n' "$identities" | grep -E '[0-9A-Fa-f]{40}[[:space:]]+"' | grep -oE '[0-9A-Fa-f]{40}' | head -n 1 || true)"
+    if [ -n "$sha1" ]; then
+        printf '%s\n' "$sha1"
+        return 0
+    fi
+
+    printf '%s\n' "-"
+}
+
+describe_codesign_identity() {
+    local identity="$1"
+    if [ "$identity" = "-" ]; then
+        printf '%s\n' "Ad-hoc (-)"
+        return 0
+    fi
+
+    local matched_name
+    matched_name="$(security find-identity -v -p codesigning 2>/dev/null | grep -iF "$identity" | sed -nE 's/^[^"]*"([^"]+)".*$/\1/p' | head -n 1 || true)"
+    if [ -n "$matched_name" ] && [ "$matched_name" != "$identity" ]; then
+        printf '%s (%s)\n' "$matched_name" "$identity"
+    else
+        printf '%s\n' "$identity"
+    fi
+}
+
+sign_and_verify_app() {
+    local target_app="$1"
+    local sign_identity="$2"
+    codesign --force --deep --identifier "${BUNDLE_ID}" --sign "${sign_identity}" "$target_app"
+    codesign --verify --deep --strict --verbose=2 "$target_app"
+}
+
+SIGN_IDENTITY="$(resolve_codesign_identity)"
+SIGN_LABEL="$(describe_codesign_identity "$SIGN_IDENTITY")"
+
+echo "==> [4/4] 执行代码签名与完整性校验 (${SIGN_LABEL})..."
+if [ "$SIGN_IDENTITY" = "-" ]; then
+    echo "💡 提示：当前未检测到持久化签名证书，已回退至 Ad-hoc 签名；可运行 ./scripts/setup_local_cert.sh 创建家族共享本地证书以免重编译后重复授予 TCC 权限。"
+fi
+sign_and_verify_app "$OUT_APP" "$SIGN_IDENTITY"
 
 echo "✅ 构建完成！应用包位置: $OUT_APP"
+
+if [ "$INSTALL_TO_APPLICATIONS" = "1" ]; then
+    APPLICATIONS_DIR="$(dirname "$APPLICATIONS_APP")"
+    if [ -d "$APPLICATIONS_APP" ] || [ -w "$APPLICATIONS_DIR" ]; then
+        echo "==> 正在同步更新至 ${APPLICATIONS_APP}..."
+        SYNCED=0
+        if [ -w "$APPLICATIONS_DIR" ]; then
+            rm -rf "$APPLICATIONS_APP"
+            ditto "$OUT_APP" "$APPLICATIONS_APP"
+            SYNCED=1
+        elif [ -d "$APPLICATIONS_APP" ] && [ -w "$APPLICATIONS_APP" ]; then
+            rsync -a --delete "$OUT_APP/" "$APPLICATIONS_APP/"
+            SYNCED=1
+        else
+            echo "⚠️  跳过同步部署：当前用户对 ${APPLICATIONS_APP} 无写入权限。"
+        fi
+
+        if [ "$SYNCED" -eq 1 ]; then
+            sign_and_verify_app "$APPLICATIONS_APP" "$SIGN_IDENTITY"
+            echo "✅ 已同步部署并完成签名校验: $APPLICATIONS_APP"
+        fi
+    else
+        echo "ℹ️  跳过 /Applications 同步部署（${APPLICATIONS_DIR} 不可写且 ${APPLICATIONS_APP} 不存在）。"
+    fi
+else
+    echo "ℹ️  已跳过 /Applications 同步部署 (INSTALL_TO_APPLICATIONS=${INSTALL_TO_APPLICATIONS})。"
+fi
