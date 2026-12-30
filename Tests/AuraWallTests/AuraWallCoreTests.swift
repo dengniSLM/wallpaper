@@ -7360,5 +7360,161 @@ final class AuraWallCoreTests: XCTestCase {
         XCTAssertEqual(win.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]), .darkAqua)
         XCTAssertLessThan(recoveredDarkLuma, 0.25)
     }
+
+    @MainActor
+    func testInspectorDoubleClickOriginalTitleCopiesToPasteboard() throws {
+        _ = NSApplication.shared
+        let coord = AppCoordinator(inMemoryOnly: true)
+        let testPB = NSPasteboard.withUniqueName()
+        testPB.clearContents()
+
+        let expectedOrigTitle = "シリアス (アズールレーン)"
+        let item = WallpaperItem(
+            title: "145692546_p0",
+            filePath: "/tmp/145692546_p0.png",
+            fileHash: "hash_sirius_145692546",
+            fileSizeBytes: 7_130_316,
+            storageType: .managed,
+            pixelWidth: 5120,
+            pixelHeight: 3328,
+            sourcePlatform: .pixiv,
+            originalTitle: expectedOrigTitle,
+            authorName: "叫歐皇並不會變歐",
+            authorId: "123456",
+            artworkId: "145692546",
+            metadataFetched: true
+        )
+        coord.modelContext.insert(item)
+        try coord.modelContext.save()
+        coord.reloadAllDataFromStore()
+        coord.selectedWallpaperId = item.id
+
+        let hosting = NSHostingView(
+            rootView: WallpaperInspectorView(coordinator: coord, pasteboard: testPB)
+        )
+        hosting.frame = NSRect(x: 0, y: 0, width: 296, height: 980)
+        let win = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 296, height: 980),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        win.isReleasedWhenClosed = false
+        win.contentView = hosting
+        win.makeKeyAndOrderFront(nil)
+        defer {
+            win.orderOut(nil)
+            win.close()
+        }
+
+        hosting.layoutSubtreeIfNeeded()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.18))
+        hosting.layoutSubtreeIfNeeded()
+
+        func findProbeRect(identifier: String, in view: NSView) -> NSRect? {
+            if let probe = view as? NativeCardClickProbeNSView,
+               probe.identifier?.rawValue == identifier {
+                let vis = probe.visibleRect.intersection(probe.bounds)
+                guard !vis.isNull, vis.width > 2, vis.height > 2 else { return nil }
+                return probe.convert(vis, to: nil)
+            }
+            for sub in view.subviews {
+                if let hit = findProbeRect(identifier: identifier, in: sub) {
+                    return hit
+                }
+            }
+            return nil
+        }
+
+        var eventCounter = 500
+        func sendClicks(
+            at pt: NSPoint,
+            count: Int,
+            interClickDelay: TimeInterval = 0.08,
+            forceClickCountOne: Bool = false
+        ) {
+            for c in 1...count {
+                eventCounter += 1
+                let ts = ProcessInfo.processInfo.systemUptime
+                let reportedCount = forceClickCountOne ? 1 : c
+                if let down = NSEvent.mouseEvent(
+                    with: .leftMouseDown,
+                    location: pt,
+                    modifierFlags: [],
+                    timestamp: ts,
+                    windowNumber: win.windowNumber,
+                    context: nil,
+                    eventNumber: eventCounter,
+                    clickCount: reportedCount,
+                    pressure: 1.0
+                ) {
+                    NativeCardClickCoordinator.shared.processMouseEvent(down)
+                }
+                if let up = NSEvent.mouseEvent(
+                    with: .leftMouseUp,
+                    location: pt,
+                    modifierFlags: [],
+                    timestamp: ts + 0.012,
+                    windowNumber: win.windowNumber,
+                    context: nil,
+                    eventNumber: eventCounter,
+                    clickCount: reportedCount,
+                    pressure: 0.0
+                ) {
+                    NativeCardClickCoordinator.shared.processMouseEvent(up)
+                }
+                if c < count {
+                    RunLoop.current.run(until: Date().addingTimeInterval(interClickDelay))
+                }
+            }
+        }
+
+        let origTitleRect = try XCTUnwrap(
+            findProbeRect(identifier: "inspector.spec.originalTitle", in: hosting),
+            "应能在检视面板「图像规格与溯源」中定位「原始命名」双击探针"
+        )
+        let localFileRectEarly = try XCTUnwrap(
+            findProbeRect(identifier: "inspector.localFileName", in: hosting),
+            "应能定位原文件名对照标签双击探针"
+        )
+        XCTAssertFalse(
+            origTitleRect.intersects(localFileRectEarly),
+            "原始命名行 (\(origTitleRect)) 与顶部原文件名 (\(localFileRectEarly)) 的点击探针几何区域必须严格独立"
+        )
+        let origTitlePt = NSPoint(x: origTitleRect.midX, y: origTitleRect.midY)
+
+        // 1. 普通单击不应误触发剪贴板复制
+        sendClicks(at: origTitlePt, count: 1)
+        XCTAssertNil(testPB.string(forType: .string), "单击原始命名不应直接写入剪贴板")
+        RunLoop.current.run(until: Date().addingTimeInterval(0.58))
+
+        // 2. 标准鼠标双击（clickCount: 1 -> 2）应完整复制原始命名并弹出 Toast
+        sendClicks(at: origTitlePt, count: 2)
+        XCTAssertEqual(testPB.string(forType: .string), expectedOrigTitle)
+        XCTAssertEqual(coord.toastMessage, "已复制原始命名「\(expectedOrigTitle)」")
+
+        // 3. 兼容触控板三指拖移轻点双击（两次 clickCount == 1 落在系统双击时间窗内）
+        testPB.clearContents()
+        coord.dismissToast()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.58))
+        sendClicks(at: origTitlePt, count: 2, interClickDelay: 0.10, forceClickCountOne: true)
+        XCTAssertEqual(testPB.string(forType: .string), expectedOrigTitle)
+        XCTAssertEqual(coord.toastMessage, "已复制原始命名「\(expectedOrigTitle)」")
+
+        // 4. 预览框下方对照显示的只读原文件名同样支持双击复制
+        let localFileRect = try XCTUnwrap(
+            findProbeRect(identifier: "inspector.localFileName", in: hosting),
+            "应能定位原文件名对照标签双击探针"
+        )
+        testPB.clearContents()
+        coord.dismissToast()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.58))
+        sendClicks(
+            at: NSPoint(x: localFileRect.midX, y: localFileRect.midY),
+            count: 2
+        )
+        XCTAssertEqual(testPB.string(forType: .string), "145692546_p0.png")
+        XCTAssertEqual(coord.toastMessage, "已复制原文件名「145692546_p0.png」")
+    }
 }
 
